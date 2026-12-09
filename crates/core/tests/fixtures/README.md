@@ -78,7 +78,15 @@ new captures taken per kernel/driver release.
   0xFF'd `fan_pwm`/padding @112–119. `/proc` holds a GTT-dominant game pid 5150
   (192 MiB VRAM, 2.5 GiB GTT, `amd-requested-*`/`amd-evicted-*` decoys) and a VAAPI
   playback pid 6060 (mpv: `drm-engine-dec` plus a little gfx) that drives the
-  media-engine-counts-toward-util test.
+  media-engine-counts-toward-util test. hwmon carries `in0` = `vddgfx` 1105 mV and an
+  `in1` = `vddnb` 905 mV SoC-rail decoy that must never be reported as core voltage.
+- 0.3 additions to `amd-rx7900xtx-kernel6.8/`: `in0_input`/`in0_label` = 1050 mV
+  `vddgfx` and `mem_busy_percent` = 37. Its out-of-order temp labels (temp1 = junction,
+  temp2 = edge, temp3 = mem) make the junction/mem readings label-driven by test.
+- Intel 0.3 coverage reuses the committed trees: `fan1_input` on the i915 Arc and xe BMG
+  trees becomes `fan_rpm`, xe BMG `temp3_input` becomes the VRAM temperature, and the
+  per-engine split tests run on scratch copies that add a root `proc/self/status` (a
+  complete fdinfo view is required before any device engine split is reported).
 - `amd-fdinfo-kernel6.13/` — a minimal device (`1002:7550`) whose `/proc` carries the
   standardized `drm_print_memory_stats` keys (`drm-total/shared/active/resident/
   purgeable-{cpu,gtt,vram}`, bytes by default, scaled to KiB/MiB only when exactly

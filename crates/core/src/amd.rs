@@ -153,6 +153,37 @@ fn labeled_temp_millic(hwmon: &Path, label: &str) -> Option<i64> {
     })
 }
 
+/// A labeled channel's temperature, °C ("junction" → `temp_junction_c`, "mem" →
+/// `temp_mem_c`). By label only, never by channel number: MI300 has no edge channel, so
+/// its junction is temp2 like on a Navi board but the numbering is not a contract.
+fn labeled_temp_c(hwmon: &Path, label: &str) -> Option<f32> {
+    labeled_temp_millic(hwmon, label).map(|m| m as f32 / 1000.0)
+}
+
+/// `in0_input` is millivolts — reported ONLY when `in0_label` reads `vddgfx` (the
+/// graphics core rail). APUs also expose `in1` = `vddnb` (northbridge/SoC), a different
+/// rail; and an unlabeled in0 is not confirmed to be the core rail at all, so it is
+/// refused rather than presented as core voltage.
+fn vddgfx_mv(hwmon: &Path) -> Option<u32> {
+    if read_trim(&hwmon.join("in0_label")).as_deref() != Some("vddgfx") {
+        return None;
+    }
+    read_parse(&hwmon.join("in0_input"))
+}
+
+/// `fan1_input` is the tachometer RPM. 0 is a real reading (zero-RPM idle mode stops the
+/// fans), so it is kept; an absent file (APUs, passive boards) is `None`.
+fn fan_rpm(hwmon: &Path) -> Option<u32> {
+    read_parse(&hwmon.join("fan1_input"))
+}
+
+/// `mem_busy_percent` (dGPUs with SMU support): the memory controller's busy share,
+/// 0..100 — a duty-cycle like `gpu_busy_percent`. Out-of-range values are refused.
+fn mem_busy_pct(dev_path: &Path) -> Option<f32> {
+    let v: f32 = read_parse(&dev_path.join("mem_busy_percent"))?;
+    (v.is_finite() && (0.0..=100.0).contains(&v)).then_some(v)
+}
+
 /// hwmon power is MICROwatts; the model carries milliwatts. RDNA3 may expose only the
 /// instantaneous `power1_input` (kernel 6.7+) and no `power1_average` — probe both.
 fn power_mw(hwmon: &Path) -> Option<u32> {
@@ -1016,6 +1047,10 @@ pub struct AmdBackend {
     /// not real processes), shared with the other Linux backends via `crate::proc_meta`.
     #[cfg(target_os = "linux")]
     cpu: crate::proc_meta::CpuTracker,
+    /// Owning user + OS-recorded start time per PID — from the live `/proc` like `cpu`
+    /// (fixture pids are not real processes).
+    #[cfg(target_os = "linux")]
+    ident: crate::proc_meta::ProcIdentity,
 }
 
 impl AmdBackend {
@@ -1043,6 +1078,8 @@ impl AmdBackend {
             process_hint,
             #[cfg(target_os = "linux")]
             cpu: crate::proc_meta::CpuTracker::new(),
+            #[cfg(target_os = "linux")]
+            ident: crate::proc_meta::ProcIdentity::new(),
         })
     }
 
@@ -1178,13 +1215,18 @@ impl GpuBackend for AmdBackend {
             // amdgpu exposes RAS ECC counts only on datacenter parts, through a separate
             // ras/ tree whose semantics are not decoded here yet — absent, never zero.
             ecc_uncorrected: None,
-            mem_bw_util_pct: None,
+            mem_bw_util_pct: mem_busy_pct(p),
+            // amdgpu hwmon has no cumulative energy counter (only power1_average/input).
             energy_mj: None,
+            // amdgpu's DPM level index is not a P-state in NVML's P0..P15 sense — not
+            // mapped onto that scale.
             pstate: None,
-            fan_rpm: None,
-            temp_junction_c: None,
-            temp_mem_c: None,
-            voltage_mv: None,
+            fan_rpm: hwmon.and_then(fan_rpm),
+            temp_junction_c: hwmon.and_then(|h| labeled_temp_c(h, "junction")),
+            temp_mem_c: hwmon.and_then(|h| labeled_temp_c(h, "mem")),
+            voltage_mv: hwmon.and_then(vddgfx_mv),
+            // fdinfo engines are per-client; a device-level split would be a sum over the
+            // clients we can see — not exposed until it can be complete.
             engines: None,
         };
         sample.throttle = self.decode_throttle(dev, metrics_blob.as_deref());
@@ -1280,9 +1322,11 @@ impl GpuBackend for AmdBackend {
                 p.cpu_pct = self.cpu.sample(p.pid);
                 p.container = crate::proc_meta::container_of(p.pid);
                 p.cmdline = crate::proc_meta::cmdline_of(p.pid);
+                (p.user, p.start_ms) = self.ident.lookup(p.pid);
             }
             let live: Vec<u32> = out.iter().map(|p| p.pid).collect();
             self.cpu.prune(&live);
+            self.ident.prune(&live);
         }
 
         out.sort_by_key(|p| p.pid); // deterministic order for the table and tests

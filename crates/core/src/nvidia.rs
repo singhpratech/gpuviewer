@@ -47,8 +47,10 @@ use std::ffi::OsStr;
 use nvml_wrapper::bitmasks::device::ThrottleReasons as NvmlThrottle;
 #[cfg(target_os = "windows")]
 use nvml_wrapper::enum_wrappers::device::DriverModel;
-use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor, TemperatureThreshold};
-use nvml_wrapper::enums::device::UsedGpuMemory;
+use nvml_wrapper::enum_wrappers::device::{
+    Clock, PerformanceState, TemperatureSensor, TemperatureThreshold,
+};
+use nvml_wrapper::enums::device::{SampleValue, UsedGpuMemory};
 #[cfg(any(target_os = "windows", test))]
 use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::Nvml;
@@ -273,6 +275,9 @@ pub struct NvidiaBackend {
     /// `None` there. Shared with the other Linux backends via `crate::proc_meta`.
     #[cfg(target_os = "linux")]
     cpu: crate::proc_meta::CpuTracker,
+    /// Owning user + OS-recorded start time per PID (`/proc` + `/etc/passwd`), cached.
+    #[cfg(target_os = "linux")]
+    ident: crate::proc_meta::ProcIdentity,
 }
 
 impl NvidiaBackend {
@@ -294,6 +299,22 @@ impl NvidiaBackend {
         let nvml = Nvml::init()
             .map_err(|e| BackendError::Unavailable(format!("NVML unavailable: {e}")))?;
 
+        Self::from_nvml(nvml)
+    }
+
+    /// Load NVML from an explicit library path, with no default-loader fallback. For the
+    /// stub-library tests (`tests/nvml_stub_loader.rs`), which drive the real
+    /// `refresh_dynamic` against a partial NVML; production uses [`Self::init`].
+    #[cfg(target_os = "linux")]
+    pub fn init_from_lib_path(lib: &OsStr) -> Result<Self, BackendError> {
+        let nvml = Nvml::builder()
+            .lib_path(lib)
+            .init()
+            .map_err(|e| BackendError::Unavailable(format!("NVML unavailable: {e}")))?;
+        Self::from_nvml(nvml)
+    }
+
+    fn from_nvml(nvml: Nvml) -> Result<Self, BackendError> {
         let count = nvml
             .device_count()
             .map_err(|e| BackendError::Unavailable(format!("NVML device count: {e}")))?;
@@ -355,6 +376,8 @@ impl NvidiaBackend {
             process_hint: wsl_process_hint(),
             #[cfg(target_os = "linux")]
             cpu: crate::proc_meta::CpuTracker::new(),
+            #[cfg(target_os = "linux")]
+            ident: crate::proc_meta::ProcIdentity::new(),
         })
     }
 
@@ -396,6 +419,55 @@ impl NvidiaBackend {
         }
         format!("pid {pid}")
     }
+}
+
+/// P-state as its index (P0 = 0 … P15 = 15). NVML's `Unknown` is no reading → `None`,
+/// never a guessed state.
+fn pstate_index(p: PerformanceState) -> Option<u8> {
+    use PerformanceState::*;
+    Some(match p {
+        Zero => 0,
+        One => 1,
+        Two => 2,
+        Three => 3,
+        Four => 4,
+        Five => 5,
+        Six => 6,
+        Seven => 7,
+        Eight => 8,
+        Nine => 9,
+        Ten => 10,
+        Eleven => 11,
+        Twelve => 12,
+        Thirteen => 13,
+        Fourteen => 14,
+        Fifteen => 15,
+        Unknown => return None,
+    })
+}
+
+/// Memory (VRAM/HBM) temperature via the field-value API (`NVML_FI_DEV_MEMORY_TEMP`) —
+/// the only route NVML 12.x offers; most GeForce boards answer NOT_SUPPORTED → `None`.
+/// One non-blocking driver query, same cost class as the plain temperature read.
+fn memory_temp_c(d: &nvml_wrapper::Device) -> Option<f32> {
+    use nvml_wrapper::structs::device::FieldId;
+    use nvml_wrapper::sys_exports::field_id::NVML_FI_DEV_MEMORY_TEMP;
+    let samples = opt(d.field_values_for(&[FieldId(NVML_FI_DEV_MEMORY_TEMP)]))?;
+    let first = samples.into_iter().next()?;
+    field_temp_c(&opt(first)?.value.ok()?)
+}
+
+/// A field-value sample as °C. The value's C type varies by field and driver, so every
+/// variant is accepted; a reading outside any physical GPU range (0 is NVML's "no
+/// sensor" filler on some boards; a sign-flipped or garbage value) is no reading.
+fn field_temp_c(v: &SampleValue) -> Option<f32> {
+    let c = match *v {
+        SampleValue::F64(x) => x,
+        SampleValue::U32(x) => x as f64,
+        SampleValue::U64(x) => x as f64,
+        SampleValue::I64(x) => x as f64,
+    };
+    (c.is_finite() && c > 0.0 && c < 150.0).then_some(c as f32)
 }
 
 /// Map NVML's clocks-event/throttle reason bitmask to our category struct. Pure (takes the
@@ -570,13 +642,20 @@ impl GpuBackend for NvidiaBackend {
                 nvml_wrapper::enum_wrappers::device::MemoryError::Uncorrected,
                 nvml_wrapper::enum_wrappers::device::EccCounter::Volatile,
             )),
-            mem_bw_util_pct: None,
-            energy_mj: None,
-            pstate: None,
-            fan_rpm: None,
+            // The memory-controller duty-cycle rides the same utilization call as util.
+            mem_bw_util_pct: util.as_ref().map(|u| u.memory as f32),
+            // Volta+; NOT_SUPPORTED elsewhere (and on some laptop parts) → None.
+            energy_mj: opt(d.total_energy_consumption()),
+            pstate: opt(d.performance_state()).and_then(pstate_index),
+            // Tach-equipped discrete boards only; laptops/passive parts → NOT_SUPPORTED.
+            fan_rpm: opt(d.fan_speed_rpm(0)),
+            // NVML 12.x has no public hotspot/junction sensor (TemperatureSensor has only
+            // Gpu) — honest absence rather than a reverse-engineered register.
             temp_junction_c: None,
-            temp_mem_c: None,
+            temp_mem_c: memory_temp_c(&d),
+            // No voltage query in NVML's public API.
             voltage_mv: None,
+            // NVML has no per-engine busy split beyond the separate enc/dec numbers.
             engines: None,
         })
     }
@@ -682,8 +761,10 @@ impl GpuBackend for NvidiaBackend {
                 p.cpu_pct = self.cpu.sample(*pid);
                 p.container = crate::proc_meta::container_of(*pid);
                 p.cmdline = crate::proc_meta::cmdline_of(*pid);
+                (p.user, p.start_ms) = self.ident.lookup(*pid);
             }
             self.cpu.prune(&live);
+            self.ident.prune(&live);
         }
 
         // §2.4: fill the WDDM-hidden columns from the shared PDH snapshot, joined by
@@ -749,10 +830,34 @@ impl GpuBackend for NvidiaBackend {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_driver_model_err, explicit_lib_path_for, is_wsl, map_throttle, should_retry_v2,
-        used_gpu_memory_bytes, windows_process_hint, windows_source_caveat, DriverModelClass,
-        NvmlError, NvmlThrottle, PdhAttribution, UsedGpuMemory,
+        classify_driver_model_err, explicit_lib_path_for, field_temp_c, is_wsl, map_throttle,
+        pstate_index, should_retry_v2, used_gpu_memory_bytes, windows_process_hint,
+        windows_source_caveat, DriverModelClass, NvmlError, NvmlThrottle, PdhAttribution,
+        PerformanceState, SampleValue, UsedGpuMemory,
     };
+
+    #[test]
+    fn pstate_maps_to_its_index_and_unknown_is_none() {
+        assert_eq!(pstate_index(PerformanceState::Zero), Some(0));
+        assert_eq!(pstate_index(PerformanceState::Eight), Some(8));
+        assert_eq!(pstate_index(PerformanceState::Fifteen), Some(15));
+        // NVML_PSTATE_UNKNOWN is no reading — never a guessed P-state.
+        assert_eq!(pstate_index(PerformanceState::Unknown), None);
+    }
+
+    #[test]
+    fn memory_temp_field_accepts_every_value_type_and_refuses_junk() {
+        assert_eq!(field_temp_c(&SampleValue::U32(78)), Some(78.0));
+        assert_eq!(field_temp_c(&SampleValue::U64(80)), Some(80.0));
+        assert_eq!(field_temp_c(&SampleValue::I64(81)), Some(81.0));
+        assert_eq!(field_temp_c(&SampleValue::F64(79.5)), Some(79.5));
+        // 0 is the "no sensor" filler some boards return; negatives and absurd values
+        // are not temperatures.
+        assert_eq!(field_temp_c(&SampleValue::U32(0)), None);
+        assert_eq!(field_temp_c(&SampleValue::I64(-5)), None);
+        assert_eq!(field_temp_c(&SampleValue::U32(4_000_000)), None);
+        assert_eq!(field_temp_c(&SampleValue::F64(f64::NAN)), None);
+    }
 
     #[test]
     fn is_wsl_matches_real_kernel_release_strings() {

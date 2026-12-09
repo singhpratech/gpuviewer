@@ -105,7 +105,7 @@ fn assert_frame_device(dev: &Value) {
         );
     }
     // The v0.3 additive sample fields: always present, null where unexposed (the mock
-    // exposes none of them today, but the shape rules hold for any value).
+    // fills each on at least one device and leaves it null on another).
     for key in ["energy_mj", "pstate", "fan_rpm", "voltage_mv"] {
         assert!(
             sample.contains_key(key),
@@ -523,8 +523,22 @@ fn json_once_emits_one_conformant_frame_then_only_events() {
         .expect("frame devices must be an array");
     assert_eq!(
         devices.len(),
-        2,
-        "the mock backend registers exactly 2 GPUs"
+        3,
+        "the mock backend registers exactly 3 GPUs (NVIDIA, AMD, Intel)"
+    );
+    // The 0.3 fields carry real values on the wire, not just null keys: the simulated
+    // NVIDIA board reports its energy counter and P-state, the Intel one its engines.
+    let nvidia = &devices[0]["sample"];
+    assert!(nvidia["energy_mj"].is_u64(), "mock energy_mj: {nvidia}");
+    assert!(nvidia["pstate"].is_u64(), "mock pstate: {nvidia}");
+    let intel = &devices[2]["sample"];
+    let engines = intel["engines"]
+        .as_array()
+        .unwrap_or_else(|| panic!("mock Intel engines must be an array: {intel}"));
+    assert!(!engines.is_empty());
+    assert!(
+        intel["util_engine"].is_string(),
+        "the headline names its engine"
     );
     for dev in devices {
         assert_frame_device(dev);
