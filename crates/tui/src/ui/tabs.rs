@@ -105,6 +105,28 @@ pub(super) fn shorten(name: &str, cap: usize) -> String {
 }
 
 pub(super) fn render_tabs(f: &mut Frame, area: Rect, app: &App, shared: &Shared) {
+    let (line, _) = strip(app, shared, area.width as usize);
+    f.render_widget(line, area);
+}
+
+/// The device tab under column `x` of a strip drawn in `area`. Computed from the very
+/// same [`strip`] plan the renderer draws (shortened names, scrolled window, badge), so
+/// a click maps onto exactly what is on screen; the dividers and the ‹N / N› markers
+/// select nothing.
+pub(super) fn tab_at(app: &App, shared: &Shared, area: Rect, x: u16) -> Option<usize> {
+    if x < area.x || x >= area.right() {
+        return None;
+    }
+    let col = (x - area.x) as usize;
+    let (_, hits) = strip(app, shared, area.width as usize);
+    hits.into_iter()
+        .find(|&(_, s, e)| col >= s && col < e)
+        .map(|(i, _, _)| i)
+}
+
+/// The strip as one line, plus each drawn tab's `(index, start, end)` column span
+/// (relative to the strip's left edge, end exclusive).
+fn strip(app: &App, shared: &Shared, width: usize) -> (Line<'static>, Vec<(usize, usize, usize)>) {
     let now = gpuviewer_core::now_ms();
     // Per tab: (index chip, LOST flag, badge) — everything except the name.
     struct Tab<'a> {
@@ -146,25 +168,33 @@ pub(super) fn render_tabs(f: &mut Frame, area: Rect, app: &App, shared: &Shared)
             (fixed, t.name.chars().count())
         })
         .collect();
-    let plan = plan_tabs(&widths, app.selected, area.width as usize);
+    let plan = plan_tabs(&widths, app.selected, width);
 
     let marker = Style::default()
         .fg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
-    let mut spans: Vec<Span> = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut hits = Vec::new();
+    let mut col = 0usize;
     if plan.start > 0 {
-        spans.push(Span::styled(format!("‹{} ", plan.start), marker));
+        let m = format!("‹{} ", plan.start);
+        col += m.chars().count();
+        spans.push(Span::styled(m, marker));
     }
     for (k, i) in (plan.start..plan.end).enumerate() {
         let t = &tabs[i];
         if k > 0 {
             spans.push(Span::raw(DIVIDER));
+            col += DIVIDER_W;
         }
+        let tab_start = col;
         let sel = if i == app.selected {
             Modifier::BOLD | Modifier::UNDERLINED
         } else {
             Modifier::empty()
         };
+        let name = format!(" {} ", shorten(t.name, plan.name_cap));
+        col += 1 + t.chip.chars().count() + name.chars().count() + 1;
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
             t.chip.clone(),
@@ -173,26 +203,26 @@ pub(super) fn render_tabs(f: &mut Frame, area: Rect, app: &App, shared: &Shared)
                 .bg(t.color)
                 .add_modifier(sel),
         ));
-        spans.push(Span::styled(
-            format!(" {} ", shorten(t.name, plan.name_cap)),
-            Style::default().add_modifier(sel),
-        ));
+        spans.push(Span::styled(name, Style::default().add_modifier(sel)));
         if t.lost {
+            col += 5;
             spans.push(Span::styled(
                 "LOST ",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ));
         }
         if let Some(b) = &t.badge {
+            col += b.text.chars().count() + 1;
             spans.push(Span::styled(b.text.clone(), b.style()));
             spans.push(Span::raw(" "));
         }
         spans.push(Span::raw(" "));
+        hits.push((i, tab_start, col.min(width)));
     }
     if plan.end < tabs.len() {
         spans.push(Span::styled(format!(" {}›", tabs.len() - plan.end), marker));
     }
-    f.render_widget(Line::from(spans), area);
+    (Line::from(spans), hits)
 }
 
 #[cfg(test)]

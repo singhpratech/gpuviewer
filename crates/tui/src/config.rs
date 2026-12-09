@@ -1,0 +1,416 @@
+//! `config.toml` — persistent defaults for the flags people retype every launch.
+//!
+//! Location (env-var-only resolution, the same philosophy as
+//! `gpuviewer_history::store::default_data_dir`: no `dirs` crate, so tests and CI can
+//! redirect it, and an EMPTY variable counts as unset):
+//! - Linux/other unix: `$XDG_CONFIG_HOME/gpuviewer/config.toml`, else
+//!   `~/.config/gpuviewer/config.toml`
+//! - macOS: `~/Library/Application Support/gpuviewer/config.toml`
+//! - Windows: `%APPDATA%\gpuviewer\config.toml`, else
+//!   `%USERPROFILE%\AppData\Roaming\gpuviewer\config.toml`
+//!
+//! The format is the flat subset of TOML (`key = value`, `#` comments, quoted or bare
+//! strings, integers, booleans) parsed by hand: six scalar keys do not justify a parser
+//! dependency, and the hand parser cannot move the MSRV. Precedence is CLI flag > config
+//! file > environment (`NO_COLOR`) > built-in default.
+//!
+//! A config file can never stop the monitor from starting: an unknown key is a stderr
+//! warning (the other keys still apply), a bad value is a warning and that key keeps its
+//! default, and a file that does not parse at all (or cannot be read) is a warning and
+//! every key keeps its default.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use crate::app::{ChartStyle, StoryFilter};
+
+/// The file name inside the config directory.
+pub const CONFIG_FILE: &str = "config.toml";
+
+/// `--color` / `color =`: whether the TUI paints colors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorMode {
+    /// Colors unless `NO_COLOR` is set to a non-empty value (no-color.org).
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(ColorMode::Auto),
+            "always" => Some(ColorMode::Always),
+            "never" => Some(ColorMode::Never),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ColorMode::Auto => "auto",
+            ColorMode::Always => "always",
+            ColorMode::Never => "never",
+        }
+    }
+
+    /// Resolve to "paint colors?" given the `NO_COLOR` value. Only `auto` consults the
+    /// environment: per no-color.org, an explicit flag or config setting outranks it.
+    pub fn enabled(self, no_color_env: Option<&OsString>) -> bool {
+        match self {
+            ColorMode::Always => true,
+            ColorMode::Never => false,
+            ColorMode::Auto => !no_color_env.is_some_and(|v| !v.is_empty()),
+        }
+    }
+}
+
+/// What the config file set. Every key is `Option`: `None` = the file did not set it (or
+/// set it to something invalid), so the built-in default — or a CLI flag — applies.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Config {
+    pub interval_ms: Option<u64>,
+    pub chart_style: Option<ChartStyle>,
+    pub story_filter: Option<StoryFilter>,
+    pub mouse: Option<bool>,
+    pub color: Option<ColorMode>,
+    pub no_backoff: Option<bool>,
+}
+
+/// The keys this build understands, in the order `gpuviewer config` prints them.
+pub const KEYS: [&str; 6] = [
+    "interval_ms",
+    "chart_style",
+    "story_filter",
+    "mouse",
+    "color",
+    "no_backoff",
+];
+
+/// The per-OS config directory, resolved through `get` (the process environment in
+/// production; a map in tests). `None` when none of the variables are set.
+pub fn config_dir_from(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let var = |k: &str| get(k).filter(|v| !v.is_empty());
+    #[cfg(target_os = "windows")]
+    {
+        var("APPDATA")
+            .map(|v| PathBuf::from(v).join("gpuviewer"))
+            .or_else(|| {
+                var("USERPROFILE").map(|v| {
+                    PathBuf::from(v)
+                        .join("AppData")
+                        .join("Roaming")
+                        .join("gpuviewer")
+                })
+            })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // XDG is deliberately not consulted on macOS, matching the data dir.
+        var("HOME").map(|v| PathBuf::from(v).join("Library/Application Support/gpuviewer"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        var("XDG_CONFIG_HOME")
+            .map(|v| PathBuf::from(v).join("gpuviewer"))
+            .or_else(|| var("HOME").map(|v| PathBuf::from(v).join(".config/gpuviewer")))
+    }
+}
+
+/// The config file path for this process's environment.
+pub fn config_path() -> Option<PathBuf> {
+    config_dir_from(|k| std::env::var_os(k)).map(|d| d.join(CONFIG_FILE))
+}
+
+/// Load the config at `path`. A missing file is silently the defaults; anything else
+/// that goes wrong comes back as warnings (the caller prints them to stderr).
+pub fn load(path: &Path) -> (Config, Vec<String>) {
+    match std::fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => {
+                let (cfg, mut warnings) = parse(&text);
+                for w in &mut warnings {
+                    *w = format!("{}: {w}", path.display());
+                }
+                (cfg, warnings)
+            }
+            Err(_) => (
+                Config::default(),
+                vec![format!(
+                    "{}: not valid UTF-8 — ignoring the file, using defaults",
+                    path.display()
+                )],
+            ),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), Vec::new()),
+        Err(e) => (
+            Config::default(),
+            vec![format!(
+                "{}: cannot read ({e}) — using defaults",
+                path.display()
+            )],
+        ),
+    }
+}
+
+/// Load from the resolved default path (no path resolvable = defaults, silently), and
+/// print every warning to stderr. Returns the config plus the path it came from.
+pub fn load_default_reporting() -> (Config, Option<PathBuf>) {
+    let Some(path) = config_path() else {
+        return (Config::default(), None);
+    };
+    let (cfg, warnings) = load(&path);
+    for w in warnings {
+        eprintln!("gpuviewer: config: {w}");
+    }
+    (cfg, Some(path))
+}
+
+/// Parse the flat `key = value` subset. Syntax errors anywhere make the WHOLE file fall
+/// back to defaults (a half-applied file is harder to reason about than an ignored one);
+/// unknown keys and bad values only drop that key.
+pub fn parse(text: &str) -> (Config, Vec<String>) {
+    let mut cfg = Config::default();
+    let mut warnings = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let lineno = n + 1;
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return malformed(lineno, "expected `key = value`");
+        };
+        let key = key.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return malformed(lineno, "expected a bare key before `=`");
+        }
+        let value = match parse_value(value.trim()) {
+            Ok(v) => v,
+            Err(why) => return malformed(lineno, why),
+        };
+        let bad = |want: &str| format!("line {lineno}: {key} must be {want} — ignoring it");
+        match key {
+            "interval_ms" => match value {
+                Value::Int(ms) if ms >= 100 => cfg.interval_ms = Some(ms),
+                Value::Int(ms) => {
+                    warnings.push(format!(
+                        "line {lineno}: interval_ms {ms} clamped to 100 (the minimum)"
+                    ));
+                    cfg.interval_ms = Some(100);
+                }
+                _ => warnings.push(bad("an integer number of milliseconds")),
+            },
+            "chart_style" => match value.as_str() {
+                Some("braille") => cfg.chart_style = Some(ChartStyle::Braille),
+                Some("solid") => cfg.chart_style = Some(ChartStyle::Solid),
+                _ => warnings.push(bad("\"braille\" or \"solid\"")),
+            },
+            "story_filter" => match value.as_str() {
+                Some("all") => cfg.story_filter = Some(StoryFilter::All),
+                Some("warnings") => cfg.story_filter = Some(StoryFilter::Warnings),
+                Some("facts") => cfg.story_filter = Some(StoryFilter::Facts),
+                _ => warnings.push(bad("\"all\", \"warnings\" or \"facts\"")),
+            },
+            "mouse" => match value {
+                Value::Bool(b) => cfg.mouse = Some(b),
+                _ => warnings.push(bad("true or false")),
+            },
+            "color" => match value.as_str().and_then(ColorMode::parse) {
+                Some(m) => cfg.color = Some(m),
+                None => warnings.push(bad("\"auto\", \"always\" or \"never\"")),
+            },
+            "no_backoff" => match value {
+                Value::Bool(b) => cfg.no_backoff = Some(b),
+                _ => warnings.push(bad("true or false")),
+            },
+            other => warnings.push(format!(
+                "line {lineno}: unknown key {other:?} — ignoring it (known: {})",
+                KEYS.join(", ")
+            )),
+        }
+    }
+    (cfg, warnings)
+}
+
+fn malformed(lineno: usize, why: &str) -> (Config, Vec<String>) {
+    (
+        Config::default(),
+        vec![format!(
+            "line {lineno}: {why} — ignoring the whole file, using defaults"
+        )],
+    )
+}
+
+#[derive(Debug, PartialEq)]
+enum Value {
+    Int(u64),
+    Bool(bool),
+    Str(String),
+}
+
+impl Value {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+fn parse_value(v: &str) -> Result<Value, &'static str> {
+    if v.is_empty() {
+        return Err("missing value after `=`");
+    }
+    for q in ['"', '\''] {
+        if let Some(rest) = v.strip_prefix(q) {
+            return match rest.strip_suffix(q) {
+                Some(inner) if !inner.contains(q) => Ok(Value::Str(inner.to_string())),
+                _ => Err("unterminated string"),
+            };
+        }
+    }
+    match v {
+        "true" => return Ok(Value::Bool(true)),
+        "false" => return Ok(Value::Bool(false)),
+        _ => {}
+    }
+    if let Ok(n) = v.replace('_', "").parse::<u64>() {
+        return Ok(Value::Int(n));
+    }
+    // A bare word ("solid") is not strict TOML, but rejecting it would turn the most
+    // likely typo into "ignore the whole file"; accept identifier-ish words as strings.
+    if v.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Ok(Value::Str(v.to_string()));
+    }
+    Err("unrecognized value (use a number, true/false, or a \"string\")")
+}
+
+/// Drop a trailing `# comment`, ignoring `#` inside quotes.
+fn strip_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (None, '#') => return &line[..i],
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            _ => {}
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_every_key_with_comments_and_quotes() {
+        let text = "# gpuviewer config\n\
+                    interval_ms = 2_000   # two seconds\n\
+                    chart_style = \"solid\"\n\
+                    story_filter = 'warnings'\n\
+                    mouse = false\n\
+                    color = never\n\
+                    no_backoff = true\n";
+        let (cfg, warnings) = parse(text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            cfg,
+            Config {
+                interval_ms: Some(2000),
+                chart_style: Some(ChartStyle::Solid),
+                story_filter: Some(StoryFilter::Warnings),
+                mouse: Some(false),
+                color: Some(ColorMode::Never),
+                no_backoff: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_values_warn_but_keep_the_rest() {
+        let (cfg, warnings) = parse("theme = \"dark\"\nmouse = maybe\ncolor = \"always\"\n");
+        assert_eq!(cfg.color, Some(ColorMode::Always), "valid keys still apply");
+        assert_eq!(cfg.mouse, None, "a bad value keeps the default");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("unknown key \"theme\""));
+        assert!(warnings[1].contains("mouse must be true or false"));
+    }
+
+    #[test]
+    fn malformed_file_falls_back_to_defaults_entirely() {
+        for text in [
+            "color = \"never\"\nthis is not toml\n",
+            "[section]\ncolor = never\n",
+            "chart_style = \"solid\n",
+            "mouse =\n",
+        ] {
+            let (cfg, warnings) = parse(text);
+            assert_eq!(cfg, Config::default(), "{text:?} must yield defaults");
+            assert_eq!(warnings.len(), 1, "{text:?}: {warnings:?}");
+            assert!(warnings[0].contains("using defaults"), "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn interval_below_minimum_is_clamped_with_a_warning() {
+        let (cfg, warnings) = parse("interval_ms = 5\n");
+        assert_eq!(cfg.interval_ms, Some(100));
+        assert!(warnings[0].contains("clamped"));
+    }
+
+    #[test]
+    fn hash_inside_quotes_is_not_a_comment() {
+        assert_eq!(strip_comment("a = \"x#y\" # c"), "a = \"x#y\" ");
+    }
+
+    #[test]
+    fn color_mode_honors_no_color_only_in_auto() {
+        let set = OsString::from("1");
+        let empty = OsString::new();
+        assert!(ColorMode::Auto.enabled(None));
+        assert!(!ColorMode::Auto.enabled(Some(&set)));
+        assert!(
+            ColorMode::Auto.enabled(Some(&empty)),
+            "an empty NO_COLOR is unset (no-color.org)"
+        );
+        assert!(ColorMode::Always.enabled(Some(&set)), "explicit beats env");
+        assert!(!ColorMode::Never.enabled(None));
+    }
+
+    #[test]
+    fn missing_file_is_silent_defaults() {
+        let p = std::env::temp_dir().join(format!(
+            "gpuviewer-no-such-config-{}.toml",
+            std::process::id()
+        ));
+        let (cfg, warnings) = load(&p);
+        assert_eq!(cfg, Config::default());
+        assert!(warnings.is_empty());
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn linux_dir_prefers_xdg_and_treats_empty_as_unset() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| OsString::from(*v))
+            }
+        };
+        assert_eq!(
+            config_dir_from(env(&[("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")])),
+            Some(PathBuf::from("/x/gpuviewer"))
+        );
+        assert_eq!(
+            config_dir_from(env(&[("XDG_CONFIG_HOME", ""), ("HOME", "/h")])),
+            Some(PathBuf::from("/h/.config/gpuviewer"))
+        );
+        assert_eq!(config_dir_from(env(&[("HOME", "")])), None);
+    }
+}

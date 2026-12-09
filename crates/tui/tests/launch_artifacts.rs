@@ -24,8 +24,23 @@ fn bin_hermetic(dir: &Path) -> Command {
     cmd.env("XDG_DATA_HOME", dir)
         .env("HOME", dir)
         .env("LOCALAPPDATA", dir)
-        .env("USERPROFILE", dir);
+        .env("USERPROFILE", dir)
+        // The config file resolves through its own variables (XDG_CONFIG_HOME on Linux,
+        // APPDATA on Windows, HOME on macOS): redirect them too, so a developer's real
+        // config.toml can never steer a test.
+        .env("XDG_CONFIG_HOME", dir)
+        .env("APPDATA", dir);
     cmd
+}
+
+/// Where the binary looks for config.toml under [`bin_hermetic`]'s redirection.
+fn hermetic_config_file(dir: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let d = dir.join("Library/Application Support/gpuviewer");
+    #[cfg(not(target_os = "macos"))]
+    let d = dir.join("gpuviewer");
+    std::fs::create_dir_all(&d).unwrap();
+    d.join("config.toml")
 }
 
 /// A unique scratch directory per test; removed at the end (a failed test leaves it for
@@ -500,9 +515,193 @@ fn help_documents_the_launch_artifacts() {
         "doctor",
         "report",
         "--json",
+        "--once",
+        "plain-text snapshot",
+        "--no-mouse",
+        "--color <when>",
+        "NO_COLOR",
+        "gpuviewer config",
+        "config.toml",
+        "interval_ms",
+        "chart_style",
+        "story_filter",
+        "no_backoff",
+        "press ? for every key",
     ] {
         assert!(stdout.contains(needle), "--help must mention {needle:?}");
     }
+}
+
+/// `--once` without `--json` prints a human snapshot (no tty needed): every device with
+/// its readings, a process section, and the host line, plain text without ANSI, the
+/// simulated data labeled as such — and it records nothing.
+#[test]
+fn human_once_prints_a_plain_snapshot_and_records_nothing() {
+    let dir = scratch_dir("once");
+    let out = bin_hermetic(&dir)
+        .args(["--once", "--mock", "--interval", "200"])
+        .output()
+        .expect("spawn");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "snapshot",
+        "nothing recorded",
+        "SIMULATED data (--mock)",
+        "GPU0",
+        "GPU1",
+        "util ",
+        "(duty-cycle)",
+        "memory ",
+        "temp ",
+        "power ",
+        "clocks ",
+        "throttle",
+        "processes",
+        "host ",
+    ] {
+        assert!(
+            stdout.contains(needle),
+            "snapshot must mention {needle:?}:\n{stdout}"
+        );
+    }
+    assert!(!stdout.contains('\u{1b}'), "plain text, no ANSI:\n{stdout}");
+    assert!(
+        !stdout.contains("\"type\""),
+        "the human snapshot is not NDJSON:\n{stdout}"
+    );
+    let any_db = walk(&dir)
+        .iter()
+        .any(|p| p.extension().is_some_and(|e| e == "db"));
+    assert!(!any_db, "a snapshot must never create a history database");
+
+    // --json --once is unchanged: NDJSON lines.
+    let out = bin_hermetic(&dir)
+        .args(["--json", "--once", "--mock", "--no-persist"])
+        .output()
+        .expect("spawn");
+    assert!(out.status.success());
+    let first = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    assert!(first.contains("\"type\":\"frame\""), "{first}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `gpuviewer config` prints the resolved (hermetic) path and every key's effective
+/// value with its source; with no file it says so and shows the defaults, and an
+/// auto color mode reports what NO_COLOR does to it.
+#[test]
+fn config_subcommand_reports_path_and_effective_values() {
+    let dir = scratch_dir("config");
+    let file = hermetic_config_file(&dir);
+
+    let out = bin_hermetic(&dir)
+        .arg("config")
+        .env_remove("NO_COLOR")
+        .output()
+        .expect("spawn");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&file.display().to_string()) && stdout.contains("not found"),
+        "a missing file is named and reported:\n{stdout}"
+    );
+    for needle in [
+        "interval_ms = 1000    # default",
+        "chart_style = \"braille\"    # default",
+        "story_filter = \"all\"    # default",
+        "mouse = true    # default",
+        "color = \"auto\"    # default — colors on",
+        "no_backoff = false    # default",
+    ] {
+        assert!(stdout.contains(needle), "missing {needle:?}:\n{stdout}");
+    }
+
+    std::fs::write(
+        &file,
+        "# mine\ninterval_ms = 2000\nchart_style = \"solid\"\nmouse = false\n",
+    )
+    .unwrap();
+    let out = bin_hermetic(&dir)
+        .arg("config")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("spawn");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "(found)",
+        "interval_ms = 2000    # config",
+        "chart_style = \"solid\"    # config",
+        "mouse = false    # config",
+        "colors off: NO_COLOR is set",
+    ] {
+        assert!(stdout.contains(needle), "missing {needle:?}:\n{stdout}");
+    }
+    assert!(
+        String::from_utf8_lossy(&out.stderr).is_empty(),
+        "a clean file prints no warnings"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A broken config never stops gpuviewer: a malformed file warns on stderr and every
+/// key falls back to its default; an unknown key warns and the rest still apply. Both
+/// the `config` subcommand and a real run (`--once`) keep exiting 0.
+#[test]
+fn malformed_config_warns_and_never_crashes() {
+    let dir = scratch_dir("badcfg");
+    let file = hermetic_config_file(&dir);
+
+    std::fs::write(&file, "mouse = false\n[table]\n\u{0}garbage = = =\n").unwrap();
+    for args in [
+        vec!["config"],
+        vec!["--once", "--mock", "--interval", "100"],
+    ] {
+        let out = bin_hermetic(&dir).args(&args).output().expect("spawn");
+        assert!(
+            out.status.success(),
+            "{args:?} must survive a malformed config: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("using defaults"),
+            "{args:?}: the fallback is announced: {stderr}"
+        );
+    }
+    let out = bin_hermetic(&dir).arg("config").output().expect("spawn");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("mouse = true    # default"),
+        "a malformed file applies NOTHING, not its first lines"
+    );
+
+    std::fs::write(&file, "colour = \"never\"\nmouse = false\n").unwrap();
+    let out = bin_hermetic(&dir).arg("config").output().expect("spawn");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unknown key \"colour\""),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("mouse = false    # config"),
+        "the valid key still applies"
+    );
+
+    // Not UTF-8 at all: still a warning, never a crash.
+    std::fs::write(&file, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+    let out = bin_hermetic(&dir).arg("config").output().expect("spawn");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("using defaults"));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// `export --until` bounds the window's right edge, an inverted window is refused, and

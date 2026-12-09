@@ -35,22 +35,22 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
             return;
         }
     }
+    // Layout rule: state first (mode, mock tag, pause, cadence, the dead-key reason),
+    // then only the essential keys with "? help" leading them — the full map lives in
+    // the help overlay, so the line fits 80 columns and a narrow terminal truncates key
+    // hints, never the honesty labels.
     let text = match app.mode {
         // The file viewer has no live mode behind the recording, so the "esc live" hint
         // would be a dead key dressed as a feature — the file's name and the read-only
         // promise take its place. Provenance is unstated, so no mock/live claim either.
-        // Key hints name the letter aliases, not pgup/pgdn/home/end: the letters exist
-        // on every keyboard (Mac laptops have none of those four keys), the legacy keys
-        // still work, and the README documents the full matrix.
         Mode::Replay => match app.view_file() {
             Some(file) => format!(
-                " REPLAY {}  viewing {file} (read-only) · q quit · enter jump to event · \
-                 ←→/ad scrub 10s · A/D 5m · g/G ends · t timeline · c style · f filter",
+                " REPLAY {}  viewing {file} (read-only) · ? help · q quit · ←→ scrub · \
+                 enter jump",
                 fmt_clock(app.cursor_ms)
             ),
             None => format!(
-                " REPLAY {}  esc live · enter jump to event · ←→/ad scrub 10s · A/D 5m · \
-                 g/G ends · t timeline · c style · f filter  (10s rollups, 48h retention){mock_tag}",
+                " REPLAY {}{mock_tag}  ? help · esc live · ←→ scrub · enter jump",
                 fmt_clock(app.cursor_ms)
             ),
         },
@@ -79,8 +79,8 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
                 })
                 .unwrap_or_default();
             format!(
-                " TIMELINE {zoom}{span_note}{viewing}  t/esc {back} · +/- zoom · ←→/ad cursor · \
-                 A/D jump · g/G ends · enter drill to replay · q quit{mock_tag}"
+                " TIMELINE {zoom}{span_note}{viewing}{mock_tag}  ? help · t/esc {back} · \
+                 +/- zoom · ←→ move · enter drill"
             )
         }
         Mode::Live => {
@@ -107,8 +107,8 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
                 None => "",
             };
             format!(
-                " q quit · ←→/ad/tab device · p pause{paused} · ↑↓/ws story · enter/r replay · \
-                 t timeline · c style · f filter{cadence}{hint}  —  gpuviewer{mock_tag}"
+                " gpuviewer{mock_tag}{paused}{cadence}{hint}  ? help · q quit · p pause · \
+                 r replay · t timeline"
             )
         }
     };

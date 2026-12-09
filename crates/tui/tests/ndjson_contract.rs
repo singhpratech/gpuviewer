@@ -51,6 +51,9 @@ fn run_once() -> Vec<String> {
         .env("HOME", &dir)
         .env("LOCALAPPDATA", &dir)
         .env("USERPROFILE", &dir)
+        // ...and the config file's roots, so a developer's config.toml cannot steer it.
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("APPDATA", &dir)
         .output()
         .expect("failed to spawn the gpuviewer binary");
     let _ = std::fs::remove_dir_all(&dir);

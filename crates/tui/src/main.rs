@@ -8,16 +8,20 @@
 //!   gpuviewer demo            seed 8h of simulated history, open scrolled back to the story
 //!   gpuviewer export OUT      copy a window of history into a standalone .gpvr file
 //!   gpuviewer view FILE       replay a .gpvr file read-only (no GPU, no recording)
+//!   gpuviewer --once          print a plain-text snapshot (nvidia-smi style) and exit
+//!   gpuviewer config          print the config file path and the effective settings
 //!
 //! Persistence is on by default in the live modes: 10s/1m rollups + an event log go to the
 //! history database (separate `-mock` file under `--mock`). `report` reads it back.
 
 mod app;
 mod collector;
+mod config;
 mod doctor;
 mod proc_ledger;
 mod proc_view;
 mod signals;
+mod snapshot;
 mod ui;
 
 use std::path::{Path, PathBuf};
@@ -50,6 +54,13 @@ struct Args {
     db: Option<PathBuf>,
     /// `--on-event 'CMD'`: shell command fired for every emitted event.
     on_event: Option<String>,
+    /// Mouse capture in the TUI (default on; `--no-mouse` / config `mouse = false`).
+    mouse: bool,
+    /// Resolved color mode (`--color`, else config, else auto).
+    color: config::ColorMode,
+    /// Initial chart style / story filter (config only).
+    chart_style: Option<app::ChartStyle>,
+    story_filter: Option<app::StoryFilter>,
 }
 
 impl Default for Args {
@@ -58,13 +69,39 @@ impl Default for Args {
             json: false,
             once: false,
             mock: false,
-            interval: Duration::from_millis(1000),
+            interval: Duration::from_millis(DEFAULT_INTERVAL_MS),
             backoff: true,
             persist: true,
             db: None,
             on_event: None,
+            mouse: true,
+            color: config::ColorMode::Auto,
+            chart_style: None,
+            story_filter: None,
         }
     }
+}
+
+const DEFAULT_INTERVAL_MS: u64 = 1000;
+
+/// Seed the flag defaults from the config file; flags parsed afterwards override.
+fn args_from_config(cfg: &config::Config) -> Args {
+    let mut a = Args::default();
+    if let Some(ms) = cfg.interval_ms {
+        a.interval = Duration::from_millis(ms.max(100));
+    }
+    if cfg.no_backoff == Some(true) {
+        a.backoff = false;
+    }
+    if let Some(m) = cfg.mouse {
+        a.mouse = m;
+    }
+    if let Some(c) = cfg.color {
+        a.color = c;
+    }
+    a.chart_style = cfg.chart_style;
+    a.story_filter = cfg.story_filter;
+    a
 }
 
 /// Parsed `report` subcommand options.
@@ -87,6 +124,14 @@ const DB_DEFAULT_HELP: &str = "~/Library/Application Support/gpuviewer/history.d
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const DB_DEFAULT_HELP: &str = "$XDG_DATA_HOME/gpuviewer/history.db";
 
+/// Per-OS config file location — the HELP-text mirror of `config::config_dir_from`.
+#[cfg(target_os = "windows")]
+const CONFIG_DEFAULT_HELP: &str = "%APPDATA%\\gpuviewer\\config.toml";
+#[cfg(target_os = "macos")]
+const CONFIG_DEFAULT_HELP: &str = "~/Library/Application Support/gpuviewer/config.toml";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const CONFIG_DEFAULT_HELP: &str = "$XDG_CONFIG_HOME/gpuviewer/config.toml (else ~/.config/...)";
+
 /// How `--on-event` dispatches on this OS, with an example in this OS's variable syntax.
 /// The hook runs through the native shell (`collector::EventSink`), so on Windows the
 /// help shows `cmd /C` + `%VAR%` — a `sh` incantation may not exist there at all.
@@ -104,17 +149,21 @@ const ON_EVENT_EXAMPLE_HELP: &str = "--on-event 'curl -s -d \"$GPV_EVENT_TITLE\"
 fn help_text() -> String {
     format!("gpuviewer — the GPU flight recorder\n\n\
     USAGE:\n  \
-      gpuviewer [--json [--once]] [--mock] [--interval <ms>] [--no-backoff]\n            \
-                [--db <path>] [--on-event <cmd>]\n  \
+      gpuviewer [--json] [--once] [--mock] [--interval <ms>] [--no-backoff]\n            \
+                [--db <path>] [--on-event <cmd>] [--no-mouse] [--color <when>]\n  \
       gpuviewer report [--since <spec>] [--until <spec>] [--db <path>] [--mock] [--json]\n  \
       gpuviewer demo [--seed-only]\n  \
       gpuviewer export [--since <spec>] [--until <spec>] [--keep-cmdline] [--db <path>]\n                   \
                        [--mock] <out.gpvr>\n  \
       gpuviewer view <file.gpvr>\n  \
-      gpuviewer doctor [--db <path>] [--mock]\n\n\
+      gpuviewer doctor [--db <path>] [--mock]\n  \
+      gpuviewer config\n\n\
     LIVE OPTIONS:\n  \
       --json          stream one NDJSON frame per tick to stdout\n  \
-      --once          with --json: print a single frame and exit\n  \
+      --once          with --json: print a single frame and exit. Without --json: print a\n                  \
+                      plain-text snapshot (per GPU: util, VRAM, temp, power/limit, clocks,\n                  \
+                      throttle state, processes; then host CPU/RAM) from a two-tick probe,\n                  \
+                      and exit. The snapshot records nothing; \"—\" marks an unavailable metric\n  \
       --mock          use ONLY the simulated GPUs (deterministic; also the fallback when no\n                  \
                       GPU is found). Records to a SEPARATE history-mock.db, never real history\n  \
       --interval <ms> sampling interval, default 1000, minimum 100\n  \
@@ -130,7 +179,23 @@ fn help_text() -> String {
                       GPV_EVENT_SEVERITY, GPV_EVENT_CONFIDENCE, GPV_EVENT_TITLE,\n                  \
                       GPV_EVENT_EVIDENCE, GPV_EVENT_DEVICE, GPV_EVENT_TS_MS, GPV_EVENT_JSON\n                  \
                       in the environment (capped at 60 spawns/min). Example:\n                  \
-                      {ON_EVENT_EXAMPLE_HELP}\n\n\
+                      {ON_EVENT_EXAMPLE_HELP}\n  \
+      --no-mouse      do not capture the mouse in the TUI (keeps the terminal's own text\n                  \
+                      selection; with capture on: click a tab, wheel the story/process panes,\n                  \
+                      click the timeline strips)\n  \
+      --color <when>  auto (default: color unless NO_COLOR is set non-empty), always, never.\n                  \
+                      Without color the TUI marks severity/throttle/LOST with bold/reverse\n\n\
+    In the TUI, press ? for every key by mode.\n\n\
+    config — print the config file path and the effective value of every key. The file is\n    \
+    {CONFIG_DEFAULT_HELP}, flat `key = value` lines:\n  \
+      interval_ms = 1000        sampling interval (like --interval)\n  \
+      chart_style = \"braille\"   or \"solid\" (the c key)\n  \
+      story_filter = \"all\"      or \"warnings\" / \"facts\" (the f key)\n  \
+      mouse = true              false = --no-mouse\n  \
+      color = \"auto\"            or \"always\" / \"never\" (like --color)\n  \
+      no_backoff = false        true = --no-backoff\n    \
+    Command-line flags override the file. Unknown keys and bad values warn on stderr and\n    \
+    are ignored; a malformed file warns and falls back to the defaults (never fatal)\n\n\
     report — print a plain-text digest of recorded history (no ANSI):\n  \
       --since <spec>  window start; default 24h\n  \
       --until <spec>  window end; default now\n  \
@@ -181,9 +246,8 @@ fn emit_line(text: &str) -> bool {
     writeln!(out, "{text}").and_then(|()| out.flush()).is_ok()
 }
 
-fn parse_args() -> Result<Args> {
-    let mut args = Args::default();
-    let mut it = std::env::args().skip(1);
+fn parse_args(mut args: Args, it: impl Iterator<Item = String>) -> Result<Args> {
+    let mut it = it;
     while let Some(a) = it.next() {
         match a.as_str() {
             "--json" => args.json = true,
@@ -191,6 +255,15 @@ fn parse_args() -> Result<Args> {
             "--mock" => args.mock = true,
             "--no-backoff" => args.backoff = false,
             "--no-persist" => args.persist = false,
+            "--no-mouse" => args.mouse = false,
+            "--color" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--color needs auto, always or never"))?;
+                args.color = config::ColorMode::parse(&v).ok_or_else(|| {
+                    anyhow::anyhow!("--color: invalid value {v:?} (auto, always or never)")
+                })?;
+            }
             "--interval" => {
                 let v = it
                     .next()
@@ -405,10 +478,23 @@ fn main() -> Result<()> {
             let _ = raw.next();
             return run_doctor(raw);
         }
+        Some("config") => {
+            let _ = raw.next();
+            return run_config(raw);
+        }
         _ => {}
     }
 
-    let args = parse_args()?;
+    // Config file first (warnings to stderr, never fatal), then flags on top of it.
+    let (cfg, _) = config::load_default_reporting();
+    let args = parse_args(args_from_config(&cfg), raw)?;
+
+    // `--once` without `--json`: the human snapshot. It records nothing, so none of the
+    // recording preflight below applies.
+    if args.once && !args.json {
+        emit(&snapshot::run(args.mock, args.interval)?);
+        return Ok(());
+    }
 
     // Contamination guard (the mock/--db hole): recording is always-on, and --db can point
     // a --mock session at ANY database — including a user's real history.db. Every recording
@@ -499,8 +585,108 @@ fn main() -> Result<()> {
         run_json(engine, args.interval, args.once)
     } else {
         let collector = Collector::start(engine, args.interval, args.backoff);
-        app::App::new(collector).run()
+        let mut app = app::App::new(collector);
+        apply_ui_prefs(&mut app, &args);
+        app.run()
     }
+}
+
+/// Carry the resolved UI preferences (flags over config over environment) into the app.
+fn apply_ui_prefs(app: &mut app::App, args: &Args) {
+    app.mouse = args.mouse;
+    app.color = args.color.enabled(std::env::var_os("NO_COLOR").as_ref());
+    if let Some(s) = args.chart_style {
+        app.chart_style = s;
+    }
+    if let Some(f) = args.story_filter {
+        app.story_filter = f;
+    }
+}
+
+/// `gpuviewer config`: where the config file lives and what every key resolves to. The
+/// body is itself a valid config file (values, with their source as a comment), so it
+/// can be redirected into place as a starting point.
+fn run_config(mut it: impl Iterator<Item = String>) -> Result<()> {
+    if let Some(a) = it.next() {
+        if a == "--help" || a == "-h" {
+            emit_line(&help_text());
+            return Ok(());
+        }
+        bail!("unknown config flag: {a} (see --help)");
+    }
+    let (cfg, path) = config::load_default_reporting();
+    let no_color = std::env::var_os("NO_COLOR");
+    emit(&config_report(&cfg, path.as_deref(), no_color.as_ref()));
+    Ok(())
+}
+
+fn config_report(
+    cfg: &config::Config,
+    path: Option<&Path>,
+    no_color: Option<&std::ffi::OsString>,
+) -> String {
+    let mut out = String::new();
+    match path {
+        Some(p) => {
+            let state = if p.exists() {
+                "found"
+            } else {
+                "not found — built-in defaults apply"
+            };
+            out.push_str(&format!("# config file: {} ({state})\n", p.display()));
+        }
+        None => out.push_str(
+            "# config file: none — no config directory could be resolved from the environment\n",
+        ),
+    }
+    out.push_str("# effective values (command-line flags override these per run)\n");
+    let src = |set: bool| if set { "config" } else { "default" };
+    let eff = args_from_config(cfg);
+    out.push_str(&format!(
+        "interval_ms = {}    # {}\n",
+        eff.interval.as_millis(),
+        src(cfg.interval_ms.is_some())
+    ));
+    let style = match eff.chart_style.unwrap_or(app::ChartStyle::Braille) {
+        app::ChartStyle::Braille => "braille",
+        app::ChartStyle::Solid => "solid",
+    };
+    out.push_str(&format!(
+        "chart_style = \"{style}\"    # {}\n",
+        src(cfg.chart_style.is_some())
+    ));
+    let filter = match eff.story_filter.unwrap_or(app::StoryFilter::All) {
+        app::StoryFilter::All => "all",
+        app::StoryFilter::Warnings => "warnings",
+        app::StoryFilter::Facts => "facts",
+    };
+    out.push_str(&format!(
+        "story_filter = \"{filter}\"    # {}\n",
+        src(cfg.story_filter.is_some())
+    ));
+    out.push_str(&format!(
+        "mouse = {}    # {}\n",
+        eff.mouse,
+        src(cfg.mouse.is_some())
+    ));
+    let painted = if eff.color.enabled(no_color) {
+        "colors on"
+    } else if eff.color == config::ColorMode::Auto {
+        "colors off: NO_COLOR is set"
+    } else {
+        "colors off"
+    };
+    out.push_str(&format!(
+        "color = \"{}\"    # {} — {painted}\n",
+        eff.color.name(),
+        src(cfg.color.is_some())
+    ));
+    out.push_str(&format!(
+        "no_backoff = {}    # {}\n",
+        !eff.backoff,
+        src(cfg.no_backoff.is_some())
+    ));
+    out
 }
 
 /// NDJSON v1 envelopes (docs/spec/ndjson-v1.md; conformance: tests/ndjson_contract.rs).
@@ -1068,6 +1254,10 @@ fn run_demo(args: DemoArgs) -> Result<()> {
     });
     let collector = Collector::start(engine, interval, true);
     let mut app = app::App::new(collector);
+    apply_ui_prefs(
+        &mut app,
+        &args_from_config(&config::load_default_reporting().0),
+    );
     app.enter_replay(anchor);
     app.run()
 }
@@ -1251,7 +1441,12 @@ fn run_view(path: PathBuf) -> Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
     let collector = Collector::stationary(infos, Some(path.clone()));
-    app::App::viewer(collector, store, label).run()
+    let mut app = app::App::viewer(collector, store, label);
+    apply_ui_prefs(
+        &mut app,
+        &args_from_config(&config::load_default_reporting().0),
+    );
+    app.run()
 }
 
 /// Rebuild a `StaticInfo` from a recording's device row. Only what the file holds: limits,
