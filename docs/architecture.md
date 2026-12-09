@@ -102,9 +102,12 @@ Real-hardware checks are a manual pre-release checklist:
   PerformanceStatistics and IOReport (the last two unverified on real hardware until the
   release check passes). Per-process GPU attribution is prohibited by the OS for
   third-party tools, so the UI says so and blames the OS rather than going quiet.
-- **Known limit:** at very large scale (measured with 16 GPUs × 5,000 processes) the
-  10-second boundary tick that writes per-process rows can overrun a 1 s interval. The fix
-  is a dedicated store-writer thread.
+- **Scale:** store writes run on a dedicated writer thread behind a bounded queue
+  (`crates/history/src/writer.rs`), so the 10-second boundary that completes 80,000
+  per-process rows at 16 GPUs × 5,000 processes no longer runs inside a collection tick.
+  A writer that falls behind sheds the oldest pending per-process rows (never device
+  rollups or events first) and narrates it as `recording_degraded`. Disk use per day is
+  measured in [`guide.md`](guide.md#retention-and-where-history-lives).
 - **Next:** a Prometheus exporter, multi-host views, a signed macOS `.app`, and
   vendor-depth Windows AMD/Intel beyond what the WDDM counters expose.
 

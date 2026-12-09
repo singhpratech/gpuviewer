@@ -171,6 +171,23 @@ pub mod parse {
     //! to `None`/empty — never a guess, never a panic. A macOS update that breaks the
     //! private interfaces must degrade to absent fields, not wrong ones.
 
+    /// Upper bound on any CoreFoundation collection the FFI layer copies out. The real
+    /// dictionaries/arrays hold tens to low thousands of entries; a garbage count must
+    /// not become a huge allocation.
+    pub const MAX_CF_ITEMS: usize = 65_536;
+
+    /// The buffer length for copying out a CF collection that reports `count` entries —
+    /// EXACTLY `count`, or `None` (refuse the collection; it reads as absent) when the
+    /// count is negative or above [`MAX_CF_ITEMS`].
+    ///
+    /// WHY refuse rather than clamp: `CFDictionaryGetKeysAndValues` writes the
+    /// dictionary's REAL count of entries into the caller's buffers. Clamping the count
+    /// and sizing the buffers from the clamp let a dictionary above the bound write past
+    /// the end of both — heap corruption from one oversized (or corrupted) IOKit reply.
+    pub fn cf_copy_len(count: isize) -> Option<usize> {
+        usize::try_from(count).ok().filter(|&n| n <= MAX_CF_ITEMS)
+    }
+
     /// One IOReport channel descriptor, as enumerated at runtime (and as serialized in
     /// the `tests/fixtures/ioreport/` files and by `examples/macos_probe.rs` — the two
     /// must stay line-compatible so probe output can be committed verbatim as fixtures).
@@ -665,10 +682,6 @@ mod cf {
     use core_foundation::number::{CFNumber, CFNumberGetTypeID, CFNumberIsFloatType, CFNumberRef};
     use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
 
-    /// Upper bound on any CF collection we walk. The real dictionaries/arrays hold tens
-    /// to low thousands of entries; a garbage count must not become a huge allocation.
-    const MAX_ITEMS: isize = 65_536;
-
     /// SAFETY (all fns): callers pass either NULL or a live CF object pointer.
     pub(super) unsafe fn is_type(p: *const c_void, type_id: CFTypeID) -> bool {
         !p.is_null() && CFGetTypeID(p) == type_id
@@ -698,7 +711,8 @@ mod cf {
             return Vec::new();
         }
         let arr = arr as CFArrayRef;
-        let n = CFArrayGetCount(arr).clamp(0, MAX_ITEMS);
+        // Indexed reads (no buffer the callee fills), so a clamp is memory-safe here.
+        let n = CFArrayGetCount(arr).clamp(0, super::parse::MAX_CF_ITEMS as isize);
         (0..n)
             .map(|i| CFArrayGetValueAtIndex(arr, i))
             .filter(|p| !p.is_null())
@@ -713,7 +727,10 @@ mod cf {
         if !is_type(dict.cast(), CFDictionaryGetTypeID()) {
             return None;
         }
-        let n = CFDictionaryGetCount(dict).clamp(0, MAX_ITEMS) as usize;
+        // Buffers sized from the dictionary's real count — CFDictionaryGetKeysAndValues
+        // fills exactly that many slots — and a dictionary above the bound is refused
+        // outright (see `parse::cf_copy_len`), never copied into clamped buffers.
+        let n = super::parse::cf_copy_len(CFDictionaryGetCount(dict))?;
         let mut keys = vec![std::ptr::null(); n];
         let mut vals = vec![std::ptr::null(); n];
         if n > 0 {
@@ -1492,6 +1509,58 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         );
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("fixture {path}: {e}"))
+    }
+
+    /// The CF copy-out guard: buffers are sized EXACTLY from the reported count, and a
+    /// count past the bound (or negative) refuses the collection instead of clamping —
+    /// a clamp sized the buffers below what `CFDictionaryGetKeysAndValues` then wrote.
+    #[test]
+    fn cf_copy_len_is_exact_or_refuses() {
+        assert_eq!(cf_copy_len(0), Some(0));
+        assert_eq!(cf_copy_len(7), Some(7));
+        assert_eq!(cf_copy_len(MAX_CF_ITEMS as isize), Some(MAX_CF_ITEMS));
+        assert_eq!(
+            cf_copy_len(MAX_CF_ITEMS as isize + 1),
+            None,
+            "never a clamp"
+        );
+        assert_eq!(cf_copy_len(isize::MAX), None);
+        assert_eq!(cf_copy_len(-1), None);
+        assert_eq!(cf_copy_len(isize::MIN), None);
+    }
+
+    /// The real FFI path over synthetic dictionaries: a normal one copies out every
+    /// pair; one ABOVE the bound is refused (`None`) — before this fix it was copied
+    /// into buffers clamped to the bound, writing past their end.
+    #[cfg(all(feature = "apple", target_os = "macos"))]
+    #[test]
+    fn number_pairs_refuses_an_oversized_dictionary_without_writing_past_its_buffers() {
+        use core_foundation::base::TCFType;
+        use core_foundation::dictionary::CFMutableDictionary;
+        use core_foundation::number::CFNumber;
+        use core_foundation::string::CFString;
+
+        let build = |n: usize| {
+            let mut d: CFMutableDictionary<CFString, CFNumber> = CFMutableDictionary::new();
+            for i in 0..n {
+                d.set(CFString::new(&format!("k{i}")), CFNumber::from(i as i64));
+            }
+            d
+        };
+        let small = build(3);
+        // SAFETY: a live CFDictionary for the duration of the call.
+        let mut got = unsafe { cf::number_pairs(small.as_concrete_TypeRef().cast()) }
+            .expect("a normal dictionary is read");
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            got,
+            vec![("k0".into(), 0.0), ("k1".into(), 1.0), ("k2".into(), 2.0)]
+        );
+
+        let big = build(MAX_CF_ITEMS + 10);
+        // SAFETY: as above.
+        let got = unsafe { cf::number_pairs(big.as_concrete_TypeRef().cast()) };
+        assert!(got.is_none(), "an oversized dictionary reads as absent");
     }
 
     #[test]

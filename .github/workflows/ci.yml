@@ -55,6 +55,30 @@ jobs:
       # exercise the absence-is-normal paths for free).
       - run: cargo test --workspace
 
+      # The scale harness (16 GPUs × 5,000 processes, recording on): every collection tick
+      # must fit the 1 s interval and RSS must stay flat past the 10-minute windows. Its
+      # bound is wall-clock, so it only means something optimized — it is ignored in debug
+      # builds and runs here in release. Linux only: RSS is read from /proc.
+      - if: runner.os == 'Linux'
+        name: Scale harness (release)
+        run: cargo test --release -p gpuviewer-tui --bin gpuviewer scale_ -- --nocapture
+
+      # Ground truth on the macOS leg: run the REAL Apple backend (Tier A Metal, Tier B
+      # IOKit, Tier C IOReport) as its own step with --nocapture, so the log shows what it
+      # actually read on the runner — the readings this leg's `cargo test` above only
+      # asserted on. Must enumerate exactly one test: a renamed/cfg-dropped test fails here.
+      - if: runner.os == 'macOS'
+        name: Apple backend real readings (ground truth)
+        shell: bash
+        run: |
+          set -euo pipefail
+          n="$(cargo test -p gpuviewer-core --lib apple_backend_real -- --list | grep -c ': test$' || true)"
+          if [ "$n" -ne 1 ]; then
+            echo "::error::expected exactly 1 apple_backend_real test, found $n"
+            exit 1
+          fi
+          cargo test -p gpuviewer-core --lib apple_backend_real -- --nocapture
+
       # gpuviewer-tray (crates/tray) is a workspace member (not a default member — see the
       # root Cargo.toml), so the `--workspace` clippy and test steps above build, lint, and
       # test it on every leg — each leg compiles its own
@@ -63,17 +87,17 @@ jobs:
       # files, NDJSON folding) run everywhere; the supervisor tests are unix-only and the
       # registry round trip Windows-only. Guard the count like the fixture suites below:
       # a cfg gate that silently drops the crate's tests must fail, not pass green.
-      # Floor = the smallest per-OS count on 2026-12-08 after both break-it passes (Windows:
-      # 51; Linux/macOS: 58 — the seven supervisor tests and the non-UTF-8 autostart
-      # refusal are unix-only, the registry round trip Windows-only).
+      # Floor = the smallest per-OS count on 2026-12-09 (Windows: 55; Linux/macOS: 63 — the
+      # eight supervisor tests and the non-UTF-8 autostart refusal are unix-only, the
+      # registry round trip Windows-only; +4 everywhere: the bounded child-line reader).
       - name: Tray test-count floor
         shell: bash
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-tray -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-tray enumerates $n tests (floor: 51)"
-          if [ "$n" -lt 51 ]; then
-            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 51"
+          echo "gpuviewer-tray enumerates $n tests (floor: 55)"
+          if [ "$n" -lt 55 ]; then
+            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 55"
             exit 1
           fi
 

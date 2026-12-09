@@ -202,6 +202,14 @@ impl ProcLedger {
             .map(|p| (interval_energy(&p, &point), ts - p.ts_ms));
         let first_obs = !self.seen_first[dev];
         let pids: BTreeSet<u32> = procs.iter().map(|p| p.pid).collect();
+        // The first OTHERS_CAP (+1) pids of this frame, for the co-resident fast path.
+        let big_frame = pids.len() > OTHERS_CAP;
+        let (head, head_plus): (BTreeSet<u32>, BTreeSet<u32>) = if big_frame {
+            let plus: BTreeSet<u32> = pids.iter().take(OTHERS_CAP + 1).copied().collect();
+            (plus.iter().take(OTHERS_CAP).copied().collect(), plus)
+        } else {
+            Default::default()
+        };
 
         let live = &mut self.live[dev];
         let gone: Vec<u32> = live
@@ -223,15 +231,21 @@ impl ProcLedger {
         }
 
         for p in procs {
-            let rec = live.entry(p.pid).or_insert_with(|| ProcRecord {
-                dev,
-                sample: p.clone(),
-                first_seen_ms: ts,
-                last_seen_ms: ts,
-                before_session: first_obs,
-                peak_mem: None,
-                series: VecDeque::new(),
-                energy: EnergyTally::default(),
+            // A fresh record already holds this frame's sample; cloning it a second time
+            // doubled the first tick's cost (80,000 processes × five strings at scale).
+            let mut fresh = false;
+            let rec = live.entry(p.pid).or_insert_with(|| {
+                fresh = true;
+                ProcRecord {
+                    dev,
+                    sample: p.clone(),
+                    first_seen_ms: ts,
+                    last_seen_ms: ts,
+                    before_session: first_obs,
+                    peak_mem: None,
+                    series: VecDeque::new(),
+                    energy: EnergyTally::default(),
+                }
             });
             if rec.last_seen_ms < ts {
                 // Present at the previous frame too: the interval was spent attached.
@@ -239,7 +253,9 @@ impl ProcLedger {
                     rec.energy.add(e, dt);
                 }
             }
-            rec.sample = p.clone();
+            if !fresh {
+                rec.sample = p.clone();
+            }
             rec.last_seen_ms = ts;
             if let Some(m) = p.mem_bytes {
                 rec.peak_mem = Some(rec.peak_mem.map_or(m, |pk| pk.max(m)));
@@ -267,7 +283,21 @@ impl ProcLedger {
             // stops at the first unseen pid past the cap: the unbounded `for other in
             // pids` (every pid × every pid, every frame) was O(N²) per device — at 5,000
             // processes, 25M set probes per GPU per tick, far past the interval.
-            if !rec.energy.others_saturated {
+            if !rec.energy.others_saturated && rec.energy.others.is_empty() && big_frame {
+                // Fast path for a record with no co-residents yet in a frame past the cap
+                // — every process on a session's first tick at scale. The loop below
+                // would insert exactly the first OTHERS_CAP other pids (ascending) and
+                // then saturate; cloning a prebuilt set is the same result without
+                // OTHERS_CAP inserts per process (20M on the first 16 × 5,000 tick).
+                rec.energy.others = if head_plus.contains(&p.pid) {
+                    let mut s = head_plus.clone();
+                    s.remove(&p.pid);
+                    s
+                } else {
+                    head.clone()
+                };
+                rec.energy.others_saturated = pids.len() - 1 > OTHERS_CAP;
+            } else if !rec.energy.others_saturated {
                 for &other in pids.iter().filter(|&&o| o != p.pid) {
                     if rec.energy.others.len() < OTHERS_CAP {
                         rec.energy.others.insert(other);
@@ -506,6 +536,30 @@ mod tests {
             n <= SERIES_WINDOW_MS / 1000 + 1,
             "series pinned by a future point: {n} points"
         );
+    }
+
+    /// The first-sighting fast path builds exactly what the incremental scan would: the
+    /// first OTHERS_CAP other pids in ascending order, saturated iff more exist — for a
+    /// pid inside the head, the pid right at its edge, and one past it.
+    #[test]
+    fn co_resident_fast_path_matches_the_incremental_scan() {
+        for n in [OTHERS_CAP + 1, OTHERS_CAP + 2, 1_000] {
+            let mut l = ProcLedger::new(1);
+            let pids: Vec<u32> = (0..n as u32).map(|i| i * 3 + 7).collect();
+            let procs: Vec<ProcessSample> = pids.iter().map(|&pid| proc(pid, 1)).collect();
+            l.observe(0, &sample(1_000, Some(100_000)), &procs);
+            for &pid in [pids[0], pids[OTHERS_CAP - 1], pids[OTHERS_CAP], pids[n - 1]].iter() {
+                let want: BTreeSet<u32> = pids
+                    .iter()
+                    .copied()
+                    .filter(|&o| o != pid)
+                    .take(OTHERS_CAP)
+                    .collect();
+                let r = l.live(0, pid).unwrap();
+                assert_eq!(r.energy.others, want, "n={n} pid={pid}");
+                assert_eq!(r.energy.others_saturated, n - 1 > OTHERS_CAP, "n={n}");
+            }
+        }
     }
 
     /// Break-it (scale): the co-resident scan was every pid × every pid per frame. At

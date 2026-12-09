@@ -13,7 +13,8 @@ use gpuviewer_core::{
     StaticInfo,
 };
 use gpuviewer_history::{
-    DataSource, HistoryStore, Recorder, SqliteStore, StoreError, WriteTransition,
+    BackgroundRecorder, DataSource, HistoryStore, Recorder, SqliteStore, StoreError,
+    WriteTransition, WRITER_DRAIN_GRACE,
 };
 use serde::Serialize;
 
@@ -294,6 +295,42 @@ fn recording_degraded_event(ts_ms: u64, anchor: DeviceId, t: &WriteTransition) -
                  gone and that span stays blank in replay rather than being backfilled"
             ),
         ),
+        WriteTransition::Behind {
+            dropped_process_rows,
+            dropped_writes,
+        } => (
+            Severity::Warning,
+            "recording degraded — the history writer fell behind; oldest per-process \
+             detail dropped"
+                .to_string(),
+            format!(
+                "the disk could not keep up with the recording, and collection never waits \
+                 for it: the writer's bounded queue shed its oldest pending writes \
+                 ({dropped_process_rows} per-process 10s rows{}); device rollups and \
+                 events are kept first, so only the affected 10s buckets lack their \
+                 per-process rows in the recording",
+                if *dropped_writes > 0 {
+                    format!(" and {dropped_writes} other writes")
+                } else {
+                    String::new()
+                }
+            ),
+        ),
+        WriteTransition::CaughtUp {
+            dropped_process_rows,
+            dropped_writes,
+        } => (
+            Severity::Warning,
+            format!(
+                "recording caught up — {dropped_process_rows} per-process row(s) were \
+                 dropped while the writer was behind"
+            ),
+            format!(
+                "the history writer drained its queue; in total {dropped_process_rows} \
+                 per-process 10s rows and {dropped_writes} other writes were shed during \
+                 the backlog and stay blank in replay rather than being backfilled"
+            ),
+        ),
     };
     Event {
         ts_ms,
@@ -545,13 +582,26 @@ impl Default for EngineConfig {
     }
 }
 
+/// What became of the recording's partial tail at shutdown — the stop mark states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TailState {
+    /// Flushed and confirmed written.
+    Written,
+    /// The writer drained, but writes were failing (full disk, read-only file).
+    Failed,
+    /// The writer had not drained within [`WRITER_DRAIN_GRACE`].
+    Unfinished,
+}
+
 pub struct Engine {
     backends: Vec<Box<dyn GpuBackend>>,
     /// (backend index, device id, static info)
     devices: Vec<(usize, DeviceId, StaticInfo)>,
     event_engine: EventEngine,
-    /// SQLite recorder, present only when persistence opened successfully.
-    recorder: Option<Recorder>,
+    /// SQLite recorder, present only when persistence opened successfully (and this
+    /// session holds the instance lock). The fold runs on the tick; the writes run on the
+    /// recorder's own writer thread, so a large boundary flush never stretches a tick.
+    recorder: Option<BackgroundRecorder>,
     /// The database replay reads: the open store's path when recording, or — for a lock
     /// loser — the file the lock holder is recording into. `None` when neither exists.
     db_path: Option<PathBuf>,
@@ -780,9 +830,11 @@ impl Engine {
                         &db_name,
                         dangling,
                     );
+                    // Written synchronously, before the writer thread exists: the mark
+                    // must be on disk even if the first tick never completes.
                     rec.record_events(std::slice::from_ref(&start_ev));
                     pending_session_start = Some(start_ev);
-                    recorder = Some(rec);
+                    recorder = Some(rec.into_background());
                 }
                 Err(e) => {
                     // gpuviewer-tray parses this line (`already recording` + the lock
@@ -1051,18 +1103,14 @@ impl Engine {
             events.extend(self.xid_events(&ids, records, now_ms()));
         }
 
-        // Persistence edges: the recorder swallowed any write error above, so ask it
-        // whether its ability to record just changed and narrate the edge. Done before
-        // the events are persisted below, so the degraded fact is itself in the batch —
-        // if THAT write also fails, the event still reaches the live story feed and
-        // `--on-event`, which is the point.
-        if let Some(rec) = &mut self.recorder {
-            if let Some(t) = rec.take_write_transition() {
-                if let Some((_, anchor, _)) = self.devices.first() {
-                    events.push(recording_degraded_event(now_ms(), anchor.clone(), &t));
-                }
-            }
-        }
+        // Persistence edges: the recorder never propagates a write error, so ask it
+        // whether its ability to record changed and narrate each edge. Done before the
+        // events are persisted below, so the degraded fact is itself in the batch — if
+        // THAT write also fails, the event still reaches the live story feed and
+        // `--on-event`, which is the point. The writes run on the recorder's own thread,
+        // so an edge surfaces on the first tick after the write that caused it; every
+        // edge queued since the last tick is narrated, oldest first.
+        events.extend(self.drain_write_transitions());
 
         // Persist and side-channel the events derived this tick.
         if let Some(rec) = &mut self.recorder {
@@ -1300,17 +1348,38 @@ impl Engine {
     pub fn finish(&mut self) -> Option<Event> {
         let stop = if self.recorder.is_some() && !self.finished {
             self.finished = true;
-            // Flush BEFORE composing the mark: its evidence states whether the tail
-            // actually reached the store. Composed first, it claimed "the partial rollup
-            // tail was flushed" even on a full disk where that very flush then failed.
+            // Flush and WAIT for the writer BEFORE composing the mark: its evidence states
+            // whether the tail actually reached the store. Composed first, it claimed "the
+            // partial rollup tail was flushed" even on a full disk where that very flush
+            // then failed — and with the writes on their own thread, "queued" is not
+            // "written" either.
             self.flush();
-            let tail_written = self.recorder.as_ref().is_some_and(|r| !r.is_degraded());
-            let ev = self.stop_event(tail_written);
+            let drained = self
+                .recorder
+                .as_ref()
+                .is_some_and(|r| r.sync(WRITER_DRAIN_GRACE));
+            // Edges the tail itself produced (a failing disk, the end of a shedding
+            // episode) are recorded ahead of the mark — store and hook only: the session
+            // is ending, and the stop mark is the stream's final line.
+            let mut batch = self.drain_write_transitions();
+            let tail = if !drained {
+                TailState::Unfinished
+            } else if self.recorder.as_ref().is_some_and(|r| r.is_degraded()) {
+                TailState::Failed
+            } else {
+                TailState::Written
+            };
+            let ev = self.stop_event(tail);
+            batch.push(ev.clone());
             if let Some(rec) = &mut self.recorder {
-                rec.record_events(std::slice::from_ref(&ev));
+                rec.record_events(&batch);
+                // The mark is on disk before a `--json` consumer can see it on stdout.
+                rec.sync(WRITER_DRAIN_GRACE);
             }
             if let Some(sink) = &mut self.sink {
-                sink.fire(&ev);
+                for e in &batch {
+                    sink.fire(e);
+                }
             }
             Some(ev)
         } else {
@@ -1320,11 +1389,30 @@ impl Engine {
         stop
     }
 
+    /// Every persistence edge the recorder queued since the last call, as
+    /// `recording_degraded` facts (oldest first). Anchored to the first device; a session
+    /// with no device has no frame device to anchor to, so its edges go to stderr only.
+    fn drain_write_transitions(&mut self) -> Vec<Event> {
+        let Some(rec) = &mut self.recorder else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Some(t) = rec.take_write_transition() {
+            match self.devices.first() {
+                Some((_, anchor, _)) => {
+                    out.push(recording_degraded_event(now_ms(), anchor.clone(), &t));
+                }
+                None => eprintln!("gpuviewer: history recording: {t:?}"),
+            }
+        }
+        out
+    }
+
     /// The `recording_stopped` fact — the session-boundary mark on the recording's right
     /// edge, twin of `recording_started`. Info/FACT for the same reasons; the evidence
     /// spells out what the mark means for the timeline: time past it is "gpuviewer not
     /// running", never "the GPU sat idle".
-    fn stop_event(&self, tail_written: bool) -> Event {
+    fn stop_event(&self, tail: TailState) -> Event {
         let now = now_ms();
         let dur = Duration::from_millis(now.saturating_sub(self.session_start_ms));
         let frames_word = if self.frames_folded == 1 {
@@ -1346,19 +1434,34 @@ impl Engine {
                 fmt_stamp(self.session_start_ms),
                 self.frames_folded,
                 fmt_dur(dur),
-                if tail_written {
-                    "the partial rollup tail was flushed"
-                } else {
-                    "history writes were FAILING at shutdown (see recording_degraded) — \
-                     the partial rollup tail could not be written and the end of this \
-                     session is missing from replay"
+                match tail {
+                    TailState::Written => "the partial rollup tail was flushed",
+                    TailState::Failed => {
+                        "history writes were FAILING at shutdown (see recording_degraded) — \
+                         the partial rollup tail could not be written and the end of this \
+                         session is missing from replay"
+                    }
+                    TailState::Unfinished => {
+                        "the history writer was still busy when shutdown's wait ran out — \
+                         the partial rollup tail may not have been written and the end of \
+                         this session may be missing from replay"
+                    }
                 },
             ),
         }
     }
 
-    /// Persist every device's partial (uncrossed) bucket. Call on shutdown so the last,
-    /// incomplete 10s/1m window is not lost. A no-op when not persisting.
+    /// Whether THIS session records (it holds the database's instance lock and its
+    /// recorder is live). A lock loser's [`Self::db_path`] names the holder's file for
+    /// replay, but it records nothing — never read `db_path().is_some()` as "recording".
+    #[cfg(test)]
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    /// Queue every device's partial (uncrossed) bucket for the writer. Called on shutdown
+    /// (by [`Self::finish`], which also waits for it) so the last, incomplete 10s/1m
+    /// window is not lost. A no-op when not persisting.
     pub fn flush(&mut self) {
         if let Some(rec) = &mut self.recorder {
             rec.flush();
@@ -2924,10 +3027,15 @@ mod tests {
     /// still fails the budget loudly. Tests opening a path's lock for the FIRST time
     /// are not exposed (a never-held lock cannot have been inherited) and use
     /// [`flaky_engine`] directly.
+    ///
+    /// The retry keys on [`Engine::is_recording`], NOT `db_path().is_some()`: a lock
+    /// loser keeps the holder's path for replay, so `db_path` is `Some` exactly when the
+    /// race was LOST — checking it returned the loser and the caller's recording
+    /// assertions then failed on a session that never held the lock.
     fn flaky_engine_persisting(path: &std::path::Path) -> Engine {
         for _ in 0..500 {
             let engine = flaky_engine(Some(path.to_path_buf()), |_| false);
-            if engine.db_path().is_some() {
+            if engine.is_recording() {
                 return engine;
             }
             drop(engine);
@@ -2938,6 +3046,35 @@ mod tests {
              fork-inheritance window",
             path.display()
         );
+    }
+
+    /// The fork-inheritance window, made deterministic: a second handle holds the
+    /// path's flock (exactly what a forked-but-not-yet-exec'd child holds) and lets go
+    /// shortly after. The helper must wait it out and hand back a RECORDING engine —
+    /// it used to return the lock loser at once, because a loser's `db_path` is `Some`.
+    #[test]
+    fn flaky_engine_persisting_waits_out_a_transiently_held_lock() {
+        let path = scratch_db();
+        drop(flaky_engine(Some(path.clone()), |_| false));
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let inherited = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        inherited.try_lock().expect("nobody else holds it");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(inherited);
+        });
+        let engine = flaky_engine_persisting(&path);
+        assert!(
+            engine.is_recording(),
+            "the helper must return the session that holds the lock, never the loser"
+        );
+        release.join().unwrap();
+        drop(engine);
+        cleanup_db(&path);
     }
 
     /// The new kinds' wire tokens must match the spec/schema/suite spelling exactly.
@@ -3623,9 +3760,8 @@ mod tests {
             .recorder
             .as_ref()
             .unwrap()
-            .store()
-            .set_query_only(true)
-            .unwrap();
+            .with_store(|s| s.set_query_only(true).unwrap())
+            .expect("the writer thread runs");
         let stop = engine
             .finish()
             .expect("a recording session ends with a mark");
@@ -3648,6 +3784,91 @@ mod tests {
             "{}",
             stop.evidence
         );
+    }
+
+    // ---- the background writer (SQLite off the collection thread) ----
+
+    /// A disk that cannot keep up must never stall collection: with the writer thread
+    /// parked, every tick still returns promptly, the bounded queue sheds the oldest
+    /// process rows, and the shed is narrated through the tick as a `recording_degraded`
+    /// fact — then the drained queue closes the episode with its totals. Before the
+    /// writer thread existed, every store write ran inside `tick()` itself.
+    #[test]
+    fn a_stalled_history_writer_never_stalls_a_tick_and_the_shed_is_narrated() {
+        let path = scratch_db();
+        let mut engine = flaky_engine_persisting(&path);
+        let rec = engine.recorder.as_ref().unwrap();
+        rec.set_limits(gpuviewer_history::WriterLimits {
+            max_pending_process_rows: 2,
+            max_pending_writes: 10_000,
+        });
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        rec.run_on_writer(move |_| {
+            let _ = parked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        parked_rx.recv().unwrap();
+
+        // Each flaky tick lands in its own 10s bucket with one process: 8 ticks complete
+        // 7 process batches against a 2-row bound while nothing is written.
+        let mut degraded = Vec::new();
+        for _ in 0..8 {
+            let t0 = Instant::now();
+            let TickOutcome::Frame(f) = engine.tick_guarded() else {
+                panic!("scripted to never fail");
+            };
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "a tick waited on the stalled writer"
+            );
+            degraded.extend(
+                f.events
+                    .into_iter()
+                    .filter(|e| e.kind == EventKind::RecordingDegraded),
+            );
+        }
+        assert_eq!(
+            degraded.len(),
+            1,
+            "one edge per shedding episode: {degraded:?}"
+        );
+        assert_eq!(degraded[0].severity, Severity::Warning);
+        assert_eq!(degraded[0].confidence, Confidence::Fact);
+        assert!(
+            degraded[0].title.contains("fell behind"),
+            "{}",
+            degraded[0].title
+        );
+
+        drop(release_tx);
+        assert!(engine
+            .recorder
+            .as_ref()
+            .unwrap()
+            .sync(Duration::from_secs(10)));
+        let TickOutcome::Frame(f) = engine.tick_guarded() else {
+            panic!("scripted to never fail");
+        };
+        let caught_up: Vec<&Event> = f
+            .events
+            .iter()
+            .filter(|e| e.kind == EventKind::RecordingDegraded)
+            .collect();
+        assert_eq!(caught_up.len(), 1, "{:?}", f.events);
+        assert!(
+            caught_up[0].title.contains("caught up") && caught_up[0].title.contains('5'),
+            "the episode's total is stated: {}",
+            caught_up[0].title
+        );
+        let stop = engine.finish().unwrap();
+        assert!(
+            stop.evidence.contains("tail was flushed"),
+            "{}",
+            stop.evidence
+        );
+        drop(engine);
+        cleanup_db(&path);
     }
 
     // ---- history reset (corrupt-db quarantine narration) ----
@@ -4076,8 +4297,28 @@ mod tests {
     /// post-construction check could refuse.
     #[test]
     fn mock_fallback_engine_refuses_a_real_stamped_db_with_zero_writes() {
+        // Stamp the real db at a SEED path and copy it into place, so the engine's open
+        // is the first acquisition of `path`'s instance lock. Stamping in place (the old
+        // shape) held that lock and released it on drop — and a `Command::spawn` racing
+        // on another test thread inherits a held flock fd until its exec closes it
+        // (CLOEXEC). macOS's slower spawn widened that window enough for the engine's
+        // open to see `Locked` on the macos-15 leg: it then took the lock-LOSER path
+        // (records nothing, keeps the holder's path for replay) and the test read
+        // `db_path().is_some()` as "holds a recorder". A never-held lock cannot have
+        // been inherited, so the mismatch refusal is now the only possible outcome.
+        let seed = scratch_db();
+        drop(SqliteStore::open_recording(&seed, DataSource::Real).unwrap());
         let path = scratch_db();
-        drop(SqliteStore::open_recording(&path, DataSource::Real).unwrap());
+        std::fs::copy(&seed, &path).unwrap();
+        cleanup_db(&seed);
+        assert_eq!(
+            SqliteStore::open_readonly(&path)
+                .unwrap()
+                .data_source()
+                .unwrap(),
+            Some(DataSource::Real),
+            "precondition: the copy carries the real stamp"
+        );
 
         let engine = Engine::with_backends(
             vec![Box::new(gpuviewer_core::mock::MockBackend::new())],
@@ -4089,8 +4330,12 @@ mod tests {
         );
         assert!(engine.mock_in_use(), "precondition: the fallback shape");
         assert!(
-            engine.db_path().is_none(),
+            !engine.is_recording(),
             "the engine must not hold a recorder on a mismatched database"
+        );
+        assert!(
+            engine.db_path().is_none() && engine.recorded_by().is_none(),
+            "a mismatch is a refusal, not a lock loss: no replay path, no holder label"
         );
         drop(engine);
 
@@ -4138,6 +4383,10 @@ mod tests {
 
         let loser = Engine::with_backends(mock(), recording());
         assert!(loser.recorder.is_none(), "the lock loser must never write");
+        assert!(
+            !loser.is_recording(),
+            "a lock loser is never reported as holding a recorder"
+        );
         assert_eq!(loser.db_path(), Some(path.clone()));
         assert!(SqliteStore::open_readonly(loser.db_path().unwrap()).is_ok());
 
@@ -4421,16 +4670,25 @@ pub(crate) mod scale {
     /// file) and `GPV_SCALE_NO_PERSIST` (live-only) tune it. Prints per-phase timings and
     /// RSS; asserts the bounds.
     ///
-    /// Status (2026-12-08, release build): RSS flat at ~620 MiB past the windows; ledger
-    /// fold ~40–80 ms/tick (was 5.8 s — the O(N²) co-resident scan); live-only engine
-    /// ticks 50–100 ms. With recording ON the interval assertion still FAILS: every 10 s
-    /// boundary tick writes 80,000 process rows synchronously (~0.6–0.75 s, rising with
-    /// table size; 1.2 s worst on tmpfs, 4.4 s on disk). Moving store writes off the
-    /// collection thread is the open fix — kept failing on purpose, not relaxed.
+    /// Status (2026-12-09, release build): store writes run on the background writer, so
+    /// the 10 s boundary tick only folds and queues its 80,000 process rows (moved, not
+    /// cloned) — before, every boundary tick wrote them synchronously (0.6–4.4 s) and this
+    /// harness failed on purpose. The ledger's first tick no longer inserts 256
+    /// co-residents per process one by one (1.1 s → 0.19 s), and RSS is flat at ~530 MiB
+    /// (was ~630). Measured on a 20-core dev box that other jobs held at load average ~29:
+    /// engine ticks 0.10–0.36 s steady with recording on, the writer kept pace (nothing
+    /// shed), but a single scheduling spike (0.82 s engine + 0.22 s worst ledger) can
+    /// still cross the strict bound there — it is wall-clock, so judge it on an idle
+    /// machine (CI's runner) and never relax it to pass a busy one.
     ///
-    /// `cargo test --release -p gpuviewer-tui --bin gpuviewer -- --ignored scale_ --nocapture`
+    /// Ignored in DEBUG builds only (an unoptimized tick is ~10× slower and says nothing
+    /// about the product). CI's Linux leg runs it in release:
+    /// `cargo test --release -p gpuviewer-tui --bin gpuviewer scale_ -- --nocapture`
     #[test]
-    #[ignore = "measurement run: minutes of CPU, run by hand in --release"]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "wall-clock scale bound: run in --release (CI's Linux leg does)"
+    )]
     fn scale_16_gpus_x_5000_processes() {
         let ticks: u64 = std::env::var("GPV_SCALE_TICKS")
             .ok()
@@ -4487,6 +4745,9 @@ pub(crate) mod scale {
             if t == 660 {
                 rss_at_window = rss_bytes().unwrap_or(0);
             }
+        }
+        if let Some(rec) = &engine.recorder {
+            eprintln!("history writer at the end of the run: {:?}", rec.stats());
         }
         drop(engine);
         let rss1 = rss_bytes().unwrap_or(0);

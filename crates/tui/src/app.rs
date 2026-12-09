@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Result;
-use gpuviewer_core::{now_ms, Event};
+use gpuviewer_core::{now_ms, DeviceId, Event, EventKind};
 use gpuviewer_history::{ProcessRollup, SampleRollup, SqliteStore, Tier};
 use ratatui::crossterm::event::{
     self, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -318,6 +318,13 @@ pub struct App {
     /// The selected story-feed row, shared by both modes: in Live it indexes the
     /// newest-first feed, in Replay the window's chronological event list.
     pub story_selected: Option<usize>,
+    /// Live only: the IDENTITY of the selected story event (the store's dedupe key —
+    /// ts, device, kind, title). The live feed is newest-first, so every arriving event
+    /// shifts each row down one index; a bare index then silently re-pointed the
+    /// highlight (and Enter's replay seek) at a different, newer event.
+    /// [`Self::live_story_follow`] re-resolves the index from this every pass, and clears
+    /// the selection when its event has left the feed — exactly the replay window's rule.
+    story_anchor: Option<StoryKey>,
     /// Set after a replay/timeline key was pressed with no usable history store — the
     /// footer explains why nothing happened instead of silently swallowing the key.
     /// Carries the CAUSE, because the two causes need different sentences: blaming
@@ -441,6 +448,17 @@ fn install_ui_panic_hook(base: SharedHook, restoring: PanicHook, mouse: bool) {
     }));
 }
 
+/// An event's identity — the event log's dedupe key (ts, device, kind, title).
+type StoryKey = (u64, DeviceId, EventKind, String);
+
+fn story_key(e: &Event) -> StoryKey {
+    (e.ts_ms, e.device.clone(), e.kind, e.title.clone())
+}
+
+fn is_story_key(e: &Event, k: &StoryKey) -> bool {
+    e.ts_ms == k.0 && e.device == k.1 && e.kind == k.2 && e.title == k.3
+}
+
 /// Ctrl-C in raw mode: quit, in every mode — including the file viewer and timeline,
 /// where a bare 'c' means something else (or nothing).
 pub fn is_ctrl_c(code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -454,6 +472,7 @@ impl App {
             mode: Mode::Live,
             cursor_ms: 0,
             story_selected: None,
+            story_anchor: None,
             replay_hint: None,
             chart_style: ChartStyle::Braille,
             chart_panel: ChartPanel::UtilVram,
@@ -713,6 +732,8 @@ impl App {
             self.timeline_tick();
             // Same rule for the live chart window where it reaches past the RAM ring.
             self.chart_backfill_tick(false);
+            // And for the live story selection: new events shift the newest-first feed.
+            self.live_story_follow();
             let area = {
                 let shared = self.collector.shared.lock().unwrap();
                 let n = shared.infos.len();
@@ -772,6 +793,9 @@ impl App {
     /// arrows, shifted `A`/`D` mirror PgUp/PgDn (a bigger step of the same motion), and
     /// `g`/`G` mirror Home/End. Chart style lives on `c` — `s` is wasd-down.
     pub fn handle_key(&mut self, code: KeyCode) -> KeyOutcome {
+        // Events may have arrived since the last draw: re-pin the live selection to its
+        // event before any key reads or moves it.
+        self.live_story_follow();
         // Overlays first, highest precedence first (help > process detail > filter
         // input > mode handlers): an open overlay consumes the key, and Esc closes it
         // rather than quitting or leaving the mode underneath.
@@ -1428,6 +1452,44 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Keep the LIVE story selection on the same event as the feed grows: re-resolve its
+    /// newest-first (filtered) index from the anchored identity, or clear the selection
+    /// when that event has left the feed (ring eviction). A selection without an anchor
+    /// yet (just made, or set by a test) adopts the event currently at its index. Outside
+    /// Live the anchor is dropped — replay keeps its own identity carry-over in `seek`.
+    pub(crate) fn live_story_follow(&mut self) {
+        if self.mode != Mode::Live {
+            self.story_anchor = None;
+            return;
+        }
+        let Some(i) = self.story_selected else {
+            self.story_anchor = None;
+            return;
+        };
+        let filter = self.story_filter;
+        let sh = self.collector.shared.lock().unwrap();
+        let mut feed = sh
+            .history
+            .events()
+            .iter()
+            .rev()
+            .filter(|e| filter.admits(e));
+        match &self.story_anchor {
+            None => {
+                self.story_anchor = feed.nth(i).map(story_key);
+                if self.story_anchor.is_none() {
+                    self.story_selected = None;
+                }
+            }
+            Some(k) => {
+                self.story_selected = feed.position(|e| is_story_key(e, k));
+                if self.story_selected.is_none() {
+                    self.story_anchor = None;
+                }
+            }
+        }
+    }
+
     fn move_story_selection(&mut self, delta: i64) {
         match self.mode {
             Mode::Live => {
@@ -1444,12 +1506,18 @@ impl App {
                     .count();
                 if count == 0 {
                     self.story_selected = None;
+                    self.story_anchor = None;
                     return;
                 }
+                // Resolve first: the index must be the anchored event's CURRENT row, or
+                // a step after new arrivals would start from a stale position.
+                self.live_story_follow();
                 self.story_selected = Some(match self.story_selected {
                     None => 0,
                     Some(i) => i.saturating_add_signed(delta as isize).min(count - 1),
                 });
+                self.story_anchor = None;
+                self.live_story_follow();
             }
             Mode::Replay => {
                 // Step through the VISIBLE rows; the stored index stays a real index into
@@ -2003,6 +2071,111 @@ mod tests {
             app.cursor_ms,
             BASE + 5_000,
             "cursor anchors at the selected event's ts"
+        );
+        cleanup(&path);
+    }
+
+    /// Live story drift: the feed is newest-first, so each arriving event pushes every
+    /// row down one index. A bare index re-pointed the highlight — and Enter's replay
+    /// seek — at whatever newer event now sat there. The selection must follow the SAME
+    /// event by identity (in a filtered feed too), and clear once it leaves the ring.
+    #[test]
+    fn live_story_selection_follows_its_event_as_new_events_arrive() {
+        let (mut app, path) = seeded_app();
+        let dev = app.collector.shared.lock().unwrap().infos[0].id.clone();
+        app.collector
+            .shared
+            .lock()
+            .unwrap()
+            .history
+            .push_events([throttle_event(BASE + 5_000, &dev)]);
+        app.story_filter = super::StoryFilter::Facts;
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.story_selected, Some(0));
+
+        // Three newer events land while the row is selected; one is an inference, which
+        // the facts filter hides — so the event moves two VISIBLE rows down.
+        app.collector.shared.lock().unwrap().history.push_events([
+            throttle_event(BASE + 6_000, &dev),
+            likely_event(BASE + 7_000, &dev),
+            throttle_event(BASE + 8_000, &dev),
+        ]);
+        app.live_story_follow();
+        assert_eq!(app.story_selected, Some(2), "the same event, two rows down");
+        {
+            // What the renderer will highlight IS the selected event.
+            let sh = app.collector.shared.lock().unwrap();
+            let shown = sh
+                .history
+                .events()
+                .iter()
+                .rev()
+                .filter(|e| super::StoryFilter::Facts.admits(e))
+                .nth(2)
+                .unwrap();
+            assert_eq!(shown.ts_ms, BASE + 5_000);
+        }
+        // A key press resolves before it acts: Down steps from the event's real row.
+        app.collector
+            .shared
+            .lock()
+            .unwrap()
+            .history
+            .push_events([throttle_event(BASE + 9_000, &dev)]);
+        app.handle_key(KeyCode::Up);
+        let sh = app.collector.shared.lock().unwrap();
+        let sel = sh
+            .history
+            .events()
+            .iter()
+            .rev()
+            .filter(|e| super::StoryFilter::Facts.admits(e))
+            .nth(app.story_selected.unwrap())
+            .unwrap()
+            .ts_ms;
+        drop(sh);
+        assert_eq!(
+            sel,
+            BASE + 6_000,
+            "Up moved one row newer than the anchored event"
+        );
+
+        // Enter seeks the anchored event, never a drifted neighbour.
+        app.collector
+            .shared
+            .lock()
+            .unwrap()
+            .history
+            .push_events([throttle_event(BASE + 10_000, &dev)]);
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.mode, Mode::Replay);
+        assert_eq!(app.cursor_ms, BASE + 6_000);
+        cleanup(&path);
+    }
+
+    /// The anchored event leaving the ring (capacity eviction) clears the selection
+    /// rather than handing it to whichever event slid into its index.
+    #[test]
+    fn live_story_selection_clears_when_its_event_is_evicted() {
+        let (mut app, path) = seeded_app();
+        let dev = app.collector.shared.lock().unwrap().infos[0].id.clone();
+        app.collector.shared.lock().unwrap().history = gpuviewer_history::HistoryStore::new(16, 2);
+        app.collector
+            .shared
+            .lock()
+            .unwrap()
+            .history
+            .push_events([throttle_event(BASE + 1_000, &dev)]);
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.story_selected, Some(0));
+        app.collector.shared.lock().unwrap().history.push_events([
+            throttle_event(BASE + 2_000, &dev),
+            throttle_event(BASE + 3_000, &dev),
+        ]);
+        app.live_story_follow();
+        assert_eq!(
+            app.story_selected, None,
+            "its event is gone, so is the selection"
         );
         cleanup(&path);
     }
