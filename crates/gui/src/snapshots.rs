@@ -305,7 +305,8 @@ fn keyboard_shortcuts_navigate_and_list_themselves() {
     assert_eq!(app.screen, Screen::Live);
     let _ = app.update(crate::app::shortcut(
         Key::Character(",".into()),
-        Modifiers::CTRL,
+        // The platform command key: Cmd on macOS, Ctrl elsewhere (what `command()` reads).
+        Modifiers::COMMAND,
     ));
     assert_eq!(app.screen, Screen::Settings);
     let _ = app.update(Message::Key(Key::Named(Named::Escape)));
