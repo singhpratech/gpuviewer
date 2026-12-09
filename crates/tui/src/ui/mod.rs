@@ -20,6 +20,7 @@ pub(crate) mod help;
 mod info;
 mod overview;
 mod procs;
+mod setup;
 mod story;
 mod tabs;
 mod timeline;
@@ -170,6 +171,7 @@ pub fn render(f: &mut Frame, app: &App, shared: &Shared) {
         render_too_small(f, area);
     } else {
         render_screen(f, app, shared);
+        setup::render_setup(f, app);
         // The help overlay draws last so it sits above every pane (and any other popup).
         if app.help_open {
             help::render_help(f, app);

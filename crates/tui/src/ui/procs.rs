@@ -15,6 +15,7 @@ use super::{fmt_clock, fmt_span};
 use crate::app::{App, Focus, ReplayWindow};
 use crate::collector::Shared;
 use crate::proc_view::{live_detail, ProcDetail, ProcRow, ProcRows, ProcView};
+use crate::setup::{ProcCol, ViewLayout};
 
 /// A process-table column. Declaration order is display order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,6 +72,16 @@ const EXITED_MIN_PANE_H: u16 = 12;
 /// remainder. Returns `(column, width)` in display order (the name's width is 0 — it is
 /// the flexible column).
 pub(super) fn fit_columns(avail: u16, cols: &[(Col, u16, u16)]) -> Vec<(Col, u16)> {
+    fit_columns_ordered(avail, cols, |c| c as usize)
+}
+
+/// [`fit_columns`] with the display order given by `order` (the setup screen's column
+/// order) instead of the declaration order.
+pub(super) fn fit_columns_ordered(
+    avail: u16,
+    cols: &[(Col, u16, u16)],
+    order: impl Fn(Col) -> usize,
+) -> Vec<(Col, u16)> {
     let mut chosen = vec![(Col::Name, 0)];
     let mut used: u16 = 0;
     for &(c, w, need) in cols {
@@ -80,8 +91,42 @@ pub(super) fn fit_columns(avail: u16, cols: &[(Col, u16, u16)]) -> Vec<(Col, u16
             used = next;
         }
     }
-    chosen.sort_by_key(|&(c, _)| c);
+    chosen.sort_by_key(|&(c, _)| order(c));
     chosen
+}
+
+/// The setup screen's identity for a live/replay table column (`None` for the
+/// exited-section columns, which are fixed).
+fn proc_col(c: Col) -> Option<ProcCol> {
+    Some(match c {
+        Col::Pid => ProcCol::Pid,
+        Col::Gpu => ProcCol::Gpu,
+        Col::Name => ProcCol::Name,
+        Col::User => ProcCol::User,
+        Col::Kind => ProcCol::Kind,
+        Col::Mem => ProcCol::Mem,
+        Col::Util => ProcCol::Util,
+        Col::Cpu => ProcCol::Cpu,
+        Col::Enc => ProcCol::Enc,
+        Col::Dec => ProcCol::Dec,
+        Col::Host => ProcCol::Host,
+        Col::Runtime => ProcCol::Runtime,
+        Col::Gone | Col::SeenFor | Col::Peak => return None,
+    })
+}
+
+/// The live/replay columns that fit, honoring the setup screen: hidden columns never
+/// join, and the shown ones appear in the user's order (priority for narrow panes stays
+/// the built-in one — what gets dropped first is still the least important).
+fn layout_columns(avail: u16, cols: &[(Col, u16, u16)], layout: &ViewLayout) -> Vec<(Col, u16)> {
+    let shown: Vec<(Col, u16, u16)> = cols
+        .iter()
+        .copied()
+        .filter(|&(c, _, _)| proc_col(c).is_none_or(|p| layout.col_shown(p)))
+        .collect();
+    fit_columns_ordered(avail, &shown, |c| {
+        proc_col(c).map_or(usize::MAX, |p| layout.col_pos(p))
+    })
 }
 
 /// Live/replay table columns in priority order. Replay has no user/runtime: the
@@ -403,9 +448,10 @@ fn render_live_and_exited(
     let (live_a, ex_a) = split_exited(area, rows);
 
     let avail = live_a.width.saturating_sub(2);
-    let cols = fit_columns(
+    let cols = layout_columns(
         avail,
         &table_columns(&rows.live, app.procs.all_gpus, replay),
+        &app.layout,
     );
     let live_sel = sel.filter(|&s| s < n_live);
     render_table(f, live_a, block, &cols, &rows.live, live_sel, now);

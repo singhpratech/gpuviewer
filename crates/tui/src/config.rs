@@ -10,8 +10,11 @@
 //!   `%USERPROFILE%\AppData\Roaming\gpuviewer\config.toml`
 //!
 //! The format is the flat subset of TOML (`key = value`, `#` comments, quoted or bare
-//! strings, integers, booleans) parsed by hand: six scalar keys do not justify a parser
-//! dependency, and the hand parser cannot move the MSRV. Precedence is CLI flag > config
+//! strings, integers, booleans) parsed by hand: a few scalar keys do not justify a parser
+//! dependency, and the hand parser cannot move the MSRV. The file is SHARED with the
+//! window app (`gpuviewer-gui`), whose keys are `gui_*` — this parser skips them without
+//! a warning; the location and the lexical layer come from `gpuviewer_ipc::config`, the
+//! one copy both programs compile. Precedence is CLI flag > config
 //! file > environment (`NO_COLOR`) > built-in default.
 //!
 //! A config file can never stop the monitor from starting: an unknown key is a stderr
@@ -22,10 +25,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::app::{ChartStyle, StoryFilter};
+use crate::app::{ChartPanel, ChartStyle, StoryFilter};
+use crate::setup::{parse_columns, parse_panels, ProcCol};
 
-/// The file name inside the config directory.
-pub const CONFIG_FILE: &str = "config.toml";
+pub use gpuviewer_ipc::config::{config_dir_from, CONFIG_FILE};
+use gpuviewer_ipc::config::{parse_value, strip_comment, Value, GUI_PREFIX};
 
 /// `--color` / `color =`: whether the TUI paints colors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,47 +79,24 @@ pub struct Config {
     pub mouse: Option<bool>,
     pub color: Option<ColorMode>,
     pub no_backoff: Option<bool>,
+    /// The process table's columns, `(column, shown)` in display order (the setup
+    /// screen, F2/C, writes it).
+    pub process_columns: Option<Vec<(ProcCol, bool)>>,
+    /// Which chart panels `v` cycles, `(panel, shown)` in cycle order.
+    pub chart_panels: Option<Vec<(ChartPanel, bool)>>,
 }
 
 /// The keys this build understands, in the order `gpuviewer config` prints them.
-pub const KEYS: [&str; 6] = [
+pub const KEYS: [&str; 8] = [
     "interval_ms",
     "chart_style",
     "story_filter",
     "mouse",
     "color",
     "no_backoff",
+    "process_columns",
+    "chart_panels",
 ];
-
-/// The per-OS config directory, resolved through `get` (the process environment in
-/// production; a map in tests). `None` when none of the variables are set.
-pub fn config_dir_from(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let var = |k: &str| get(k).filter(|v| !v.is_empty());
-    #[cfg(target_os = "windows")]
-    {
-        var("APPDATA")
-            .map(|v| PathBuf::from(v).join("gpuviewer"))
-            .or_else(|| {
-                var("USERPROFILE").map(|v| {
-                    PathBuf::from(v)
-                        .join("AppData")
-                        .join("Roaming")
-                        .join("gpuviewer")
-                })
-            })
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // XDG is deliberately not consulted on macOS, matching the data dir.
-        var("HOME").map(|v| PathBuf::from(v).join("Library/Application Support/gpuviewer"))
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        var("XDG_CONFIG_HOME")
-            .map(|v| PathBuf::from(v).join("gpuviewer"))
-            .or_else(|| var("HOME").map(|v| PathBuf::from(v).join(".config/gpuviewer")))
-    }
-}
 
 /// The config file path for this process's environment.
 pub fn config_path() -> Option<PathBuf> {
@@ -224,6 +205,38 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 Value::Bool(b) => cfg.no_backoff = Some(b),
                 _ => warnings.push(bad("true or false")),
             },
+            "process_columns" => match value.as_str() {
+                Some(list) => {
+                    let (cols, unknown) = parse_columns(list);
+                    if !unknown.is_empty() {
+                        warnings.push(format!(
+                            "line {lineno}: process_columns: ignoring {} (known: {})",
+                            unknown.join(", "),
+                            ProcCol::ALL.map(ProcCol::key).join(", ")
+                        ));
+                    }
+                    cfg.process_columns = Some(cols);
+                }
+                None => warnings.push(bad("a \"comma,separated\" list of columns")),
+            },
+            "chart_panels" => match value.as_str().map(parse_panels) {
+                Some((Some(panels), unknown)) => {
+                    if !unknown.is_empty() {
+                        warnings.push(format!(
+                            "line {lineno}: chart_panels: ignoring {}",
+                            unknown.join(", ")
+                        ));
+                    }
+                    cfg.chart_panels = Some(panels);
+                }
+                _ => warnings.push(bad(
+                    "a \"comma,separated\" list naming at least one of util_vram, \
+                     power_temp, clocks_fan, engines",
+                )),
+            },
+            // The window app's settings share this file (`gpuviewer_ipc::config`); they
+            // are its keys to validate, not unknown ones.
+            k if k.starts_with(GUI_PREFIX) => {}
             other => warnings.push(format!(
                 "line {lineno}: unknown key {other:?} — ignoring it (known: {})",
                 KEYS.join(", ")
@@ -240,66 +253,6 @@ fn malformed(lineno: usize, why: &str) -> (Config, Vec<String>) {
             "line {lineno}: {why} — ignoring the whole file, using defaults"
         )],
     )
-}
-
-#[derive(Debug, PartialEq)]
-enum Value {
-    Int(u64),
-    Bool(bool),
-    Str(String),
-}
-
-impl Value {
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Value::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-}
-
-fn parse_value(v: &str) -> Result<Value, &'static str> {
-    if v.is_empty() {
-        return Err("missing value after `=`");
-    }
-    for q in ['"', '\''] {
-        if let Some(rest) = v.strip_prefix(q) {
-            return match rest.strip_suffix(q) {
-                Some(inner) if !inner.contains(q) => Ok(Value::Str(inner.to_string())),
-                _ => Err("unterminated string"),
-            };
-        }
-    }
-    match v {
-        "true" => return Ok(Value::Bool(true)),
-        "false" => return Ok(Value::Bool(false)),
-        _ => {}
-    }
-    if let Ok(n) = v.replace('_', "").parse::<u64>() {
-        return Ok(Value::Int(n));
-    }
-    // A bare word ("solid") is not strict TOML, but rejecting it would turn the most
-    // likely typo into "ignore the whole file"; accept identifier-ish words as strings.
-    if v.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Ok(Value::Str(v.to_string()));
-    }
-    Err("unrecognized value (use a number, true/false, or a \"string\")")
-}
-
-/// Drop a trailing `# comment`, ignoring `#` inside quotes.
-fn strip_comment(line: &str) -> &str {
-    let mut quote: Option<char> = None;
-    for (i, c) in line.char_indices() {
-        match (quote, c) {
-            (None, '#') => return &line[..i],
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            _ => {}
-        }
-    }
-    line
 }
 
 #[cfg(test)]
@@ -326,8 +279,29 @@ mod tests {
                 mouse: Some(false),
                 color: Some(ColorMode::Never),
                 no_backoff: Some(true),
+                process_columns: None,
+                chart_panels: None,
             }
         );
+    }
+
+    /// The setup screen's keys: ordered lists, junk names warned about (never fatal),
+    /// and a panel list that shows nothing refused outright.
+    #[test]
+    fn column_and_panel_lists_parse_with_warnings_for_junk() {
+        let (cfg, warnings) =
+            parse("process_columns = \"mem,name,bogus\"\nchart_panels = \"engines,util_vram\"\n");
+        let cols = cfg.process_columns.expect("columns set");
+        assert_eq!(cols[0], (ProcCol::Mem, true));
+        assert_eq!(cols[1], (ProcCol::Name, true));
+        assert!(cols.contains(&(ProcCol::Pid, false)));
+        let panels = cfg.chart_panels.expect("panels set");
+        assert_eq!(panels[0], (ChartPanel::Engines, true));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("bogus"), "{warnings:?}");
+        let (cfg, warnings) = parse("chart_panels = \"\"\n");
+        assert_eq!(cfg.chart_panels, None);
+        assert!(warnings[0].contains("at least one"), "{warnings:?}");
     }
 
     #[test]
@@ -338,6 +312,16 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].contains("unknown key \"theme\""));
         assert!(warnings[1].contains("mouse must be true or false"));
+    }
+
+    /// One file for both programs: the GUI's `gui_*` keys are not "unknown" to the TUI.
+    #[test]
+    fn gui_keys_in_the_shared_file_are_not_warned_about() {
+        let (cfg, warnings) = parse(
+            "color = \"never\"\ngui_theme = dark\ngui_ui_scale = 125\ngui_keep_recording_in_tray = true\n",
+        );
+        assert_eq!(cfg.color, Some(ColorMode::Never));
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

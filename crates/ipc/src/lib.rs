@@ -15,7 +15,9 @@
 //! - **identity** — the effective uid and a socket peer's uid (Unix), the current user's
 //!   SID string and a handle's owner check (Windows);
 //! - **the handshake** — the tray's `hello` line, built and parsed by the same type
-//!   ([`Hello`]).
+//!   ([`Hello`]);
+//! - **the shared config file** — [`config`]: where `config.toml` lives, its flat
+//!   grammar, comment-preserving edits, and the one-time move of the GUI's old `gui.conf`.
 //!
 //! Never the network: a Unix domain socket or a named pipe, per user.
 
@@ -35,6 +37,10 @@ pub use unix::{euid, peer_uid};
 
 #[cfg(windows)]
 pub mod win;
+
+/// The one per-user `config.toml` the TUI and the GUI share (not a tray⇄window concern,
+/// but a both-programs-must-agree one, so it lives with the rest of that contract).
+pub mod config;
 
 /// The one-sentence identity every gpuviewer program leads its `--help` with (a test in
 /// each binary pins it): what it is AND the differentiator — it keeps the history and

@@ -24,6 +24,7 @@ mod config;
 mod doctor;
 mod proc_ledger;
 mod proc_view;
+mod setup;
 mod signals;
 mod snapshot;
 #[cfg(test)]
@@ -67,6 +68,9 @@ struct Args {
     /// Initial chart style / story filter (config only).
     chart_style: Option<app::ChartStyle>,
     story_filter: Option<app::StoryFilter>,
+    /// Process columns / chart panels from the setup screen's keys (config only).
+    process_columns: Option<Vec<(setup::ProcCol, bool)>>,
+    chart_panels: Option<Vec<(app::ChartPanel, bool)>>,
 }
 
 impl Default for Args {
@@ -84,6 +88,8 @@ impl Default for Args {
             color: config::ColorMode::Auto,
             chart_style: None,
             story_filter: None,
+            process_columns: None,
+            chart_panels: None,
         }
     }
 }
@@ -107,6 +113,8 @@ fn args_from_config(cfg: &config::Config) -> Args {
     }
     a.chart_style = cfg.chart_style;
     a.story_filter = cfg.story_filter;
+    a.process_columns = cfg.process_columns.clone();
+    a.chart_panels = cfg.chart_panels.clone();
     a
 }
 
@@ -206,7 +214,10 @@ fn help_text() -> String {
       story_filter = \"all\"      or \"warnings\" / \"facts\" (the f key)\n  \
       mouse = true              false = --no-mouse\n  \
       color = \"auto\"            or \"always\" / \"never\" (like --color)\n  \
-      no_backoff = false        true = --no-backoff\n    \
+      no_backoff = false        true = --no-backoff\n  \
+      process_columns = \"pid,gpu,name,…\"  shown process columns, in order (F2 / C)\n  \
+      chart_panels = \"util_vram,…\"       the chart panels v cycles (F2 / C)\n    \
+    The same file holds the window app's settings as gui_* keys.\n    \
     Command-line flags override the file. Unknown keys and bad values warn on stderr and\n    \
     are ignored; a malformed file warns and falls back to the defaults (never fatal)\n\n\
     report — print a plain-text digest of recorded history (no ANSI):\n  \
@@ -617,6 +628,15 @@ fn apply_ui_prefs(app: &mut app::App, args: &Args) {
     if let Some(f) = args.story_filter {
         app.story_filter = f;
     }
+    if let Some(c) = &args.process_columns {
+        app.layout.cols = c.clone();
+    }
+    if let Some(p) = &args.chart_panels {
+        app.layout.panels = p.clone();
+    }
+    app.chart_panel = app.layout.valid_panel(app.chart_panel);
+    // Where the setup screen (F2/C) saves the layout.
+    app.config_path = config::config_path();
 }
 
 /// `gpuviewer config`: where the config file lives and what every key resolves to. The
@@ -702,6 +722,24 @@ fn config_report(
         !eff.backoff,
         src(cfg.no_backoff.is_some())
     ));
+    let defaults = setup::ViewLayout::default();
+    let layout = setup::ViewLayout {
+        cols: eff.process_columns.clone().unwrap_or(defaults.cols),
+        panels: eff.chart_panels.clone().unwrap_or(defaults.panels),
+    };
+    out.push_str(&format!(
+        "process_columns = \"{}\"    # {} — the setup screen (F2 / C) writes it\n",
+        layout.columns_value(),
+        src(cfg.process_columns.is_some())
+    ));
+    out.push_str(&format!(
+        "chart_panels = \"{}\"    # {}\n",
+        layout.panels_value(),
+        src(cfg.chart_panels.is_some())
+    ));
+    out.push_str(
+        "# gui_* keys in this file belong to gpuviewer-gui (its Settings screen writes them)\n",
+    );
     out
 }
 

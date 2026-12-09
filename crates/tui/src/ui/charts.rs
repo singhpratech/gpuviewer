@@ -87,7 +87,7 @@ pub(super) fn render_charts(
             trail_s: LIVE_SAMPLE_W_S,
             style: app.chart_style,
         },
-        hint: panel_hint(app.chart_panel, &format!("+/-:{zoom}{}", window.note)),
+        hint: panel_hint(app, &format!("+/-:{zoom}{}", window.note)),
         live: true,
         // When the source's utilization is an engine headline (WDDM busiest engine),
         // the engine's name rides with the number — "Copy 97%" reads differently from
@@ -156,7 +156,7 @@ pub(super) fn render_charts_replay(
             trail_s: BUCKET_W_S,
             style: app.chart_style,
         },
-        hint: panel_hint(app.chart_panel, "±5m"),
+        hint: panel_hint(app, "±5m"),
         live: false,
         util_engine: None,
         mem_headline: at_rollup
@@ -254,14 +254,11 @@ fn chart_layout(area: Rect) -> [Rect; 3] {
 
 /// The right-aligned top-chart hint: which set is showing, its place in the `v` cycle,
 /// and the window (live: the `+`/`-` zoom rung and any ring/rollup note).
-fn panel_hint(panel: ChartPanel, window: &str) -> Line<'static> {
+fn panel_hint(app: &App, window: &str) -> Line<'static> {
+    // The place in the cycle `v` actually walks — the panels the setup screen left on.
+    let (i, n) = app.layout.panel_ordinal(app.chart_panel);
     Line::styled(
-        format!(
-            " v:{} {}/{} · {window} ",
-            panel.label(),
-            panel.ordinal(),
-            ChartPanel::ALL.len()
-        ),
+        format!(" v:{} {i}/{n} · {window} ", app.chart_panel.label()),
         Style::default().fg(Color::DarkGray),
     )
 }

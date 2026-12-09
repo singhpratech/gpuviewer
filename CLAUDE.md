@@ -78,8 +78,13 @@ and the GUI's "—" tooltips). Time specs:
 must be the first argument** (`gpuviewer --mock report` fails with "unknown flag: report").
 
 `config.toml` (`config.rs`, hand-parsed flat `key = value` — no toml crate, so no MSRV/lock
-risk): keys `interval_ms`, `chart_style`, `story_filter`, `mouse`, `color`, `no_backoff`;
-precedence CLI flag > config > `NO_COLOR` env > default. Path is env-var-only like the data
+risk): keys `interval_ms`, `chart_style`, `story_filter`, `mouse`, `color`, `no_backoff`,
+`process_columns`, `chart_panels` (the last two written by the F2/`C` setup screen,
+`setup.rs` + `ui/setup.rs`); precedence CLI flag > config > `NO_COLOR` env > default. The
+file is SHARED with the GUI, whose keys are `gui_*` (the TUI skips them silently): the
+location, lexical layer and comment-preserving editor (`Doc`, `update_file` — temp file +
+rename) live ONCE in `gpuviewer_ipc::config`; the GUI's pre-0.3 `gui.conf` is migrated
+into it on first load and renamed `gui.conf.migrated`. Path is env-var-only like the data
 dir (empty var = unset): Linux `$XDG_CONFIG_HOME/gpuviewer/` else `~/.config/gpuviewer/`;
 macOS `~/Library/Application Support/gpuviewer/`; Windows `%APPDATA%\gpuviewer\` else
 `%USERPROFILE%\AppData\Roaming\gpuviewer\`. A config file can NEVER stop startup:
@@ -365,7 +370,7 @@ so NOT 1-9) · **focus model**: Tab/⇧Tab toggles `App::focus` between the proc
 and `w``s` ALWAYS story; a click/wheel on a pane focuses it, `e` focuses the story · `o`
 overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close — Esc never quits
 there) · `i` info panel (Esc closes it before quitting) · `p` pause · `r` replay · `t`
-timeline · `c` chart style · `v` chart panel set · `+`/`-` live zoom 1m/5m/15m/1h · `f` story
+timeline · `c` chart style · `v` chart panel set (the shown ones) · `F2`/`C` setup screen (columns + panels, modal, saves on close) · `+`/`-` live zoom 1m/5m/15m/1h · `f` story
 filter · `?` help. Processes (live+replay, never timeline): `S` sort · `/` filter input ·
 `Space` detail popup (Enter = replay at first sighting) · `x` exited section · `u` all GPUs;
 Esc with an active filter clears it before quitting/leaving replay. Replay: ←→ scrub, adds

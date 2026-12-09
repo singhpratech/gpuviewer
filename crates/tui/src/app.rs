@@ -20,6 +20,7 @@ use crate::collector::Collector;
 use crate::proc_view::{
     contiguous_run, live_detail, replay_detail, ProcDetail, ProcPopup, ProcRow, ProcRows, ProcView,
 };
+use crate::setup::{SetupState, ViewLayout};
 
 /// How far either side of the replay cursor the process popup looks for the selected
 /// pid's recorded run — the 10s process tier's whole retention.
@@ -157,11 +158,6 @@ impl ChartPanel {
         ChartPanel::Engines,
     ];
 
-    pub fn next(self) -> Self {
-        let i = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
-    }
-
     /// The set's name, shown in the chart titles so the active set is never a guess.
     pub fn label(self) -> &'static str {
         match self {
@@ -171,14 +167,9 @@ impl ChartPanel {
             ChartPanel::Engines => "engines",
         }
     }
-
-    /// 1-based position in the `v` cycle, for the "2/4" title hint.
-    pub fn ordinal(self) -> usize {
-        Self::ALL.iter().position(|p| *p == self).unwrap_or(0) + 1
-    }
 }
 
-/// One rung of the live chart window ladder (`[` wider, `]` narrower).
+/// One rung of the live chart window ladder (`-` wider, `+` narrower).
 pub struct ChartZoom {
     pub label: &'static str,
     pub span_ms: u64,
@@ -429,6 +420,13 @@ pub struct App {
     pub mouse: bool,
     /// The frame area of the last draw — the mouse hit-test maps clicks against it.
     pub last_area: Rect,
+    /// Process columns and chart panels as the setup screen (F2/C) left them.
+    pub layout: ViewLayout,
+    /// The open setup screen (modal; highest precedence after help).
+    pub setup: Option<SetupState>,
+    /// Where the setup screen saves (`config.toml`); `None` = unsaved, session only
+    /// (tests, or no config directory resolvable from the environment).
+    pub config_path: Option<std::path::PathBuf>,
     collector: Collector,
 }
 
@@ -537,6 +535,9 @@ impl App {
             color: true,
             mouse: true,
             last_area: Rect::new(0, 0, FALLBACK_SIZE.0, FALLBACK_SIZE.1),
+            layout: ViewLayout::default(),
+            setup: None,
+            config_path: None,
             collector,
         }
     }
@@ -852,6 +853,10 @@ impl App {
             return KeyOutcome::Continue;
         }
         self.notice = None;
+        // The setup screen is modal: it takes every key until it closes.
+        if self.setup.is_some() {
+            return self.handle_key_setup(code);
+        }
         // The signal confirm step consumes the very next key: only `y`/`K` act.
         if let Some(c) = self.signal_confirm.take() {
             let sig = match code {
@@ -912,6 +917,68 @@ impl App {
         let n = self.collector.shared.lock().unwrap().infos.len();
         if let Some(d) = c.to_digit(10).map(|d| d as usize).filter(|d| *d < n) {
             self.selected = d;
+        }
+    }
+
+    /// F2 / `C`: open the setup screen on the first row.
+    fn open_setup(&mut self) {
+        self.setup = Some(SetupState {
+            cursor: 0,
+            opened_with: self.layout.clone(),
+        });
+    }
+
+    /// Keys while the setup screen is open. Changes apply at once; closing saves them
+    /// to `config.toml` when anything changed.
+    fn handle_key_setup(&mut self, code: KeyCode) -> KeyOutcome {
+        let Some(mut st) = self.setup.take() else {
+            return KeyOutcome::Continue;
+        };
+        let rows = self.layout.row_count();
+        match code {
+            KeyCode::Esc | KeyCode::F(2) | KeyCode::Char('C' | 'q') => {
+                if self.layout != st.opened_with {
+                    self.notice = Some(self.save_layout());
+                }
+                return KeyOutcome::Continue;
+            }
+            KeyCode::Up | KeyCode::Char('k' | 'w') => st.cursor = st.cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j' | 's') => {
+                st.cursor = (st.cursor + 1).min(rows.saturating_sub(1))
+            }
+            KeyCode::Home | KeyCode::Char('g') => st.cursor = 0,
+            KeyCode::End | KeyCode::Char('G') => st.cursor = rows.saturating_sub(1),
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                if let Some(why) = self.layout.toggle(st.cursor) {
+                    self.notice = Some(why.into());
+                }
+            }
+            KeyCode::Char('[' | '<' | '-') => st.cursor = self.layout.move_row(st.cursor, true),
+            KeyCode::Char(']' | '>' | '+') => st.cursor = self.layout.move_row(st.cursor, false),
+            _ => {}
+        }
+        self.chart_panel = self.layout.valid_panel(self.chart_panel);
+        self.setup = Some(st);
+        KeyOutcome::Continue
+    }
+
+    /// Write `process_columns` / `chart_panels` into `config.toml`, editing only those
+    /// two lines. Returns the notice: where it went, or why it stays session-only.
+    fn save_layout(&self) -> String {
+        use gpuviewer_ipc::config::{render_value, update_file};
+        let Some(path) = &self.config_path else {
+            return "layout applied for this session — not saved (no config directory \
+                    could be resolved)"
+                .into();
+        };
+        let cols = render_value(&self.layout.columns_value());
+        let panels = render_value(&self.layout.panels_value());
+        match update_file(path, |d| {
+            d.set("process_columns", &cols);
+            d.set("chart_panels", &panels);
+        }) {
+            Ok(()) => format!("layout saved to {}", path.display()),
+            Err(e) => format!("layout applied for this session — not saved: {e}"),
         }
     }
 
@@ -1026,7 +1093,9 @@ impl App {
             return;
         }
         // The process detail popup is modal too: nothing underneath reacts to the mouse.
-        if (self.procs.popup.is_some() && self.mode != Mode::Timeline) || self.event_popup.is_some()
+        if (self.procs.popup.is_some() && self.mode != Mode::Timeline)
+            || self.event_popup.is_some()
+            || self.setup.is_some()
         {
             return;
         }
@@ -1123,7 +1192,8 @@ impl App {
             KeyCode::Char('o') => self.overview = true,
             KeyCode::Char('i') => self.info_open = !self.info_open,
             KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
-            KeyCode::Char('v') => self.chart_panel = self.chart_panel.next(),
+            KeyCode::Char('v') => self.chart_panel = self.layout.next_panel(self.chart_panel),
+            KeyCode::F(2) | KeyCode::Char('C') => self.open_setup(),
             // '=' is unshifted '+' on common layouts; accept both (as the timeline does).
             KeyCode::Char('+' | '=') => self.chart_rezoom(-1),
             KeyCode::Char('-') => self.chart_rezoom(1),
@@ -1251,7 +1321,8 @@ impl App {
             KeyCode::Char('f') => self.cycle_story_filter(),
             KeyCode::Char('i') => self.info_open = !self.info_open,
             KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
-            KeyCode::Char('v') => self.chart_panel = self.chart_panel.next(),
+            KeyCode::Char('v') => self.chart_panel = self.layout.next_panel(self.chart_panel),
+            KeyCode::F(2) | KeyCode::Char('C') => self.open_setup(),
             _ => {}
         }
         KeyOutcome::Continue
@@ -3624,6 +3695,117 @@ mod tests {
         app.handle_key(KeyCode::Char('+'));
         assert_eq!(app.chart_zoom, z);
         cleanup(&path);
+    }
+
+    /// The setup screen (nvtop's F2): hide and reorder process columns, choose the chart
+    /// panels `v` cycles, and persist both into config.toml without touching its other
+    /// lines.
+    #[test]
+    fn setup_screen_hides_reorders_and_saves_columns_and_panels() {
+        use crate::setup::ProcCol;
+        let dir = std::env::temp_dir().join(format!("gpv-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "# mine\ncolor = \"never\"   # keep\ngui_theme = dark\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(test_collector(None));
+        app.config_path = Some(cfg.clone());
+        set_procs(&app, 0, vec![gpu_proc(111, "alpha", 4, 10.0)]);
+        let header = |app: &App| -> String {
+            draw_sized(app, 160, 40)
+                .lines()
+                .find(|l| l.contains("name") && l.contains("mem"))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(header(&app).contains("pid"), "{}", header(&app));
+
+        app.handle_key(KeyCode::F(2));
+        assert!(app.setup.is_some());
+        let screen = draw_sized(&app, 160, 40);
+        assert!(
+            screen.contains("setup — columns & chart panels"),
+            "{screen}"
+        );
+        assert!(screen.contains("[x] pid"), "{screen}");
+        // Modal: q closes the screen, never quits underneath it.
+        app.handle_key(KeyCode::Char(' ')); // hide pid (row 0)
+        assert!(!app.layout.col_shown(ProcCol::Pid));
+        // Name cannot be hidden.
+        let name_row = app.layout.col_pos(ProcCol::Name);
+        for _ in 0..name_row {
+            app.handle_key(KeyCode::Down);
+        }
+        app.handle_key(KeyCode::Char(' '));
+        assert!(app.layout.col_shown(ProcCol::Name));
+        assert!(app.notice.as_deref().unwrap().contains("always shown"));
+        // Move name to the end of the shown columns' order: after mem.
+        for _ in 0..12 {
+            app.handle_key(KeyCode::Char(']'));
+        }
+        assert_eq!(app.layout.cols.last().unwrap().0, ProcCol::Name);
+        // Panels: turn off all but engines.
+        let first_panel = app.layout.cols.len();
+        app.setup.as_mut().unwrap().cursor = first_panel;
+        for _ in 0..3 {
+            app.handle_key(KeyCode::Char(' '));
+            app.handle_key(KeyCode::Down);
+        }
+        assert_eq!(
+            app.chart_panel,
+            super::ChartPanel::Engines,
+            "a hidden panel is left"
+        );
+        assert_eq!(app.handle_key(KeyCode::Char('q')), KeyOutcome::Continue);
+        assert!(app.setup.is_none());
+        assert!(
+            app.notice.as_deref().unwrap().contains("layout saved"),
+            "{:?}",
+            app.notice
+        );
+
+        let h = header(&app);
+        assert!(!h.contains("pid"), "pid hidden: {h}");
+        assert!(
+            h.find("mem").unwrap() < h.find("name").unwrap(),
+            "name last: {h}"
+        );
+        app.handle_key(KeyCode::Char('v'));
+        assert_eq!(
+            app.chart_panel,
+            super::ChartPanel::Engines,
+            "v cycles only engines"
+        );
+        assert!(draw_sized(&app, 160, 40).contains("v:engines 1/1"));
+
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            text.starts_with("# mine\ncolor = \"never\"   # keep\ngui_theme = dark\n"),
+            "{text}"
+        );
+        assert!(text.contains("chart_panels = engines\n"), "{text}");
+        let (parsed, warnings) = crate::config::parse(&text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // What shows, and in what order, survives the round trip (hidden entries are not
+        // listed in the file, so they come back at the end, still hidden).
+        let back = crate::setup::ViewLayout {
+            cols: parsed.process_columns.unwrap(),
+            panels: parsed.chart_panels.unwrap(),
+        };
+        assert_eq!(back.columns_value(), app.layout.columns_value());
+        assert_eq!(back.panels_value(), "engines");
+
+        // Reopen with C and close without changes: nothing is rewritten.
+        std::fs::write(&cfg, "# untouched\n").unwrap();
+        app.handle_key(KeyCode::Char('C'));
+        app.handle_key(KeyCode::Esc);
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "# untouched\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The focused pane is marked where the user looks: a "▸" in its title.

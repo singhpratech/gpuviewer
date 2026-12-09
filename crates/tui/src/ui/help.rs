@@ -43,6 +43,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("t", "timeline overview"),
             ("c", "chart style (braille / solid)"),
             ("v", "cycle chart panels"),
+            ("F2 / C", "setup: columns & chart panels"),
             ("+ / -", "chart window narrower / wider"),
             ("f", "story filter: all/warnings+/facts"),
         ],
@@ -69,6 +70,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("e", "event detail + raw evidence"),
             ("t", "timeline overview"),
             ("i / v", "info panel / chart panels"),
+            ("F2 / C", "setup: columns & chart panels"),
             ("c / f", "chart style / story filter"),
             ("q", "quit"),
         ],
@@ -99,6 +101,15 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("Enter (detail)", "replay from when it was first seen"),
             ("x", "recently exited (live)"),
             ("u", "all-GPUs combined list"),
+        ],
+    },
+    Section {
+        title: "Setup (F2 / C)",
+        rows: &[
+            ("↑↓ j/k", "move the cursor"),
+            ("Space Enter", "show / hide (name always shows)"),
+            ("[ ]", "move the row up / down"),
+            ("Esc F2 C q", "close; saves to config.toml"),
         ],
     },
     Section {
@@ -236,7 +247,7 @@ mod tests {
         let has = |want: &str| keys.iter().any(|k| k.split([' ', '/']).any(|p| p == want));
         for want in [
             "0-9", "o", "i", "v", "[", "]", "j", "k", "S", "Space", "x", "u", "?", "c", "f", "t",
-            "r", "p", "+", "-", "e", "R", "T", "K", "Tab", "↑↓",
+            "r", "p", "+", "-", "e", "R", "T", "K", "Tab", "↑↓", "F2", "C",
         ] {
             assert!(has(want), "help is missing {want:?}: {keys:?}");
         }

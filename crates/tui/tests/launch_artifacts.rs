@@ -698,13 +698,16 @@ fn config_subcommand_reports_path_and_effective_values() {
         "mouse = true    # default",
         "color = \"auto\"    # default — colors on",
         "no_backoff = false    # default",
+        "process_columns = \"pid,gpu,name,user,type,mem,util,cpu,enc,dec,host_mem,runtime\"    # default",
+        "chart_panels = \"util_vram,power_temp,clocks_fan,engines\"    # default",
     ] {
         assert!(stdout.contains(needle), "missing {needle:?}:\n{stdout}");
     }
 
     std::fs::write(
         &file,
-        "# mine\ninterval_ms = 2000\nchart_style = \"solid\"\nmouse = false\n",
+        "# mine\ninterval_ms = 2000\nchart_style = \"solid\"\nmouse = false\n\
+         process_columns = \"mem,name\"\ngui_theme = dark\n",
     )
     .unwrap();
     let out = bin_hermetic(&dir)
@@ -720,6 +723,7 @@ fn config_subcommand_reports_path_and_effective_values() {
         "chart_style = \"solid\"    # config",
         "mouse = false    # config",
         "colors off: NO_COLOR is set",
+        "process_columns = \"mem,name\"    # config",
     ] {
         assert!(stdout.contains(needle), "missing {needle:?}:\n{stdout}");
     }
