@@ -244,6 +244,88 @@ const EVENT_COLS: &str = "ts_ms, device_id, kind, severity, confidence, title, e
 /// export cannot drift — but a hand-written VALUES clause reintroduces exactly that drift
 /// one level down, and it fails at RUNTIME ("20 values for 21 columns") rather than at
 /// compile time. Generating it means adding a column is a one-line change again.
+/// The `ON CONFLICT … DO UPDATE` clause that MERGES a sample rollup into an existing row
+/// for the same `(device_id, bucket_ms)` instead of replacing it.
+///
+/// WHY: two writes of one bucket always carry DISJOINT samples — the Recorder resets its
+/// accumulators after every write — so the second write is more of the same bucket, never
+/// a re-statement of it. `INSERT OR REPLACE` threw the first write away: every restart
+/// inside a bucket (a `--json --once` cron loop, a crash-and-restart, `systemctl restart`)
+/// replaced the earlier session's samples of that 10s/1m bucket with the later session's
+/// partial, so the minute's row claimed to summarise the minute while holding a fraction
+/// of what was recorded. Merge rules: `n` and the throttle tallies add; mins/maxes fold;
+/// averages are `n`-weighted (exact when the metric was present in every sample on both
+/// sides — the per-metric presence count is not stored, so a metric present on only part
+/// of one side is weighted by its row's `n`, a bounded skew that beats dropping a side);
+/// a side whose metric is NULL (never observed) contributes nothing to it. Every SET
+/// expression reads the PRE-update row, as SQLite evaluates UPDATE.
+fn sample_merge_clause() -> String {
+    // SQLite's scalar min()/max() return NULL if ANY argument is NULL; fall back to
+    // whichever side observed the metric.
+    let fold =
+        |f: &str, c: &str| format!("{c} = coalesce({f}({c}, excluded.{c}), {c}, excluded.{c})");
+    let wavg = |c: &str, int: bool| {
+        let mean = format!("({c} * n + excluded.{c} * excluded.n) * 1.0 / (n + excluded.n)");
+        let mean = if int {
+            format!("CAST(round({mean}) AS INTEGER)")
+        } else {
+            mean
+        };
+        format!(
+            "{c} = CASE WHEN excluded.{c} IS NULL THEN {c} WHEN {c} IS NULL THEN excluded.{c} \
+             ELSE {mean} END"
+        )
+    };
+    let sum = |c: &str| format!("{c} = {c} + excluded.{c}");
+    let sets = [
+        sum("n"),
+        fold("min", "util_min"),
+        wavg("util_avg", false),
+        fold("max", "util_max"),
+        wavg("mem_avg", true),
+        fold("max", "mem_max"),
+        wavg("power_avg_mw", true),
+        fold("max", "power_max_mw"),
+        wavg("temp_avg_c", false),
+        fold("max", "temp_max_c"),
+        fold("max", "fan_max_pct"),
+        fold("min", "sm_clock_min"),
+        wavg("sm_clock_avg", true),
+        fold("max", "sm_clock_max"),
+        sum("throttle_n"),
+        sum("throttle_thermal_n"),
+        sum("throttle_power_n"),
+        sum("throttle_hw_n"),
+        sum("throttle_observed_n"),
+    ];
+    format!(
+        "ON CONFLICT(device_id, bucket_ms) DO UPDATE SET {}",
+        sets.join(", ")
+    )
+}
+
+/// Outcome of the open-time integrity probe.
+enum Integrity {
+    Ok,
+    /// quick_check reported damage, or failed with a corruption-class error.
+    Corrupt,
+    /// The check could not run for a reason that says nothing about the contents.
+    Unverifiable(StoreError),
+}
+
+/// True only for SQLite's two "the bytes are not a sound database" codes — the errors
+/// that justify renaming a file aside. Permission, read-only, disk-full, I/O and busy
+/// errors are conditions of the ENVIRONMENT, not the file, and never qualify.
+fn is_corruption(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Sqlite(err) if matches!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        )
+    )
+}
+
 fn placeholders(cols: &str) -> String {
     let n = cols.split(',').count();
     (1..=n)
@@ -422,15 +504,31 @@ impl SqliteStore {
         Self::check_schema_not_newer(&path)?;
 
         let existed = path.exists();
-        let (mut store, was_reset) = match Self::try_open_init(&path) {
-            Ok(store) if !existed => (store, false),
-            Ok(store) if store.quick_check_ok() => (store, false),
+        // Only a file that is PROVABLY corrupt reaches quarantine. Every other failure —
+        // a read-only file or directory, a full disk, an I/O error, a busy lock — says
+        // nothing about the file's contents, and renaming a healthy history aside on a
+        // transient condition (then failing the fresh open on the same condition) is the
+        // history loss this machinery exists to prevent. Those return the error: the
+        // caller runs live-only with the reason on stderr, the file untouched.
+        let corrupt = match Self::try_open_init(&path) {
+            Ok(store) if !existed => Ok(store),
+            Ok(store) => match store.integrity() {
+                Integrity::Ok => Ok(store),
+                Integrity::Corrupt => Err(None),
+                Integrity::Unverifiable(e) => return Err(e),
+            },
             // The second guard layer (inside `try_open_init`, for files the read-only
             // probe above could not read) passes its refusal through verbatim — never
             // quarantine a healthy, merely-newer database as corrupt.
             Err(e @ StoreError::SchemaTooNew { .. }) => return Err(e),
-            // Open succeeded but the integrity check failed, or open/init itself failed:
-            // either way the existing file is unusable. Rename it aside and start fresh.
+            Err(e) if existed && is_corruption(&e) => Err(Some(e)),
+            Err(e) => return Err(e),
+        };
+        let (mut store, was_reset) = match corrupt {
+            Ok(store) => (store, false),
+            // Open succeeded but the integrity check failed, or open/init itself failed
+            // with a corruption-class error: the existing file is unusable. Rename it
+            // aside and start fresh.
             failed => {
                 // Bind and drop the failed store BEFORE the rename: a `_` arm would keep
                 // the scrutinee — an open SQLite connection — alive through the arm.
@@ -643,13 +741,25 @@ impl SqliteStore {
         Ok(())
     }
 
-    fn quick_check_ok(&self) -> bool {
-        // quick_check is the cheap integrity probe (skips the full index cross-check); a
-        // healthy database returns the single row "ok".
-        self.conn
+    /// `PRAGMA quick_check` — the cheap integrity probe (skips the full index
+    /// cross-check); a healthy database returns the single row "ok". A check that could
+    /// not RUN (I/O error, lock, permissions) is not a verdict on the contents.
+    fn integrity(&self) -> Integrity {
+        match self
+            .conn
             .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
-            .map(|s| s == "ok")
-            .unwrap_or(false)
+        {
+            Ok(s) if s == "ok" => Integrity::Ok,
+            Ok(_) => Integrity::Corrupt,
+            Err(e) => {
+                let e = StoreError::from(e);
+                if is_corruption(&e) {
+                    Integrity::Corrupt
+                } else {
+                    Integrity::Unverifiable(e)
+                }
+            }
+        }
     }
 
     /// Move a corrupt/unreadable file aside, preserving it for manual recovery. Best-effort
@@ -857,8 +967,10 @@ impl SqliteStore {
     }
 
     /// Batch-insert sample rollups into the given tier (one transaction). Re-inserting a
-    /// bucket replaces it — a forced partial-bucket flush followed by the real flush of the
-    /// same completed bucket must not duplicate the row.
+    /// bucket MERGES into the existing row (never duplicates it, never discards it): the
+    /// two writes hold disjoint samples of the same bucket — a forced partial flush then
+    /// the rest of the bucket, or two sessions sharing a bucket across a restart. See
+    /// [`sample_merge_clause`].
     pub fn insert_sample_rollups(
         &mut self,
         tier: Tier,
@@ -868,10 +980,11 @@ impl SqliteStore {
             return Ok(());
         }
         let sql = format!(
-            "INSERT OR REPLACE INTO {} ({SAMPLE_COLS}) \
-             VALUES ({})",
+            "INSERT INTO {} ({SAMPLE_COLS}) \
+             VALUES ({}) {}",
             tier.samples_table(),
-            placeholders(SAMPLE_COLS)
+            placeholders(SAMPLE_COLS),
+            sample_merge_clause()
         );
         let tx = self.conn.transaction()?;
         {
