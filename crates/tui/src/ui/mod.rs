@@ -8,11 +8,14 @@
 //! Module map: `tabs` (device strip), `charts` (live/replay util + VRAM charts and the
 //! step/wave segment builders), `gauges` (power · temp · fan/clock row), `procs` (process
 //! tables), `story` (event feeds), `timeline` (the overview mode), `footer` (key hints and
-//! banners). Shared formatting helpers live here.
+//! banners), `overview` (the 'o' multi-GPU screen and the inline "why" badge), `info`
+//! (the 'i' device info panel). Shared formatting helpers live here.
 
 mod charts;
 mod footer;
 mod gauges;
+mod info;
+mod overview;
 mod procs;
 mod story;
 mod tabs;
@@ -53,6 +56,11 @@ pub fn render(f: &mut Frame, app: &App, shared: &Shared) {
         render_timeline(f, app, shared, w);
         return;
     }
+    // The multi-GPU overview ('o') is live-only and full-screen, like the timeline.
+    if app.overview_active() {
+        overview::render_overview(f, app, shared);
+        return;
+    }
 
     let [tabs_a, main_a, story_a, footer_a] = Layout::vertical([
         Constraint::Length(1),
@@ -66,6 +74,8 @@ pub fn render(f: &mut Frame, app: &App, shared: &Shared) {
 
     let [charts_a, procs_a] =
         Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(main_a);
+    // The 'i' panel sits beside the charts, or takes their column when it is narrow.
+    let (charts_a, info_a) = info::split_for_info(charts_a, app.info_open);
 
     // `replay_window()` is `Some` only in replay mode, so a stale cache can never shadow
     // the live panes.
@@ -80,6 +90,10 @@ pub fn render(f: &mut Frame, app: &App, shared: &Shared) {
                 render_charts(f, charts_a, app, shared, info);
                 render_processes(f, procs_a, app, shared, info);
             }
+        }
+        if let Some(a) = info_a {
+            let sample = shared.latest.get(app.selected).and_then(Option::as_ref);
+            info::render_info(f, a, info, sample, replay.is_some());
         }
     }
 
