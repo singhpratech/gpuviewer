@@ -1,0 +1,51 @@
+# Maintainer: singhpratech <42719720+singhpratech@users.noreply.github.com>
+#
+# DRAFT — not submitted to the AUR (see packaging/README.md). Installs the prebuilt
+# release tarball: gpuviewer (CLI/TUI), gpuviewer-gui and gpuviewer-tray, plus the
+# launcher entries and hicolor icons the tarball carries under share/.
+#
+# Before submitting: replace the sha256sums placeholder with the hash listed in the
+# release's SHA256SUMS-x86_64-unknown-linux-gnu asset, run `namcap` on the built package
+# to confirm the GUI's runtime libraries (the optdepends below are the expected iced/winit
+# set, not yet checked against the real 0.3.0 binary), then regenerate .SRCINFO with
+# `makepkg --printsrcinfo > .SRCINFO`.
+pkgname=gpuviewer-bin
+_pkgname=gpuviewer
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="GPU task manager that remembers: history, narrated events, per-process telemetry (TUI, GUI, tray)"
+arch=('x86_64')
+url="https://github.com/singhpratech/gpuviewer"
+license=('MIT OR Apache-2.0')
+# glibc >= 2.35: the release is built on Ubuntu 22.04. No NVIDIA dependency, by design:
+# libnvidia-ml.so.1 is dlopen'd at runtime and gpuviewer degrades without it.
+depends=('glibc' 'gcc-libs')
+optdepends=(
+  'nvidia-utils: NVIDIA GPU metrics via NVML (libnvidia-ml.so.1)'
+  'libxkbcommon: keyboard input in gpuviewer-gui'
+  'vulkan-icd-loader: hardware-accelerated rendering in gpuviewer-gui'
+)
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+# The release binaries are already stripped (profile.release strip = true).
+options=('!strip' '!debug')
+source=("$_pkgname-$pkgver.tar.gz::https://github.com/singhpratech/gpuviewer/releases/download/v$pkgver/$_pkgname-$pkgver-x86_64-unknown-linux-gnu.tar.gz")
+sha256sums=('REPLACE_WITH_SHA256_FROM_SHA256SUMS-x86_64-unknown-linux-gnu')
+
+package() {
+  cd "$_pkgname-$pkgver-x86_64-unknown-linux-gnu"
+
+  local b
+  for b in gpuviewer gpuviewer-gui gpuviewer-tray; do
+    install -Dm755 "$b" "$pkgdir/usr/bin/$b"
+  done
+
+  install -Dm644 -t "$pkgdir/usr/share/applications" share/applications/*.desktop
+  local icon
+  for icon in share/icons/hicolor/*/apps/gpuviewer.*; do
+    install -Dm644 "$icon" "$pkgdir/usr/$icon"
+  done
+
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-MIT LICENSE-APACHE
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

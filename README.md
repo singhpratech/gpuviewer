@@ -203,20 +203,25 @@ and dashboards.
 curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex
+# Homebrew (macOS / Linux)
+brew install singhpratech/tap/gpuviewer
 ```
 
-The scripts verify the download's SHA256 against the release's checksum file before
-installing, drop a single binary in your user bin dir, and never need root/admin.
+Every channel installs all three programs: `gpuviewer` (CLI + terminal UI),
+`gpuviewer-gui` (desktop window app) and `gpuviewer-tray` (background recorder). The
+scripts verify the download's SHA256 against the release's checksum file before
+installing into your user bin dir, and never need root/admin.
 
 From crates.io, or from source:
 
 ```sh
 cargo install gpuviewer-tui          # the `gpuviewer` binary
-cargo build --release                # or straight from a clone
+cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui   # all three, from a clone
 ```
 
 Packaged builds (Linux `tar.gz`/`.deb`/`.rpm`/AppImage, Windows `zip`, macOS `tar.gz` —
-with checksums and build-provenance attestations) are produced per release tag. Every
+with checksums and build-provenance attestations) are produced per release tag. The
+AppImage opens the window app by default (`--tui` for the terminal UI). Every
 install path, platform note (Windows SmartScreen, macOS quarantine), and verification step
 lives in [`docs/packaging/installing.md`](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md).
 

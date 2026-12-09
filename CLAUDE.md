@@ -79,7 +79,8 @@ byte-identical to shipped v1 — users' `history.db` must not move); macOS
 `%LOCALAPPDATA%\gpuviewer` else `%USERPROFILE%\AppData\Local\gpuviewer`.
 
 Binary is `gpuviewer` (crate `gpuviewer-tui`); the tray is `gpuviewer-tray` (crate
-`crates/tray`, `publish = false`, not yet in release.yml's 9-asset verify). With no real
+`crates/tray`, `publish = false`) and the GUI `gpuviewer-gui` (crate `crates/gui`) — all
+three ship inside every release asset (see Packaging & release). With no real
 backend available the mock is the automatic fallback, so the TUI always renders. The mock
 simulates **three** devices (NVIDIA, AMD, and an Intel Arc A770 at `mock:0000:05:00.0` that
 carries the per-engine split); the demo db therefore holds 3 devices. Recording is always-on by default;
@@ -413,13 +414,30 @@ here because libsqlite3-sys's bundled C build needs a target C toolchain):
 
 Release = push tag `v<ver>` (must equal the workspace version — the draft job fails fast on
 mismatch) → `.github/workflows/release.yml` builds a **draft** release (tar.gz/deb/rpm/AppImage/
-zip + per-target `SHA256SUMS` + build-provenance attestations); `verify-assets` checks the 9
-asset names and the owner publishes manually. cargo-dist was rejected.
+zip + per-target `SHA256SUMS` + build-provenance attestations); `verify-assets` downloads the
+draft and runs `tools/verify-release-assets.sh`: the 9 asset names (a stable contract —
+install scripts, the Homebrew tap's bump workflow and the `packaging/` AUR/winget drafts
+resolve them) AND their contents. **Every asset carries all three binaries**
+(`gpuviewer`, `gpuviewer-tray`, `gpuviewer-gui`), built with explicit
+`-p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui` (a bare build skips the non-default
+members). `tools/package-archive.sh` (Linux/macOS tar.gz; Linux adds a `share/` tree of
+`.desktop` + hicolor icons) and `tools/make-appimage.sh` skip a missing tray/GUI with a loud
+warning locally but FAIL under `CI=true`; the deb/rpm asset lists name all three (a missing
+one fails cargo-deb). Launchers: `docs/packaging/gpuviewer.desktop` = the GUI (menu
+default), `gpuviewer-tui.desktop` (Terminal=true), `gpuviewer-tray.desktop`. The AppImage's
+`tools/appimage/AppRun` routes: no args → GUI (TUI when DISPLAY and WAYLAND_DISPLAY are
+unset), `--tui`/`--tray`/`--gui`, any other args → the CLI; the tray's autostart from an
+AppImage is `$APPIMAGE --tray …` (`crates/tray/src/app.rs`). Contract pinned by
+`crates/tui/tests/packaging.rs`. The Homebrew tap is a separate repo
+(`singhpratech/homebrew-tap`, daily `bump.yml`). cargo-dist was rejected.
 
-Local repro: `cargo build --release --locked`; `cargo deb -p gpuviewer-tui --no-build`
+Local repro: `cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p
+gpuviewer-gui`; `tools/package-archive.sh <target>`; `cargo deb -p gpuviewer-tui --no-build`
 (cargo-deb 3.7.0 — `-p` takes the package **name**); `cargo generate-rpm -p crates/tui` **from
 the workspace root** (cargo-generate-rpm 0.21.0 — `-p` takes the package **directory** and asset
-paths resolve against CWD); `tools/make-appimage.sh` (appimagetool SHA-pinned at 1.9.1). The
+paths resolve against CWD); `tools/make-appimage.sh` (appimagetool SHA-pinned at 1.9.1);
+`tools/verify-release-assets.sh --only-present dist <ver>` (`tools/rpm-ls.py` lists an rpm
+without `rpm`). The
 AppImage bundles neither glibc (Linux builds on ubuntu-22.04 to hold the glibc 2.35 floor) nor
 `libnvidia-ml.so.1`; the target is **gnu, never musl** — musl cannot dlopen libnvidia-ml.
 Icons: `python3 tools/make-icons.py` (stdlib-only, but requires a locally installed headless

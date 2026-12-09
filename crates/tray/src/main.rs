@@ -113,7 +113,9 @@ fn main() -> ExitCode {
             // Before the instance lock: this only edits (or reads) the login entry, so it
             // must work while a tray is already running.
             if let Some(on) = want {
-                if let Err(e) = autostart::set_enabled(on, &app::self_exe(), &o.self_args()) {
+                // Same entry the tray menu writes (an AppImage gets `$APPIMAGE --tray`).
+                let (exe, args) = app::autostart_command(o.self_args());
+                if let Err(e) = autostart::set_enabled(on, &exe, &args) {
                     log!("gpuviewer-tray: autostart: {e}");
                     return ExitCode::from(1);
                 }

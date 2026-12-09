@@ -9,6 +9,15 @@
 # the owner reviews and publishes manually. (Deliberate deviation from §7 step 3,
 # "publish job undrafts", per the release-workstream brief.)
 #
+# WHAT SHIPS: every channel carries the whole product — gpuviewer (CLI/TUI, crate
+# gpuviewer-tui), gpuviewer-tray (crates/tray) and gpuviewer-gui (crates/gui). They are
+# built with explicit -p flags because the tray/GUI are not default-members (see the root
+# Cargo.toml). The ASSET NAMES did not change when the tray/GUI joined — only what is
+# inside the archives — so verify-assets still expects exactly 9 assets, and now also
+# opens each one (tools/verify-release-assets.sh) to prove all three binaries are inside.
+# The packaging scripts treat a missing tray/GUI binary as FATAL under CI=true (set by
+# GitHub Actions): a release can never silently omit one.
+#
 # All action SHAs captured 2026-06-07 (checkout/rust-toolchain reuse ci.yml's pins).
 name: Release
 
@@ -54,27 +63,34 @@ jobs:
             exit 0
           fi
           gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file - <<'NOTES'
+          Every archive and package carries all three programs: `gpuviewer` (terminal UI +
+          CLI), `gpuviewer-gui` (desktop window app) and `gpuviewer-tray` (background
+          recorder). Homebrew: `brew install singhpratech/tap/gpuviewer`.
+
           Prebuilt binaries are **not code-signed**. Full install notes:
           [docs/packaging/installing.md](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md).
 
           ### macOS
           Browser downloads carry the `com.apple.quarantine` attribute, and macOS Sequoia
           15.1+ removed the ctrl-click "Open anyway" bypass. Either approve the binary under
-          **System Settings → Privacy & Security** after the first blocked launch, or clear
-          the attribute:
+          **System Settings → Privacy & Security** after the first blocked launch (once per
+          binary), or clear the attribute from all three at once inside the extracted folder:
 
           ```sh
-          xattr -d com.apple.quarantine ./gpuviewer
+          xattr -dr com.apple.quarantine .
           ```
 
-          or download with curl/wget, which set no quarantine attribute in the first place:
+          or install with Homebrew, or download with curl/wget — none of them set the
+          quarantine attribute in the first place:
 
           ```sh
           curl -LO <asset URL>
           ```
 
           ### Windows
-          SmartScreen flags the unsigned exe: choose **More info → Run anyway**.
+          SmartScreen flags the unsigned exes: choose **More info → Run anyway**. The zip's
+          `README-windows.txt` explains pinning `gpuviewer-gui.exe` to the Start menu (the
+          `install.ps1` one-liner creates that shortcut for you).
 
           ### Verify what you downloaded
           Each `SHA256SUMS-<target>` asset lists the artifact hashes (`sha256sum -c` /
@@ -89,6 +105,11 @@ jobs:
           The `.deb`/`.rpm` intentionally declare **no** NVIDIA driver dependency:
           gpuviewer dlopens `libnvidia-ml.so.1` at runtime and degrades gracefully to the
           other backends (or the mock) when it is absent.
+
+          ### Linux AppImage
+          Opens the desktop app by default; `--tui` for the terminal UI, `--tray` for the
+          background recorder, and any other arguments go to the CLI
+          (`./gpuviewer-*.AppImage report --since 12h`). With no display it starts the TUI.
           NOTES
 
   linux:
@@ -114,19 +135,29 @@ jobs:
         with:
           toolchain: stable
 
-      # No build cache on release builds: tags are rare and a clean build is worth
-      # more than the minutes saved.
-      - name: Build
-        run: cargo build --release --locked
-
-      - name: Package tar.gz
+      # Build-time headers for the GUI on the 22.04 (glibc 2.35) image. The tray needs
+      # NONE: ksni is pure-Rust D-Bus (zbus), no libdbus/GTK. The iced GUI's winit stack
+      # dlopens X11/Wayland/xkbcommon at runtime, but -sys crates in an iced build probe
+      # these via pkg-config at compile time (xkbcommon, wayland, fontconfig; GTK 3 only
+      # if the GUI pulls a GTK-backed dialog crate). Headers alone add no runtime
+      # dependency: only what a crate actually links lands in DT_NEEDED, and cargo-deb /
+      # cargo-generate-rpm turn exactly that into Depends/Requires.
+      - name: Install GUI build dependencies
         run: |
-          VERSION="${TAG#v}"
-          DIR="gpuviewer-${VERSION}-${TARGET}"
-          mkdir -p "dist/$DIR"
-          cp target/release/gpuviewer README.md LICENSE-MIT LICENSE-APACHE "dist/$DIR/"
-          tar -C dist -czf "dist/$DIR.tar.gz" "$DIR"
-          rm -r "dist/$DIR"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev libgtk-3-dev
+
+      # No build cache on release builds: tags are rare and a clean build is worth
+      # more than the minutes saved. Explicit -p: the tray and GUI are not
+      # default-members, and a bare `cargo build` would silently skip them.
+      - name: Build
+        run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
+
+      # Binaries + README/licenses + share/ (launcher entries, hicolor icons). Fails under
+      # CI=true if gpuviewer-tray or gpuviewer-gui is missing.
+      - name: Package tar.gz
+        run: VERSION="${TAG#v}" OUT=dist tools/package-archive.sh "$TARGET"
 
       # CI-only host tools, not workspace deps (design §8); versions fixed by §7,
       # --locked so their own lockfiles pin transitive deps.
@@ -140,7 +171,8 @@ jobs:
       # driver dependency. That is CORRECT (degrading to other backends/mock is the
       # designed behavior) — do not add one manually.
       # Note the asymmetric -p arguments: cargo-deb takes the package NAME,
-      # cargo-generate-rpm takes the package DIRECTORY.
+      # cargo-generate-rpm takes the package DIRECTORY. The asset lists in
+      # crates/tui/Cargo.toml name all three binaries; a missing one fails here.
       - name: Build .deb and .rpm
         run: |
           cargo deb -p gpuviewer-tui --no-build
@@ -157,6 +189,8 @@ jobs:
       # appimagetool is SHA-pinned here (same SHA-pin culture as the action pins): CI passes
       # a pre-fetched, verified copy via APPIMAGETOOL so make-appimage.sh skips its own
       # download. We re-verify the SHA256 and fail the job on mismatch before handing it over.
+      # The AppImage bundles all three binaries; tools/appimage/AppRun opens the GUI by
+      # default (the TUI with `--tui` or when there is no display).
       - name: Build AppImage
         run: |
           APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
@@ -172,6 +206,11 @@ jobs:
         run: |
           cd dist
           sha256sum *.tar.gz *.deb *.rpm *.AppImage > "SHA256SUMS-${TARGET}"
+
+      # Open what we are about to upload: every Linux asset must contain all three
+      # binaries (verify-assets repeats this over the whole draft).
+      - name: Verify Linux assets
+        run: tools/verify-release-assets.sh --only-present dist "${TAG#v}"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -208,16 +247,24 @@ jobs:
           toolchain: stable
 
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
 
+      # Files at the zip ROOT (install.ps1 expects gpuviewer.exe there). All three exes
+      # are mandatory — a missing one fails the job, never a silently smaller zip.
+      # README-windows.txt is the Start-menu note.
       - name: Package zip
         shell: pwsh
         run: |
           $version = $env:TAG -replace '^v', ''
           $name = "gpuviewer-$version-$env:TARGET"
+          $exes = 'gpuviewer.exe', 'gpuviewer-tray.exe', 'gpuviewer-gui.exe' |
+            ForEach-Object { "target/release/$_" }
+          foreach ($exe in $exes) {
+            if (-not (Test-Path $exe)) { throw "missing $exe - a release must ship all three binaries" }
+          }
           New-Item -ItemType Directory -Path dist | Out-Null
           Compress-Archive `
-            -Path target/release/gpuviewer.exe, README.md, LICENSE-MIT, LICENSE-APACHE `
+            -Path ($exes + 'docs/packaging/README-windows.txt', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE') `
             -DestinationPath "dist/$name.zip"
 
       # Written byte-for-byte in sha256sum format with LF line endings so the file
@@ -242,9 +289,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload $env:TAG (Get-ChildItem dist).FullName --clobber
 
-  # Shipped from v2 per the roadmap. Plain tar.gz; ICNS deliberately skipped (§6: a
-  # bare Mach-O has no icon surface — revisit with the iced .app bundle). Unsigned —
-  # the archive carries INSTALL-macos.txt with the quarantine workaround.
+  # Shipped from v2 per the roadmap. Plain tar.gz of three bare Mach-O binaries; ICNS
+  # deliberately skipped (§6: a bare Mach-O has no icon surface — revisit with an iced
+  # .app bundle, which needs signing to be worth it). Unsigned — the archive carries
+  # docs/packaging/INSTALL-macos.txt (what each binary is + the quarantine workaround).
   macos:
     needs: draft
     # macos-15 standard runners are arm64, so the host build IS aarch64-apple-darwin.
@@ -264,40 +312,10 @@ jobs:
           toolchain: stable
 
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
 
       - name: Package tar.gz
-        run: |
-          VERSION="${TAG#v}"
-          DIR="gpuviewer-${VERSION}-${TARGET}"
-          mkdir -p "dist/$DIR"
-          cp target/release/gpuviewer README.md LICENSE-MIT LICENSE-APACHE "dist/$DIR/"
-          cat > "dist/$DIR/INSTALL-macos.txt" <<'EOF'
-          gpuviewer — unsigned binary, first-launch note (macOS)
-
-          This binary is not code-signed or notarized. If you downloaded the archive with
-          a browser, macOS attached the com.apple.quarantine attribute (Safari/Chrome set
-          it; Archive Utility propagates it into the extracted files) and Gatekeeper will
-          block the first launch. Since macOS Sequoia 15.1 the ctrl-click "Open anyway"
-          bypass is gone. Pick one:
-
-          1. Approve it: System Settings -> Privacy & Security -> "Open Anyway" after the
-             first blocked launch.
-
-          2. Clear the quarantine attribute:
-
-                 xattr -d com.apple.quarantine ./gpuviewer
-
-          3. Download with curl or wget instead of a browser — neither sets the
-             quarantine attribute:
-
-                 curl -LO <release asset URL>
-
-          Building from source always works: see docs/packaging/installing.md in the
-          repository.
-          EOF
-          tar -C dist -czf "dist/$DIR.tar.gz" "$DIR"
-          rm -r "dist/$DIR"
+        run: VERSION="${TAG#v}" OUT=dist tools/package-archive.sh "$TARGET"
 
       - name: Checksums
         run: |
@@ -329,26 +347,17 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Verify the draft has every expected asset
+      # Only for tools/verify-release-assets.sh + tools/rpm-ls.py; nothing is pushed, so
+      # the write-scoped token is not left in .git/config.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Names AND contents: the 9 expected assets (names unchanged since the tray/GUI
+      # joined), every SHA256SUMS-* file, and all three binaries inside the tar.gz x2,
+      # zip, deb, rpm and AppImage — plus no NVIDIA package dependency in the deb/rpm.
+      - name: Verify the draft has every expected asset, with every binary inside
         run: |
-          V="${TAG#v}"
-          have="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
-          missing=0
-          for want in \
-            "gpuviewer-$V-x86_64-unknown-linux-gnu.tar.gz" \
-            "gpuviewer_${V}-1_amd64.deb" \
-            "gpuviewer-${V}-1.x86_64.rpm" \
-            "gpuviewer-$V-x86_64.AppImage" \
-            "SHA256SUMS-x86_64-unknown-linux-gnu" \
-            "gpuviewer-$V-x86_64-pc-windows-msvc.zip" \
-            "SHA256SUMS-x86_64-pc-windows-msvc" \
-            "gpuviewer-$V-aarch64-apple-darwin.tar.gz" \
-            "SHA256SUMS-aarch64-apple-darwin"
-          do
-            if ! grep -Fxq "$want" <<<"$have"; then
-              echo "::error::missing release asset: $want"
-              missing=1
-            fi
-          done
-          [ "$missing" -eq 0 ]
+          gh release download "$TAG" --dir assets
+          tools/verify-release-assets.sh assets "${TAG#v}"
           echo "Draft release $TAG is complete. It stays a DRAFT on purpose — review and publish it manually."

@@ -1,0 +1,33 @@
+# DRAFT — not submitted to microsoft/winget-pkgs (see packaging/README.md).
+# Before submitting: replace InstallerSha256 with the hash listed in the release's
+# SHA256SUMS-x86_64-pc-windows-msvc asset (uppercase is conventional, either case
+# validates), set ReleaseDate, then `winget validate --manifest <this dir>` and
+# `winget install --manifest <this dir>` in Windows Sandbox.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+
+PackageIdentifier: singhpratech.gpuviewer
+PackageVersion: 0.3.0
+InstallerType: zip
+# The release zip holds the three exes at its root. winget extracts the whole zip into
+# one package folder (so gpuviewer-tray.exe still finds gpuviewer.exe beside it) and
+# puts an alias for each on PATH. Portable installs get no Start-menu entry; the zip's
+# README-windows.txt and install.ps1 cover that.
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: gpuviewer.exe
+    PortableCommandAlias: gpuviewer
+  - RelativeFilePath: gpuviewer-gui.exe
+    PortableCommandAlias: gpuviewer-gui
+  - RelativeFilePath: gpuviewer-tray.exe
+    PortableCommandAlias: gpuviewer-tray
+Commands:
+  - gpuviewer
+  - gpuviewer-gui
+  - gpuviewer-tray
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/singhpratech/gpuviewer/releases/download/v0.3.0/gpuviewer-0.3.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_SHA256SUMS-x86_64-pc-windows-msvc
+ManifestType: installer
+ManifestVersion: 1.9.0
