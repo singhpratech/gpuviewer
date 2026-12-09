@@ -1,4 +1,4 @@
-//! "Open gpuviewer": launch the TUI in a terminal emulator.
+//! "Open gpuviewer": launch the desktop GUI directly, or the TUI in a terminal emulator.
 //!
 //! The opened TUI is a separate process tree from the recorder child, so closing its
 //! window (or quitting it) can never stop the recording. Selection is a pure function of
@@ -143,6 +143,15 @@ pub fn windows_plan(wt: Option<PathBuf>, gpuviewer: &Path, args: &[OsString]) ->
             args: args.to_vec(),
             new_console: true,
         },
+    }
+}
+
+/// The desktop GUI, launched directly (it needs no terminal): `<gui> <args…>`.
+pub fn gui_plan(gui: &Path, args: &[OsString]) -> LaunchPlan {
+    LaunchPlan {
+        program: gui.as_os_str().to_owned(),
+        args: args.to_vec(),
+        new_console: false,
     }
 }
 
@@ -299,6 +308,14 @@ mod tests {
             macos_plan(Path::new("/b/gpuviewer")).args,
             ["-a", "Terminal", "/b/gpuviewer"]
         );
+    }
+
+    #[test]
+    fn the_gui_is_launched_directly_with_the_source_flags() {
+        let plan = gui_plan(Path::new("/b/gpuviewer-gui"), &["--mock".into()]);
+        assert_eq!(plan.program, "/b/gpuviewer-gui");
+        assert_eq!(plan.args, ["--mock"]);
+        assert!(!plan.new_console, "a GUI needs no console window");
     }
 
     #[test]

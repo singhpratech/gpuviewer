@@ -461,6 +461,90 @@ impl CpuTracker {
     }
 }
 
+/// The per-PID caches a backend keeps across ticks ([`CpuTracker`] + [`ProcIdentity`]),
+/// managed per REFRESH PASS rather than per device.
+///
+/// WHY: the caches are keyed by pid alone, but `refresh_processes` runs once per device.
+/// Pruning to "the pids this device listed" inside each device's refresh made a
+/// multi-GPU host's second device wipe the first device's pids every tick — so their
+/// CPU% never got past its first-sighting baseline (always `None`) and `CpuSpillover`
+/// could never fire. And a pid on two devices was sampled twice within microseconds, so
+/// the second device got a near-zero-elapsed "rate" — a fabricated 0%.
+///
+/// The fix: a pass is one round of `refresh_processes` calls over the devices. A pass
+/// ends when a device is refreshed a second time (the next tick has begun) — then, and
+/// only then, the caches are pruned to the UNION of pids every device listed in the
+/// finished pass. Within a pass each pid's CPU% is sampled once and the same value is
+/// handed to every device that lists it. Self-contained: no trait or collector change.
+pub struct PidCaches {
+    cpu: CpuTracker,
+    ident: ProcIdentity,
+    pass_devs: std::collections::HashSet<crate::model::DeviceId>,
+    pass_pids: std::collections::HashSet<u32>,
+    pass_cpu: HashMap<u32, Option<f32>>,
+}
+
+impl Default for PidCaches {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PidCaches {
+    /// The live system (`/proc`, `/etc/passwd`).
+    pub fn new() -> Self {
+        Self::with_identity(ProcIdentity::new())
+    }
+
+    pub fn with_identity(ident: ProcIdentity) -> Self {
+        Self {
+            cpu: CpuTracker::new(),
+            ident,
+            pass_devs: Default::default(),
+            pass_pids: Default::default(),
+            pass_cpu: HashMap::new(),
+        }
+    }
+
+    /// Call at the top of every `refresh_processes(dev)`. Seeing `dev` again means the
+    /// previous pass is complete: prune to the pids the whole pass listed, then start anew.
+    pub fn begin_device(&mut self, dev: &crate::model::DeviceId) {
+        if self.pass_devs.contains(dev) {
+            let live: Vec<u32> = self.pass_pids.drain().collect();
+            self.cpu.prune(&live);
+            self.ident.prune(&live);
+            self.pass_devs.clear();
+            self.pass_cpu.clear();
+        }
+        self.pass_devs.insert(dev.clone());
+    }
+
+    /// CPU% for `pid`, sampled at most once per pass (every device listing it this pass
+    /// gets the same reading).
+    pub fn cpu_pct(&mut self, pid: u32) -> Option<f32> {
+        self.pass_pids.insert(pid);
+        if let Some(v) = self.pass_cpu.get(&pid) {
+            return *v;
+        }
+        let v = self.cpu.sample(pid);
+        self.pass_cpu.insert(pid, v);
+        v
+    }
+
+    /// `(user, start_ms)` for `pid` (see [`ProcIdentity::lookup`]).
+    pub fn identity(&mut self, pid: u32) -> (Option<String>, Option<u64>) {
+        self.pass_pids.insert(pid);
+        self.ident.lookup(pid)
+    }
+
+    /// Pids the per-pid caches currently remember (tests).
+    pub fn tracked_cpu_pids(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.cpu.seen.keys().copied().collect();
+        v.sort_unstable();
+        v
+    }
+}
+
 /// Sum of `utime` + `stime` (fields 14 and 15, 1-indexed) from a `/proc/<pid>/stat` line.
 ///
 /// The classic parsing trap: field 2 is `comm`, the executable name in parentheses, and it can
@@ -616,6 +700,46 @@ mod tests {
         assert!(!t.seen.contains_key(&111));
         assert!(t.seen.contains_key(&222));
         assert!(!t.seen.contains_key(&333));
+    }
+
+    /// Burn CPU on this thread for `ms` so a rate over the window is clearly non-zero.
+    fn spin(ms: u64) {
+        let t = Instant::now();
+        let mut x = 0u64;
+        while t.elapsed() < std::time::Duration::from_millis(ms) {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+    }
+
+    /// The multi-GPU regression: device B's refresh (which does not list our pid) must
+    /// not wipe the CPU baseline device A established, and a pid listed by two devices in
+    /// one pass gets ONE reading, not a near-zero-elapsed second one.
+    #[test]
+    fn pid_caches_prune_per_pass_not_per_device() {
+        use crate::model::DeviceId;
+        let me = std::process::id();
+        let (a, b) = (DeviceId("a".into()), DeviceId("b".into()));
+        let mut c = PidCaches::new();
+
+        // Pass 1: A lists us (baseline), B lists nothing.
+        c.begin_device(&a);
+        assert_eq!(c.cpu_pct(me), None, "first sighting is a baseline");
+        c.begin_device(&b);
+        spin(60);
+        // Pass 2 begins with A again: the finished pass listed us, so we survive.
+        c.begin_device(&a);
+        assert_eq!(c.tracked_cpu_pids(), vec![me]);
+        let from_a = c.cpu_pct(me);
+        assert!(from_a.is_some_and(|p| p > 0.0), "{from_a:?}");
+        // B lists us too in the same pass: the same reading, not a fabricated ~0.
+        c.begin_device(&b);
+        assert_eq!(c.cpu_pct(me), from_a);
+
+        // Pass 3: nobody lists us → pruned when pass 4 begins.
+        c.begin_device(&a);
+        c.begin_device(&b);
+        c.begin_device(&a);
+        assert!(c.tracked_cpu_pids().is_empty());
     }
 
     // ---- process identity: uid/passwd/starttime parsers + the fixture-rooted cache ----

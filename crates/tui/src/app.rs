@@ -401,6 +401,46 @@ fn set_mouse_capture(on: bool) {
     };
 }
 
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+type SharedHook = std::sync::Arc<PanicHook>;
+
+thread_local! {
+    /// Set on the thread that owns the terminal (the one running [`App::run`]).
+    static UI_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark the calling thread as the UI thread: only a panic HERE takes the terminal down.
+fn mark_ui_thread() {
+    UI_THREAD.with(|c| c.set(true));
+}
+
+fn on_ui_thread() -> bool {
+    UI_THREAD.with(std::cell::Cell::get)
+}
+
+/// The process-global panic hook for a TUI session. Panics are process-wide, but only a
+/// panic on the UI thread ends the UI; the collector thread's tick panics are caught by
+/// its firewall (`Engine::tick_guarded`, `catch_unwind`) and collection — and the UI —
+/// carry on. Restoring the terminal (leaving raw mode and the alternate screen, turning
+/// mouse capture off) for THOSE left the still-running TUI drawing into a cooked,
+/// scrolled terminal. So: a UI-thread panic runs `restoring` (ratatui's hook: restore,
+/// then print) after releasing the mouse; any other thread's panic runs only `base` (the
+/// pre-TUI hook, which prints the message — never swallowed) and never touches the
+/// terminal. A collector that gives up for good says so through `Shared::stopped` (the
+/// STOPPED banner and STALE tags), which needs the terminal intact to be seen.
+fn install_ui_panic_hook(base: SharedHook, restoring: PanicHook, mouse: bool) {
+    std::panic::set_hook(Box::new(move |info| {
+        if !on_ui_thread() {
+            base(info);
+            return;
+        }
+        if mouse {
+            set_mouse_capture(false);
+        }
+        restoring(info);
+    }));
+}
+
 /// Ctrl-C in raw mode: quit, in every mode — including the file viewer and timeline,
 /// where a bare 'c' means something else (or nothing).
 pub fn is_ctrl_c(code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -509,6 +549,13 @@ impl App {
         let zero_sized = ratatui::crossterm::terminal::size()
             .map(|(w, h)| w == 0 || h == 0)
             .unwrap_or(false);
+        // The hook in force before ratatui wraps it (the default one that prints the
+        // panic): non-UI panics go straight to it — see `install_ui_panic_hook`.
+        let base: SharedHook = std::sync::Arc::new(std::panic::take_hook());
+        {
+            let b = std::sync::Arc::clone(&base);
+            std::panic::set_hook(Box::new(move |info| b(info)));
+        }
         let mut terminal = if zero_sized {
             let (w, h) = FALLBACK_SIZE;
             ratatui::init_with_options(TerminalOptions {
@@ -518,19 +565,18 @@ impl App {
             ratatui::init()
         };
         // Mouse capture must be released on EVERY way out, or the user's shell receives
-        // raw mouse escape sequences after we exit: the normal return below, a panic
-        // (the hook wraps ratatui's own restoring hook), the first termination signal
-        // (it leaves the loop through the normal return), and the second, immediate-exit
-        // signal (signals.rs writes the release sequence while `terminal_dirty` is set).
+        // raw mouse escape sequences after we exit: the normal return below, a UI-thread
+        // panic (the hook wraps ratatui's own restoring hook), the first termination
+        // signal (it leaves the loop through the normal return), and the second,
+        // immediate-exit signal (signals.rs writes the release sequence while
+        // `terminal_dirty` is set).
         let mouse = self.mouse;
         if mouse {
             set_mouse_capture(true);
-            let prev = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                set_mouse_capture(false);
-                prev(info);
-            }));
         }
+        mark_ui_thread();
+        let restoring = std::panic::take_hook();
+        install_ui_panic_hook(base, restoring, mouse);
         crate::signals::set_terminal_dirty(true);
         let res = self.event_loop(&mut terminal);
         if mouse {
@@ -1472,6 +1518,58 @@ mod tests {
         ));
         assert!(!super::is_ctrl_c(KeyCode::Char('c'), KeyModifiers::NONE));
         assert!(!super::is_ctrl_c(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    }
+
+    /// Round-1 regression: the process-global terminal-restoring hook ran for EVERY
+    /// panic, including the collector's tick panics its `catch_unwind` firewall recovers
+    /// — so one recovered probe panic left the still-running TUI without raw mode, the
+    /// alternate screen, or mouse capture. Only a UI-thread panic may restore.
+    #[test]
+    fn recovered_collector_panics_never_restore_the_terminal() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        static RESTORED: AtomicUsize = AtomicUsize::new(0);
+        static BASE: AtomicUsize = AtomicUsize::new(0);
+        let prev: super::SharedHook = Arc::new(std::panic::take_hook());
+        let p = Arc::clone(&prev);
+        let base: super::SharedHook = Arc::new(Box::new(move |info| {
+            // Other tests' panics may pass through while this hook is installed; they
+            // still reach the previous hook.
+            BASE.fetch_add(1, Ordering::SeqCst);
+            p(info)
+        }));
+        super::install_ui_panic_hook(
+            base,
+            Box::new(|_| {
+                RESTORED.fetch_add(1, Ordering::SeqCst);
+            }),
+            false,
+        );
+
+        // The collector thread: a tick panic caught by its firewall.
+        std::thread::spawn(|| {
+            let caught = std::panic::catch_unwind(|| panic!("decoder choked (test)"));
+            assert!(caught.is_err());
+        })
+        .join()
+        .unwrap();
+        assert_eq!(RESTORED.load(Ordering::SeqCst), 0, "terminal left alone");
+        assert!(
+            BASE.load(Ordering::SeqCst) >= 1,
+            "the message still printed"
+        );
+
+        // The UI thread: a panic there ends the UI and must restore the terminal.
+        std::thread::spawn(|| {
+            super::mark_ui_thread();
+            let _ = std::panic::catch_unwind(|| panic!("ui panicked (test)"));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(RESTORED.load(Ordering::SeqCst), 1);
+
+        let _ = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| prev(info)));
     }
 
     use std::path::PathBuf;

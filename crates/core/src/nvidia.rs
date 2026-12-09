@@ -273,11 +273,12 @@ pub struct NvidiaBackend {
     /// Turns the kernel's cumulative per-PID CPU counter into a per-tick rate. Linux-only:
     /// the CPU%/container columns come from `/proc`, which Windows does not have — both stay
     /// `None` there. Shared with the other Linux backends via `crate::proc_meta`.
+    /// Together with the owning user + OS-recorded start time per PID, these per-PID
+    /// caches are pruned per refresh PASS across all devices
+    /// ([`crate::proc_meta::PidCaches`]) — never per device, which wiped a multi-GPU
+    /// host's other devices' pids every tick.
     #[cfg(target_os = "linux")]
-    cpu: crate::proc_meta::CpuTracker,
-    /// Owning user + OS-recorded start time per PID (`/proc` + `/etc/passwd`), cached.
-    #[cfg(target_os = "linux")]
-    ident: crate::proc_meta::ProcIdentity,
+    pids: crate::proc_meta::PidCaches,
 }
 
 impl NvidiaBackend {
@@ -375,9 +376,7 @@ impl NvidiaBackend {
             #[cfg(target_os = "linux")]
             process_hint: wsl_process_hint(),
             #[cfg(target_os = "linux")]
-            cpu: crate::proc_meta::CpuTracker::new(),
-            #[cfg(target_os = "linux")]
-            ident: crate::proc_meta::ProcIdentity::new(),
+            pids: crate::proc_meta::PidCaches::new(),
         })
     }
 
@@ -661,6 +660,10 @@ impl GpuBackend for NvidiaBackend {
     }
 
     fn refresh_processes(&mut self, dev: &DeviceId) -> Result<Vec<ProcessSample>, BackendError> {
+        // A new refresh pass begins when a device repeats: prune the per-pid caches to
+        // the pids the WHOLE finished pass listed (all devices), never per device.
+        #[cfg(target_os = "linux")]
+        self.pids.begin_device(dev);
         let i = self.index_of(dev)?;
         let d = self
             .nvml
@@ -752,19 +755,16 @@ impl GpuBackend for NvidiaBackend {
         }
 
         // CPU% and container identity come from /proc on Linux (Windows has neither — both
-        // stay None there). The CpuTracker holds per-PID state, so prune it to the PIDs we
-        // still see to keep it from growing across a long session. container_of is stateless.
+        // stay None there). The per-PID caches are pruned once per refresh pass across all
+        // devices (see `begin_device` above). container_of is stateless.
         #[cfg(target_os = "linux")]
         {
-            let live: Vec<u32> = by_pid.keys().copied().collect();
             for (pid, p) in by_pid.iter_mut() {
-                p.cpu_pct = self.cpu.sample(*pid);
+                p.cpu_pct = self.pids.cpu_pct(*pid);
                 p.container = crate::proc_meta::container_of(*pid);
                 p.cmdline = crate::proc_meta::cmdline_of(*pid);
-                (p.user, p.start_ms) = self.ident.lookup(*pid);
+                (p.user, p.start_ms) = self.pids.identity(*pid);
             }
-            self.cpu.prune(&live);
-            self.ident.prune(&live);
         }
 
         // §2.4: fill the WDDM-hidden columns from the shared PDH snapshot, joined by

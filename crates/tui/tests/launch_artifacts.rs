@@ -497,6 +497,59 @@ fn second_instance_loses_the_lock_and_runs_live_only() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The tray handoff: while gpuviewer-tray's recorder (a `--json` child started with
+/// `GPUVIEWER_RECORDER=gpuviewer-tray`) holds the lock, a second gpuviewer does not fight
+/// for it — it runs live-only and says the tray handles recording. Covered for both the
+/// explicit-`--db` preflight path and the default-path engine open.
+#[test]
+fn a_session_beside_the_tray_says_the_tray_records() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let dir = scratch_dir("tray-handoff");
+    let db = dir.join("tray-history.db");
+    for explicit_db in [true, false] {
+        let db_args: Vec<&str> = if explicit_db {
+            vec!["--db", db.to_str().unwrap()]
+        } else {
+            vec![]
+        };
+        let mut holder = bin_hermetic(&dir)
+            .env("GPUVIEWER_RECORDER", "gpuviewer-tray")
+            .args(["--json", "--mock", "--interval", "100"])
+            .args(&db_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn the tray-like holder");
+        let mut holder_out = BufReader::new(holder.stdout.take().unwrap());
+        let mut first = String::new();
+        holder_out.read_line(&mut first).unwrap();
+        assert!(first.contains("\"frame\""), "got: {first}");
+
+        let out = bin_hermetic(&dir)
+            .env_remove("GPUVIEWER_RECORDER")
+            .args(["--json", "--once", "--mock"])
+            .args(&db_args)
+            .output()
+            .expect("failed to spawn the second session");
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("recording is handled by gpuviewer-tray"),
+            "explicit --db: {explicit_db}; stderr: {stderr}"
+        );
+        assert!(stderr.contains("live-only"), "{stderr}");
+        // It recorded nothing: no session marks on its stream.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("\"recording_started\""), "{stdout}");
+
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// --help documents the launch artifacts — demo/export/view must be discoverable.
 #[test]
 fn help_documents_the_launch_artifacts() {

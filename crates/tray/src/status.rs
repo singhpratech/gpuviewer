@@ -8,11 +8,24 @@
 //! narrated as "not throttling"; a device that stopped answering shows dashes, never its
 //! last good numbers passed off as current.
 
+use std::path::PathBuf;
+
 use serde_json::Value;
 
-/// No frame for this long and the tooltip stops presenting the numbers as current. Three
-/// times the collector's 10s backoff cap — the same reasoning as the TUI's stall threshold.
-pub const STALE_AFTER_MS: u64 = 30_000;
+/// The collector's adaptive-backoff cap: an idle child may stretch its cadence to this
+/// without saying so on the stream, so the staleness rule never assumes a faster one.
+pub const BACKOFF_CAP_MS: u64 = 10_000;
+/// The TUI's stall-threshold floor (`max(3×cadence, 5s)`).
+pub const STALL_FLOOR_MS: u64 = 5_000;
+
+/// No frame for this long and the tooltip stops presenting the numbers as current: the
+/// TUI's stall rule `max(3×cadence, 5s)`, with the cadence taken as at least the 10s
+/// backoff cap (the child can back off silently). 30s for any cadence up to 10s; a child
+/// running a 60s `--interval` (or `interval_ms` in its config) gets 180s, not a false
+/// "not current" half the time.
+pub fn stale_after_ms(cadence_ms: u64) -> u64 {
+    (3 * cadence_ms.max(BACKOFF_CAP_MS)).max(STALL_FLOOR_MS)
+}
 
 /// At most this many GPU lines in a tooltip; the rest are summarized as "+N more".
 pub const MAX_GPU_LINES: usize = 8;
@@ -79,6 +92,16 @@ pub enum Collector {
     Stopping,
 }
 
+/// The child lost the history lock to another recorder (the TUI, another gpuviewer).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LockedOut {
+    /// The held lock file, parsed from the child's refusal: the supervisor probes it and
+    /// restarts the child the moment it is free (the prompt takeover after a TUI exits).
+    At(PathBuf),
+    /// The refusal named no parseable path (an older gpuviewer): restart on a backoff.
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub gpus: Vec<GpuStatus>,
@@ -86,6 +109,16 @@ pub struct Status {
     pub frames: u64,
     /// The latest frame's `ts_ms` (wall clock, epoch ms).
     pub last_frame_ms: Option<u64>,
+    /// The child's actual cadence: the gap between its two latest frames.
+    pub cadence_ms: Option<u64>,
+    /// The `--interval` the tray passes the child, if any: the cadence prior until two
+    /// frames have been seen (the child's own config file may set another — the
+    /// observed gap wins as soon as there is one).
+    pub interval_hint_ms: Option<u64>,
+    /// Set from the child's stderr when ANOTHER recorder holds the history lock — and
+    /// only then: a lock that cannot be taken for permission/IO reasons is not
+    /// contention, and retrying it would never succeed.
+    pub locked_out: Option<LockedOut>,
     pub recording: Recording,
     pub collector: Collector,
     /// The child's last stderr lines, oldest first.
@@ -101,6 +134,9 @@ impl Default for Status {
             gpus: Vec::new(),
             frames: 0,
             last_frame_ms: None,
+            cadence_ms: None,
+            interval_hint_ms: None,
+            locked_out: None,
             recording: Recording::Starting,
             collector: Collector::Starting,
             stderr: Vec::new(),
@@ -116,6 +152,8 @@ impl Status {
         self.gpus.clear();
         self.frames = 0;
         self.last_frame_ms = None;
+        self.cadence_ms = None;
+        self.locked_out = None;
         self.stderr.clear();
         self.collector = Collector::Running;
         self.recording = if paused {
@@ -130,10 +168,18 @@ impl Status {
         if line.is_empty() {
             return;
         }
+        if let Some(l) = locked_out_by(line) {
+            self.locked_out = Some(l);
+        }
         if self.stderr.len() == STDERR_KEEP {
             self.stderr.remove(0);
         }
         self.stderr.push(line.to_string());
+        // stdout and stderr are read by separate threads: the reason line can land after
+        // the second frame already settled on "not recording". Refine the stated reason.
+        if matches!(self.recording, Recording::Off(_)) {
+            self.recording = Recording::Off(not_recording_reason(&self.stderr));
+        }
     }
 
     /// Fold one stdout line. Unparseable lines, other contract versions, and unknown
@@ -166,7 +212,15 @@ impl Status {
             })
             .collect();
         self.frames += 1;
-        self.last_frame_ms = msg.get("ts_ms").and_then(Value::as_u64);
+        let ts = msg.get("ts_ms").and_then(Value::as_u64);
+        // Learn the cadence from consecutive frames; a wall clock stepped backwards (or
+        // a duplicate stamp) teaches nothing and keeps the previous value.
+        if let (Some(prev), Some(cur)) = (self.last_frame_ms, ts) {
+            if cur > prev {
+                self.cadence_ms = Some(cur - prev);
+            }
+        }
+        self.last_frame_ms = ts;
         // `recording_started` rides the first frame's event lines; reaching the SECOND
         // frame without it means persistence never opened.
         if self.frames == 2 && self.recording == Recording::Starting {
@@ -200,10 +254,17 @@ impl Status {
         }
     }
 
-    /// Frames are flowing but the newest is older than [`STALE_AFTER_MS`].
+    /// How old the newest frame may get before it stops counting as current
+    /// ([`stale_after_ms`] of the observed cadence, else the configured interval).
+    pub fn stale_after_ms(&self) -> u64 {
+        stale_after_ms(self.cadence_ms.or(self.interval_hint_ms).unwrap_or(1_000))
+    }
+
+    /// Frames are flowing but the newest is older than [`Self::stale_after_ms`].
     pub fn stale(&self, now_ms: u64) -> bool {
+        let limit = self.stale_after_ms();
         self.last_frame_ms
-            .is_some_and(|ts| now_ms.saturating_sub(ts) >= STALE_AFTER_MS)
+            .is_some_and(|ts| now_ms.saturating_sub(ts) >= limit)
     }
 
     /// True when every device id is a simulated one.
@@ -248,13 +309,45 @@ fn gpu_from_device(d: &Value, id: String, lost: bool) -> GpuStatus {
     }
 }
 
+/// The child's lock-contention refusal (`StoreError::Locked`: "another gpuviewer instance
+/// is already recording to <db> (instance lock <db>.lock is held) — …"), with the lock
+/// path when it parses. `StoreError::LockIo` ("cannot acquire the instance lock …") is
+/// deliberately NOT contention: no other recorder exists, and waiting for one to exit
+/// would wait forever.
+pub fn locked_out_by(line: &str) -> Option<LockedOut> {
+    if !line.contains("already recording") {
+        return None;
+    }
+    let path = line
+        .split_once("(instance lock ")
+        .and_then(|(_, rest)| rest.rsplit_once(" is held)"))
+        .map(|(p, _)| p.trim())
+        .filter(|p| !p.is_empty());
+    Some(match path {
+        Some(p) => LockedOut::At(PathBuf::from(p)),
+        None => LockedOut::Unknown,
+    })
+}
+
 /// Why a child that reached its second frame never started recording, from its stderr.
 pub fn not_recording_reason(stderr: &[String]) -> String {
-    if stderr
+    if stderr.iter().any(|l| locked_out_by(l).is_some()) {
+        return "another gpuviewer is recording (it holds the history file) — taking over \
+                when it exits"
+            .into();
+    }
+    // The lock could not be taken at all (permissions, a filesystem without locks):
+    // its own reason, never blamed on a competing recorder that does not exist.
+    if let Some(l) = stderr
         .iter()
-        .any(|l| l.contains("already recording") || l.contains("instance lock"))
+        .rev()
+        .find(|l| l.contains("cannot acquire the instance lock"))
     {
-        return "another gpuviewer is recording (it holds the history file)".into();
+        let detail = l.rsplit_once(": ").map_or(l.as_str(), |(_, d)| d);
+        return format!(
+            "cannot use the history lock file (permission/IO): {}",
+            truncate(detail, 60)
+        );
     }
     if let Some(l) = stderr
         .iter()
@@ -573,7 +666,12 @@ mod tests {
         s.apply_line(&frame(FULL).replace('\n', ""));
         assert_eq!(
             headline(&s),
-            "gpuviewer — not recording — another gpuviewer is recording (it holds the history file)"
+            "gpuviewer — not recording — another gpuviewer is recording (it holds the history \
+             file) — taking over when it exits"
+        );
+        assert_eq!(
+            s.locked_out,
+            Some(LockedOut::At(PathBuf::from("/x/history.db.lock")))
         );
         assert_eq!(
             not_recording_reason(&[
@@ -585,6 +683,81 @@ mod tests {
             not_recording_reason(&[]),
             "the collector did not open a recording"
         );
+    }
+
+    /// Round-1 regression: a lock that cannot be taken for permission/IO reasons
+    /// (`StoreError::LockIo`, e.g. a root-owned `<db>.lock`) also contains "instance
+    /// lock", and was reported as a nonexistent competing recorder — and retried every
+    /// 60s. It is its own reason, and it is NOT contention.
+    #[test]
+    fn a_lock_io_failure_is_not_another_recorder() {
+        let line = "gpuviewer: history persistence disabled (store open failed): cannot \
+                    acquire the instance lock /x/history.db.lock: Permission denied (os error 13)";
+        assert_eq!(locked_out_by(line), None);
+        let mut s = running();
+        s.push_stderr(line);
+        s.apply_line(&frame(FULL).replace('\n', ""));
+        s.apply_line(&frame(FULL).replace('\n', ""));
+        assert_eq!(s.locked_out, None, "never takes the lock-retry path");
+        let h = headline(&s);
+        assert!(!h.contains("another gpuviewer"), "{h}");
+        assert_eq!(
+            h,
+            "gpuviewer — not recording — cannot use the history lock file (permission/IO): \
+             Permission denied (os error 13)"
+        );
+        // A lock path with spaces still parses for the real contention message.
+        assert_eq!(
+            locked_out_by(
+                "… is already recording to /a b/h.db (instance lock /a b/h.db.lock is held) — x"
+            ),
+            Some(LockedOut::At(PathBuf::from("/a b/h.db.lock")))
+        );
+        assert_eq!(
+            locked_out_by("another gpuviewer instance is already recording"),
+            Some(LockedOut::Unknown)
+        );
+        // The reason line may arrive after the second frame (separate reader threads):
+        // the stated reason is refined, never stuck on the generic one.
+        let mut s = running();
+        s.apply_line(&frame(FULL).replace('\n', ""));
+        s.apply_line(&frame(FULL).replace('\n', ""));
+        assert_eq!(
+            s.recording,
+            Recording::Off("the collector did not open a recording".into())
+        );
+        s.push_stderr("x is already recording to /h.db (instance lock /h.db.lock is held) — y");
+        assert!(matches!(&s.recording, Recording::Off(w) if w.starts_with("another gpuviewer")));
+    }
+
+    /// Round-1 regression: staleness was a fixed 30s, so a healthy child at a 60s cadence
+    /// read "not current" half the time. It now scales with the observed cadence.
+    #[test]
+    fn staleness_scales_with_the_childs_cadence() {
+        let at =
+            |ts: u64| format!(r#"{{"v":1,"type":"frame","ts_ms":{ts},"devices":[],"host":null}}"#);
+        let mut s = running();
+        s.apply_line(&at(1_000_000));
+        s.apply_line(&at(1_060_000)); // a 60s cadence
+        assert_eq!(s.cadence_ms, Some(60_000));
+        assert_eq!(s.stale_after_ms(), 180_000);
+        assert!(
+            !s.stale(1_060_000 + 45_000),
+            "45s into a 60s cadence is current"
+        );
+        assert!(!s.stale(1_060_000 + 90_000));
+        assert!(s.stale(1_060_000 + 180_000));
+        // Fast cadences keep the 30s floor (the child may silently back off to 10s).
+        assert_eq!(stale_after_ms(1_000), 30_000);
+        assert_eq!(stale_after_ms(100), 30_000);
+        // Before two frames, the configured --interval is the prior.
+        let mut s = running();
+        s.interval_hint_ms = Some(60_000);
+        s.apply_line(&at(1_000_000));
+        assert!(!s.stale(1_000_000 + 45_000));
+        // A wall clock stepped backwards teaches nothing.
+        s.apply_line(&at(999_000));
+        assert_eq!(s.cadence_ms, None);
     }
 
     #[test]
@@ -623,7 +796,7 @@ mod tests {
     fn stale_frames_are_called_out_and_turn_the_icon_red() {
         let mut s = running();
         s.apply_line(&frame(FULL).replace('\n', ""));
-        let now = 1_000_000 + STALE_AFTER_MS + 5_000;
+        let now = 1_000_000 + s.stale_after_ms() + 5_000;
         assert!(body_lines(&s, now)
             .iter()
             .any(|l| l == "no reading for 35s — the numbers above are not current"));

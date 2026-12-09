@@ -13,6 +13,12 @@
 //! (a laptop RTX 4090 runs x8 against a reported x16 by design). In replay the panel shows
 //! the device's static facts only: the live-only readings are not in the recording, and
 //! showing the present's values beside a past cursor would mix two times.
+//!
+//! Staleness ([`Freshness`]): when the device is LOST, collection STOPPED, or the user
+//! PAUSED, the latest sample is the last good one, not the present — the title says so
+//! (the same STALE/LOST words the charts and process pane use) and every live reading is
+//! dimmed. The tag lives on the panel itself because on a narrow terminal the panel takes
+//! the chart column and the charts' own STALE tag is not drawn at all.
 
 use gpuviewer_core::{fmt_bytes, DynamicSample, StaticInfo};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -74,6 +80,71 @@ fn dash<T>(v: Option<T>, f: impl FnOnce(T) -> String) -> String {
 
 fn watts(mw: u32) -> String {
     format!("{:.0} W", mw as f64 / 1000.0)
+}
+
+/// How current the panel's live readings are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Freshness {
+    /// Live and collecting: the latest sample is this tick's.
+    Current,
+    /// The user paused collection: the readings are frozen at the pause.
+    Paused,
+    /// This device stopped answering at `.0` (unix ms): the readings are its last good ones.
+    Lost(u64),
+    /// The collector is dead: every reading is the last one before the stop.
+    Stopped,
+    /// Replay: the live readings are not shown at all (they are not recorded).
+    Replay,
+}
+
+impl Freshness {
+    /// The live view's freshness for device `i`. A dead collector outranks a lost device
+    /// (nothing is collecting at all), which outranks a pause.
+    pub(super) fn live(shared: &crate::collector::Shared, i: usize, paused: bool) -> Self {
+        if shared.stopped.is_some() {
+            Freshness::Stopped
+        } else if let Some(at) = shared.lost.get(i).copied().flatten() {
+            Freshness::Lost(at)
+        } else if paused {
+            Freshness::Paused
+        } else {
+            Freshness::Current
+        }
+    }
+
+    /// The panel title, carrying the staleness words where the eye lands.
+    fn title(self) -> String {
+        match self {
+            Freshness::Current => " info (i close) ".into(),
+            Freshness::Replay => " info — REPLAY: static facts only (i close) ".into(),
+            Freshness::Paused => " info — PAUSED: frozen readings (i close) ".into(),
+            Freshness::Lost(at) => format!(
+                " info — STALE · LOST since {} (i close) ",
+                super::fmt_clock(at)
+            ),
+            Freshness::Stopped => " info — STALE: collection stopped (i close) ".into(),
+        }
+    }
+
+    fn title_style(self) -> Style {
+        match self {
+            Freshness::Current | Freshness::Replay => Style::default(),
+            Freshness::Paused => Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            Freshness::Lost(_) | Freshness::Stopped => {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            }
+        }
+    }
+
+    /// True when the live readings are frozen and must not read as current.
+    fn frozen(self) -> bool {
+        matches!(
+            self,
+            Freshness::Paused | Freshness::Lost(_) | Freshness::Stopped
+        )
+    }
 }
 
 /// Greedy word wrap to `width` columns (by chars — the panel text is ASCII-ish prose).
@@ -218,20 +289,19 @@ pub(super) fn info_lines(
     lines
 }
 
-/// Draw the panel. `replay` hides the live readings (they are not recorded) and says so.
+/// Draw the panel. [`Freshness::Replay`] hides the live readings (they are not recorded)
+/// and says so; a frozen freshness (paused/lost/stopped) tags the title and dims them.
 pub(super) fn render_info(
     f: &mut Frame,
     area: Rect,
     info: &StaticInfo,
     sample: Option<&DynamicSample>,
-    replay: bool,
+    fresh: Freshness,
 ) {
-    let title = if replay {
-        " info — REPLAY: static facts only (i close) "
-    } else {
-        " info (i close) "
-    };
-    let block = Block::default().borders(Borders::ALL).title(title);
+    let replay = fresh == Freshness::Replay;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Line::styled(fresh.title(), fresh.title_style()));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -242,11 +312,34 @@ pub(super) fn render_info(
             Style::default().fg(Color::DarkGray),
         ));
     }
-    lines.extend(info_lines(
+    match fresh {
+        Freshness::Lost(_) | Freshness::Stopped => lines.push(Line::styled(
+            "readings below are the last good ones, not current",
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::ITALIC),
+        )),
+        Freshness::Paused => lines.push(Line::styled(
+            "paused — readings below are frozen at the pause",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::ITALIC),
+        )),
+        Freshness::Current | Freshness::Replay => {}
+    }
+    let mut body = info_lines(
         info,
         if replay { None } else { sample },
         inner.width as usize,
-    ));
+    );
+    if fresh.frozen() {
+        for l in &mut body {
+            for span in &mut l.spans {
+                span.style = span.style.add_modifier(Modifier::DIM);
+            }
+        }
+    }
+    lines.extend(body);
     // A clipped list says how much it hides.
     let h = inner.height as usize;
     if lines.len() > h && h > 0 {
@@ -269,7 +362,7 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
     use ratatui::Terminal;
 
-    use super::{fmt_pcie, render_info, split_for_info};
+    use super::{fmt_pcie, render_info, split_for_info, Freshness};
     use crate::app::{App, KeyOutcome};
     use crate::collector::test_collector;
     use ratatui::layout::Rect;
@@ -294,7 +387,7 @@ mod tests {
 
     fn render_panel(info: &StaticInfo, s: Option<&DynamicSample>, w: u16, h: u16) -> String {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render_info(f, f.area(), info, s, false))
+        t.draw(|f| render_info(f, f.area(), info, s, Freshness::Current))
             .unwrap();
         t.backend().to_string()
     }
@@ -425,5 +518,93 @@ mod tests {
         assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Continue);
         assert!(!app.info_open);
         assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Quit);
+    }
+
+    fn draw_full(app: &App, shared: &std::sync::Mutex<crate::collector::Shared>, w: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, 40)).unwrap();
+        {
+            let sh = shared.lock().unwrap();
+            t.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
+        }
+        t.backend().to_string()
+    }
+
+    /// The regression: a LOST device, a stopped collector, or a pause froze the latest
+    /// sample, yet the panel showed it untagged as if current. At 120 columns the panel
+    /// also replaces the charts (whose own STALE tag then never draws), so the tag must
+    /// ride on the panel itself.
+    #[test]
+    fn frozen_readings_are_tagged_on_the_panel_even_when_charts_collapse() {
+        let collector = test_collector(None);
+        let shared = Arc::clone(&collector.shared);
+        shared.lock().unwrap().latest[0] = Some(DynamicSample {
+            temp_c: Some(71.0),
+            ..Default::default()
+        });
+        let mut app = App::new(collector);
+        app.handle_key(KeyCode::Char('i'));
+        // 120 columns: the chart column is narrower than the side-by-side minimum, so the
+        // panel takes it whole and the charts get a 0x0 rect.
+        let screen = draw_full(&app, &shared, 120);
+        assert!(screen.contains("info (i close)"), "{screen}");
+        assert!(
+            !screen.contains("STALE"),
+            "a current panel is untagged:\n{screen}"
+        );
+
+        shared.lock().unwrap().lost[0] = Some(1_700_000_000_000);
+        let screen = draw_full(&app, &shared, 120);
+        assert!(screen.contains("info — STALE · LOST since"), "{screen}");
+        assert!(screen.contains("not current"), "{screen}");
+        assert!(
+            screen.contains("71°C"),
+            "the last good value is still shown:\n{screen}"
+        );
+
+        {
+            let mut sh = shared.lock().unwrap();
+            sh.lost[0] = None;
+            sh.stopped = Some(crate::collector::CollectorStop {
+                at_ms: 1_700_000_000_000,
+                reason: "boom".into(),
+            });
+        }
+        let screen = draw_full(&app, &shared, 120);
+        assert!(
+            screen.contains("info — STALE: collection stopped"),
+            "{screen}"
+        );
+
+        shared.lock().unwrap().stopped = None;
+        app.handle_key(KeyCode::Char('p'));
+        assert!(app.paused());
+        let screen = draw_full(&app, &shared, 120);
+        assert!(screen.contains("info — PAUSED"), "{screen}");
+    }
+
+    /// Frozen values are dimmed so they cannot pass for live ones at a glance.
+    #[test]
+    fn frozen_values_are_dimmed() {
+        use ratatui::style::Modifier;
+        let info = bare_info();
+        let s = DynamicSample {
+            temp_c: Some(71.0),
+            ..Default::default()
+        };
+        let dimmed = |fresh: Freshness| {
+            let mut t = Terminal::new(TestBackend::new(46, 30)).unwrap();
+            t.draw(|f| render_info(f, f.area(), &info, Some(&s), fresh))
+                .unwrap();
+            let buf = t.backend().buffer().clone();
+            let (x, y) = (0..buf.area.height)
+                .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+                .find(|&(x, y)| buf[(x, y)].symbol() == "7" && buf[(x + 1, y)].symbol() == "1")
+                .expect("71°C drawn");
+            buf[(x, y)].modifier.contains(Modifier::DIM)
+        };
+        assert!(!dimmed(Freshness::Current));
+        assert!(dimmed(Freshness::Lost(1)));
+        assert!(dimmed(Freshness::Stopped));
+        assert!(dimmed(Freshness::Paused));
     }
 }

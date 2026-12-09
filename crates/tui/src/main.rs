@@ -538,6 +538,10 @@ fn main() -> Result<()> {
                 // error printed.)
                 Err(e @ StoreError::Locked { .. }) => {
                     eprintln!("gpuviewer: {e}");
+                    // The tray's recorder holds it: the clean handoff, not a conflict.
+                    if let Some(note) = collector::tray_handoff_note(db) {
+                        eprintln!("gpuviewer: {note}");
+                    }
                     eprintln!(
                         "gpuviewer: continuing live-only — history persistence disabled \
                          for this session (replay still reads the recording)"

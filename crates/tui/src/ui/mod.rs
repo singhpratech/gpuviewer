@@ -214,7 +214,12 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
         }
         if let Some(a) = info_a {
             let sample = shared.latest.get(app.selected).and_then(Option::as_ref);
-            info::render_info(f, a, info, sample, replay.is_some());
+            let fresh = if replay.is_some() {
+                info::Freshness::Replay
+            } else {
+                info::Freshness::live(shared, app.selected, app.paused())
+            };
+            info::render_info(f, a, info, sample, fresh);
         }
     }
     if let Some(n) = lay.note {
@@ -636,6 +641,26 @@ mod tests {
             "live data must not be labeled mock:\n{screen}"
         );
         assert!(screen.contains("gpuviewer"), "footer brand text missing");
+    }
+
+    /// The tray handoff in the footer: a session that lost the recording lock to
+    /// gpuviewer-tray says who records; one that lost it to any other gpuviewer says it
+    /// is not recording. Neither may look like a recording session.
+    #[test]
+    fn footer_names_who_records_when_this_session_does_not() {
+        let collector = crate::collector::test_collector(None);
+        let shared = Arc::clone(&collector.shared);
+        let app = App::new(collector);
+        assert!(!draw(&app, &shared).contains("recorded by"));
+        shared.lock().unwrap().recorded_by = Some("gpuviewer-tray".into());
+        let screen = draw(&app, &shared);
+        assert!(screen.contains("recorded by gpuviewer-tray"), "{screen}");
+        shared.lock().unwrap().recorded_by = Some("gpuviewer".into());
+        let screen = draw(&app, &shared);
+        assert!(
+            screen.contains("not recording (another gpuviewer holds the history)"),
+            "{screen}"
+        );
     }
 
     fn draw(app: &App, shared: &Arc<std::sync::Mutex<crate::collector::Shared>>) -> String {

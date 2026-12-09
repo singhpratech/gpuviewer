@@ -608,7 +608,7 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
-            for ext in ["-wal", "-shm", ".lock"] {
+            for ext in ["-wal", "-shm", ".lock", ".lock.holder"] {
                 let mut p = self.path.as_os_str().to_os_string();
                 p.push(ext);
                 let _ = std::fs::remove_file(p);
@@ -1793,6 +1793,35 @@ mod tests {
             matches!(err, StoreError::Locked { .. }),
             "the plain write open must be refused identically, got: {err}"
         );
+    }
+
+    /// The holder note: whoever wins the lock says who it is, so a loser can tell "the
+    /// tray is recording" from "some other gpuviewer is". Labels are sanitized — the
+    /// note is read back into a user-facing message.
+    #[test]
+    fn the_lock_winner_leaves_a_holder_note() {
+        let scratch = Scratch::new();
+        assert_eq!(store::lock_holder(&scratch.path), None, "no note yet");
+        let held = SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
+        // This test process has no $GPUVIEWER_RECORDER: the default label.
+        if std::env::var_os(store::RECORDER_ENV).is_none() {
+            assert_eq!(
+                store::lock_holder(&scratch.path).as_deref(),
+                Some("gpuviewer")
+            );
+        }
+        store::write_lock_holder(&scratch.path, Some(store::TRAY_RECORDER));
+        assert_eq!(
+            store::lock_holder(&scratch.path).as_deref(),
+            Some("gpuviewer-tray")
+        );
+        store::write_lock_holder(&scratch.path, Some("rm -rf /; echo"));
+        assert_eq!(
+            store::lock_holder(&scratch.path).as_deref(),
+            Some("gpuviewer"),
+            "an unsafe label falls back to the default"
+        );
+        drop(held);
     }
 
     /// Losing the lock race must never harm the database: no quarantine (`Locked` is

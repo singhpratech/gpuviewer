@@ -109,6 +109,14 @@ impl HostSampler {
         }
     }
 
+    /// Forget the previous CPU reading, so the next sample's CPU% is `None` (a fresh
+    /// baseline) instead of an average over an interval nobody observed as one. The
+    /// collector calls this after a user pause: without it, the first post-pause frame
+    /// reported the whole pause's average CPU% as "now".
+    pub fn reset_baseline(&mut self) {
+        self.prev_cpu = None;
+    }
+
     /// One host reading. Metrics the platform cannot report (or that need a previous
     /// reading that does not exist yet — CPU% on the first call) are `None`.
     pub fn sample(&mut self) -> HostSample {
@@ -238,6 +246,24 @@ mod tests {
         assert_eq!(h.sample().cpu_pct, None);
         std::fs::write(root.join("proc/stat"), "cpu  200 0 200 1000 0 0 0 0 0 0\n").unwrap();
         assert_eq!(h.sample().cpu_pct, None, "baseline was dropped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// After a pause the caller resets the baseline: the next CPU% is None, never the
+    /// pause-long average passed off as the present.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reset_baseline_makes_the_next_cpu_reading_none() {
+        let root = host_tree("reset", "cpu  100 0 100 800 0 0 0 0 0 0\n", None);
+        let mut h = HostSampler::with_root(&root);
+        assert_eq!(h.sample().cpu_pct, None);
+        std::fs::write(root.join("proc/stat"), "cpu  125 0 125 950 0 0 0 0 0 0\n").unwrap();
+        assert_eq!(h.sample().cpu_pct, Some(25.0));
+        h.reset_baseline();
+        std::fs::write(root.join("proc/stat"), "cpu  900 0 900 960 0 0 0 0 0 0\n").unwrap();
+        assert_eq!(h.sample().cpu_pct, None, "a fresh baseline after the reset");
+        std::fs::write(root.join("proc/stat"), "cpu  950 0 950 1060 0 0 0 0 0 0\n").unwrap();
+        assert_eq!(h.sample().cpu_pct, Some(50.0));
         let _ = std::fs::remove_dir_all(&root);
     }
 

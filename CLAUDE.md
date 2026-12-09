@@ -87,7 +87,11 @@ simulations never pollute real history.
 
 Recording DBs are **stamped** real or mock on first write; recording the other flavor into one
 is a fatal `DataSourceMismatch` before any row lands. One recorder per DB file (kernel lock on
-`<db>.lock`) — the lock loser keeps running live-only with a stderr note. Persist + no real GPU
+`<db>.lock`) — the lock loser keeps running live-only with a stderr note. The winner writes a
+holder note `<db>.lock.holder` (`$GPUVIEWER_RECORDER`, else "gpuviewer"; a separate file because
+Windows `LockFileEx` locks the lock file's whole range): a loser whose holder is
+`gpuviewer-tray` says "recording is handled by gpuviewer-tray" and its live footer reads
+"recorded by gpuviewer-tray" (`Shared::recorded_by`). Persist + no real GPU
 + an explicit `--db` is a fatal startup error: a mock session must never record into a real DB.
 A `.gpvr` **is** a standalone SQLite db with the identical schema (meta/devices whole; sample,
 process, and event rows window-filtered; `export_from_ms`/`export_to_ms` stamped in meta), so
@@ -147,9 +151,16 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   its NDJSON (the v1 contract is its only interface: no path dep on core/history, so it
   cross-checks without a C toolchain). Quit = SIGTERM (unix) / closing the child's stdout
   (Windows) — the child's tested clean-shutdown paths, stop mark included. SIGHUP is
-  swallowed (it must outlive its terminal); single instance via a lock; lock-loser retry
-  every 60s; Pause = respawn with `--no-persist`; autostart = XDG .desktop / LaunchAgent /
-  HKCU Run. Linux frontend `ksni` (pure-Rust D-Bus SNI, no GTK); Windows/macOS
+  swallowed (it must outlive its terminal); single instance via a lock. Its child runs with
+  `GPUVIEWER_RECORDER=gpuviewer-tray` (it is THE recorder while the tray runs). A child that
+  lost the history lock (`status::locked_out_by` — the `Locked` message only; `LockIo`
+  permission/IO failures are their own reason and never retried) probes the held lock every
+  1s (`LOCK_PROBE`) and is restarted the moment it frees — never while held; an unparseable
+  refusal retries on a 2s→30s backoff. Staleness scales with the child's observed cadence:
+  `max(3×max(cadence, 10s), 5s)`. `--db`/`--gpuviewer` are made absolute at startup (child,
+  TUI, and autostart must name the same files). "Open gpuviewer" prefers `gpuviewer-gui`
+  (next to the tray, then PATH) and falls back to the TUI in a terminal. Pause = respawn
+  with `--no-persist`; autostart = XDG .desktop / LaunchAgent / HKCU Run. Linux frontend `ksni` (pure-Rust D-Bus SNI, no GTK); Windows/macOS
   `tray-icon` + `tao` (cfg-gated off Linux), all exact-pinned; no WebKit anywhere.
 - `crates/tui` — `collector.rs` (Engine = tick loop shared by TUI thread and `--json` mode,
   adaptive backoff, collector self-honesty events incl. device-lost/returned and recording
@@ -328,7 +339,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   (hardcoded 20-kind event list; `recording_stopped` must be the final line of a `--once` run).
   `ndjson-v1.schema.json` has **no automated consumer** — stream changes must update spec,
   schema, and suite together by hand; the suite only enforces the first and third.
-- CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — 14 tests running the real
+- CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — 15 tests running the real
   built binary hermetically (`XDG_DATA_HOME`/`HOME`/`LOCALAPPDATA`/`USERPROFILE` all redirected
   to a scratch dir): `demo --seed-only` without a tty, export window math + overwrite refusal,
   `view` junk-file rejection, EPIPE clean exit, the mock/real DB contamination guard in both
@@ -337,8 +348,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   `report --json`, `doctor` (writes no db), and (unix) SIGTERM ending a `--json` session with
   the stop mark as its last line; plus `--help` coverage of the 0.3 flags, human
   `--once --mock`, `config` with a hermetic config dir, and a malformed config never
-  crashing. Keep new CLI surfaces covered there.
-- The tray (`crates/tray`, 39 tests on Linux/macOS, 36 on Windows): tooltip honesty,
+  crashing; and the tray handoff (a session beside a `GPUVIEWER_RECORDER=gpuviewer-tray`
+  holder says the tray records). Keep new CLI surfaces covered there.
+- The tray (`crates/tray`, 47 tests on Linux/macOS, 42 on Windows): tooltip honesty,
   terminal order, autostart files, single-instance lock, NDJSON folding, icon pixels, and
   (unix) the supervisor against a fake gpuviewer script.
 - NVML loader plumbing tested against a stub `.so` exporting a subset of NVML symbols:
@@ -361,10 +373,10 @@ windows-latest, macos-15 (pinned: `macos-latest` re-points to macos-26 from 2026
 **every** leg — ubuntu alone would never compile the cfg(windows)/cfg(macos) paths; `cargo test --workspace`
 on every leg (mock backend, no GPU). `--workspace` is load-bearing: the tray is a member but
 not a `default-members` entry (so bare `cargo run -- …` still means `gpuviewer` and release
-builds don't compile it) — a bare `cargo test` silently skips its 39 tests. The Linux leg enforces a lying-green guard: fixture-suite
-test counts must stay ≥ committed floors (amd_fixtures 38, intel_fixtures 51, nvml_stub_loader
+builds don't compile it) — a bare `cargo test` silently skips its 47 tests. The Linux leg enforces a lying-green guard: fixture-suite
+test counts must stay ≥ committed floors (amd_fixtures 39, intel_fixtures 52, nvml_stub_loader
 3, enumerated via `cargo test --test <t> -- --list`), and every leg checks the tray's test
-count ≥ 36 (the Windows count; Linux/macOS enumerate 39) — **raise** the floor when adding fixture
+count ≥ 42 (the Windows count; Linux/macOS enumerate 47) — **raise** the floor when adding fixture
 tests; never lower it without a recorded reason. The manual-only `macos-probe` job lives in
 its **own** workflow, `.github/workflows/macos-probe.yml` (workflow_dispatch) — it was moved
 out of ci.yml because a conditional job reports as a SKIPPED check on every push. It dumps

@@ -1,7 +1,7 @@
 //! Collection engine shared by the TUI thread and `--json` mode.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,27 @@ pub struct Frame {
     /// the host reading observed nothing at all ([`observed_host`]) — an object of nulls
     /// is not emitted as if it were a reading.
     pub host: Option<HostSample>,
+}
+
+/// The holder label of whoever holds the recording lock on `db` (its note, else plain
+/// "gpuviewer" — a holder that predates the note is still some gpuviewer).
+pub fn recorder_label(db: &Path) -> String {
+    gpuviewer_history::store::lock_holder(db).unwrap_or_else(|| "gpuviewer".into())
+}
+
+/// The clean tray handoff, said out loud: when the lock on `db` belongs to
+/// gpuviewer-tray's recorder, this session does not compete for it — it runs live-only
+/// and replays the tray's recording. `None` when the holder is anyone else.
+pub fn tray_handoff_note(db: &Path) -> Option<String> {
+    (gpuviewer_history::store::lock_holder(db).as_deref()
+        == Some(gpuviewer_history::store::TRAY_RECORDER))
+    .then(|| {
+        format!(
+            "recording is handled by gpuviewer-tray (it holds {}) — this session runs \
+             live-only and its replay reads the tray's recording",
+            db.display()
+        )
+    })
 }
 
 /// A host reading as the frame carries it: stamped with the frame's timestamp (one
@@ -528,6 +549,8 @@ pub struct Engine {
     /// The database replay reads: the open store's path when recording, or — for a lock
     /// loser — the file the lock holder is recording into. `None` when neither exists.
     db_path: Option<PathBuf>,
+    /// For a lock loser: the holder label of the process recording into `db_path`.
+    recorded_by: Option<String>,
     /// The configured interval, for the stall threshold.
     interval: Duration,
     /// Monotonic instant the last tick finished — the basis for stall-gap detection.
@@ -651,6 +674,8 @@ impl Engine {
         let session_start_ms = now_ms();
         let mut recorder = None;
         let mut db_path = None;
+        // Set when another process holds this database's recording lock: who it is.
+        let mut recorded_by = None;
         let mut pending_reset = None;
         let mut pending_session_start = None;
         if config.persist {
@@ -754,10 +779,16 @@ impl Engine {
                     recorder = Some(rec);
                 }
                 Err(e) => {
+                    // gpuviewer-tray parses this line (`already recording` + the lock
+                    // path) to know its child lost the lock — keep its wording.
                     eprintln!("gpuviewer: history persistence disabled (store open failed): {e}");
                     // Someone else is recording into this very file: this session writes
                     // nothing, but replay can still read it (open_readonly takes no lock).
                     if let StoreError::Locked { path } = e {
+                        if let Some(note) = tray_handoff_note(&path) {
+                            eprintln!("gpuviewer: {note}");
+                        }
+                        recorded_by = Some(recorder_label(&path));
                         db_path = Some(path);
                     }
                 }
@@ -766,6 +797,9 @@ impl Engine {
         // The caller already lost the lock (main.rs's explicit---db preflight): same
         // replay-only fallback, decided before the engine was built.
         if db_path.is_none() {
+            if let Some(p) = &config.replay_db_path {
+                recorded_by = Some(recorder_label(p));
+            }
             db_path = config.replay_db_path;
         }
 
@@ -785,6 +819,7 @@ impl Engine {
             event_engine,
             recorder,
             db_path,
+            recorded_by,
             interval: config.interval,
             last_tick_end: None,
             last_tick_end_wall_ms: None,
@@ -824,6 +859,13 @@ impl Engine {
         self.db_path.clone()
     }
 
+    /// Who records into [`Self::db_path`] when it is NOT this session: the holder label
+    /// of the process that holds the recording lock ("gpuviewer-tray" for the tray's
+    /// recorder, else "gpuviewer"). `None` when this session records, or nobody does.
+    pub fn recorded_by(&self) -> Option<String> {
+        self.recorded_by.clone()
+    }
+
     pub fn tick(&mut self) -> Frame {
         let mut frame_devices = Vec::with_capacity(self.devices.len());
         let mut events = Vec::new();
@@ -838,6 +880,9 @@ impl Engine {
             // a stall warning). The suspend/stall checks are skipped for this one gap: it
             // is already explained.
             events.push(paused_event(paused_at, now_wall, self.anchor_device()));
+            // The host CPU baseline is from before the pause: differencing against it
+            // would report the pause-long average as this tick's CPU%. Start over.
+            self.host.reset_baseline();
         } else if let (Some(prev_end), Some(prev_wall)) =
             (self.last_tick_end, self.last_tick_end_wall_ms)
         {
@@ -1719,6 +1764,10 @@ pub struct Shared {
     /// The on-disk history path for the replay view — this session's recording, or the
     /// file another instance holds the recording lock on (`None` when there is neither).
     pub db_path: Option<PathBuf>,
+    /// When another process holds the recording lock on `db_path`: its holder label
+    /// ("gpuviewer-tray" when the tray records). The live footer names it, so a session
+    /// that records nothing never looks like it is recording.
+    pub recorded_by: Option<String>,
     /// The configured tick interval in millis — the footer compares the effective cadence
     /// against this to decide whether low-power backoff is active.
     pub interval_ms: u64,
@@ -1786,6 +1835,7 @@ impl Collector {
         let n = infos.len();
         let mock = engine.mock_in_use();
         let db_path = engine.db_path();
+        let recorded_by = engine.recorded_by();
         let effective_interval_ms = Arc::new(AtomicU64::new(interval.as_millis() as u64));
         let shared = Arc::new(Mutex::new(Shared {
             infos,
@@ -1795,6 +1845,7 @@ impl Collector {
             history: HistoryStore::new(1800, 5000),
             mock,
             db_path,
+            recorded_by,
             interval_ms: interval.as_millis() as u64,
             effective_interval_ms: Arc::clone(&effective_interval_ms),
             tick_seq: 0,
@@ -1978,6 +2029,7 @@ impl Collector {
                 // A recording's provenance is unstated — never label it mock (or live).
                 mock: false,
                 db_path,
+                recorded_by: None,
                 interval_ms: 1000,
                 effective_interval_ms: Arc::new(AtomicU64::new(1000)),
                 tick_seq: 0,
@@ -3363,6 +3415,50 @@ mod tests {
             panic!("scripted to never fail");
         };
         assert!(f.events.iter().all(|e| e.kind != EventKind::HostSuspended));
+    }
+
+    /// Round-1 regression: the host CPU baseline survived a pause, so the first frame
+    /// after resume reported the pause-long average CPU% as "now". After a pause the
+    /// first host CPU% is None (a fresh baseline), then real deltas resume.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_first_host_cpu_after_a_pause_is_none_not_a_pause_average() {
+        let root = std::env::temp_dir().join(format!(
+            "gpuviewer-collector-host-pause-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("proc")).unwrap();
+        let stat = |busy: u64, idle: u64| {
+            std::fs::write(
+                root.join("proc/stat"),
+                format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n"),
+            )
+            .unwrap();
+        };
+        let host_cpu = |engine: &mut Engine| {
+            let TickOutcome::Frame(f) = engine.tick_guarded() else {
+                panic!("scripted to never fail");
+            };
+            f.host.and_then(|h| h.cpu_pct)
+        };
+        let mut engine = flaky_engine(None, |_| false);
+        engine.host = HostSampler::with_root(&root);
+        stat(100, 900);
+        assert_eq!(host_cpu(&mut engine), None, "first reading is a baseline");
+        stat(150, 950);
+        assert_eq!(host_cpu(&mut engine), Some(50.0));
+        // Paused: a busy stretch nobody observed, then resume.
+        engine.note_paused();
+        stat(10_150, 960);
+        assert_eq!(
+            host_cpu(&mut engine),
+            None,
+            "the pause-long average must not pass for the present"
+        );
+        stat(10_160, 1_050);
+        assert_eq!(host_cpu(&mut engine), Some(10.0));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A user pause is a deliberate hole: narrated once, at Info, as a pause.

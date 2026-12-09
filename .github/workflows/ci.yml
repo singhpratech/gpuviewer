@@ -59,15 +59,15 @@ jobs:
       # files, NDJSON folding) run everywhere; the supervisor tests are unix-only and the
       # registry round trip Windows-only. Guard the count like the fixture suites below:
       # a cfg gate that silently drops the crate's tests must fail, not pass green.
-      # Floor = the smallest per-OS count on 2026-12-08 (Windows: 36; Linux/macOS: 39).
+      # Floor = the smallest per-OS count on 2026-12-08 (Windows: 42; Linux/macOS: 47).
       - name: Tray test-count floor
         shell: bash
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-tray -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-tray enumerates $n tests (floor: 36)"
-          if [ "$n" -lt 36 ]; then
-            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 36"
+          echo "gpuviewer-tray enumerates $n tests (floor: 42)"
+          if [ "$n" -lt 42 ]; then
+            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 42"
             exit 1
           fi
 
@@ -90,7 +90,7 @@ jobs:
               exit 1
             fi
           }
-          # Floors = enumerated counts on 2026-11-08 (AMD/Intel Phase 2 fixture trees).
-          check_floor amd_fixtures 38
-          check_floor intel_fixtures 51
+          # Floors = enumerated counts on 2026-12-08 (+1 each: the two-device per-pid cache test).
+          check_floor amd_fixtures 39
+          check_floor intel_fixtures 52
           check_floor nvml_stub_loader 3
