@@ -149,8 +149,15 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   export) and `Recorder` (folds frames into buckets; deliberately swallows store errors so a
   persistence failure never kills collection). Write opens run in **load-bearing order**:
   exclusive `<db>.lock` kernel lock (one recorder per file) → refuse newer-schema files
-  byte-untouched (`SchemaTooNew`) → only then `quick_check`, quarantining corruption to
-  `*.corrupt-<secs>`. A busy or merely-newer db must never reach quarantine. Events dedupe via
+  byte-untouched (`SchemaTooNew`) → refuse an existing file this user cannot WRITE
+  (`StoreError::Io`, "cannot record into …") → only then `quick_check`, quarantining
+  corruption to `*.corrupt-<secs>`. A busy, merely-newer or read-only db must never reach
+  quarantine; mkdir/quarantine-rename failures are `StoreError::Io` naming the path (never
+  `NoDataDir`). `open_readonly` falls back to SQLite's `immutable=1` URI when a WAL file sits
+  in a directory the reader cannot write (no `-shm` possible); `open_readonly_waiting` takes a
+  caller busy timeout (the GUI uses 250 ms — its queries run on the UI thread). Window bounds
+  bind through `sql_ms` (clamped at `i64::MAX`: `as i64` wrapped `u64::MAX` negative and
+  every open-ended query returned nothing). Events dedupe via
   `UNIQUE(ts_ms, device_id, kind, title)` created **only** by `migrate_event_dedupe`, never in
   `SCHEMA_SQL`: a CREATE UNIQUE there would fail on pre-v2 duplicates, read as corruption, and
   quarantine a healthy file. Schema changes = bump `SCHEMA_VERSION` + add a migration; never
@@ -207,9 +214,14 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   into live), `ui.rs` (tabs/charts/gauges/process table/story feed + timeline strips and event
   lane; STALE/LOST staleness affordances; `f` story filter — Live indexes the FILTERED feed,
   Replay keeps a real window index and skips hidden rows), `main.rs` (CLI:
-  `report`/`demo`/`export`/`view`/`doctor` subcommands, NDJSON emission), `doctor.rs`,
+  `report`/`demo`/`export`/`view`/`doctor` subcommands, NDJSON emission; value flags go
+  through `flag_value`/`flag_path`, which refuse a missing, empty or `--`-shaped value —
+  `--db --json` once recorded into a file named `--json`), `doctor.rs`,
   `signals.rs` (also writes the mouse-off/alt-screen-leave sequence on the second-signal
-  immediate exit), `config.rs`, `snapshot.rs` (human `--once`), `proc_ledger.rs` (the
+  immediate exit; the TUI event loop `poll(2)`s stdin itself and leaves on POLLHUP —
+  crossterm 0.29 spins at 100% CPU forever on a hung-up tty — and restores with
+  `try_restore` + forgetting the Terminal, since `ratatui::restore`/Terminal Drop
+  `eprintln!` to the dead tty, double-panic and abort before the stop mark lands), `config.rs`, `snapshot.rs` (human `--once`), `proc_ledger.rs` (the
   session's per-process memory — series, first/last seen, peak VRAM, `before_session`,
   device energy while attached, recently-exited list capped at 50 — fed by the collector
   beside `Shared::processes`), `proc_view.rs` (process pane state: identity-keyed
@@ -385,7 +397,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   (hardcoded 20-kind event list; `recording_stopped` must be the final line of a `--once` run).
   `ndjson-v1.schema.json` has **no automated consumer** — stream changes must update spec,
   schema, and suite together by hand; the suite only enforces the first and third.
-- CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — 18 tests running the real
+- CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — 22 tests running the real
   built binary hermetically (`XDG_DATA_HOME`/`HOME`/`LOCALAPPDATA`/`USERPROFILE` all redirected
   to a scratch dir): `demo --seed-only` without a tty, export window math + overwrite refusal,
   `view` junk-file rejection, EPIPE clean exit, the mock/real DB contamination guard in both
@@ -395,19 +407,26 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   the stop mark as its last line; plus `--help` coverage of the 0.3 flags, human
   `--once --mock`, `config` with a hermetic config dir, and a malformed config never
   crashing; and the tray handoff (a session beside a `GPUVIEWER_RECORDER=gpuviewer-tray`
-  holder says the tray records); and the break-it regressions — a corrupt explicit `--db`
+  holder says the tray records); the break-it regressions — a corrupt explicit `--db`
   narrates `history_reset`, a 100-signal storm still ends with exactly one stop mark (unix),
-  and `ulimit -f` degrades the recording without killing the collector (Linux). Keep new
-  CLI surfaces covered there.
-- The tray (`crates/tray`, 52 tests on Linux/macOS, 47 on Windows): tooltip honesty,
+  and `ulimit -f` degrades the recording without killing the collector (Linux); hostile
+  value flags, an inverted `report` window, a TUI with no terminal (clear error, exit 1),
+  and (linux) a TUI whose pty hangs up exiting 0 with its stop mark. Keep new CLI surfaces
+  covered there. `src/torture.rs` (cfg(test)) renders every surface at 1×1…220×70 with
+  0/1/3/16 devices and mashes 100k seeded keys and mouse events against mode invariants.
+- The tray (`crates/tray`, 58 tests on Linux/macOS, 51 on Windows): tooltip honesty,
   terminal order, autostart files + the AppImage `--tray` entry, single-instance lock,
   NDJSON folding, icon pixels, and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
   flake — any new test that execs a file it just wrote needs the same care).
-- The GUI (`crates/gui`, 58 tests on Linux/macOS, 57 on Windows — `--list` counts the
+- The GUI (`crates/gui`, 70 tests on Linux/macOS, 68 on Windows — `--list` counts the
   ignored screenshot dump): NDJSON folding, ledger, chart geometry, banner logic,
-  settings/CLI, recording-pill holder wording, the window id vs the launcher entry, and an
-  iced_test snapshot of every screen. Its
+  settings/CLI, recording-pill holder wording, the window id vs the launcher entry, an
+  iced_test snapshot of every screen, and `torture.rs` (every screen at 1×1/320×240/
+  1440×980/3840×2160 with 0/1/16 hostile devices over seeded/missing/corrupt/foreign dbs;
+  the dead/unstartable-child banners). A dead live child is restarted on a 1 s→60 s doubling
+  backoff (`ChildRestart`; a healthy minute resets it; `ChildSpec.generation` keys the
+  subscription) and named above the frozen panes. Its
   screenshots `docs/assets/gui-*.png` come from the same fixture:
   `ICED_TEST_BACKEND=tiny-skia cargo test -p gpuviewer-gui -- --ignored gui_screenshot_dump`.
 - NVML loader plumbing tested against a stub `.so` exporting a subset of NVML symbols:
@@ -452,8 +471,8 @@ GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
 lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 40,
 intel_fixtures 53, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
-every leg checks the tray's test count ≥ 47 and the GUI's ≥ 57 (the Windows counts;
-Linux/macOS enumerate 52 and 58) — **raise** the floors when adding tests; never lower them
+every leg checks the tray's test count ≥ 51 and the GUI's ≥ 68 (the Windows counts;
+Linux/macOS enumerate 58 and 70) — **raise** the floors when adding tests; never lower them
 without a recorded reason. The manual-only `macos-probe` job lives in
 its **own** workflow, `.github/workflows/macos-probe.yml` (workflow_dispatch) — it was moved
 out of ci.yml because a conditional job reports as a SKIPPED check on every push. It dumps

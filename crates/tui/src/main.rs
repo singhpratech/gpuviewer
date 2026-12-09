@@ -22,6 +22,8 @@ mod proc_ledger;
 mod proc_view;
 mod signals;
 mod snapshot;
+#[cfg(test)]
+mod torture;
 mod ui;
 
 use std::path::{Path, PathBuf};
@@ -246,6 +248,31 @@ fn emit_line(text: &str) -> bool {
     writeln!(out, "{text}").and_then(|()| out.flush()).is_ok()
 }
 
+/// The value after a value-taking `flag`. Refuses a missing value AND the next flag
+/// swallowed as the value: `--db --json` used to record history into a file named
+/// "--json" in the working directory, and `--on-event --json` set the hook to "--json"
+/// while dropping the stream. A value that really starts with `--` is still reachable
+/// (`./--name` for a path).
+fn flag_value(it: &mut impl Iterator<Item = String>, flag: &str, need: &str) -> Result<String> {
+    match it.next() {
+        None => bail!("{flag} needs {need}"),
+        Some(v) if v.starts_with("--") => {
+            bail!("{flag} needs {need} (got the flag {v:?} instead)")
+        }
+        Some(v) => Ok(v),
+    }
+}
+
+/// [`flag_value`] for a path: an empty path is refused too (`--db ""` recorded into
+/// SQLite's anonymous temp database and dropped `.lock` files into the cwd).
+fn flag_path(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<PathBuf> {
+    let v = flag_value(it, flag, "a path")?;
+    if v.is_empty() {
+        bail!("{flag} needs a path (got an empty one)");
+    }
+    Ok(PathBuf::from(v))
+}
+
 fn parse_args(mut args: Args, it: impl Iterator<Item = String>) -> Result<Args> {
     let mut it = it;
     while let Some(a) = it.next() {
@@ -257,17 +284,13 @@ fn parse_args(mut args: Args, it: impl Iterator<Item = String>) -> Result<Args> 
             "--no-persist" => args.persist = false,
             "--no-mouse" => args.mouse = false,
             "--color" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--color needs auto, always or never"))?;
+                let v = flag_value(&mut it, "--color", "auto, always or never")?;
                 args.color = config::ColorMode::parse(&v).ok_or_else(|| {
                     anyhow::anyhow!("--color: invalid value {v:?} (auto, always or never)")
                 })?;
             }
             "--interval" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--interval needs a value (ms)"))?;
+                let v = flag_value(&mut it, "--interval", "a value (ms)")?;
                 let ms: u64 = v
                     .parse()
                     .map_err(|e| anyhow::anyhow!("--interval: invalid value {v:?}: {e}"))?;
@@ -276,17 +299,9 @@ fn parse_args(mut args: Args, it: impl Iterator<Item = String>) -> Result<Args> 
                 }
                 args.interval = Duration::from_millis(ms.max(100));
             }
-            "--db" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--db needs a path"))?;
-                args.db = Some(PathBuf::from(v));
-            }
+            "--db" => args.db = Some(flag_path(&mut it, "--db")?),
             "--on-event" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--on-event needs a command"))?;
-                args.on_event = Some(v);
+                args.on_event = Some(flag_value(&mut it, "--on-event", "a command")?);
             }
             "--version" | "-V" => {
                 emit_line(concat!("gpuviewer ", env!("CARGO_PKG_VERSION")));
@@ -313,24 +328,9 @@ fn parse_report_args(mut it: impl Iterator<Item = String>) -> Result<ReportArgs>
     };
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--since" => {
-                r.since = Some(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("--since needs a spec"))?,
-                )
-            }
-            "--until" => {
-                r.until = Some(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("--until needs a spec"))?,
-                )
-            }
-            "--db" => {
-                r.db = Some(PathBuf::from(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("--db needs a path"))?,
-                ))
-            }
+            "--since" => r.since = Some(flag_value(&mut it, "--since", "a spec")?),
+            "--until" => r.until = Some(flag_value(&mut it, "--until", "a spec")?),
+            "--db" => r.db = Some(flag_path(&mut it, "--db")?),
             "--mock" => r.mock = true,
             "--json" => r.json = true,
             "--help" | "-h" => {
@@ -388,24 +388,9 @@ fn parse_export_args(mut it: impl Iterator<Item = String>) -> Result<ExportArgs>
     let mut out: Option<PathBuf> = None;
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--since" => {
-                since = Some(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("--since needs a spec"))?,
-                )
-            }
-            "--db" => {
-                db = Some(PathBuf::from(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("--db needs a path"))?,
-                ))
-            }
-            "--until" => {
-                until = Some(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("--until needs a spec"))?,
-                )
-            }
+            "--since" => since = Some(flag_value(&mut it, "--since", "a spec")?),
+            "--db" => db = Some(flag_path(&mut it, "--db")?),
+            "--until" => until = Some(flag_value(&mut it, "--until", "a spec")?),
             "--keep-cmdline" => keep_cmdline = true,
             "--mock" => mock = true,
             "--help" | "-h" => {
@@ -978,6 +963,16 @@ fn run_report(args: ReportArgs) -> Result<()> {
         })?,
         None => now,
     };
+    // An inverted or empty window is a typo, never a question with the answer "no recorded
+    // history" — saying that about a window that cannot hold any would be a confident lie
+    // (export refuses the same way).
+    if to <= from {
+        bail!(
+            "empty window: --until ({}) is not after --since ({})",
+            fmt_clock(to),
+            fmt_clock(from)
+        );
+    }
 
     // Resolve the database path. --db wins; else the per-OS default, with --mock selecting the
     // separate mock file (same rule the writer uses, so report reads what the run recorded).
@@ -1433,12 +1428,7 @@ fn run_doctor(it: impl Iterator<Item = String>) -> Result<()> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--mock" => mock = true,
-            "--db" => {
-                db = Some(PathBuf::from(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("--db needs a path"))?,
-                ))
-            }
+            "--db" => db = Some(flag_path(&mut it, "--db")?),
             "--help" | "-h" => {
                 emit_line(&help_text());
                 std::process::exit(0);
@@ -1529,6 +1519,13 @@ fn run_view(path: PathBuf) -> Result<()> {
     if !path.exists() {
         bail!(
             "no such file: {} — export one with `gpuviewer export incident.gpvr`",
+            path.display()
+        );
+    }
+    // SQLite reads a directory as "disk I/O error" — name the actual mistake instead.
+    if path.is_dir() {
+        bail!(
+            "{} is a directory, not a gpuviewer recording (.gpvr)",
             path.display()
         );
     }

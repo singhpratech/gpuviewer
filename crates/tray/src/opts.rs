@@ -53,7 +53,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let mut autostart: Option<Option<bool>> = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
-        let mut value = |flag: &str| it.next().ok_or_else(|| format!("{flag} needs a value"));
+        // A missing value, an empty one, or the NEXT FLAG swallowed as the value
+        // (`--db --mock` recorded into a file named "--mock") are all refused.
+        let mut value = |flag: &str| match it.next() {
+            Some(v) if v.is_empty() => Err(format!("{flag} needs a value (got an empty one)")),
+            Some(v) if v.starts_with("--") => {
+                Err(format!("{flag} needs a value (got the flag {v:?} instead)"))
+            }
+            Some(v) => Ok(v),
+            None => Err(format!("{flag} needs a value")),
+        };
         match a.as_str() {
             "--mock" => o.mock = true,
             "--db" => o.db = Some(PathBuf::from(value("--db")?)),
@@ -376,6 +385,27 @@ mod tests {
         ));
         assert!(p(&["--autostart", "maybe"]).is_err());
         assert!(p(&["--autostart"]).is_err());
+    }
+
+    /// Break-it regression: `--db --mock` took "--mock" as the database (the child then
+    /// recorded REAL GPUs into `<cwd>/--mock`, and an autostart entry named it), and
+    /// `--gpuviewer --mock` / `--db ""` were accepted the same way.
+    #[test]
+    fn value_flags_refuse_flags_and_empty_values() {
+        let p = |a: &[&str]| parse(a.iter().map(|s| s.to_string()));
+        for bad in [
+            &["--db", "--mock"][..],
+            &["--db", ""],
+            &["--gpuviewer", "--mock"],
+            &["--gpuviewer", ""],
+            &["--interval", "--mock"],
+            &["--autostart", "--mock"],
+        ] {
+            let err = p(bad).err().unwrap_or_else(|| panic!("{bad:?} accepted"));
+            assert!(err.contains("needs a value"), "{bad:?}: {err}");
+        }
+        // A path that merely contains dashes is fine.
+        assert!(matches!(p(&["--db", "./--x.db"]), Ok(Parsed::Run(_))));
     }
 
     #[test]

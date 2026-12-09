@@ -503,6 +503,20 @@ impl App {
         self.collector.paused.load(Ordering::Relaxed)
     }
 
+    /// The collector's shared state, for the torture tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn collector_shared(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<crate::collector::Shared>> {
+        std::sync::Arc::clone(&self.collector.shared)
+    }
+
+    /// The collector's pause flag, for the torture tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn collector_paused(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.collector.paused)
+    }
+
     /// The cached replay window when in replay mode. Rendering reads through here so a
     /// stale cache can never leak into the live view.
     pub fn replay_window(&self) -> Option<&ReplayWindow> {
@@ -556,13 +570,31 @@ impl App {
             let b = std::sync::Arc::clone(&base);
             std::panic::set_hook(Box::new(move |info| b(info)));
         }
-        let mut terminal = if zero_sized {
+        let init = if zero_sized {
             let (w, h) = FALLBACK_SIZE;
-            ratatui::init_with_options(TerminalOptions {
+            ratatui::try_init_with_options(TerminalOptions {
                 viewport: Viewport::Fixed(Rect::new(0, 0, w, h)),
             })
         } else {
-            ratatui::init()
+            ratatui::try_init()
+        };
+        // No terminal to draw on (cron, a service, no controlling tty): `ratatui::init`
+        // panicked here ("failed to initialize terminal", exit 101). Say what is wrong and
+        // name the modes that need no terminal — after undoing what did get set up and
+        // stopping the collector cleanly, so the recording still gets its stop mark.
+        let mut terminal = match init {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = ratatui::crossterm::terminal::disable_raw_mode();
+                let _ = std::panic::take_hook();
+                let b = std::sync::Arc::clone(&base);
+                std::panic::set_hook(Box::new(move |info| b(info)));
+                self.collector.shutdown();
+                anyhow::bail!(
+                    "cannot open a terminal for the TUI ({e}) — run it in a terminal, or use \
+                     --json / --once (or `gpuviewer report`) for scripts, services and pipes"
+                );
+            }
         };
         // Mouse capture must be released on EVERY way out, or the user's shell receives
         // raw mouse escape sequences after we exit: the normal return below, a UI-thread
@@ -582,7 +614,15 @@ impl App {
         if mouse {
             set_mouse_capture(false);
         }
-        ratatui::restore();
+        // NOT `ratatui::restore()`: on a hung-up terminal its failure is `eprintln!`ed to
+        // that same dead tty, which panics ("failed printing to stderr"), whose restoring
+        // panic hook prints again — a double panic, SIGABRT and a core dump, with the
+        // collector never stopped (no stop mark, recording tail lost). Nothing is
+        // listening, so a failed restore is simply ignored — and the Terminal is not
+        // dropped either: its Drop `eprintln!`s a failed show-cursor the same way.
+        if ratatui::try_restore().is_err() {
+            std::mem::forget(terminal);
+        }
         crate::signals::set_terminal_dirty(false);
         // A detached collector thread would be killed mid-recording when main returns —
         // losing the partial rollup tail AND the session's `recording_stopped` mark, so
@@ -593,7 +633,80 @@ impl App {
         res
     }
 
+    /// Wait up to `timeout` for terminal input: `Some(true)` when crossterm has an event
+    /// to read, `Some(false)` when none came, `None` when the terminal hung up.
+    ///
+    /// Why not just `event::poll`: crossterm 0.29's unix reader loops on `read()` until
+    /// it parses an event and never breaks on EOF — on a hung-up tty (the window closed,
+    /// an SSH session dropped) it spun at 100% CPU forever, inside the poll, so the loop
+    /// never got back to the SIGHUP flag either. Here crossterm is only ever asked with a
+    /// zero timeout, after `poll(2)` has shown the fd alive; the wait itself is ours, and
+    /// a POLLHUP ends the session. (Residual: a hangup landing in the microseconds
+    /// between our check and crossterm's read still spins — far from "every time".)
+    #[cfg(unix)]
+    fn poll_input_unix(timeout: Duration) -> Result<Option<bool>> {
+        enum Tty {
+            Ready,
+            Idle,
+            Gone,
+        }
+        fn wait(timeout: Duration) -> Tty {
+            let mut p = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+            // SAFETY: one valid pollfd on the stack, for the duration of the call.
+            let r = unsafe { libc::poll(&mut p, 1, ms) };
+            if r <= 0 {
+                // Timeout, or EINTR from a signal — the caller re-checks the flag.
+                Tty::Idle
+            } else if p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                Tty::Gone
+            } else {
+                Tty::Ready
+            }
+        }
+        if matches!(wait(Duration::ZERO), Tty::Gone) {
+            return Ok(None);
+        }
+        // Events crossterm already buffered (several keys from one read) never show on
+        // the fd again: drain those first.
+        if event::poll(Duration::ZERO)? {
+            return Ok(Some(true));
+        }
+        Ok(match wait(timeout) {
+            Tty::Gone => None,
+            Tty::Idle => Some(false),
+            Tty::Ready => Some(event::poll(Duration::ZERO)?),
+        })
+    }
+
+    /// See [`Self::poll_input_unix`]. crossterm reads stdin when it is a tty and opens
+    /// `/dev/tty` otherwise; only the former is `gated` (and is every normal launch).
+    /// Decided ONCE, at session start: after a hangup `isatty(0)` itself fails (EIO), so
+    /// asking per call would drop back to the spinning path exactly when it matters.
+    fn poll_input(gated: bool, timeout: Duration) -> Result<Option<bool>> {
+        #[cfg(unix)]
+        if gated {
+            return Self::poll_input_unix(timeout);
+        }
+        #[cfg(not(unix))]
+        let _ = gated;
+        Ok(Some(event::poll(timeout)?))
+    }
+
+    fn stdin_is_tty() -> bool {
+        #[cfg(unix)]
+        // SAFETY: isatty on fd 0 has no preconditions.
+        return unsafe { libc::isatty(0) } == 1;
+        #[cfg(not(unix))]
+        false
+    }
+
     fn event_loop(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
+        let gated = Self::stdin_is_tty();
         loop {
             // Re-query the timeline overview if the collector ticked since it was built
             // — a stale window presented as "ending now" would be a quiet lie.
@@ -619,7 +732,12 @@ impl App {
             if crate::signals::requested() {
                 return Ok(());
             }
-            if event::poll(Duration::from_millis(250))? {
+            let Some(ready) = Self::poll_input(gated, Duration::from_millis(250))? else {
+                // The terminal hung up (window closed, SSH dropped): there is no one to
+                // draw for — leave through the same door as `q`.
+                return Ok(());
+            };
+            if ready {
                 let ev = event::read()?;
                 if let TermEvent::Mouse(m) = ev {
                     self.handle_mouse(m);
@@ -1217,6 +1335,20 @@ impl App {
             .map(|id| store.processes_at(id, cursor_ms).unwrap_or_default())
             .collect();
         let events = store.events_between(from_ms, to_ms).unwrap_or_default();
+        // The story selection is an index into the window's events, and the window was
+        // just re-queried: carry it over by identity (the store's dedupe key), so a scrub
+        // never leaves it on a different event — or past the end of the new list. An
+        // event that left the window takes the selection with it.
+        let picked = self
+            .story_selected
+            .zip(self.replay.as_ref())
+            .and_then(|(i, w)| w.events.get(i))
+            .map(|e| (e.ts_ms, e.device.clone(), e.kind, e.title.clone()));
+        self.story_selected = picked.and_then(|(ts, dev, kind, title)| {
+            events.iter().position(|e| {
+                e.ts_ms == ts && e.device == dev && e.kind == kind && e.title == title
+            })
+        });
         self.replay = Some(ReplayWindow {
             from_ms,
             to_ms,
@@ -1928,6 +2060,74 @@ mod tests {
             BASE + 5_000,
             "only the fact is selectable"
         );
+        cleanup(&path);
+    }
+
+    /// Break-it regression (key mash, 16 devices): scrubbing re-queries the replay window,
+    /// but the story selection was a bare index into the OLD window's events — after a
+    /// scrub it highlighted (and Enter jumped to) a different event, or pointed past the
+    /// end of the new list. The selection must follow the same event, or clear once that
+    /// event leaves the window.
+    #[test]
+    fn replay_scrub_keeps_the_story_selection_on_the_same_event() {
+        let path = scratch_path();
+        let collector = test_collector(Some(path.clone()));
+        let dev = collector.shared.lock().unwrap().infos[0].id.clone();
+        {
+            let (store, _) = SqliteStore::open(&path).unwrap();
+            let mut rec = Recorder::new(store);
+            rec.store_mut()
+                .register_device(&dev, "Seeded GPU", Vendor::Unknown, Some(24 << 30))
+                .unwrap();
+            // 40 minutes of buckets, one event every minute.
+            for s in 0..(40 * 6) {
+                rec.observe(&dev, &full_sample(BASE + s * 10_000, 50.0), &[]);
+            }
+            let evs: Vec<Event> = (1..40)
+                .map(|m| {
+                    let mut e = throttle_event(BASE + m * 60_000 + 500, &dev);
+                    e.title = format!("event at minute {m}");
+                    e
+                })
+                .collect();
+            rec.record_events(&evs);
+            rec.flush();
+        }
+        let mut app = App::new(collector);
+        app.handle_key(KeyCode::Char('r'));
+        assert_eq!(app.mode, Mode::Replay);
+        // Select the newest event in the window (the last row).
+        app.handle_key(KeyCode::Char('G'));
+        for _ in 0..20 {
+            app.handle_key(KeyCode::Down);
+        }
+        let picked = {
+            let w = app.replay_window().unwrap();
+            w.events[app.story_selected.expect("a row is selected")].clone()
+        };
+        // Scrub back one step at a time: while the picked event is in the window, the
+        // selection stays on it; once it leaves, nothing is selected.
+        for step in 0..40 {
+            app.handle_key(KeyCode::Left);
+            let w = app.replay_window().unwrap();
+            match app.story_selected {
+                Some(i) => {
+                    let e = w
+                        .events
+                        .get(i)
+                        .unwrap_or_else(|| panic!("step {step}: row {i} of {}", w.events.len()));
+                    assert_eq!(
+                        (e.ts_ms, &e.title),
+                        (picked.ts_ms, &picked.title),
+                        "step {step}: the selection moved to a different event"
+                    );
+                }
+                None => assert!(
+                    !w.events.iter().any(|e| e.ts_ms == picked.ts_ms),
+                    "step {step}: the selection was dropped while its event is still listed"
+                ),
+            }
+        }
         cleanup(&path);
     }
 

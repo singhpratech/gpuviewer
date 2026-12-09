@@ -342,12 +342,15 @@ fn spawn_child(
         let (status, stop) = (Arc::clone(status), Arc::clone(&stop));
         readers.push(std::thread::spawn(move || {
             let mut r = BufReader::new(out);
-            let mut line = String::new();
+            let mut line = Vec::new();
             loop {
                 line.clear();
-                match r.read_line(&mut line) {
+                // Bytes, not `read_line`: a non-UTF-8 line made `read_line` fail, which
+                // ended this reader, closed the pipe and killed the child on its next
+                // write. Junk is just another line that does not parse.
+                match r.read_until(b'\n', &mut line) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => set(&status, |s| s.apply_line(&line)),
+                    Ok(_) => set(&status, |s| s.apply_line(&String::from_utf8_lossy(&line))),
                 }
                 if cfg!(not(unix)) && stop.load(Ordering::SeqCst) {
                     break; // dropping `r` closes the pipe: the child's next write ends it
@@ -358,10 +361,14 @@ fn spawn_child(
     if let Some(err) = child.stderr.take() {
         let status = Arc::clone(status);
         readers.push(std::thread::spawn(move || {
-            for line in BufReader::new(err).lines() {
+            // Split on bytes for the same reason as stdout: a non-UTF-8 stderr line must
+            // not close the pipe under the child.
+            for line in BufReader::new(err).split(b'\n') {
                 let Ok(line) = line else { break };
+                let line = String::from_utf8_lossy(&line);
+                let line = line.trim_end_matches('\r');
                 log!("{line}");
-                set(&status, |s| s.push_stderr(&line));
+                set(&status, |s| s.push_stderr(line));
             }
         }));
     }
@@ -529,6 +536,41 @@ while :; do sleep 0.05; done
             assert!(Instant::now() < deadline, "never restarted");
             std::thread::sleep(Duration::from_millis(20));
         }
+        sup.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Break-it regression: one line of non-UTF-8 bytes on the child's stdout ended the
+    /// stdout reader (`read_line` fails on invalid UTF-8), which closed the pipe, which
+    /// killed the child on its next write — a junk line became a crash/restart loop. A
+    /// line that does not parse is skipped like any other unparseable line.
+    #[test]
+    fn a_non_utf8_line_is_skipped_not_fatal() {
+        let _serial = serial();
+        let dir = scratch("sup-junk");
+        let count = dir.join("count");
+        let bin = fake_gpuviewer(
+            &dir,
+            &format!(
+                "echo x >> '{c}'\ntrap 'exit 0' TERM\necho '{FRAME}'\n\
+                 printf '\\377\\376 not utf-8\\n'\necho '{FRAME}'\necho '{FRAME}'\n\
+                 while :; do sleep 0.05; done\n",
+                c = count.display()
+            ),
+        );
+        let status = Arc::new(Mutex::new(Status::default()));
+        let b = bin.clone();
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), move || {
+            Some(b.clone())
+        });
+        wait_for(&status, "the frames after the junk line", |s| s.frames >= 3);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(status.lock().unwrap().collector, Collector::Running);
+        assert_eq!(
+            std::fs::read_to_string(&count).unwrap().lines().count(),
+            1,
+            "the child was never restarted"
+        );
         sup.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

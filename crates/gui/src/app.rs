@@ -147,6 +147,9 @@ pub enum Message {
     TrayLaunched(TrayLaunch),
     Key(Key),
     DismissToast,
+    /// A dead live child's backoff elapsed: start generation `.0` + 1 (ignored when a
+    /// newer restart already happened).
+    RestartChild(u32),
 }
 
 /// Where recording stands, for the header pill.
@@ -243,6 +246,39 @@ pub struct App {
     /// Tests pin the wall clock.
     pub fixed_now: Option<u64>,
     last_db_poll: u64,
+    /// Restarting a live child that died (the tray's policy, mirrored).
+    pub child_restart: ChildRestart,
+}
+
+/// The live child's restart policy: a child that ended — crashed, or never started — is
+/// restarted after `backoff_ms`, doubling from [`CHILD_RESTART_MIN_MS`] to
+/// [`CHILD_RESTART_MAX_MS`]; one that ran [`CHILD_HEALTHY_RUN_MS`] resets it. Without
+/// this, one collector crash left the live view frozen behind a STALE pill until the
+/// window was reopened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildRestart {
+    /// Part of the child's [`ChildSpec`]: bumping it starts a new child.
+    pub generation: u32,
+    pub backoff_ms: u64,
+    /// When the current child started (wall ms), for the healthy-run reset.
+    pub started_ms: Option<u64>,
+    /// When the pending restart fires (wall ms), shown on the dashboard.
+    pub due_ms: Option<u64>,
+}
+
+pub const CHILD_RESTART_MIN_MS: u64 = 1_000;
+pub const CHILD_RESTART_MAX_MS: u64 = 60_000;
+pub const CHILD_HEALTHY_RUN_MS: u64 = 60_000;
+
+impl Default for ChildRestart {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            backoff_ms: CHILD_RESTART_MIN_MS,
+            started_ms: None,
+            due_ms: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,6 +360,7 @@ impl App {
             toast: None,
             fixed_now: None,
             last_db_poll: 0,
+            child_restart: ChildRestart::default(),
         }
     }
 
@@ -354,6 +391,7 @@ impl App {
             args: self
                 .opts
                 .child_args(self.interval_ms(), !self.tray_owns_recording()),
+            generation: self.child_restart.generation,
         }
     }
 
@@ -446,7 +484,20 @@ impl App {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::Feed(f) => self.on_feed(f),
+            Message::Feed(f) => return self.on_feed(f),
+            Message::RestartChild(g) => {
+                if g == self.child_restart.generation
+                    && matches!(self.child, ChildState::Exited(_) | ChildState::Failed(_))
+                {
+                    // Re-resolve: a binary installed (or fixed) meanwhile is picked up.
+                    if let Some(bin) = cli::resolve_gpuviewer(&self.opts) {
+                        self.gpuviewer_bin = Some(bin);
+                    }
+                    self.child_restart.generation = g.wrapping_add(1);
+                    self.child_restart.due_ms = None;
+                    self.child = ChildState::Starting;
+                }
+            }
             Message::Heartbeat => {
                 let now = self.now();
                 if now.saturating_sub(self.last_db_poll) >= 10_000 {
@@ -534,14 +585,14 @@ impl App {
             }
             Message::ReplayStep(d) => {
                 let (a, b) = self.replay.span.unwrap_or((0, u64::MAX));
-                self.replay.at = ((self.replay.at as i64 + d).max(0) as u64).clamp(a, b);
+                self.replay.at = self.replay.at.saturating_add_signed(d).clamp(a, b);
                 self.load_replay();
             }
             Message::ReplayEvent(next) => {
                 let at = self.replay.at;
                 let evs = self.db.as_ref().map(|db| {
                     if next {
-                        db.events(at + 1, self.now())
+                        db.events(at.saturating_add(1), self.now())
                     } else {
                         db.events(0, at.saturating_sub(1))
                     }
@@ -639,9 +690,12 @@ impl App {
         Task::none()
     }
 
-    fn on_feed(&mut self, f: Feed) {
+    fn on_feed(&mut self, f: Feed) -> Task<Message> {
         match f {
-            Feed::Started { pid } => self.child = ChildState::Running(pid),
+            Feed::Started { pid } => {
+                self.child = ChildState::Running(pid);
+                self.child_restart.started_ms = Some(self.now());
+            }
             Feed::Line(Line::Frame(fr)) => {
                 let first = self.model.frames == 0;
                 self.model.fold_frame(*fr);
@@ -657,9 +711,41 @@ impl App {
                     self.notes.remove(0);
                 }
             }
-            Feed::Exited(m) => self.child = ChildState::Exited(m),
-            Feed::Failed(m) => self.child = ChildState::Failed(m),
+            Feed::Exited(m) => {
+                self.child = ChildState::Exited(m);
+                return self.schedule_child_restart();
+            }
+            Feed::Failed(m) => {
+                self.child = ChildState::Failed(m);
+                return self.schedule_child_restart();
+            }
         }
+        Task::none()
+    }
+
+    /// Arm the restart of a dead live child after the current backoff (see
+    /// [`ChildRestart`]), then double the backoff — unless the child ran long enough to
+    /// count as healthy, which resets it first.
+    fn schedule_child_restart(&mut self) -> Task<Message> {
+        let now = self.now();
+        let r = &mut self.child_restart;
+        if r.started_ms
+            .take()
+            .is_some_and(|s| now.saturating_sub(s) >= CHILD_HEALTHY_RUN_MS)
+        {
+            r.backoff_ms = CHILD_RESTART_MIN_MS;
+        }
+        let delay = r.backoff_ms;
+        r.backoff_ms = (r.backoff_ms * 2).min(CHILD_RESTART_MAX_MS);
+        r.due_ms = Some(now + delay);
+        let g = r.generation;
+        Task::perform(
+            procs::blocking(move || {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                Ok(())
+            }),
+            move |_: Result<(), String>| Message::RestartChild(g),
+        )
     }
 
     fn on_key(&mut self, k: Key) -> Task<Message> {
@@ -832,7 +918,10 @@ impl App {
         }
         r.sel = r.sel.min(r.devices.len().saturating_sub(1));
         let at = r.at;
-        let (from, to) = (at.saturating_sub(45 * 60_000), at + 15 * 60_000);
+        let (from, to) = (
+            at.saturating_sub(45 * 60_000),
+            at.saturating_add(15 * 60_000),
+        );
         r.window = (from, to);
         r.rows.clear();
         r.procs.clear();
@@ -1051,6 +1140,46 @@ mod tests {
         assert_eq!(app.model.frames, 1);
         let _ = app.update(Message::Feed(Feed::Exited("gone".into())));
         assert_eq!(app.child, ChildState::Exited("gone".into()));
+    }
+
+    /// Break-it regression: a live child that died (crash, killed, junk) was never
+    /// restarted — the dashboard froze behind a STALE pill until the window was reopened.
+    /// It is restarted on a doubling backoff (the tray's policy), a stale restart timer
+    /// is ignored, and a child that ran a healthy minute resets the backoff.
+    #[test]
+    fn a_dead_child_is_restarted_on_a_backoff() {
+        let mut app = App::with(Options::default(), Settings::default());
+        app.fixed_now = Some(1_000_000);
+        app.child = ChildState::Starting;
+        let g0 = app.child_spec().generation;
+        let mut delays = Vec::new();
+        for _ in 0..8 {
+            let _ = app.update(Message::Feed(Feed::Started { pid: 7 }));
+            let _ = app.update(Message::Feed(Feed::Exited("gpuviewer exited (1)".into())));
+            let due = app.child_restart.due_ms.expect("a restart is armed");
+            delays.push(due - app.now());
+            let g = app.child_restart.generation;
+            // A timer from an older generation must not restart anything.
+            let _ = app.update(Message::RestartChild(g.wrapping_sub(1)));
+            assert!(matches!(app.child, ChildState::Exited(_)));
+            let _ = app.update(Message::RestartChild(g));
+            assert_eq!(app.child, ChildState::Starting);
+            assert_eq!(
+                app.child_spec().generation,
+                g + 1,
+                "a new spec = a new child"
+            );
+        }
+        assert_eq!(
+            delays,
+            [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+        );
+        assert_ne!(app.child_spec().generation, g0);
+        // A child that ran a healthy minute before dying restarts quickly again.
+        let _ = app.update(Message::Feed(Feed::Started { pid: 8 }));
+        app.fixed_now = Some(1_000_000 + CHILD_HEALTHY_RUN_MS);
+        let _ = app.update(Message::Feed(Feed::Failed("boom".into())));
+        assert_eq!(app.child_restart.due_ms, Some(app.now() + 1_000));
     }
 
     #[test]

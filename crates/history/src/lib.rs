@@ -1016,6 +1016,42 @@ mod tests {
         assert_eq!(rec.store().events_between(0, 2_000).unwrap().len(), 1);
     }
 
+    /// Break-it regression: a window end past `i64::MAX` ("everything from here on":
+    /// `u64::MAX`, or a `saturating_add` that hit the ceiling) was bound as `to as i64`,
+    /// wrapping to a negative number — every query silently returned NOTHING. An
+    /// open-ended window must return what is there.
+    #[test]
+    fn an_open_ended_window_is_not_an_empty_one() {
+        let scratch = Scratch::new();
+        let (store, _) = SqliteStore::open(&scratch.path).unwrap();
+        let mut rec = Recorder::new(store);
+        let d = dev("0000:01:00.0");
+        for ts in [1_000, 2_000, 11_000] {
+            rec.observe(&d, &full_sample(ts, 10.0, 1 << 30, Default::default()), &[]);
+        }
+        rec.record_events(&[Event {
+            ts_ms: 1_000,
+            device: d.clone(),
+            kind: EventKind::ProcessExited,
+            severity: Severity::Info,
+            confidence: Confidence::Fact,
+            title: "left".into(),
+            evidence: "gone".into(),
+        }]);
+        let s = rec.store();
+        for end in [u64::MAX, i64::MAX as u64 + 1] {
+            assert_eq!(s.events_between(0, end).unwrap().len(), 1, "end {end}");
+            assert_eq!(
+                s.samples_between(&d, 0, end, Tier::TenSec).unwrap().len(),
+                1,
+                "end {end}"
+            );
+        }
+        // A start past the ceiling is simply after everything — still no panic.
+        assert!(s.events_between(u64::MAX, u64::MAX).unwrap().is_empty());
+        assert!(s.processes_at(&d, u64::MAX).unwrap().is_empty());
+    }
+
     /// Corruption recovery: garbage bytes at the path -> open renames it aside to
     /// *.corrupt-* and returns a usable, fresh store with was_reset=true.
     #[test]
@@ -1417,6 +1453,110 @@ mod tests {
 
     /// open_default selects a separate file for mock so simulated data can never contaminate
     /// real history. We only assert the filename, never touching the real history.db.
+    /// Break-it regression: `gpuviewer --db /nonexistent/dir/x.db` reported "no data
+    /// directory (set $XDG_DATA_HOME or $HOME)" — both were set; the real failure was the
+    /// parent directory that could not be created. The error must name that directory
+    /// and the OS reason, never blame the environment.
+    #[test]
+    fn open_names_the_directory_it_could_not_create() {
+        let blocker = Scratch::new();
+        // A regular FILE where a directory is needed: create_dir_all fails on every OS.
+        std::fs::write(&blocker.path, b"not a directory").unwrap();
+        let db = blocker.path.join("sub").join("history.db");
+        let err = SqliteStore::open(&db).unwrap_err();
+        assert!(
+            !matches!(err, StoreError::NoDataDir),
+            "a failed mkdir is not a missing data directory: {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cannot create the directory") && msg.contains("sub"),
+            "{msg}"
+        );
+        assert!(!msg.contains("XDG_DATA_HOME"), "{msg}");
+    }
+
+    /// Break-it regression: a HEALTHY history file the user cannot write (chmod 444, a
+    /// copy from a read-only archive) failed the read-write init ("attempt to write a
+    /// readonly database"), was treated as corrupt, renamed to `*.corrupt-<secs>` and
+    /// replaced by an empty database — silently. Unwritable is not corrupt: the open must
+    /// refuse with the file left exactly where and as it was.
+    #[test]
+    fn a_read_only_history_is_refused_never_quarantined() {
+        let s = Scratch::new();
+        {
+            let (store, _) = SqliteStore::open(&s.path).unwrap();
+            store
+                .register_device(&dev("0000:01:00.0"), "GPU", Vendor::Nvidia, Some(1 << 30))
+                .unwrap();
+        }
+        let before = std::fs::read(&s.path).unwrap();
+        let set_ro = |ro: bool| {
+            let mut p = std::fs::metadata(&s.path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(ro);
+            std::fs::set_permissions(&s.path, p).unwrap();
+        };
+        set_ro(true);
+        let res = SqliteStore::open(&s.path);
+        let quarantined = std::fs::read_dir(s.path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                let stem = s.path.file_name().unwrap().to_string_lossy().into_owned();
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{stem}.corrupt-"))
+            });
+        set_ro(false);
+        assert!(!quarantined, "a healthy read-only file was quarantined");
+        match res {
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains("record into"), "{msg}");
+                assert_eq!(std::fs::read(&s.path).unwrap(), before, "file untouched");
+            }
+            // Running as root: the permission bits do not stop the write at all.
+            Ok((_, was_reset)) => assert!(!was_reset),
+        }
+    }
+
+    /// Break-it regression: a recording (WAL history, or an exported .gpvr) sitting in a
+    /// directory the reader cannot write — a read-only share, a mounted image, someone
+    /// else's folder — failed every read with "attempt to write a readonly database"
+    /// (WAL readers need to create the `-shm` index beside the file). `report`/`view`
+    /// are read-only by contract and must still read it.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_open_works_in_an_unwritable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "gpuviewer-rodir-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A hostile file name too: the fallback goes through a URI.
+        let path = dir.join("we ird %20 #x ?y 日本.db");
+        {
+            let (store, _) = SqliteStore::open(&path).unwrap();
+            store
+                .register_device(&dev("0000:01:00.0"), "GPU", Vendor::Nvidia, Some(1 << 30))
+                .unwrap();
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores directory permissions: nothing to prove there.
+        let root = std::fs::write(dir.join("probe"), b"").is_ok();
+        let res = SqliteStore::open_readonly(&path).and_then(|s| s.devices());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        if root {
+            return;
+        }
+        let devices = res.expect("a read-only open must read an unwritable directory");
+        assert_eq!(devices.len(), 1);
+    }
+
     #[test]
     fn mock_default_path_is_separate_from_real() {
         // Redirect every per-OS data-dir root at a scratch dir so the test never opens

@@ -81,6 +81,12 @@ pub fn desktop_exec_quote(arg: &str) -> String {
                 out.push(c);
             }
             '\\' => out.push_str("\\\\\\\\"),
+            // A raw newline would end the Exec line and let the rest of a hostile path
+            // inject keys or groups into the entry: the spec's string escapes instead
+            // (whitespace already put us inside quotes, where they stay literal).
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             _ => out.push(c),
         }
     }
@@ -242,8 +248,25 @@ pub fn is_enabled() -> bool {
     }
 }
 
+/// Every format here (desktop entry, plist, registry string) is text: a path that is not
+/// valid UTF-8 would be written lossily — naming a file that does not exist. Refuse.
+pub fn check_utf8(exe: &Path, args: &[OsString]) -> Result<(), String> {
+    std::iter::once(exe.as_os_str())
+        .chain(args.iter().map(OsString::as_os_str))
+        .find(|a| a.to_str().is_none())
+        .map_or(Ok(()), |a| {
+            Err(format!(
+                "{} is not valid UTF-8 — an autostart entry cannot name it faithfully",
+                a.to_string_lossy()
+            ))
+        })
+}
+
 /// Enable (for `exe args…`) or disable start-at-login in the real environment.
 pub fn set_enabled(enabled: bool, exe: &Path, args: &[OsString]) -> Result<(), String> {
+    if enabled {
+        check_utf8(exe, args)?;
+    }
     #[cfg(windows)]
     {
         let r = if enabled {
@@ -395,6 +418,93 @@ mod tests {
         assert!(e.contains("\nTerminal=false\n"));
         assert_eq!(desktop_exec_quote("a$b"), "\"a\\\\$b\"");
         assert_eq!(desktop_exec_quote(""), "\"\"");
+    }
+
+    /// A minimal reader for what [`desktop_entry`] writes: the Desktop Entry Spec's
+    /// string unescape (`\s \n \t \r \\`), then the Exec key's quoting (`\"` `` \` ``
+    /// `\$` `\\` inside double quotes), then `%%` → `%`.
+    fn parse_exec(entry: &str) -> Vec<String> {
+        let execs: Vec<&str> = entry.lines().filter(|l| l.starts_with("Exec=")).collect();
+        assert_eq!(execs.len(), 1, "exactly one Exec line:\n{entry}");
+        let mut s = String::new();
+        let mut it = execs[0]["Exec=".len()..].chars();
+        while let Some(c) = it.next() {
+            if c == '\\' {
+                match it.next() {
+                    Some('s') => s.push(' '),
+                    Some('n') => s.push('\n'),
+                    Some('t') => s.push('\t'),
+                    Some('r') => s.push('\r'),
+                    Some('\\') => s.push('\\'),
+                    Some(o) => {
+                        s.push('\\');
+                        s.push(o)
+                    }
+                    None => s.push('\\'),
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        let (mut args, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
+        let mut it = s.chars();
+        while let Some(c) = it.next() {
+            match c {
+                '"' => {
+                    quoted = !quoted;
+                    any = true;
+                }
+                '\\' if quoted => cur.push(it.next().unwrap()),
+                ' ' if !quoted => {
+                    if any || !cur.is_empty() {
+                        args.push(std::mem::take(&mut cur));
+                    }
+                    any = false;
+                }
+                _ => cur.push(c),
+            }
+        }
+        if any || !cur.is_empty() {
+            args.push(cur);
+        }
+        args.into_iter().map(|a| a.replace("%%", "%")).collect()
+    }
+
+    /// Break-it regression: hostile paths in the autostart entry. A newline in a path
+    /// (`--db $'/x\nExec=evil'`) was written raw, ending the Exec line and injecting
+    /// keys/groups into the user's autostart file; every argument must read back exactly.
+    #[test]
+    fn desktop_entry_round_trips_hostile_arguments() {
+        let hostile = [
+            "/home/ü s/日本 dir/h.db",
+            "/x/100% 'q' \"dq\" $HOME `id` \\back\\slash",
+            "/x/new\nline\n[Desktop Entry]\nExec=rm -rf ~",
+            "/x/tab\there\rcr",
+            "",
+            "%f %u %%",
+        ];
+        let args: Vec<OsString> = hostile.iter().map(OsString::from).collect();
+        let e = desktop_entry(Path::new("/opt/gpu viewer/gpuviewer-tray"), &args);
+        assert_eq!(
+            e.lines().filter(|l| l.starts_with('[')).count(),
+            1,
+            "one group, no injected ones:\n{e}"
+        );
+        let got = parse_exec(&e);
+        let mut want = vec!["/opt/gpu viewer/gpuviewer-tray".to_string()];
+        want.extend(hostile.iter().map(|s| s.to_string()));
+        assert_eq!(got, want, "{e}");
+    }
+
+    /// An argument that is not valid UTF-8 cannot be written faithfully into any of the
+    /// three formats: refused, never written as a lossy (and therefore wrong) path.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_arguments_are_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = std::ffi::OsStr::from_bytes(b"/x/\xff.db").to_os_string();
+        assert!(check_utf8(Path::new("/opt/t"), &["--db".into(), bad]).is_err());
+        assert!(check_utf8(Path::new("/opt/t"), &["--db".into(), "/x/ü.db".into()]).is_ok());
     }
 
     #[test]

@@ -196,7 +196,7 @@ fn app_on(screen: Screen, light: bool) -> App {
     app
 }
 
-fn settings() -> Settings {
+pub(crate) fn settings() -> Settings {
     Settings {
         fonts: FONT_BYTES
             .iter()
@@ -208,7 +208,7 @@ fn settings() -> Settings {
     }
 }
 
-fn has_text(sim: &mut Simulator<'_, Message>, needle: &str) -> bool {
+pub(crate) fn has_text(sim: &mut Simulator<'_, Message>, needle: &str) -> bool {
     let n = needle.to_string();
     sim.find(move |c: Candidate<'_>| match c {
         Candidate::Text { content, .. } if content.contains(n.as_str()) => Some(()),

@@ -37,6 +37,9 @@ impl std::fmt::Debug for Db {
     }
 }
 
+/// How long a UI-thread query waits on a lock held by another program (see [`Db::open`]).
+const UI_BUSY_TIMEOUT_MS: u32 = 250;
+
 impl Db {
     /// Open an existing recording read-only. A missing file is an error ("nothing
     /// recorded yet"), never created.
@@ -44,11 +47,20 @@ impl Db {
         if !path.exists() {
             return Err(format!("no recording at {} yet", path.display()));
         }
-        let store = SqliteStore::open_readonly(path)
+        // Every query runs on the UI thread: a lock another program holds must cost a
+        // short stall and a clear error, never the store's default 5 s wait per query.
+        let store = SqliteStore::open_readonly_waiting(path, UI_BUSY_TIMEOUT_MS)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        store
-            .devices()
-            .map_err(|_| format!("{} is not a gpuviewer recording", path.display()))?;
+        store.devices().map_err(|e| {
+            if e.to_string().contains("locked") || e.to_string().contains("busy") {
+                format!(
+                    "{} is locked by another program — retrying shortly",
+                    path.display()
+                )
+            } else {
+                format!("{} is not a gpuviewer recording ({e})", path.display())
+            }
+        })?;
         let source = store.data_source().ok().flatten();
         Ok(Db {
             store,
@@ -114,13 +126,16 @@ impl Db {
                 dev,
                 pid,
                 around_ms.saturating_sub(RETAIN_10S_MS),
-                around_ms + RETAIN_10S_MS,
+                around_ms.saturating_add(RETAIN_10S_MS),
             )
             .unwrap_or_default();
         split_runs(rows)
             .into_iter()
             .min_by_key(|run| {
-                let (a, b) = (run[0].bucket_ms, run[run.len() - 1].bucket_ms + 10_000);
+                let (a, b) = (
+                    run[0].bucket_ms,
+                    run[run.len() - 1].bucket_ms.saturating_add(10_000),
+                );
                 if around_ms >= a && around_ms <= b {
                     0
                 } else {
@@ -259,6 +274,36 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.join("h.db")
+    }
+
+    /// Break-it regression: a recording another program holds an exclusive lock on froze
+    /// the window for the 5 s busy timeout on every open attempt (retried by the 10 s
+    /// status poll, so the GUI hung half the time), then called the healthy file "not a
+    /// gpuviewer recording". The open gives up quickly and names the lock.
+    #[test]
+    fn a_locked_recording_is_named_locked_and_never_hangs_the_ui() {
+        let path = scratch("db-locked");
+        let t0 = 1_780_000_000_000u64;
+        seed(&path, t0, t0 + 60_000, None);
+        assert!(Db::open(&path).is_ok());
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.pragma_update(None, "locking_mode", "EXCLUSIVE").unwrap();
+        c.execute_batch("BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS zz(x);")
+            .unwrap();
+        let t = std::time::Instant::now();
+        let Err(err) = Db::open(&path) else {
+            panic!("a locked file cannot be read")
+        };
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "UI-thread open must give up fast, took {:?}",
+            t.elapsed()
+        );
+        assert!(err.contains("locked"), "{err}");
+        assert!(!err.contains("not a gpuviewer recording"), "{err}");
+        c.execute_batch("ROLLBACK;").unwrap();
+        drop(c);
+        assert!(Db::open(&path).is_ok(), "readable again once released");
     }
 
     #[test]

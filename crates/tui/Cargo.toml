@@ -29,6 +29,12 @@ chrono.workspace = true
 # transitively via crossterm on unix; pure Rust + libc, no C shim.
 signal-hook = "0.3"
 
+# app.rs: poll(2) the terminal fd for POLLHUP before handing it to crossterm — crossterm
+# 0.29 spins forever at 100% CPU on a hung-up tty (its read loop never breaks on EOF), so a
+# closed terminal window left the TUI running unkillable-by-SIGHUP. Bindings only, no C.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # build.rs gates on env CARGO_CFG_TARGET_OS == "windows" (build scripts run on the HOST —
 # design §8) and embeds docs/assets/icon/gpuviewer.ico via rc.exe on windows-latest.
 [target.'cfg(target_os = "windows")'.build-dependencies]
