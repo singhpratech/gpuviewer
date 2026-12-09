@@ -24,7 +24,12 @@ pub const STALL_FLOOR_MS: u64 = 5_000;
 /// running a 60s `--interval` (or `interval_ms` in its config) gets 180s, not a false
 /// "not current" half the time.
 pub fn stale_after_ms(cadence_ms: u64) -> u64 {
-    (3 * cadence_ms.max(BACKOFF_CAP_MS)).max(STALL_FLOOR_MS)
+    // Saturating: the cadence is learned from frame stamps, and a frame pair straddling
+    // a wall clock set near the u64 edge overflowed this (a debug panic in the tray).
+    cadence_ms
+        .max(BACKOFF_CAP_MS)
+        .saturating_mul(3)
+        .max(STALL_FLOOR_MS)
 }
 
 /// At most this many GPU lines in a tooltip; the rest are summarized as "+N more".
@@ -882,5 +887,78 @@ mod tests {
     fn truncate_is_char_safe() {
         assert_eq!(truncate("héllo wörld", 6), "héllo…");
         assert_eq!(truncate("short", 10), "short");
+    }
+
+    /// Break-it: the child's stdout is folded line by line. Mutated/garbage/hostile lines
+    /// (wrong types, NaN-ish numbers, stamps at the u64 edges, multibyte names) must never
+    /// panic the tray, and the tooltip stays within its cap. Frames stamped 0 then
+    /// u64::MAX taught a ~u64::MAX cadence and `3 × cadence` overflowed.
+    #[test]
+    fn hostile_ndjson_never_panics_the_tray() {
+        let mut s = running();
+        s.apply_line(&frame(FULL).replace('\n', "").replace("1000000", "0"));
+        s.apply_line(
+            &frame(FULL)
+                .replace('\n', "")
+                .replace("1000000", &u64::MAX.to_string()),
+        );
+        let _ = s.stale_after_ms();
+        let _ = s.stale(0);
+        let _ = s.stale(u64::MAX);
+        assert_eq!(stale_after_ms(u64::MAX), u64::MAX);
+
+        let base = frame(FULL).replace('\n', "");
+        let event = r#"{"v":1,"type":"event","ts_ms":5,"device":"0000:01:00.0","kind":"recording_degraded","severity":"critical","confidence":"fact","title":"t","evidence":"e"}"#;
+        let tokens = [
+            "null",
+            "-1",
+            "1e400",
+            "\"日本🙂\"",
+            "{}",
+            "[]",
+            "true",
+            "18446744073709551616",
+            "\"",
+            ",",
+            ":",
+            "}",
+            "{",
+            "\\u0000",
+        ];
+        let mut x: u64 = 0x7A5;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..20_000 {
+            let src = if next() % 2 == 0 { &base } else { event };
+            let mut line: Vec<char> = src.chars().collect();
+            for _ in 0..=(next() % 4) {
+                if line.is_empty() {
+                    break;
+                }
+                let i = (next() as usize) % line.len();
+                match next() % 3 {
+                    0 => {
+                        line.remove(i);
+                    }
+                    1 => line.truncate(i),
+                    _ => {
+                        let t = tokens[(next() as usize) % tokens.len()];
+                        for (k, c) in t.chars().enumerate() {
+                            line.insert(i + k, c);
+                        }
+                    }
+                }
+            }
+            let line: String = line.into_iter().collect();
+            s.apply_line(&line);
+            let now = next();
+            let _ = icon_state(&s, now);
+            let tip = tooltip_text(&s, now, Some(127));
+            assert!(tip.chars().count() <= 127, "{tip}");
+        }
     }
 }

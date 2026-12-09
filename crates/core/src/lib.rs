@@ -182,7 +182,7 @@ pub(crate) mod fuzz {
             let n = self.below(max_len as u64 + 1) as usize;
             let mut s = String::new();
             for _ in 0..n {
-                s.push_str(self.pick(ALPHABET));
+                s.push_str(self.pick::<&str>(ALPHABET));
             }
             s
         }

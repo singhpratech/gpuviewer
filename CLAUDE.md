@@ -426,6 +426,16 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   `package-archive.sh`, `verify-release-assets.sh` and `AppRun` against stub binaries
   (serialized — a parallel fork + exec races to ETXTBSY), and on Linux proves AppRun holds
   the AppImage mount while a detached child still runs from it.
+- Parser fuzzing is hand-rolled and fixed-seed (no proptest dep): `gpuviewer_core::fuzz::Rng`
+  (`#[cfg(test)]` in `lib.rs`) drives a `mod fuzz` in proc_meta/host/kmsg/amd/intel/apple/
+  events; tray `status.rs`, gui `wire.rs`/`settings.rs` and tui `config.rs` carry their own
+  inline xorshift. Invariants: never panic; utilizations `None` or finite 0..=100; garbage
+  reads as `None`, never a wrapped/saturated number. Add a case when adding a parser.
+- Scale: `collector::scale` is an `#[ignore]`d measurement harness (16 GPUs × 5,000
+  processes, synthetic 1 s clock): `cargo test --release -p gpuviewer-tui --bin gpuviewer --
+  --ignored scale_ --nocapture` (`GPV_SCALE_TICKS`/`GPV_SCALE_DB`/`GPV_SCALE_NO_PERSIST`).
+  It still FAILS its interval bound with recording on — the 10 s boundary tick writes 80k
+  process rows synchronously; moving store writes off the collection thread is the open fix.
 - Real-hardware smoke tests are a manual pre-release checklist (`docs/release-checklist.md`),
   not CI.
 

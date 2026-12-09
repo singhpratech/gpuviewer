@@ -81,7 +81,7 @@ impl Device {
         let first = self
             .series
             .iter()
-            .find(|s| s.ts_ms + window_ms >= t1 && s.mem_used_bytes.is_some())?;
+            .find(|s| s.ts_ms.saturating_add(window_ms) >= t1 && s.mem_used_bytes.is_some())?;
         let (t0, m0) = (first.ts_ms, first.mem_used_bytes?);
         if t1.saturating_sub(t0) < 20_000 {
             return None;
@@ -112,9 +112,16 @@ impl Device {
                 self.throttle_since = None;
             }
         }
-        let cutoff = s.ts_ms.saturating_sub(LIVE_WINDOW_MS);
+        let (now, cutoff) = (s.ts_ms, s.ts_ms.saturating_sub(LIVE_WINDOW_MS));
         self.series.push_back(s);
-        while self.series.front().is_some_and(|f| f.ts_ms < cutoff) {
+        // Older than the window — or AHEAD of the newest sample (the wall clock stepped
+        // back): a frame from a corrected forward jump otherwise sat at the front, never
+        // older than the cutoff, and nothing behind it was ever evicted again.
+        while self
+            .series
+            .front()
+            .is_some_and(|f| f.ts_ms < cutoff || f.ts_ms > now)
+        {
             self.series.pop_front();
         }
     }
@@ -179,7 +186,7 @@ impl LiveModel {
     pub fn stale_for(&self, now_ms: u64, interval_ms: u64) -> Option<u64> {
         let last = self.last_frame_ms?;
         let cadence = self.cadence_ms().unwrap_or(interval_ms).max(interval_ms);
-        let threshold = (3 * cadence).max(5_000);
+        let threshold = cadence.saturating_mul(3).max(5_000);
         let age = now_ms.saturating_sub(last);
         (age > threshold).then_some(age)
     }
@@ -388,6 +395,36 @@ pub(crate) mod tests {
         assert_eq!(m.stale_for(25_000 + 14_000, 1000), None);
         assert_eq!(m.stale_for(25_000 + 16_000, 1000), Some(16_000));
         assert_eq!(LiveModel::default().stale_for(10, 1000), None);
+    }
+
+    /// Break-it (time): a frame stamped a year ahead then the corrected clock, and stamps
+    /// at the u64 edges. The window must stay bounded (the future sample pinned eviction:
+    /// unbounded growth at a sample per frame) and no staleness/slope math may overflow.
+    #[test]
+    fn clock_jumps_and_u64_edges_keep_the_window_bounded() {
+        let mut m = LiveModel::default();
+        let t0 = 1_780_000_000_000;
+        m.fold_frame(frame(t0, Some(sample(t0, 1.0, None, 1)), None));
+        let fut = t0 + 365 * 86_400_000;
+        m.fold_frame(frame(fut, Some(sample(fut, 1.0, None, 1)), None));
+        let frames = 2 * LIVE_WINDOW_MS / 10_000;
+        for i in 1..=frames {
+            let t = t0 + i * 10_000;
+            m.fold_frame(frame(t, Some(sample(t, 1.0, None, 1)), None));
+        }
+        let n = m.devices[0].series.len() as u64;
+        assert!(n <= LIVE_WINDOW_MS / 10_000 + 1, "pinned: {n} samples");
+
+        // ts 0 then u64::MAX: the learned cadence is ~u64::MAX; 3× it overflowed.
+        let mut e = LiveModel::default();
+        for t in [0, u64::MAX] {
+            let mut s = sample(t, 1.0, None, 1);
+            s.mem_used_bytes = Some(1 << 30);
+            e.fold_frame(frame(t, Some(s), None));
+        }
+        assert_eq!(e.stale_for(u64::MAX, 1000), None);
+        let _ = e.devices[0].vram_slope_per_min(60_000);
+        let _ = e.devices[0].vram_slope_per_min(u64::MAX);
     }
 
     #[test]

@@ -194,4 +194,54 @@ mod tests {
         }
         assert_eq!(config_dir_from(env(&[("HOME", ""), ("APPDATA", "")])), None);
     }
+
+    /// Break-it: garbage and mutated gui.conf text never panics, never yields an interval
+    /// under the 100 ms floor, and whatever parses round-trips through `render`.
+    #[test]
+    fn settings_parser_survives_garbage_and_round_trips() {
+        let base = Settings::default().render();
+        let tokens = [
+            "=",
+            "\"",
+            "#",
+            "\n",
+            "18446744073709551616",
+            "-5",
+            "日本",
+            "\0",
+            "dark",
+        ];
+        let mut x: u64 = 0x5E77;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..20_000 {
+            let mut t: Vec<char> = base.chars().collect();
+            for _ in 0..=(next() % 6) {
+                let at = if t.is_empty() {
+                    0
+                } else {
+                    (next() as usize) % t.len()
+                };
+                match next() % 3 {
+                    0 if !t.is_empty() => {
+                        t.remove(at);
+                    }
+                    1 => t.truncate(at),
+                    _ => {
+                        for (k, c) in tokens[(next() as usize) % tokens.len()].chars().enumerate() {
+                            t.insert(at + k, c);
+                        }
+                    }
+                }
+            }
+            let text: String = t.into_iter().collect();
+            let s = Settings::parse(&text);
+            assert!(s.interval_ms >= 100, "{text:?}");
+            assert_eq!(Settings::parse(&s.render()).render(), s.render());
+        }
+    }
 }

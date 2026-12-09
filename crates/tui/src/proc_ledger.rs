@@ -252,18 +252,29 @@ impl ProcLedger {
                     util: p.util_pct,
                 });
             }
+            // Older than the window — or AHEAD of this frame: after the wall clock steps
+            // back, `ts - front` saturated to 0 and the pre-step points were never aged
+            // out, so a clock that jumped forward (then got corrected) pinned the series
+            // and it grew by a point a frame for as long as the jump was wide.
             while rec
                 .series
                 .front()
-                .is_some_and(|f| ts.saturating_sub(f.ts_ms) > SERIES_WINDOW_MS)
+                .is_some_and(|f| f.ts_ms > ts || ts - f.ts_ms > SERIES_WINDOW_MS)
             {
                 rec.series.pop_front();
             }
-            for &other in pids.iter().filter(|&&o| o != p.pid) {
-                if rec.energy.others.len() < OTHERS_CAP {
-                    rec.energy.others.insert(other);
-                } else if !rec.energy.others.contains(&other) {
-                    rec.energy.others_saturated = true;
+            // Co-residents. Once saturated there is nothing left to learn, and the scan
+            // stops at the first unseen pid past the cap: the unbounded `for other in
+            // pids` (every pid × every pid, every frame) was O(N²) per device — at 5,000
+            // processes, 25M set probes per GPU per tick, far past the interval.
+            if !rec.energy.others_saturated {
+                for &other in pids.iter().filter(|&&o| o != p.pid) {
+                    if rec.energy.others.len() < OTHERS_CAP {
+                        rec.energy.others.insert(other);
+                    } else if !rec.energy.others.contains(&other) {
+                        rec.energy.others_saturated = true;
+                        break;
+                    }
                 }
             }
         }
@@ -473,5 +484,56 @@ mod tests {
         let e = l.exited_one(0, 1, None).unwrap();
         assert!(e.rec.series.is_empty(), "detail evicted after the window");
         assert_eq!(e.rec.peak_mem, Some(1), "the summary row stays");
+    }
+
+    /// Break-it (time): one frame stamped a year ahead (a wall clock that jumped and was
+    /// corrected) pinned the series — `ts - front` saturated to 0, nothing aged out, and
+    /// the per-pid series grew a point per frame for the whole year.
+    #[test]
+    fn a_corrected_forward_clock_jump_never_pins_the_series() {
+        let mut l = ProcLedger::new(1);
+        let t0 = 1_780_000_000_000;
+        for i in 0..10 {
+            l.observe(0, &sample(t0 + i * 1000, None), &[proc(1, 1)]);
+        }
+        l.observe(0, &sample(t0 + 365 * 86_400_000, None), &[proc(1, 1)]);
+        let frames = 3 * SERIES_WINDOW_MS / 1000;
+        for i in 0..frames {
+            l.observe(0, &sample(t0 + 20_000 + i * 1000, None), &[proc(1, 1)]);
+        }
+        let n = l.live(0, 1).unwrap().series.len() as u64;
+        assert!(
+            n <= SERIES_WINDOW_MS / 1000 + 1,
+            "series pinned by a future point: {n} points"
+        );
+    }
+
+    /// Break-it (scale): the co-resident scan was every pid × every pid per frame. At
+    /// 5,000 processes that is 25M set probes per device per tick (×16 GPUs); it must be
+    /// near-linear once a process's co-resident set saturates.
+    #[test]
+    fn co_resident_tracking_is_not_quadratic() {
+        let mut l = ProcLedger::new(1);
+        let procs: Vec<ProcessSample> = (0..5_000).map(|pid| proc(pid, 1)).collect();
+        let started = std::time::Instant::now();
+        for i in 0..5 {
+            l.observe(0, &sample(1_000 + i * 1000, Some(100_000)), &procs);
+        }
+        let took = started.elapsed();
+        let r = l.live(0, 4_999).unwrap();
+        assert_eq!(r.energy.others.len(), OTHERS_CAP);
+        assert!(
+            r.energy.others_saturated,
+            "the count is a floor past the cap"
+        );
+        assert!(
+            r.energy.mj.is_some_and(|mj| mj > 0.0),
+            "energy still integrated"
+        );
+        // Quadratic took tens of seconds here in a debug build; linear is well under one.
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "5 frames × 5,000 processes took {took:?}"
+        );
     }
 }
