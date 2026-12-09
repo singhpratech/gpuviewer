@@ -63,30 +63,34 @@ jobs:
       # files, NDJSON folding) run everywhere; the supervisor tests are unix-only and the
       # registry round trip Windows-only. Guard the count like the fixture suites below:
       # a cfg gate that silently drops the crate's tests must fail, not pass green.
-      # Floor = the smallest per-OS count on 2026-12-08 (Windows: 42; Linux/macOS: 47).
+      # Floor = the smallest per-OS count on 2026-12-08 (Windows: 47; Linux/macOS: 52 —
+      # the six supervisor tests are unix-only, the registry round trip Windows-only).
       - name: Tray test-count floor
         shell: bash
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-tray -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-tray enumerates $n tests (floor: 42)"
-          if [ "$n" -lt 42 ]; then
-            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 42"
+          echo "gpuviewer-tray enumerates $n tests (floor: 47)"
+          if [ "$n" -lt 47 ]; then
+            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 47"
             exit 1
           fi
 
       # gpuviewer-gui (crates/gui, iced) is likewise a non-default workspace member built,
       # linted and tested by the --workspace steps on every leg; its tests include the
       # headless iced_test snapshot of every screen. Same lying-green guard as the tray.
-      # Floor = the Linux count on 2026-12-08 (56) minus headroom for the unix-only tests.
+      # Floor = the smallest per-OS count on 2026-12-08 (Windows: 57; Linux/macOS: 58 —
+      # the fake-child stream test is unix-only). `--list` includes the ignored
+      # screenshot dump. The iced build needs no apt packages: winit/wayland/x11/xkbcommon
+      # are all dlopen'd (verified building with pkg-config finding nothing).
       - name: GUI test-count floor
         shell: bash
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-gui -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-gui enumerates $n tests (floor: 52)"
-          if [ "$n" -lt 52 ]; then
-            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 52"
+          echo "gpuviewer-gui enumerates $n tests (floor: 57)"
+          if [ "$n" -lt 57 ]; then
+            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 57"
             exit 1
           fi
 

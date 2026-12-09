@@ -553,4 +553,44 @@ mod scripts {
         );
         let _ = std::fs::remove_dir_all(a.parent().unwrap());
     }
+
+    /// The AppImage runtime tears the mount down as soon as AppRun exits. The GUI starts
+    /// gpuviewer-tray detached, so an AppRun that `exec`ed the GUI would pull the image
+    /// out from under the still-running recorder when the window closes. AppRun must hold
+    /// until nothing runs a binary from the image any more.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_holds_the_mount_while_a_detached_child_runs_from_it() {
+        let _serial = serial();
+        let a = appdir(true);
+        let root = a.parent().unwrap().to_path_buf();
+        // A real ELF from inside the image (a /bin/sh script's /proc exe is the shell),
+        // standing in for the detached tray.
+        let lib = root.join("usr/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("a sleep binary");
+        std::fs::copy(sleep, lib.join("sleep")).unwrap();
+        let gui = root.join("usr/bin/gpuviewer-gui");
+        std::fs::write(
+            &gui,
+            "#!/bin/sh\n\"$(dirname \"$0\")/../lib/sleep\" 2 >/dev/null 2>&1 </dev/null &\n\
+             echo gpuviewer-gui\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gui, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            apprun(&a, &[], Some(("DISPLAY", ":0"))),
+            (true, "gpuviewer-gui".into())
+        );
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_millis(1900),
+            "AppRun returned after {:?}, while the detached child still ran from the image",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

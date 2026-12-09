@@ -26,7 +26,7 @@ it extends 04-synthesis with the same re-litigate-only-with-new-evidence status.
 ## Commands
 
 ```sh
-cargo build                 # build core/history/tui (the default members — not the tray)
+cargo build                 # build core/history/tui (the default members — not tray/gui)
 cargo test --workspace      # all tests (tray included) run against the mock backend — no GPU needed
 cargo test -p gpuviewer-core --lib          # single-crate tests
 cargo test -p gpuviewer-core --test intel_fixtures          # one integration-test target
@@ -45,6 +45,7 @@ cargo run --release -- --once               # human plain-text snapshot (two tic
 cargo run --release -- config               # config.toml path + each key's effective value/source
 cargo run --release -p gpuviewer-tray -- --mock   # tray icon supervising `gpuviewer --json`
 cargo run --release -p gpuviewer-gui -- --mock    # desktop GUI (iced); starts the tray unless --no-tray
+cargo build --release --workspace           # all three binaries (what every release asset carries)
 ```
 
 Flags: `--json`, `--once`, `--mock`, `--interval <ms>` (default 1000, clamped to min 100 with
@@ -127,8 +128,9 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   a non-blocking `/dev/kmsg` `XidWatcher` on Linux that starts at the buffer END; needs
   CAP_SYSLOG under `dmesg_restrict=1`, otherwise off and reported by `doctor`), and
   the vendor backends: `nvidia.rs` (NVML, Linux+Windows), `amd.rs`/`intel.rs` (Linux
-  sysfs/fdinfo), `wddm.rs` (Windows cross-vendor DXGI/PDH/D3DKMT), `apple.rs` (macOS Metal +
-  gated IOReport tiers). serde is the only unconditional dep (`libc` is linux-only, for
+  sysfs/fdinfo), `wddm.rs` (Windows cross-vendor DXGI/PDH/D3DKMT), `apple.rs` (macOS: Tier A
+  public Metal, Tier B IOKit `PerformanceStatistics`, Tier C IOReport via `dlopen2` — B/C
+  live but labeled hardware-unverified). serde is the only unconditional dep (`libc` is linux-only, for
   `kmsg.rs`); features `nvidia`/`wddm`/`apple`
   (all default-on) pull target-gated deps — `nvml-wrapper` 0.12 (linux/windows,
   `legacy-functions`), `windows` 0.62 minor-pinned (windows), the objc2 family + `dlopen2` +
@@ -164,6 +166,10 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   (next to the tray, then PATH) and falls back to the TUI in a terminal. Pause = respawn
   with `--no-persist`; autostart = XDG .desktop / LaunchAgent / HKCU Run. Linux frontend `ksni` (pure-Rust D-Bus SNI, no GTK); Windows/macOS
   `tray-icon` + `tao` (cfg-gated off Linux), all exact-pinned; no WebKit anywhere.
+  `--autostart on|off|status` edits/prints the login entry and exits (the GUI's "Start at
+  login" setting delegates here); it writes the same entry as the menu toggle
+  (`app::autostart_command`). The tray passes the viewer it opens only the source flags
+  (`--mock`/`--db`), which the GUI and TUI both accept.
 - `crates/gui` — `gpuviewer-gui` (iced `=0.14.0`, not a default member). Same split as the
   tray: live data = a `gpuviewer --json --no-persist` CHILD parsed as NDJSON v1 (`wire.rs`;
   static facts come from the additive per-device `info` object); recording = the tray,
@@ -174,6 +180,15 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   `chart.rs` geometry, `live.rs` folding) carry the unit tests; `snapshots.rs` renders every
   screen with iced_test over the seeded mock sims (CI pins `ICED_TEST_BACKEND=tiny-skia`).
   Fonts: bundled Fira Sans SemiBold + Fira Mono (OFL, `crates/gui/fonts/`).
+  The header's recording pill derives from the db itself (fresh 10s rows within ~90s) plus
+  the lock holder note: it credits `gpuviewer-tray` only when the note says so (a TUI that
+  won the lock first is named, and the tray's child waits on the held lock); with
+  `--no-tray`, a child that lost the lock shows the holder as the recorder. Window id
+  (X11 WM_CLASS / Wayland app_id) is `gpuviewer-gui` (`main.rs APP_ID`) — iced would
+  otherwise set an EMPTY one — and must equal `StartupWMClass` in
+  `docs/packaging/gpuviewer.desktop` (pinned by a test). Release builds on Windows are
+  `windows_subsystem = "windows"`; children spawn with `CREATE_NO_WINDOW`. The iced stack
+  needs no build-time system packages (X11/Wayland/xkbcommon are dlopen'd).
 - `crates/tui` — `collector.rs` (Engine = tick loop shared by TUI thread and `--json` mode,
   adaptive backoff, collector self-honesty events incl. device-lost/returned and recording
   start/stop session marks), `app.rs` (**three** modes: live, scroll-back replay with
@@ -221,7 +236,8 @@ strips; the help overlay and process popup are modal to it.
 v1 = Linux only (NVIDIA/AMD/Intel), TUI + `--json`, history + events. v1.5 = Windows (NVML+PDH
 dual-source in `nvidia.rs` plus cross-vendor OS-surface `wddm.rs` for AMD/Intel and NVML-less
 NVIDIA). v2 = macOS Apple Silicon (device-level only) + iced GUI. **The Windows and macOS
-backends are already in-tree and CI-compiled** — `apple.rs` ships Tier A (public Metal) plus
+backends and the iced GUI (`crates/gui`, shipped in every 0.3 asset) are already in-tree and
+CI-compiled** — `apple.rs` ships Tier A (public Metal) plus
 live Tier B (IOKit PerformanceStatistics) and Tier C (IOReport via dlopen2) since the §4.6
 gate addendum (2026-12-08); B/C readings are labeled "not yet verified on real hardware"
 (caveat + `doctor`) until the owner confirms on an Apple Silicon Mac. The v-numbers gate
@@ -231,11 +247,14 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 
 ## Architecture decisions (settled — re-litigate only with new evidence)
 
-- **Workspace of three crates + the tray**: `gpuviewer-core` (collection),
-  `gpuviewer-history` (rings + SQLite), frontend (`gpuviewer-tui`, ratatui 0.30), and
-  `gpuviewer-tray` — a separate process that talks to `gpuviewer --json` over NDJSON, never a
-  library link (keeps GUI deps out of the TUI and the collector in one place). GUI later is **iced**
-  (Sniffnet's playbook); **Tauri was rejected** (WebKitGTK blank-window bug on proprietary
+- **Workspace of three crates + two process frontends**: `gpuviewer-core` (collection),
+  `gpuviewer-history` (rings + SQLite), frontend (`gpuviewer-tui`, ratatui 0.30), plus
+  `gpuviewer-tray` and `gpuviewer-gui` — separate processes that get LIVE data from a
+  `gpuviewer --json` child over NDJSON v1, never a library link to the collector (keeps GUI
+  deps out of the TUI and the collector in one place). **The tray is THE recorder** while it
+  runs (its child persists; the GUI's child runs `--no-persist`, so closing the window never
+  stops recording); the GUI reads history READ-ONLY through `gpuviewer-history` and never
+  writes it. GUI = **iced** (Sniffnet's playbook); **Tauri was rejected** (WebKitGTK blank-window bug on proprietary
   NVIDIA — tauri#9394 — hits exactly our users), Slint rejected (no chart widget),
   Electron rejected.
 - **`trait GpuBackend`** mirrors nvtop's vtable split: `static_info` (once) /
@@ -369,11 +388,15 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   `--once --mock`, `config` with a hermetic config dir, and a malformed config never
   crashing; and the tray handoff (a session beside a `GPUVIEWER_RECORDER=gpuviewer-tray`
   holder says the tray records). Keep new CLI surfaces covered there.
-- The tray (`crates/tray`, 47 tests on Linux/macOS, 42 on Windows): tooltip honesty,
-  terminal order, autostart files, single-instance lock, NDJSON folding, icon pixels, and
-  (unix) the supervisor against a fake gpuviewer script.
-- The GUI (`crates/gui`, 56 tests on Linux; CI floor 52): NDJSON folding, ledger, chart
-  geometry, banner logic, settings/CLI, and an iced_test snapshot of every screen. Its
+- The tray (`crates/tray`, 52 tests on Linux/macOS, 47 on Windows): tooltip honesty,
+  terminal order, autostart files + the AppImage `--tray` entry, single-instance lock,
+  NDJSON folding, icon pixels, and (unix) the supervisor against a fake gpuviewer script
+  (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
+  flake — any new test that execs a file it just wrote needs the same care).
+- The GUI (`crates/gui`, 58 tests on Linux/macOS, 57 on Windows — `--list` counts the
+  ignored screenshot dump): NDJSON folding, ledger, chart geometry, banner logic,
+  settings/CLI, recording-pill holder wording, the window id vs the launcher entry, and an
+  iced_test snapshot of every screen. Its
   screenshots `docs/assets/gui-*.png` come from the same fixture:
   `ICED_TEST_BACKEND=tiny-skia cargo test -p gpuviewer-gui -- --ignored gui_screenshot_dump`.
 - NVML loader plumbing tested against a stub `.so` exporting a subset of NVML symbols:
@@ -384,7 +407,14 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   and (via `NvidiaBackend::init_from_lib_path`) runs the real `refresh_dynamic` against it.
 - Apple IOReport parsing runs cross-OS against `crates/core/tests/fixtures/ioreport/` in the
   `channel|...` line format shared with `examples/macos_probe.rs` (the manual `macos-probe` CI
-  job; probe output commits verbatim as fixtures).
+  job; probe output commits verbatim as fixtures); Tier B parsing against the
+  `perfstats-*.txt` `stat|` fixtures there (m1/m2/m3 synthetic, paravirt-macos15 real — the
+  fixtures README says which).
+- Packaging is pinned by `crates/tui/tests/packaging.rs` (15 tests): deb/rpm asset lists,
+  launchers, release.yml, docs and drafts on every OS; on unix it also runs
+  `package-archive.sh`, `verify-release-assets.sh` and `AppRun` against stub binaries
+  (serialized — a parallel fork + exec races to ETXTBSY), and on Linux proves AppRun holds
+  the AppImage mount while a detached child still runs from it.
 - Real-hardware smoke tests are a manual pre-release checklist (`docs/release-checklist.md`),
   not CI.
 
@@ -396,11 +426,14 @@ windows-latest, macos-15 (pinned: `macos-latest` re-points to macos-26 from 2026
 **every** leg — ubuntu alone would never compile the cfg(windows)/cfg(macos) paths; `cargo test --workspace`
 on every leg (mock backend, no GPU). `--workspace` is load-bearing: the tray is a member but
 not a `default-members` entry (so bare `cargo run -- …` still means `gpuviewer` and release
-builds don't compile it) — a bare `cargo test` silently skips its 47 tests. The Linux leg enforces a lying-green guard: fixture-suite
-test counts must stay ≥ committed floors (amd_fixtures 39, intel_fixtures 52, nvml_stub_loader
-3, enumerated via `cargo test --test <t> -- --list`), and every leg checks the tray's test
-count ≥ 42 (the Windows count; Linux/macOS enumerate 47) — **raise** the floor when adding fixture
-tests; never lower it without a recorded reason. The manual-only `macos-probe` job lives in
+builds don't compile it) — a bare `cargo test` silently skips the tray's and GUI's tests (the
+GUI likewise is a member, not a default member). The workflow sets
+`ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
+lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 39,
+intel_fixtures 52, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
+every leg checks the tray's test count ≥ 47 and the GUI's ≥ 57 (the Windows counts;
+Linux/macOS enumerate 52 and 58) — **raise** the floors when adding tests; never lower them
+without a recorded reason. The manual-only `macos-probe` job lives in
 its **own** workflow, `.github/workflows/macos-probe.yml` (workflow_dispatch) — it was moved
 out of ci.yml because a conditional job reports as a SKIPPED check on every push. It dumps
 `ioreg` and runs `crates/core/examples/macos_probe.rs` for ground-truth fixture capture.
@@ -426,8 +459,12 @@ warning locally but FAIL under `CI=true`; the deb/rpm asset lists name all three
 one fails cargo-deb). Launchers: `docs/packaging/gpuviewer.desktop` = the GUI (menu
 default), `gpuviewer-tui.desktop` (Terminal=true), `gpuviewer-tray.desktop`. The AppImage's
 `tools/appimage/AppRun` routes: no args → GUI (TUI when DISPLAY and WAYLAND_DISPLAY are
-unset), `--tui`/`--tray`/`--gui`, any other args → the CLI; the tray's autostart from an
-AppImage is `$APPIMAGE --tray …` (`crates/tray/src/app.rs`). Contract pinned by
+unset), `--tui`/`--tray`/`--gui`, any other args → the CLI. The GUI and tray paths do NOT
+`exec`: the AppImage runtime unmounts the image when AppRun exits, and the GUI starts the
+tray detached, so AppRun runs them and then holds while any `/proc/*/exe` still points into
+the image. The tray's autostart from an AppImage is `$APPIMAGE --tray …`, minus any
+`--gpuviewer` that names the transient mount (`crates/tray/src/app.rs
+autostart_command_from`). Contract pinned by
 `crates/tui/tests/packaging.rs`. The Homebrew tap is a separate repo
 (`singhpratech/homebrew-tap`, daily `bump.yml`). cargo-dist was rejected.
 

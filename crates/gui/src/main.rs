@@ -65,13 +65,33 @@ fn main() {
             antialiasing: true,
             ..Default::default()
         })
-        .window_size((1440.0, 940.0))
+        .window(window_settings())
         .antialiasing(true)
         .run();
     if let Err(e) = result {
         eprintln!("gpuviewer-gui: {e}");
         std::process::exit(1);
     }
+}
+
+/// The X11 WM_CLASS / Wayland app_id. iced sets it from `application_id` verbatim, and an
+/// empty default would leave the window unmatched by the launcher entry
+/// (docs/packaging/gpuviewer.desktop: `StartupWMClass=gpuviewer-gui`) — the taskbar
+/// would show a generic icon and a second, unpinned entry.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const APP_ID: &str = "gpuviewer-gui";
+
+fn window_settings() -> iced::window::Settings {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut w = iced::window::Settings {
+        size: iced::Size::new(1440.0, 940.0),
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        w.platform_specific.application_id = APP_ID.to_string();
+    }
+    w
 }
 
 fn title(app: &App) -> String {
@@ -83,4 +103,25 @@ fn title(app: &App) -> String {
         s.push_str(" (simulated)");
     }
     s
+}
+
+#[cfg(test)]
+mod main_tests {
+    /// The launcher entry matches the open window by this id; they must agree.
+    #[test]
+    fn app_id_matches_the_desktop_entry() {
+        let entry = include_str!("../../../docs/packaging/gpuviewer.desktop");
+        assert!(
+            entry
+                .lines()
+                .any(|l| l.trim() == format!("StartupWMClass={}", super::APP_ID)),
+            "gpuviewer.desktop must carry StartupWMClass={}",
+            super::APP_ID
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            super::window_settings().platform_specific.application_id,
+            super::APP_ID
+        );
+    }
 }

@@ -392,6 +392,15 @@ mod tests {
         std::env::temp_dir().join(format!("gpuviewer-tray-test-{}-{name}", std::process::id()))
     }
 
+    /// Serializes this module's tests. Each writes a fake `gpuviewer` script and then
+    /// execs it; a fork in a parallel test (every supervisor spawns children) inherits the
+    /// momentarily-open write fd until its own exec, and our exec then fails with ETXTBSY
+    /// ("Text file busy"). Seen as a ~1-in-15 flake once the handoff tests landed.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn wait_for(status: &Mutex<Status>, what: &str, f: impl Fn(&Status) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -407,6 +416,7 @@ mod tests {
 
     #[test]
     fn quit_stops_the_child_through_sigterm_and_reads_its_stop_mark() {
+        let _serial = serial();
         let dir = scratch("sup-quit");
         let marker = dir.join("args");
         let script = r#"echo "$@" > 'MARKER'
@@ -451,6 +461,7 @@ while :; do sleep 0.05; done
 
     #[test]
     fn pausing_respawns_with_no_persist() {
+        let _serial = serial();
         let dir = scratch("sup-pause");
         let marker = dir.join("args");
         let bin = fake_gpuviewer(
@@ -488,6 +499,7 @@ while :; do sleep 0.05; done
 
     #[test]
     fn a_dying_child_is_reported_and_restarted() {
+        let _serial = serial();
         let dir = scratch("sup-die");
         let count = dir.join("count");
         let bin = fake_gpuviewer(
@@ -527,6 +539,7 @@ while :; do sleep 0.05; done
     /// tray-recorder label in its environment.
     #[test]
     fn a_locked_out_child_takes_over_promptly_once_the_lock_frees() {
+        let _serial = serial();
         let dir = scratch("sup-handoff");
         std::fs::create_dir_all(&dir).unwrap();
         let lock = dir.join("history.db.lock");
@@ -603,6 +616,7 @@ while :; do sleep 0.05; done
 
     #[test]
     fn a_missing_binary_is_a_stated_failure() {
+        let _serial = serial();
         let status = Arc::new(Mutex::new(Status::default()));
         let sup = Supervisor::start(Options::default(), Arc::clone(&status), || None);
         wait_for(

@@ -317,16 +317,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gpuviewer-gui-fake-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("gpuviewer");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\n\
+        // Written by a `sh` child, never through an fd of THIS process: a fork in a
+        // parallel test thread would inherit our open write fd until its own exec, and
+        // exec'ing the script meanwhile fails with ETXTBSY ("Text file busy").
+        let body = "#!/bin/sh\n\
              echo '{\"v\":1,\"type\":\"frame\",\"ts_ms\":5,\"devices\":[],\"host\":null}'\n\
              echo 'garbage'\n\
              echo '{\"v\":1,\"type\":\"event\",\"ts_ms\":5,\"device\":\"d\",\"kind\":\"recording_stopped\",\"severity\":\"info\",\"confidence\":\"fact\",\"title\":\"t\",\"evidence\":\"e\"}'\n\
              echo 'bye' >&2\n\
-             exit 3\n",
-        )
-        .unwrap();
+             exit 3\n";
+        let mut w = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\"", "sh"])
+            .arg(&script)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            w.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        }
+        assert!(w.wait().unwrap().success());
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let spec = ChildSpec {
             bin: Some(script),

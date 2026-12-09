@@ -271,9 +271,9 @@ login" checkbox (Linux autostart entry, macOS LaunchAgent, Windows HKCU Run). It
 `gpuviewer --json` as a child, so it is the same recorder, lock and clean-shutdown path as
 the TUI. While the tray records, a gpuviewer you start does not compete for the history
 file: it runs live-only and says "recorded by gpuviewer-tray". If a gpuviewer was recording
-before the tray started, the tray takes over within about a second of it exiting. The tray is not in the release
-archives yet; build it with `cargo install --path crates/tray` (Linux needs a
-StatusNotifierItem host — KDE, Cinnamon, or GNOME with the AppIndicator extension).
+before the tray started, the tray takes over within about a second of it exiting. The tray
+ships in every release archive and package (Linux needs a StatusNotifierItem host — KDE,
+Cinnamon, or GNOME with the AppIndicator extension).
 
 **The desktop app.** `gpuviewer-gui` is the same flight recorder with a window: a live
 dashboard (per-GPU cards with a why-badge, the "why it's slow" banner with its FACT/LIKELY
@@ -284,8 +284,11 @@ feed), an all-GPUs overview, the timeline, replay of the 10s rollups, a per-proc
 Export .gpvr), the report and settings. It reads the recording read-only and gets live data
 from a `gpuviewer --json` child; recording is the tray's job, so it starts `gpuviewer-tray`
 if it is not running — closing the window never stops the recorder (`--no-tray` makes the
-window record instead). Unavailable readings render "—" with the reason on hover. Not in the
-release archives yet: `cargo install --path crates/gui` (try `gpuviewer-gui --mock`).
+window record instead). Unavailable readings render "—" with the reason on hover. It ships in
+every release archive and package — the Linux menu entry, the AppImage's default, and the
+Windows Start-menu shortcut all open it (try `gpuviewer-gui --mock`). So far it has run on
+Linux only, and only with software rendering; the Windows and macOS builds are compiled and
+tested in CI but have not been run on a desktop yet.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/singhpratech/gpuviewer/main/docs/assets/gui-dashboard.png" width="880" alt="gpuviewer-gui live dashboard over the mock sims: device cards with a thermal-throttle badge, the why-it-is-slow banner marked FACT, reading tiles, the utilization and VRAM chart with throttle shading, and power, temperature and SM-clock mini charts" />
@@ -444,7 +447,7 @@ This project was built research-first, and the research is in the repo:
 |---|---|
 | Linux | NVIDIA (NVML, runtime-loaded) · AMD (sysfs/`gpu_metrics`/fdinfo) · Intel (i915 + xe) |
 | Windows | NVIDIA (NVML device truth + PDH per-process fill, joined by LUID↔PCI match) · cross-vendor WDDM (PDH: NVIDIA/AMD/Intel device + per-process) |
-| macOS Apple Silicon | Device-level only — per-process GPU is OS-prohibited and the UI says so, never fakes it |
+| macOS Apple Silicon | Device-level only — per-process GPU is OS-prohibited and the UI says so, never fakes it. Metal (memory budget) plus, new in 0.3, utilization / in-use memory (IOKit) and GPU power / clock (IOReport) from private macOS interfaces — labeled "not yet verified on real Apple Silicon hardware" until they are |
 
 Missing drivers degrade rather than fail, so the quickest way to see what you get on your
 box is to run it — and `--mock` works with no GPU at all. If something looks wrong,
@@ -489,6 +492,8 @@ In the binary today:
   drawing a zero line.
 - **Background tray:** `gpuviewer-tray` keeps recording after every window is closed,
   until its menu's Quit.
+- **Desktop app:** `gpuviewer-gui` (iced) — live dashboard, overview, timeline, replay,
+  process records, report and settings over the same recording.
 - **Subcommands and sinks:** `report` (plain-text digest, or `--json`), `demo` (pre-seeded
   incident), `export`/`view` (shareable `.gpvr` incident files that replay anywhere, no GPU
   required; `--until` bounds the window), `doctor` (what this build can see here),
@@ -500,7 +505,8 @@ In the binary today:
 
 Not in it yet:
 
-- The iced GUI — see the roadmap below.
+- A real-desktop run of the GUI and tray on Windows and macOS, and of the Apple Silicon
+  IOKit/IOReport readings on a real Mac — both are compiled and tested in CI only.
 - Soak across the full driver matrix, which is a manual checklist by design: CI stays
   GPU-free so the whole suite runs on any machine, including yours.
 
@@ -513,7 +519,8 @@ gpuviewer-core      trait GpuBackend (nvtop's vtable, translated to Rust)
                     ├─ amd:    sysfs/hwmon/gpu_metrics(v1.1–v3.0)/fdinfo (zero library deps)
                     ├─ intel:  fdinfo (i915 + xe dialects) + sysfs
                     ├─ wddm:   Windows cross-vendor (DXGI + PDH + D3DKMT — OS surfaces only)
-                    ├─ apple:  macOS device-level (Metal; private tiers gated post-WWDC26)
+                    ├─ apple:  macOS device-level (Metal + IOKit PerformanceStatistics +
+                    │          IOReport via dlopen — the private tiers hardware-unverified)
                     └─ mock:   deterministic simulation (CI + demo; no GPU required)
 gpuviewer-history   RAM rings (live window) → 10s/1m SQLite rollups + event log
 gpuviewer-tui       ratatui — live · overview · timeline · replay, process ledger,
@@ -521,7 +528,8 @@ gpuviewer-tui       ratatui — live · overview · timeline · replay, process 
                     (+ --json mode, --once snapshot)
 gpuviewer-tray      tray icon supervising `gpuviewer --json` (reads the NDJSON contract;
                     ksni on Linux, tray-icon + tao on Windows/macOS)
-gpuviewer-gui       iced desktop app over the same contract + a read-only history db
+gpuviewer-gui       iced desktop app: live data from a `gpuviewer --json --no-persist` child,
+                    history read-only; starts gpuviewer-tray, which owns the recording
 ```
 
 Built in Rust, all-Rust dependency tree. Missing drivers degrade gracefully,
@@ -617,10 +625,11 @@ lock on `<db>.lock`); a second gpuviewer opened by hand runs live-only and says 
   performance counters — the numbers NVML architecturally cannot see under WDDM, which is
   where Task Manager misleads. The cross-vendor WDDM backend covers AMD and Intel (and
   NVIDIA without NVML) over the same counters plus DXGI and D3DKMT.
-- **macOS Apple Silicon** reads device-level telemetry through Metal. Per-process GPU
-  attribution is prohibited by the OS for third-party tools, so the UI says so and blames
-  the OS rather than going quiet.
-- **Next:** an iced GUI on the same core, a Prometheus exporter, multi-host views, and
+- **macOS Apple Silicon** reads device-level telemetry through Metal, IOKit's
+  PerformanceStatistics and IOReport (the last two unverified on real hardware until the
+  release check passes). Per-process GPU attribution is prohibited by the OS for
+  third-party tools, so the UI says so and blames the OS rather than going quiet.
+- **Next:** a Prometheus exporter, multi-host views, a signed macOS `.app`, and
   vendor-depth Windows AMD/Intel beyond what the WDDM counters expose.
 
 Deliberately not chasing: fan/OC control (LACT owns it), a daemon/client split ("always-on"

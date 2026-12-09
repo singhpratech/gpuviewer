@@ -20,6 +20,31 @@
 HERE=$(dirname "$(readlink -f "$0")")
 BIN="$HERE/usr/bin"
 
+# The AppImage runtime unmounts the image (or deletes the extracted copy) as soon as
+# AppRun exits. The GUI starts gpuviewer-tray DETACHED so recording outlives the window,
+# and the tray's "Open gpuviewer" starts the GUI — so the GUI and tray paths must not
+# `exec`: they run, then hold the mount while any process still runs a binary from it
+# (the tray, its gpuviewer child, a GUI the tray opened). Pulling the image out from
+# under them would crash the recorder. The other paths spawn nothing detached.
+mount_in_use() {
+  for exe in /proc/[0-9]*/exe; do
+    target=$(readlink "$exe" 2>/dev/null) || continue
+    case "$target" in
+      "$HERE"/*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+run_and_hold() {
+  "$@"
+  rc=$?
+  while mount_in_use; do
+    sleep 5
+  done
+  exit "$rc"
+}
+
 case "${1:-}" in
   --tui)
     shift
@@ -27,7 +52,7 @@ case "${1:-}" in
     ;;
   --tray)
     shift
-    exec "$BIN/gpuviewer-tray" "$@"
+    run_and_hold "$BIN/gpuviewer-tray" "$@"
     ;;
   --gui)
     shift
@@ -35,7 +60,7 @@ case "${1:-}" in
       echo "gpuviewer: this AppImage was built without the GUI; use --tui" >&2
       exit 1
     fi
-    exec "$BIN/gpuviewer-gui" "$@"
+    run_and_hold "$BIN/gpuviewer-gui" "$@"
     ;;
 esac
 
@@ -53,4 +78,4 @@ if [ ! -x "$BIN/gpuviewer-gui" ]; then
   exec "$BIN/gpuviewer"
 fi
 
-exec "$BIN/gpuviewer-gui"
+run_and_hold "$BIN/gpuviewer-gui"

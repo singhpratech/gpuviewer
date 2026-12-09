@@ -135,13 +135,14 @@ jobs:
         with:
           toolchain: stable
 
-      # Build-time headers for the GUI on the 22.04 (glibc 2.35) image. The tray needs
-      # NONE: ksni is pure-Rust D-Bus (zbus), no libdbus/GTK. The iced GUI's winit stack
-      # dlopens X11/Wayland/xkbcommon at runtime, but -sys crates in an iced build probe
-      # these via pkg-config at compile time (xkbcommon, wayland, fontconfig; GTK 3 only
-      # if the GUI pulls a GTK-backed dialog crate). Headers alone add no runtime
-      # dependency: only what a crate actually links lands in DT_NEEDED, and cargo-deb /
-      # cargo-generate-rpm turn exactly that into Depends/Requires.
+      # Belt-and-braces headers for the GUI on the 22.04 (glibc 2.35) image. Verified
+      # 2026-12-08: gpuviewer-gui builds with pkg-config finding NOTHING — winit's
+      # X11/Wayland/xkbcommon stacks are all dlopen'd (wayland-sys "dlopen", x11-dl,
+      # tiny-xlib). ci.yml installs no packages, so it is what catches a future iced bump
+      # that starts probing at build time; this step is only a safety net. Headers alone add
+      # no runtime dependency: only what a crate actually links lands in DT_NEEDED, and
+      # cargo-deb / cargo-generate-rpm turn exactly that into Depends/Requires. The tray
+      # needs NONE: ksni is pure-Rust D-Bus (zbus), no libdbus/GTK.
       - name: Install GUI build dependencies
         run: |
           sudo apt-get update

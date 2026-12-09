@@ -270,21 +270,55 @@ Tip: smoke tests on real GPUs record to the default `history.db`. Use
 - [ ] **Linux SNI hosts** — Precondition: KDE Plasma, Cinnamon, and GNOME with the
   AppIndicator extension. Pass: the icon appears; its color follows idle/busy/throttling;
   the tooltip lists one line per GPU ("—" for unread values, "+N more" when long); left-click
-  opens the TUI in `$TERMINAL`/x-terminal-emulator and that TUI replays (no "replay needs
-  persistence" hint).
+  opens `gpuviewer-gui` when installed (else the TUI in `$TERMINAL`/x-terminal-emulator),
+  and that viewer replays the tray's recording (no "replay needs persistence" hint; the TUI's
+  footer says "recorded by gpuviewer-tray").
 - [ ] **Close keeps recording, Quit stops it** — Run the tray, open the TUI from it, close
   the terminal window. Pass: recording continues (`report --since 5m` shows rows after the
   close); menu Quit exits 0, leaves no `gpuviewer` child, and the db ends in a clean
   `recording_stopped`.
-- [ ] **Pause/Resume, single instance, lock retry** — Pass: Pause respawns with
+- [ ] **Pause/Resume, single instance, lock handoff** — Pass: Pause respawns with
   `--no-persist` and the menu says Resume; a second tray exits with "already running"; with a
   hand-started `gpuviewer` holding the db the tooltip says so and the tray takes over within
-  ~60 s of it quitting.
+  ~1–2 s of it quitting (per-second lock probe), never while it is held; a TUI started while
+  the tray records prints "recording is handled by gpuviewer-tray". A lock-file permission
+  error is reported as such, not as "another recorder".
 - [ ] **Windows** (never run before 0.3) — Pass: notification-area icon, wt.exe (or a new
   console) opens the TUI, Quit's stdout-close stop lands within ~20 s even at idle cadence,
   the tooltip is ≤127 chars with "+N more", "Start at login" writes/removes the HKCU Run value.
 - [ ] **macOS** (never run before 0.3) — Pass: menu-bar icon, `open -a Terminal` launches the
   TUI, the LaunchAgent starts the tray at the next login.
+
+## Desktop GUI (`gpuviewer-gui`, new in 0.3)
+
+Pre-integration runs (2026-12-08, Linux only): `--mock`, and the real RTX 4090 Laptop + Intel
+iGPU with `--no-tray --db <scratch>`, under xrdp with no DRI3 — i.e. SOFTWARE rendering. No
+run on a real GPU-accelerated desktop, on Windows, or on macOS has happened yet.
+
+- [ ] **Linux, accelerated desktop (X11 and Wayland)** — Precondition: a normal GNOME or KDE
+  session on the NVIDIA box, no `--no-tray`. Run: `gpuviewer-gui`. Pass: the window opens;
+  it starts `gpuviewer-tray` (tray icon appears); real values match `nvidia-smi`, unread ones
+  show "—" with the reason on hover; no "Simulated data" pill; the window groups under the
+  "gpuviewer" launcher (window id `gpuviewer-gui`). Idle CPU of the GUI process stays low
+  (record it — the software-rendered figure was ~1.3% over 30 s).
+- [ ] **Closing the window keeps recording** — Run the GUI, wait 1 min, close it. Pass: the
+  tray keeps running and `gpuviewer report --since 5m` shows rows after the close; reopening
+  the GUI shows "Recording · … kept" and its history reaches back past the close.
+- [ ] **Recording pill names the real recorder** — Start `gpuviewer` (TUI) FIRST, then the
+  GUI. Pass: the pill's tooltip says another recorder (gpuviewer) holds the lock and the tray
+  takes over when it exits; quitting the TUI hands recording to the tray within seconds.
+- [ ] **Honesty affordances live** — Pass: stopping the collector (`kill -STOP` the GUI's
+  `gpuviewer --json` child) turns the header STALE; unplugging an eGPU dims the device as
+  LOST; a throttle (power-limit or thermal) shows the FACT banner; the chart shows a hatched
+  hole for a suspend, never a line through zero; a short-lived GPU process appears under
+  "Recently exited" and its record says "device energy … shared with N processes".
+- [ ] **Settings** — Pass: theme Auto follows the OS; "Start at login" toggles the tray's
+  login entry (`gpuviewer-tray --autostart status` agrees); "Keep recording in the tray" off
+  makes the window's own child record (`--no-tray` semantics).
+- [ ] **Windows** (never run) — Pass: the release exe opens with no console window, children
+  flash no consoles, the tray starts detached and survives closing the window, fonts render.
+- [ ] **macOS** (never run) — Pass: the window opens from the extracted archive after the
+  quarantine step; device-level readings only (per-process list empty with the OS hint).
 
 ## Packaging (every channel ships all three binaries)
 
@@ -299,7 +333,10 @@ desktop can show.
 - [ ] **AppImage routing** — Pass: a double-click opens the GUI; `--tui` opens the TUI;
   over `ssh` (no DISPLAY/WAYLAND_DISPLAY) a bare run opens the TUI; `report --since 1h`
   prints a report; "Start at login" from `--tray` writes an autostart entry whose Exec is
-  the AppImage path followed by `--tray`, and the next login starts the tray, not the GUI.
+  the AppImage path followed by `--tray` (and no `/tmp/.mount_*` path), and the next login
+  starts the tray, not the GUI. Open the GUI from the AppImage, close it: the tray it started
+  keeps running and recording (AppRun holds the mount while it does), and the AppImage's
+  process exits within ~5 s of the tray's Quit.
 - [ ] **Windows zip / install.ps1** — Pass: the one-liner installs three exes, the Start
   menu finds "gpuviewer" and it opens the window app without a console window; the zip's
   README-windows.txt pin-to-Start steps work by hand.
