@@ -70,6 +70,53 @@ fn run_once() -> Vec<String> {
         .collect()
 }
 
+/// The additive `info` object (spec "Device info object"): static facts, every key
+/// present, `vendor`/`backend` strings, the rest typed-or-null — never a default stand-in.
+fn assert_device_info(dev: &Value) {
+    let info = dev["info"]
+        .as_object()
+        .unwrap_or_else(|| panic!("registered devices carry an info object: {dev}"));
+    assert!(
+        ["nvidia", "amd", "intel", "apple", "unknown"]
+            .contains(&info["vendor"].as_str().unwrap_or("")),
+        "info.vendor must be a vendor token: {info:?}"
+    );
+    assert!(info["backend"].is_string(), "info.backend: {info:?}");
+    for key in [
+        "power_limit_mw",
+        "max_sm_clock_mhz",
+        "pcie_max_gen",
+        "pcie_max_width",
+    ] {
+        assert!(
+            info.contains_key(key),
+            "info.{key} must be present: {info:?}"
+        );
+        assert!(
+            info[key].is_null() || info[key].is_u64(),
+            "info.{key} must be an integer or null: {info:?}"
+        );
+    }
+    assert!(
+        info["temp_slowdown_c"].is_null() || info["temp_slowdown_c"].is_number(),
+        "info.temp_slowdown_c: {info:?}"
+    );
+    for key in ["driver_version", "process_hint", "source_caveat"] {
+        assert!(
+            info.contains_key(key),
+            "info.{key} must be present: {info:?}"
+        );
+        assert!(
+            info[key].is_null() || info[key].is_string(),
+            "info.{key} must be a string or null: {info:?}"
+        );
+    }
+    // The mock Intel board has no slowdown temperature: absent stays null, never 0.
+    if info["vendor"] == "intel" {
+        assert!(info["temp_slowdown_c"].is_null(), "{info:?}");
+    }
+}
+
 fn assert_frame_device(dev: &Value) {
     assert!(dev["id"].is_string(), "device id must be a string: {dev}");
     assert!(
@@ -158,6 +205,7 @@ fn assert_frame_device(dev: &Value) {
             "throttle.{key} must be a boolean when throttle is observed: {throttle:?}"
         );
     }
+    assert_device_info(dev);
     // Nullable per spec: null = probe failed (unknown), [] = observed empty. The mock
     // always observes, so this run must produce a real array — but the field being
     // ABSENT would also satisfy `.as_array()` returning None, so assert non-null first

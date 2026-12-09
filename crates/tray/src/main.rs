@@ -86,6 +86,23 @@ fn print_stdout(text: &str) {
 fn main() -> ExitCode {
     let o = match opts::parse(std::env::args().skip(1)) {
         Ok(opts::Parsed::Run(o)) => o,
+        Ok(opts::Parsed::Autostart(want, o)) => {
+            // Before the instance lock: this only edits (or reads) the login entry, so it
+            // must work while a tray is already running.
+            if let Some(on) = want {
+                if let Err(e) = autostart::set_enabled(on, &app::self_exe(), &o.self_args()) {
+                    log!("gpuviewer-tray: autostart: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            let on = autostart::is_enabled();
+            print_stdout(if on {
+                "autostart: on"
+            } else {
+                "autostart: off"
+            });
+            return ExitCode::SUCCESS;
+        }
         Ok(opts::Parsed::Help) => {
             print_stdout(&opts::help_text());
             return ExitCode::SUCCESS;

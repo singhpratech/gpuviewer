@@ -142,7 +142,7 @@ fn resolve_gpuviewer(o: &Options) -> Option<PathBuf> {
 
 /// The path autostart should launch. Inside an AppImage, `current_exe` is a path in the
 /// transient mount; `$APPIMAGE` names the file that survives a reboot.
-fn self_exe() -> PathBuf {
+pub(crate) fn self_exe() -> PathBuf {
     std::env::var_os("APPIMAGE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

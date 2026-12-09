@@ -703,10 +703,57 @@ struct FrameLine<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     ts_ms: u64,
-    devices: &'a [FrameDevice],
+    devices: Vec<WireDevice<'a>>,
     /// Whole-host CPU/RAM this tick (additive): always present as a key, `null` when the
     /// host could not be read. Never part of the device array — the host is not a GPU.
     host: Option<&'a gpuviewer_core::HostSample>,
+}
+
+/// A frame device on the wire: the collector's [`FrameDevice`] plus the additive `info`
+/// object (the device's once-queried static facts — vendor, slowdown temperature, PCIe
+/// maximum, and the honesty labels `source_caveat`/`process_hint`). A consumer needs
+/// these to judge a reading (PCIe "below max", temperature "vs slowdown") or to say WHY
+/// a metric is absent; the GUI reads them here because NDJSON is its only interface.
+#[derive(Serialize)]
+struct WireDevice<'a> {
+    #[serde(flatten)]
+    dev: &'a FrameDevice,
+    /// `null` only if the device has no static info (never the case for a registered
+    /// device today; kept nullable so a future source may omit it).
+    info: Option<&'a WireInfo>,
+}
+
+/// The `info` object (docs/spec/ndjson-v1.md "Device info object"). Every field nullable
+/// except `vendor`/`backend`; absence means the source does not expose it.
+#[derive(Serialize)]
+struct WireInfo {
+    vendor: gpuviewer_core::Vendor,
+    backend: String,
+    driver_version: Option<String>,
+    power_limit_mw: Option<u32>,
+    max_sm_clock_mhz: Option<u32>,
+    temp_slowdown_c: Option<f32>,
+    pcie_max_gen: Option<u32>,
+    pcie_max_width: Option<u32>,
+    process_hint: Option<String>,
+    source_caveat: Option<String>,
+}
+
+impl WireInfo {
+    fn of(i: &StaticInfo) -> Self {
+        Self {
+            vendor: i.vendor,
+            backend: i.backend.clone(),
+            driver_version: i.driver_version.clone(),
+            power_limit_mw: i.power_limit_mw,
+            max_sm_clock_mhz: i.max_sm_clock_mhz,
+            temp_slowdown_c: i.temp_slowdown_c,
+            pcie_max_gen: i.pcie_max_gen,
+            pcie_max_width: i.pcie_max_width,
+            process_hint: i.process_hint.clone(),
+            source_caveat: i.source_caveat.clone(),
+        }
+    }
 }
 
 /// One line per event, emitted immediately after the frame line of the tick that produced
@@ -722,6 +769,12 @@ struct EventLine<'a> {
 }
 
 fn run_json(mut engine: Engine, interval: Duration, once: bool) -> Result<()> {
+    // Static facts are queried once at startup; serialize them once per device id.
+    let infos: std::collections::HashMap<DeviceId, WireInfo> = engine
+        .static_infos()
+        .iter()
+        .map(|i| (i.id.clone(), WireInfo::of(i)))
+        .collect();
     loop {
         // The same panic firewall the TUI's collector thread runs behind: a panicked tick
         // emits its CollectorStall event line (an existing kind — the NDJSON contract is
@@ -762,7 +815,14 @@ fn run_json(mut engine: Engine, interval: Duration, once: bool) -> Result<()> {
             v: 1,
             kind: "frame",
             ts_ms: frame.ts_ms,
-            devices: &frame.devices,
+            devices: frame
+                .devices
+                .iter()
+                .map(|dev| WireDevice {
+                    dev,
+                    info: infos.get(&dev.id),
+                })
+                .collect(),
             host: frame.host.as_ref(),
         })?];
         for event in &frame.events {

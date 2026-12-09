@@ -55,9 +55,10 @@ pub struct StaticInfo {
     /// Mandatory honesty label for sources whose numbers need qualification to be read
     /// correctly (design cross-platform.md §5.4): macOS's `mem_total_bytes` is a
     /// unified-memory working-set budget, not VRAM; WDDM's `util_pct` is the busiest
-    /// engine's scheduler duty-cycle, not whole-device capacity. Surfaced TUI/report-side
-    /// only — deliberately NOT part of the NDJSON device object for now. `None` when the
-    /// source needs no caveat. `serde(default)` so older serialized infos still decode.
+    /// engine's scheduler duty-cycle, not whole-device capacity. Surfaced by the TUI and
+    /// report, and on the NDJSON stream inside the additive per-device `info` object (the
+    /// GUI's only source for it). `None` when the source needs no caveat. `serde(default)`
+    /// so older serialized infos still decode.
     #[serde(default)]
     pub source_caveat: Option<String>,
     /// Highest PCIe link generation this device AND its slot support together (NVML
