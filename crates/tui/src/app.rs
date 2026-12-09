@@ -14,6 +14,13 @@ use ratatui::layout::Rect;
 use ratatui::{TerminalOptions, Viewport};
 
 use crate::collector::Collector;
+use crate::proc_view::{
+    contiguous_run, live_detail, replay_detail, ProcDetail, ProcPopup, ProcRow, ProcRows, ProcView,
+};
+
+/// How far either side of the replay cursor the process popup looks for the selected
+/// pid's recorded run — the 10s process tier's whole retention.
+const PROC_RUN_SEARCH_MS: u64 = gpuviewer_history::RETAIN_10S_MS;
 
 /// Viewport assumed when the terminal reports a 0×0 size (bare ptys: `script`, some CI).
 const FALLBACK_SIZE: (u16, u16) = (80, 24);
@@ -232,6 +239,9 @@ pub struct App {
     /// Columns the timeline strips spanned at the last draw — written by the event loop
     /// before each draw so the cursor keys step exactly one rendered column.
     pub timeline_cols: usize,
+    /// The process pane's interactive state: sort, filter, stable selection, the exited
+    /// section and all-GPUs toggles, and the detail popup ([`Self::handle_proc_key`]).
+    pub procs: ProcView,
     /// The recording file this session is pinned to (`gpuviewer view`); `Some` means there
     /// is no live source behind the UI, so the app never leaves replay.
     view_file: Option<String>,
@@ -271,6 +281,7 @@ impl App {
             timeline_cursor_ms: 0,
             timeline_zoom: TIMELINE_DEFAULT_ZOOM,
             timeline_cols: (FALLBACK_SIZE.0 - 2) as usize,
+            procs: ProcView::default(),
             view_file: None,
             replay: None,
             timeline: None,
@@ -404,6 +415,11 @@ impl App {
     /// arrows, shifted `A`/`D` mirror PgUp/PgDn (a bigger step of the same motion), and
     /// `g`/`G` mirror Home/End. Chart style lives on `c` — `s` is wasd-down.
     pub fn handle_key(&mut self, code: KeyCode) -> KeyOutcome {
+        // Process-pane overlays (detail popup, filter input) consume keys before any
+        // mode handler, so Esc closes them instead of quitting.
+        if let Some(out) = self.handle_proc_key(code) {
+            return out;
+        }
         match self.mode {
             Mode::Live => self.handle_key_live(code),
             Mode::Replay => self.handle_key_replay(code),
@@ -869,6 +885,165 @@ impl App {
             }
             // The timeline has no story pane; its event lane is cursor-driven.
             Mode::Timeline => self.story_selected = None,
+        }
+    }
+}
+
+/// The process pane: its keys, overlays, and popup data.
+impl App {
+    /// Process-pane keys, checked before the mode handlers (live and replay only — the
+    /// timeline has no process pane). `None` = not a process key; fall through.
+    ///
+    /// Overlay precedence: an open detail popup consumes every key (Esc/Space/q close
+    /// it, Enter jumps to replay at the process's first observation); then an open
+    /// filter input consumes every key (Esc clears and closes, Enter keeps the filter).
+    /// With the input closed, Esc clears an active filter before it may quit or leave
+    /// replay.
+    pub fn handle_proc_key(&mut self, code: KeyCode) -> Option<KeyOutcome> {
+        if self.mode == Mode::Timeline {
+            return None;
+        }
+        if self.procs.popup.is_some() {
+            match code {
+                KeyCode::Esc | KeyCode::Char(' ') | KeyCode::Char('q') => self.procs.popup = None,
+                KeyCode::Enter => self.proc_popup_jump(),
+                _ => {}
+            }
+            return Some(KeyOutcome::Continue);
+        }
+        if self.procs.filter_editing {
+            match code {
+                KeyCode::Esc => {
+                    self.procs.filter.clear();
+                    self.procs.filter_editing = false;
+                }
+                KeyCode::Enter => self.procs.filter_editing = false,
+                KeyCode::Backspace => {
+                    self.procs.filter.pop();
+                }
+                KeyCode::Char(c) => self.procs.filter.push(c),
+                _ => {}
+            }
+            return Some(KeyOutcome::Continue);
+        }
+        match code {
+            KeyCode::Char('j') => self.move_proc_selection(1),
+            KeyCode::Char('k') => self.move_proc_selection(-1),
+            KeyCode::Char('S') => self.procs.sort = self.procs.sort.next(),
+            KeyCode::Char('/') => self.procs.filter_editing = true,
+            KeyCode::Char(' ') => self.open_proc_popup(),
+            KeyCode::Char('x') => self.procs.show_exited = !self.procs.show_exited,
+            KeyCode::Char('u') => self.procs.all_gpus = !self.procs.all_gpus,
+            KeyCode::Esc if !self.procs.filter.is_empty() => self.procs.filter.clear(),
+            _ => return None,
+        }
+        Some(KeyOutcome::Continue)
+    }
+
+    /// The process rows exactly as the pane renders them (live or the replay bucket).
+    pub fn proc_rows(&self) -> ProcRows {
+        let sh = self.collector.shared.lock().unwrap();
+        match self.replay_window() {
+            Some(w) => self.procs.replay_rows(w, self.selected),
+            None => self.procs.live_rows(&sh, self.selected),
+        }
+    }
+
+    /// Step the process selection by `delta` rows (live rows, then the exited section).
+    /// The selection is stored as the row's identity, so it stays on the same process
+    /// across ticks and re-sorts; a first press selects the top row.
+    fn move_proc_selection(&mut self, delta: isize) {
+        let rows = self.proc_rows();
+        let n = rows.all().count();
+        if n == 0 {
+            self.procs.selected = None;
+            return;
+        }
+        let i = match rows.position(self.procs.selected) {
+            None => 0,
+            Some(p) => p.saturating_add_signed(delta).min(n - 1),
+        };
+        self.procs.selected = rows.get(i).map(|r| r.key);
+    }
+
+    /// Space: open the detail popup on the selected row (the top row when nothing is
+    /// selected yet). In replay the detail is queried from the store once, here.
+    fn open_proc_popup(&mut self) {
+        let rows = self.proc_rows();
+        let Some(row) = rows
+            .get(rows.position(self.procs.selected).unwrap_or(0))
+            .cloned()
+        else {
+            return;
+        };
+        self.procs.selected = Some(row.key);
+        let replay = (self.mode == Mode::Replay).then(|| self.replay_proc_detail(&row));
+        self.procs.popup = Some(ProcPopup {
+            key: row.key,
+            replay,
+        });
+    }
+
+    /// The replay popup's detail: the pid's contiguous recorded run around the cursor,
+    /// its device's 10s sample rollups over that run (energy), and the co-resident count.
+    /// Any failed query degrades to the bare row — energy "—", never a guess.
+    fn replay_proc_detail(&self, row: &ProcRow) -> ProcDetail {
+        let fallback = || ProcDetail::from_row(row.clone(), true);
+        let Some(store) = &self.store else {
+            return fallback();
+        };
+        let Some((id, mem_total)) = self
+            .collector
+            .shared
+            .lock()
+            .unwrap()
+            .infos
+            .get(row.key.dev)
+            .map(|i| (i.id.clone(), i.mem_total_bytes))
+        else {
+            return fallback();
+        };
+        let pid = row.key.pid;
+        let Ok(buckets) = store.process_buckets(
+            &id,
+            pid,
+            self.cursor_ms.saturating_sub(PROC_RUN_SEARCH_MS),
+            self.cursor_ms.saturating_add(PROC_RUN_SEARCH_MS),
+        ) else {
+            return fallback();
+        };
+        let run = contiguous_run(&buckets, self.cursor_ms);
+        let (Some(first), Some(last)) = (run.first(), run.last()) else {
+            return fallback();
+        };
+        let (from, to) = (first.bucket_ms, last.bucket_ms);
+        let (Ok(samples), Ok(others)) = (
+            store.samples_between(&id, from, to, Tier::TenSec),
+            store.coresident_pids(&id, pid, from, to),
+        ) else {
+            return fallback();
+        };
+        let mut d = replay_detail(row.clone(), run, &samples, others);
+        d.mem_total = mem_total;
+        d
+    }
+
+    /// Enter in the popup: replay from the moment the process was first observed (first
+    /// recorded bucket in replay). Closes the popup either way — with no store the
+    /// footer hint explains the dead key.
+    fn proc_popup_jump(&mut self) {
+        let Some(p) = self.procs.popup.take() else {
+            return;
+        };
+        let first = match p.replay {
+            Some(d) => d.first_seen_ms,
+            None => {
+                let sh = self.collector.shared.lock().unwrap();
+                live_detail(&sh, p.key).and_then(|d| d.first_seen_ms)
+            }
+        };
+        if let Some(ts) = first {
+            self.enter_replay(Some(ts));
         }
     }
 }
@@ -1951,5 +2126,434 @@ mod tests {
         }
         dump(&app, "timeline");
         cleanup(&path);
+    }
+
+    // ---- the process pane: selection, sort, filter, exited section, popup ----
+
+    fn gpu_proc(pid: u32, name: &str, mem_gib: u64, util: f32) -> ProcessSample {
+        ProcessSample {
+            pid,
+            name: name.into(),
+            kind: ProcessKind::Compute,
+            mem_bytes: Some(mem_gib << 30),
+            util_pct: Some(util),
+            ..Default::default()
+        }
+    }
+
+    fn set_procs(app: &App, dev: usize, procs: Vec<ProcessSample>) {
+        app.collector.shared.lock().unwrap().processes[dev] = procs;
+    }
+
+    fn selected_pid(app: &App) -> Option<u32> {
+        app.procs.selected.map(|k| k.pid)
+    }
+
+    fn draw_sized(app: &App, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        {
+            let sh = app.collector.shared.lock().unwrap();
+            terminal.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
+        }
+        terminal.backend().to_string()
+    }
+
+    /// j/k select by IDENTITY: a re-sort (memory changed) keeps the same process
+    /// selected, and a process that exits is followed into the exited section.
+    #[test]
+    fn process_selection_is_stable_by_pid_across_ticks() {
+        let app_collector = test_collector(None);
+        let mut app = App::new(app_collector);
+        let tick = |app: &App, ts: u64, procs: Vec<ProcessSample>| {
+            let mut sh = app.collector.shared.lock().unwrap();
+            let s = DynamicSample {
+                ts_ms: ts,
+                ..Default::default()
+            };
+            sh.ledger.observe(0, &s, &procs);
+            sh.processes[0] = procs;
+        };
+        tick(
+            &app,
+            1_000,
+            vec![
+                gpu_proc(1, "a", 1, 0.0),
+                gpu_proc(2, "b", 2, 0.0),
+                gpu_proc(3, "c", 3, 0.0),
+            ],
+        );
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(
+            selected_pid(&app),
+            Some(3),
+            "first press selects the top row"
+        );
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(selected_pid(&app), Some(2));
+        // pid 2 becomes the biggest: it moves to the top and stays selected.
+        tick(
+            &app,
+            2_000,
+            vec![
+                gpu_proc(1, "a", 1, 0.0),
+                gpu_proc(2, "b", 9, 0.0),
+                gpu_proc(3, "c", 3, 0.0),
+            ],
+        );
+        assert_eq!(selected_pid(&app), Some(2));
+        assert_eq!(app.proc_rows().position(app.procs.selected), Some(0));
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(selected_pid(&app), Some(3), "moves from where pid 2 is now");
+        app.handle_key(KeyCode::Char('k'));
+        // pid 2 exits: the selection follows it into the exited section.
+        tick(
+            &app,
+            3_000,
+            vec![gpu_proc(1, "a", 1, 0.0), gpu_proc(3, "c", 3, 0.0)],
+        );
+        let rows = app.proc_rows();
+        let pos = rows.position(app.procs.selected).unwrap();
+        assert_eq!(pos, 2, "live rows first, then the exited one");
+        assert!(rows.get(pos).unwrap().exit.is_some());
+        let screen = draw(&app);
+        assert!(
+            screen.contains("recently exited · this session"),
+            "{screen}"
+        );
+        assert!(screen.contains("seen for"), "{screen}");
+        // x hides the section and says how many it hides.
+        app.handle_key(KeyCode::Char('x'));
+        let screen = draw(&app);
+        assert!(!screen.contains("recently exited"), "{screen}");
+        assert!(screen.contains("1 exited (x shows)"), "{screen}");
+    }
+
+    /// S cycles the sort key, and the active key is in the pane title.
+    #[test]
+    fn sort_key_cycles_and_shows_in_the_title() {
+        let mut app = App::new(test_collector(None));
+        set_procs(
+            &app,
+            0,
+            vec![gpu_proc(10, "big", 8, 5.0), gpu_proc(20, "busy", 1, 95.0)],
+        );
+        let screen = draw(&app);
+        assert!(screen.contains("processes · mem↓"), "{screen}");
+        let order = |app: &App| {
+            app.proc_rows()
+                .live
+                .iter()
+                .map(|r| r.key.pid)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&app), vec![10, 20]);
+        app.handle_key(KeyCode::Char('S'));
+        assert_eq!(order(&app), vec![20, 10], "util↓");
+        let screen = draw(&app);
+        assert!(screen.contains("processes · util↓"), "{screen}");
+        // 's' (lowercase) is still the story feed's down key, not the sort.
+        app.handle_key(KeyCode::Char('s'));
+        assert_eq!(app.procs.sort, crate::proc_view::ProcSort::Util);
+    }
+
+    /// '/' opens the filter input, which consumes every key (even 'q'); Enter keeps the
+    /// filter; Esc clears an active filter before it may quit.
+    #[test]
+    fn filter_input_consumes_keys_and_esc_clears_before_quitting() {
+        let mut app = App::new(test_collector(None));
+        set_procs(
+            &app,
+            0,
+            vec![
+                gpu_proc(1, "ollama", 4, 5.0),
+                gpu_proc(2, "blender", 1, 9.0),
+            ],
+        );
+        app.handle_key(KeyCode::Char('/'));
+        for c in "olq".chars() {
+            assert_eq!(app.handle_key(KeyCode::Char(c)), KeyOutcome::Continue);
+        }
+        app.handle_key(KeyCode::Backspace);
+        assert_eq!(app.procs.filter, "ol");
+        let screen = draw(&app);
+        assert!(
+            screen.contains("/ol▏"),
+            "the input shows in the title:\n{screen}"
+        );
+        assert!(
+            screen.contains("ollama") && !screen.contains("blender"),
+            "{screen}"
+        );
+        app.handle_key(KeyCode::Enter);
+        assert!(!app.procs.filter_editing);
+        let screen = draw(&app);
+        assert!(screen.contains("filter \"ol\""), "{screen}");
+        // Esc clears the filter; it does not quit.
+        assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Continue);
+        assert!(app.procs.filter.is_empty());
+        assert!(draw(&app).contains("blender"));
+        assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Quit);
+        // Esc inside the input clears AND closes.
+        app.handle_key(KeyCode::Char('/'));
+        app.handle_key(KeyCode::Char('z'));
+        assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Continue);
+        assert!(!app.procs.filter_editing && app.procs.filter.is_empty());
+    }
+
+    /// More processes than rows: the pane says "+N more", and scrolling with j keeps
+    /// the selection visible.
+    #[test]
+    fn truncated_process_list_says_plus_n_more() {
+        let mut app = App::new(test_collector(None));
+        set_procs(
+            &app,
+            0,
+            (1..=40)
+                .map(|i| gpu_proc(i, &format!("w{i:02}"), i as u64, 1.0))
+                .collect(),
+        );
+        let screen = draw(&app);
+        let more = screen
+            .lines()
+            .find(|l| l.contains("more ↓"))
+            .unwrap_or_else(|| panic!("no +N more:\n{screen}"));
+        assert!(more.contains("+14 more ↓"), "{more}");
+        for _ in 0..30 {
+            app.handle_key(KeyCode::Char('j'));
+        }
+        assert_eq!(selected_pid(&app), Some(11), "30th row by mem desc");
+        let screen = draw(&app);
+        assert!(
+            screen.contains("w11"),
+            "selection scrolled into view:\n{screen}"
+        );
+        assert!(screen.contains("more ↑↓"), "{screen}");
+    }
+
+    /// The exited section is capped; what fell off is counted, never silently lost.
+    #[test]
+    fn exited_section_is_capped_with_plus_n_older() {
+        let app = App::new(test_collector(None));
+        {
+            let mut sh = app.collector.shared.lock().unwrap();
+            let n = crate::proc_ledger::EXITED_CAP as u32 + 3;
+            for pid in 0..n {
+                let ts = 1_000 + pid as u64 * 2_000;
+                let s = |ts_ms| DynamicSample {
+                    ts_ms,
+                    ..Default::default()
+                };
+                sh.ledger
+                    .observe(0, &s(ts), &[gpu_proc(pid + 100, "short", 1, 1.0)]);
+                sh.ledger.observe(0, &s(ts + 1_000), &[]);
+            }
+        }
+        let rows = app.proc_rows();
+        assert_eq!(rows.exited.len(), crate::proc_ledger::EXITED_CAP);
+        assert_eq!(rows.exited_older, 3);
+        let screen = draw(&app);
+        assert!(screen.contains("+3 older"), "{screen}");
+    }
+
+    /// Narrow terminals drop the nice-to-have columns instead of wrapping garbage.
+    #[test]
+    fn narrow_pane_drops_columns() {
+        let app = App::new(test_collector(None));
+        set_procs(&app, 0, vec![gpu_proc(1, "trainer", 4, 50.0)]);
+        let wide = draw(&app);
+        assert!(wide.contains("runtime") && wide.contains("user"), "{wide}");
+        let narrow = draw_sized(&app, 80, 30);
+        assert!(narrow.contains("trainer"), "{narrow}");
+        assert!(narrow.contains("4.0 GiB"), "{narrow}");
+        assert!(
+            !narrow.contains("runtime") && !narrow.contains("user"),
+            "{narrow}"
+        );
+    }
+
+    /// u lists every GPU's processes with a GPU column.
+    #[test]
+    fn all_gpus_list_tags_rows_with_the_device() {
+        let mut app = App::new(test_collector(None));
+        set_procs(&app, 0, vec![gpu_proc(1, "on-zero", 1, 1.0)]);
+        set_procs(&app, 1, vec![gpu_proc(2, "on-one", 2, 1.0)]);
+        assert!(!draw(&app).contains("on-one"));
+        app.handle_key(KeyCode::Char('u'));
+        let screen = draw(&app);
+        assert!(screen.contains("all GPUs"), "{screen}");
+        assert!(
+            screen.contains("on-zero") && screen.contains("on-one"),
+            "{screen}"
+        );
+        assert!(screen.contains("gpu"), "{screen}");
+        let devs: Vec<usize> = app.proc_rows().live.iter().map(|r| r.key.dev).collect();
+        assert_eq!(devs, vec![1, 0], "sorted across devices by mem");
+    }
+
+    /// Space opens the popup, which outranks everything: '/' and 'j' are swallowed and
+    /// Esc closes it instead of quitting. The popup states device energy while it ran
+    /// with the sharing qualifier.
+    #[test]
+    fn popup_opens_consumes_keys_and_esc_closes_it() {
+        let mut app = App::new(test_collector(None));
+        {
+            let mut sh = app.collector.shared.lock().unwrap();
+            let procs = vec![gpu_proc(7, "trainer", 4, 60.0), gpu_proc(8, "viz", 1, 5.0)];
+            for i in 0..=10u64 {
+                let s = DynamicSample {
+                    ts_ms: 1_000 + i * 1_000,
+                    power_mw: Some(360_000),
+                    ..Default::default()
+                };
+                sh.ledger.observe(0, &s, &procs);
+            }
+            sh.processes[0] = procs;
+        }
+        app.handle_key(KeyCode::Char(' '));
+        assert!(app.procs.popup.is_some());
+        assert_eq!(
+            selected_pid(&app),
+            Some(7),
+            "Space with no selection picks the top row"
+        );
+        let screen = draw(&app);
+        assert!(screen.contains("trainer · pid 7"), "{screen}");
+        assert!(
+            screen.contains("device energy while it ran: 1.00 Wh (shared with 1 other process)"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("already running when gpuviewer started"),
+            "{screen}"
+        );
+        app.handle_key(KeyCode::Char('/'));
+        app.handle_key(KeyCode::Char('j'));
+        assert!(
+            !app.procs.filter_editing,
+            "the popup outranks the filter input"
+        );
+        assert_eq!(selected_pid(&app), Some(7));
+        assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Continue);
+        assert!(app.procs.popup.is_none(), "Esc closes the popup");
+        assert!(!draw(&app).contains("device energy while it ran"));
+        assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Quit);
+    }
+
+    /// Unobservable device power renders "—", never "0 Wh".
+    #[test]
+    fn popup_energy_is_a_dash_when_power_is_unobservable() {
+        let mut app = App::new(test_collector(None));
+        {
+            let mut sh = app.collector.shared.lock().unwrap();
+            let procs = vec![gpu_proc(7, "trainer", 4, 60.0)];
+            for i in 0..3u64 {
+                let s = DynamicSample {
+                    ts_ms: 1_000 + i * 1_000,
+                    ..Default::default()
+                };
+                sh.ledger.observe(0, &s, &procs);
+            }
+            sh.processes[0] = procs;
+        }
+        app.handle_key(KeyCode::Char(' '));
+        let screen = draw(&app);
+        assert!(
+            screen.contains("device energy while it ran: — (device power not observable)"),
+            "{screen}"
+        );
+        assert!(!screen.contains("0.000 Wh"), "{screen}");
+    }
+
+    /// Enter in a live popup jumps to replay at the process's first observation.
+    #[test]
+    fn popup_enter_jumps_to_replay_at_first_seen() {
+        let (mut app, path) = seeded_app();
+        {
+            let mut sh = app.collector.shared.lock().unwrap();
+            let procs = vec![ghost_proc()];
+            for ts in [BASE + 10_000, BASE + 11_000] {
+                let s = DynamicSample {
+                    ts_ms: ts,
+                    ..Default::default()
+                };
+                sh.ledger.observe(0, &s, &procs);
+            }
+            sh.processes[0] = procs;
+        }
+        app.handle_key(KeyCode::Char(' '));
+        app.handle_key(KeyCode::Enter);
+        assert!(app.procs.popup.is_none());
+        assert_eq!(app.mode, Mode::Replay);
+        assert_eq!(
+            app.cursor_ms,
+            BASE + 10_000,
+            "first seen, not the latest tick"
+        );
+        cleanup(&path);
+    }
+
+    /// In replay the popup reads the recorded run from the store: first recorded
+    /// bucket, energy from 10s power averages (labeled approximate), and Enter rewinds
+    /// to the run's first bucket.
+    #[test]
+    fn replay_popup_reads_the_recorded_run() {
+        let (mut app, path) = seeded_app();
+        app.handle_key(KeyCode::Char('r'));
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(selected_pid(&app), Some(4242));
+        app.handle_key(KeyCode::Char(' '));
+        let d = app
+            .procs
+            .popup
+            .as_ref()
+            .and_then(|p| p.replay.clone())
+            .expect("replay detail");
+        assert_eq!(d.first_seen_ms, Some(BASE));
+        assert_eq!(d.mem_series.len(), 3);
+        // 150 W for three 10s buckets = 4500 J = 1.25 Wh, alone on the device.
+        assert!((d.energy.wh().unwrap() - 1.25).abs() < 1e-9);
+        let screen = draw(&app);
+        assert!(
+            screen.contains("ghost-train · pid 4242 · REPLAY"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("device energy while it ran: ~1.25 Wh (from 10s power averages)"),
+            "{screen}"
+        );
+        assert!(screen.contains("first recorded"), "{screen}");
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.cursor_ms, BASE, "rewinds to the first recorded bucket");
+        cleanup(&path);
+    }
+
+    /// The real collector thread folds every collected process list into the ledger, so
+    /// each row on screen has a session record behind its popup.
+    #[test]
+    fn collector_thread_feeds_the_process_ledger() {
+        use crate::collector::{Collector, Engine, EngineConfig};
+        let engine = Engine::new(EngineConfig {
+            force_mock: true,
+            ..Default::default()
+        });
+        let mut collector = Collector::start(engine, std::time::Duration::from_millis(20), false);
+        let mut fed = false;
+        for _ in 0..500 {
+            {
+                let sh = collector.shared.lock().unwrap();
+                if sh.tick_seq >= 2 && !sh.processes[0].is_empty() {
+                    for p in &sh.processes[0] {
+                        let rec = sh.ledger.live(0, p.pid).expect("ledger record");
+                        assert!(rec.before_session || rec.first_seen_ms > 0);
+                        assert!(!rec.series.is_empty());
+                    }
+                    fed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        collector.shutdown();
+        assert!(fed, "the mock never produced a process list");
     }
 }

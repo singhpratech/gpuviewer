@@ -1,32 +1,121 @@
-//! Process tables (live and replay) and their shared column layout.
+//! The process pane — the task manager that remembers: an interactive table (live and
+//! replay) with a stable-by-pid selection (`j`/`k`), a cycled sort (`S`), a filter (`/`),
+//! the all-GPUs list (`u`), the recently-exited section (`x`), and the per-process detail
+//! popup (`Space`). Columns degrade on narrow panes by dropping the least important ones
+//! first; anything cut off says "+N more".
 
-use gpuviewer_core::{fmt_bytes, StaticInfo};
-use ratatui::layout::{Constraint, Rect};
+use gpuviewer_core::{fmt_bytes, now_ms, StaticInfo};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Row, Table};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use super::{fmt_clock, fmt_span};
 use crate::app::{App, ReplayWindow};
 use crate::collector::Shared;
+use crate::proc_view::{live_detail, ProcDetail, ProcRow, ProcRows, ProcView};
 
-/// Process table column widths (shared by live and replay).
-const PROC_WIDTHS: [Constraint; 6] = [
-    Constraint::Length(7),
-    Constraint::Min(10),
-    Constraint::Length(4),
-    Constraint::Length(9),
-    Constraint::Length(6),
-    Constraint::Length(6),
-];
+/// A process-table column. Declaration order is display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Col {
+    Pid,
+    Gpu,
+    Name,
+    User,
+    Kind,
+    Mem,
+    Util,
+    Cpu,
+    Runtime,
+    Gone,
+    SeenFor,
+    Peak,
+}
 
-fn proc_header() -> Row<'static> {
-    Row::new(vec!["pid", "name", "type", "mem", "util", "cpu"]).style(
-        Style::default()
-            .add_modifier(Modifier::BOLD)
-            .fg(Color::DarkGray),
-    )
+impl Col {
+    fn header(self) -> &'static str {
+        match self {
+            Col::Pid => "pid",
+            Col::Gpu => "gpu",
+            Col::Name => "name",
+            Col::User => "user",
+            Col::Kind => "type",
+            Col::Mem => "mem",
+            Col::Util => "util",
+            Col::Cpu => "cpu",
+            Col::Runtime => "runtime",
+            Col::Gone => "gone by",
+            Col::SeenFor => "seen for",
+            Col::Peak => "peak mem",
+        }
+    }
+}
+
+/// The name column never shrinks below this.
+const NAME_MIN: u16 = 10;
+/// The "nice to have" columns (runtime, type, user) join only while the name column
+/// keeps at least this much — a command line is what tells three `python`s apart.
+const NAME_PREF: u16 = 20;
+/// Panes shorter than this show the exited section as a count, not a table.
+const EXITED_MIN_PANE_H: u16 = 12;
+
+/// Pick the columns that fit `avail` cells. `cols` is `(column, width, the name width it
+/// requires to join)` in PRIORITY order; the name column is always kept and takes the
+/// remainder. Returns `(column, width)` in display order (the name's width is 0 — it is
+/// the flexible column).
+pub(super) fn fit_columns(avail: u16, cols: &[(Col, u16, u16)]) -> Vec<(Col, u16)> {
+    let mut chosen = vec![(Col::Name, 0)];
+    let mut used: u16 = 0;
+    for &(c, w, need) in cols {
+        let next = used + w + 1; // +1: column spacing
+        if next + need.max(NAME_MIN) <= avail {
+            chosen.push((c, w));
+            used = next;
+        }
+    }
+    chosen.sort_by_key(|&(c, _)| c);
+    chosen
+}
+
+/// Live/replay table columns in priority order. Replay has no user/runtime: the
+/// recording never stored them, and a column of guaranteed dashes is noise.
+fn table_columns(rows: &[ProcRow], all_gpus: bool, replay: bool) -> Vec<(Col, u16, u16)> {
+    let mut v = vec![(Col::Pid, 7, NAME_MIN), (Col::Mem, 9, NAME_MIN)];
+    if all_gpus {
+        v.push((Col::Gpu, 3, NAME_MIN));
+    }
+    v.push((Col::Util, 5, NAME_MIN));
+    v.push((Col::Cpu, 6, NAME_MIN));
+    if !replay {
+        v.push((Col::Runtime, 7, NAME_PREF));
+    }
+    v.push((Col::Kind, 4, NAME_PREF));
+    if !replay {
+        // As wide as the longest user name (header-wide at least, capped).
+        let uw = rows
+            .iter()
+            .filter_map(|r| r.user.as_deref())
+            .map(|u| u.chars().count() as u16)
+            .max()
+            .unwrap_or(0)
+            .clamp(4, 12);
+        v.push((Col::User, uw, NAME_PREF));
+    }
+    v
+}
+
+fn exited_columns(all_gpus: bool) -> Vec<(Col, u16, u16)> {
+    let mut v = vec![
+        (Col::Pid, 7, NAME_MIN),
+        (Col::Gone, 8, NAME_MIN),
+        (Col::SeenFor, 8, NAME_MIN),
+        (Col::Peak, 9, NAME_MIN),
+    ];
+    if all_gpus {
+        v.push((Col::Gpu, 3, NAME_MIN));
+    }
+    v
 }
 
 /// "python train.py --cfg big [docker:3f2a9c1b]" — the command line (when captured)
@@ -45,11 +134,127 @@ fn fmt_opt_pct(v: Option<f32>) -> String {
     v.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "—".into())
 }
 
+fn fmt_opt_bytes(v: Option<u64>) -> String {
+    v.map(fmt_bytes).unwrap_or_else(|| "—".into())
+}
+
+fn cell(c: Col, r: &ProcRow, now: u64) -> String {
+    match c {
+        Col::Pid => r.key.pid.to_string(),
+        Col::Gpu => r.key.dev.to_string(),
+        Col::Name => proc_display_name(&r.name, r.cmdline.as_deref(), r.container.as_deref()),
+        Col::User => r.user.clone().unwrap_or_else(|| "—".into()),
+        Col::Kind => r.kind.label().to_string(),
+        Col::Mem => fmt_opt_bytes(r.mem),
+        Col::Util => fmt_opt_pct(r.util),
+        Col::Cpu => fmt_opt_pct(r.cpu),
+        Col::Runtime => r
+            .start_ms
+            .map(|s| fmt_span(now.saturating_sub(s)))
+            .unwrap_or_else(|| "—".into()),
+        Col::Gone => r
+            .exit
+            .map(|e| fmt_clock(e.gone_ms))
+            .unwrap_or_else(|| "—".into()),
+        Col::SeenFor => r
+            .exit
+            .map(|e| fmt_span(e.seen_for_ms))
+            .unwrap_or_else(|| "—".into()),
+        Col::Peak => fmt_opt_bytes(r.exit.and_then(|e| e.peak_mem)),
+    }
+}
+
+/// First visible row so the selection stays on screen (selection rides the bottom edge
+/// when scrolling down — the renderer is stateless).
+pub(super) fn scroll_offset(len: usize, visible: usize, selected: Option<usize>) -> usize {
+    if len <= visible || visible == 0 {
+        return 0;
+    }
+    selected
+        .map(|s| s.min(len - 1).saturating_sub(visible - 1))
+        .unwrap_or(0)
+}
+
+/// "+N more ↓" — what scrolling hid, above and below.
+fn more_label(above: usize, below: usize) -> Option<String> {
+    let arrows = match (above > 0, below > 0) {
+        (true, true) => "↑↓",
+        (true, false) => "↑",
+        (false, true) => "↓",
+        (false, false) => return None,
+    };
+    Some(format!(" +{} more {arrows} ", above + below))
+}
+
+/// Draw `rows` as a table inside `block`, scrolled to keep `selected` visible.
+fn render_table(
+    f: &mut Frame,
+    area: Rect,
+    mut block: Block<'_>,
+    cols: &[(Col, u16)],
+    rows: &[ProcRow],
+    selected: Option<usize>,
+    now: u64,
+) {
+    let visible = area.height.saturating_sub(3) as usize; // borders + header
+    let offset = scroll_offset(rows.len(), visible, selected);
+    let shown = rows.len().saturating_sub(offset).min(visible);
+    let below = rows.len() - offset - shown;
+    if let Some(label) = more_label(offset, below) {
+        block = block
+            .title_bottom(Line::styled(label, Style::default().fg(Color::Yellow)).right_aligned());
+    }
+    let widths: Vec<Constraint> = cols
+        .iter()
+        .map(|&(c, w)| match c {
+            Col::Name => Constraint::Min(NAME_MIN),
+            _ => Constraint::Length(w),
+        })
+        .collect();
+    let header = Row::new(cols.iter().map(|&(c, _)| c.header())).style(
+        Style::default()
+            .add_modifier(Modifier::BOLD)
+            .fg(Color::DarkGray),
+    );
+    let body: Vec<Row> = rows
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(shown)
+        .map(|(i, r)| {
+            let row = Row::new(cols.iter().map(|&(c, _)| cell(c, r, now)));
+            if Some(i) == selected {
+                row.style(Style::default().add_modifier(Modifier::REVERSED))
+            } else if r.exit.is_some() {
+                row.style(Style::default().fg(Color::DarkGray))
+            } else {
+                row
+            }
+        })
+        .collect();
+    f.render_widget(Table::new(body, widths).header(header).block(block), area);
+}
+
+/// " processes · mem↓ · all GPUs · /filter▏ "
+fn proc_title(v: &ProcView) -> String {
+    let mut t = format!(" processes · {}", v.sort.label());
+    if v.all_gpus {
+        t.push_str(" · all GPUs");
+    }
+    if v.filter_editing {
+        t.push_str(&format!(" · /{}▏", v.filter));
+    } else if !v.filter.is_empty() {
+        t.push_str(&format!(" · filter \"{}\"", v.filter));
+    }
+    t.push(' ');
+    t
+}
+
 /// The process pane's block, with the `process_hint` (WSL2 driver limitation, privilege
 /// wall) surfaced right where the user is looking for the missing rows. The hint applies
 /// in replay too: the recording only ever held what the collector could see.
-fn proc_block(info: &StaticInfo) -> Block<'static> {
-    let mut block = Block::default().borders(Borders::ALL).title(" processes ");
+fn proc_block(info: &StaticInfo, v: &ProcView) -> Block<'static> {
+    let mut block = Block::default().borders(Borders::ALL).title(proc_title(v));
     if let Some(hint) = &info.process_hint {
         block = block.title_bottom(Line::styled(
             format!(" {hint} "),
@@ -66,24 +271,8 @@ pub(super) fn render_processes(
     shared: &Shared,
     info: &StaticInfo,
 ) {
-    let mut procs = shared.processes[app.selected].clone();
-    procs.sort_by_key(|p| std::cmp::Reverse(p.mem_bytes.unwrap_or(0)));
-
-    let rows: Vec<Row> = procs
-        .iter()
-        .map(|p| {
-            Row::new(vec![
-                p.pid.to_string(),
-                proc_display_name(&p.name, p.cmdline.as_deref(), p.container.as_deref()),
-                p.kind.label().to_string(),
-                p.mem_bytes.map(fmt_bytes).unwrap_or_else(|| "—".into()),
-                fmt_opt_pct(p.util_pct),
-                fmt_opt_pct(p.cpu_pct),
-            ])
-        })
-        .collect();
-
-    let mut block = proc_block(info);
+    let rows = app.procs.live_rows(shared, app.selected);
+    let mut block = proc_block(info, &app.procs);
     if shared.stopped.is_some() {
         // The list is the last one collected, not the present process set — say so where
         // the user is looking, like the charts' STALE tag.
@@ -110,10 +299,70 @@ pub(super) fn render_processes(
             Style::default().fg(Color::Red).italic(),
         ));
     }
-    let table = Table::new(rows, PROC_WIDTHS)
-        .header(proc_header())
-        .block(block);
-    f.render_widget(table, area);
+    render_live_and_exited(f, area, app, block, &rows, false);
+}
+
+/// The live table plus — when there are exits and room — the recently-exited section
+/// under it. The selection spans both lists (live rows first).
+fn render_live_and_exited(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    mut block: Block<'static>,
+    rows: &ProcRows,
+    replay: bool,
+) {
+    let now = now_ms();
+    let sel = rows.position(app.procs.selected);
+    let n_live = rows.live.len();
+    let fits = area.height >= EXITED_MIN_PANE_H;
+    let show_exited = !rows.exited.is_empty() && fits;
+    let hidden = rows.exited_hidden + if fits { 0 } else { rows.exited.len() };
+    if hidden > 0 {
+        let why = if rows.exited_hidden > 0 {
+            "x shows"
+        } else {
+            "pane too short"
+        };
+        block = block.title_bottom(Line::styled(
+            format!(" {hidden} exited ({why}) "),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    let (live_a, ex_a) = if show_exited {
+        let want = rows.exited.len() as u16 + 3;
+        let ex_h = want.min(area.height / 2).max(4);
+        let [a, b] = Layout::vertical([Constraint::Min(4), Constraint::Length(ex_h)]).areas(area);
+        (a, Some(b))
+    } else {
+        (area, None)
+    };
+
+    let avail = live_a.width.saturating_sub(2);
+    let cols = fit_columns(
+        avail,
+        &table_columns(&rows.live, app.procs.all_gpus, replay),
+    );
+    let live_sel = sel.filter(|&s| s < n_live);
+    render_table(f, live_a, block, &cols, &rows.live, live_sel, now);
+
+    if let Some(ex_a) = ex_a {
+        let mut ex_block = Block::default()
+            .borders(Borders::ALL)
+            .title(" recently exited · this session ");
+        if rows.exited_older > 0 {
+            ex_block = ex_block.title_bottom(Line::styled(
+                format!(" +{} older ", rows.exited_older),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        let cols = fit_columns(
+            ex_a.width.saturating_sub(2),
+            &exited_columns(app.procs.all_gpus),
+        );
+        let ex_sel = sel.and_then(|s| s.checked_sub(n_live));
+        render_table(f, ex_a, ex_block, &cols, &rows.exited, ex_sel, now);
+    }
 }
 
 /// Replay process table: the 10s rollup bucket at the cursor (`processes_at`), with the
@@ -125,25 +374,438 @@ pub(super) fn render_processes_replay(
     w: &ReplayWindow,
     info: &StaticInfo,
 ) {
-    let mut procs = w.processes.get(app.selected).cloned().unwrap_or_default();
-    procs.sort_by_key(|p| std::cmp::Reverse(p.mem_max.unwrap_or(0)));
+    let rows = app.procs.replay_rows(w, app.selected);
+    let block = proc_block(info, &app.procs);
+    render_live_and_exited(f, area, app, block, &rows, true);
+}
 
-    let rows: Vec<Row> = procs
-        .iter()
-        .map(|p| {
-            Row::new(vec![
-                p.pid.to_string(),
-                proc_display_name(&p.name, p.cmdline.as_deref(), p.container.as_deref()),
-                p.kind.label().to_string(),
-                p.mem_max.map(fmt_bytes).unwrap_or_else(|| "—".into()),
-                fmt_opt_pct(p.util_avg),
-                fmt_opt_pct(p.cpu_avg),
-            ])
+const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// A text sparkline of at most `width` cells over `0..=max`: points are averaged into
+/// columns; a column with no observed value is a blank — a gap, never a zero bar.
+pub(super) fn sparkline(values: &[Option<f64>], width: usize, max: f64) -> String {
+    if width == 0 || values.is_empty() {
+        return String::new();
+    }
+    let cols = values.len().min(width);
+    (0..cols)
+        .map(|c| {
+            let lo = c * values.len() / cols;
+            let hi = ((c + 1) * values.len() / cols).max(lo + 1);
+            let vs: Vec<f64> = values[lo..hi].iter().flatten().copied().collect();
+            if vs.is_empty() {
+                return ' ';
+            }
+            let v = vs.iter().sum::<f64>() / vs.len() as f64;
+            let idx = if max > 0.0 {
+                ((v / max) * 7.0).round().clamp(0.0, 7.0) as usize
+            } else {
+                0
+            };
+            BARS[idx]
         })
-        .collect();
+        .collect()
+}
 
-    let table = Table::new(rows, PROC_WIDTHS)
-        .header(proc_header())
-        .block(proc_block(info));
-    f.render_widget(table, area);
+fn fmt_wh(wh: f64) -> String {
+    if wh >= 100.0 {
+        format!("{wh:.0} Wh")
+    } else if wh >= 10.0 {
+        format!("{wh:.1} Wh")
+    } else if wh >= 1.0 {
+        format!("{wh:.2} Wh")
+    } else {
+        format!("{wh:.3} Wh")
+    }
+}
+
+/// "device energy while it ran: 0.420 Wh (shared with 2 other processes)". Per-process
+/// energy is not measurable; this is the DEVICE's energy integrated over the process's
+/// observed lifetime, and every qualifier that bounds it is spelled out.
+pub(super) fn energy_text(d: &ProcDetail) -> String {
+    let mut s = String::from("device energy while it ran: ");
+    match d.energy.wh() {
+        None => s.push_str("— (device power not observable)"),
+        Some(wh) => {
+            if d.replay {
+                s.push('~');
+            }
+            s.push_str(&fmt_wh(wh));
+        }
+    }
+    if d.others > 0 {
+        let plus = if d.energy.others_saturated { "+" } else { "" };
+        let noun = if d.others == 1 && !d.energy.others_saturated {
+            "process"
+        } else {
+            "processes"
+        };
+        s.push_str(&format!(" (shared with {}{plus} other {noun})", d.others));
+    }
+    if d.energy.mj.is_some() {
+        if d.energy.unobserved_ms > 0 {
+            s.push_str(&format!(
+                " (power unobserved for {} of it)",
+                fmt_span(d.energy.unobserved_ms)
+            ));
+        }
+        if d.replay {
+            s.push_str(" (from 10s power averages)");
+        } else if d.before_session {
+            s.push_str(" (only since gpuviewer started observing)");
+        }
+    }
+    s
+}
+
+/// Popup width: most of the frame, bounded so it stays readable.
+fn popup_width(full: Rect) -> u16 {
+    full.width.saturating_sub(8).clamp(full.width.min(30), 110)
+}
+
+/// Centered popup rect `w` wide, tall enough for `lines` wrapped at the inner width
+/// (bounded by the frame).
+fn popup_area(full: Rect, w: u16, lines: &[Line]) -> Rect {
+    let inner_w = w.saturating_sub(2).max(1) as usize;
+    // Word wrap can spend a row more than the character count suggests: one row of
+    // slack per wrapping line.
+    let rows: usize = lines
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(inner_w) + usize::from(l.width() > inner_w))
+        .sum();
+    let h = (rows as u16).saturating_add(2).min(full.height);
+    Rect {
+        x: full.x + (full.width - w) / 2,
+        y: full.y + (full.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+/// The popup's text lines for `d`, with sparklines sized to `inner_w`.
+pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'static>> {
+    let r = &d.row;
+    let dim = Style::default().fg(Color::DarkGray);
+    let label = |s: &str| Span::styled(format!("{s:<9}"), dim);
+    let dash = || "—".to_string();
+    let exited = r.exit.is_some();
+    let mut lines = vec![Line::from(format!(
+        "GPU{} · {} · user {} · container {}",
+        r.key.dev,
+        r.kind.prose(),
+        r.user.clone().unwrap_or_else(dash),
+        r.container.clone().unwrap_or_else(dash),
+    ))];
+    lines.push(Line::from(vec![
+        label("command"),
+        Span::raw(
+            r.cmdline
+                .clone()
+                .unwrap_or_else(|| format!("{} — (command line not captured)", r.name)),
+        ),
+    ]));
+    let started = match r.start_ms {
+        Some(s) if exited => fmt_clock(s),
+        Some(s) => format!(
+            "{} · runtime {}",
+            fmt_clock(s),
+            fmt_span(now.saturating_sub(s))
+        ),
+        None if d.replay => "— (not recorded)".into(),
+        None => "— (start time unreadable)".into(),
+    };
+    lines.push(Line::from(vec![label("started"), Span::raw(started)]));
+
+    let seen = match (d.first_seen_ms, d.last_seen_ms) {
+        (Some(a), Some(b)) => {
+            let first = if d.replay {
+                "first recorded"
+            } else {
+                "first seen"
+            };
+            let mut s = format!("{first} {} · seen for {}", fmt_clock(a), fmt_span(b - a));
+            if let Some(e) = r.exit {
+                s.push_str(&format!(" · gone by {}", fmt_clock(e.gone_ms)));
+            }
+            if d.before_session {
+                s.push_str(" (already running when gpuviewer started)");
+            }
+            if d.replay {
+                s.push_str(" (10s rollups)");
+            }
+            s
+        }
+        _ => "— (not observed by this session's ledger)".into(),
+    };
+    lines.push(Line::from(vec![label("on GPU"), Span::raw(seen)]));
+
+    let now_word = if d.replay {
+        "at cursor"
+    } else if exited {
+        "last"
+    } else {
+        "now"
+    };
+    lines.push(Line::from(vec![
+        label("VRAM"),
+        Span::raw(format!(
+            "{now_word} {} · peak {} (observed)",
+            fmt_opt_bytes(r.mem),
+            fmt_opt_bytes(d.peak_mem)
+        )),
+    ]));
+    lines.push(Line::from(vec![
+        label("util"),
+        Span::raw(format!(
+            "{now_word} {} · cpu {now_word} {}",
+            fmt_opt_pct(r.util),
+            fmt_opt_pct(r.cpu)
+        )),
+    ]));
+
+    // Sparklines: the scale is always stated — the device total when known, else the
+    // process's own observed peak (named as such).
+    let spark_w = inner_w.saturating_sub(9 + 18) as usize;
+    if d.mem_series.is_empty() {
+        lines.push(Line::from(vec![
+            label("history"),
+            Span::styled("— (no per-process series kept)", dim),
+        ]));
+    } else {
+        let (max, scale) = match d.mem_total {
+            Some(t) => (t as f64, format!("0–{}", fmt_bytes(t))),
+            None => (
+                d.peak_mem.unwrap_or(0) as f64,
+                format!("0–peak {}", fmt_opt_bytes(d.peak_mem)),
+            ),
+        };
+        let mem: Vec<Option<f64>> = d.mem_series.iter().map(|m| m.map(|v| v as f64)).collect();
+        let util: Vec<Option<f64>> = d.util_series.iter().map(|u| u.map(f64::from)).collect();
+        lines.push(Line::from(vec![
+            label("VRAM"),
+            Span::styled(
+                sparkline(&mem, spark_w, max),
+                Style::default().fg(Color::Magenta),
+            ),
+            Span::styled(format!(" {scale}"), dim),
+        ]));
+        lines.push(Line::from(vec![
+            label("util"),
+            Span::styled(
+                sparkline(&util, spark_w, 100.0),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(" 0–100%", dim),
+        ]));
+        lines.push(Line::from(vec![
+            label(""),
+            Span::styled(format!("last {} observed", fmt_span(d.series_span_ms)), dim),
+        ]));
+    }
+    lines.push(Line::from(energy_text(d)));
+    lines
+}
+
+/// The process detail popup (`Space`), drawn over everything. Live popups are rebuilt
+/// from the ledger each frame; replay popups show what was queried at open.
+pub(super) fn render_proc_popup(f: &mut Frame, app: &App, shared: &Shared) {
+    let Some(p) = &app.procs.popup else { return };
+    let detail = match &p.replay {
+        Some(d) => Some(d.clone()),
+        None => live_detail(shared, p.key),
+    };
+    let full = f.area();
+    let width = popup_width(full);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title_bottom(Line::styled(
+            " Enter replay from first seen · Esc close ",
+            Style::default().fg(Color::DarkGray),
+        ));
+    let Some(d) = detail else {
+        block = block.title(format!(" pid {} ", p.key.pid));
+        let lines = vec![Line::from(
+            "— this process is no longer known to the session",
+        )];
+        let area = popup_area(full, width, &lines);
+        f.render_widget(Clear, area);
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(block),
+            area,
+        );
+        return;
+    };
+    let tag = if d.replay {
+        " · REPLAY"
+    } else if d.row.exit.is_some() {
+        " · exited"
+    } else {
+        ""
+    };
+    block = block.title(format!(" {} · pid {}{tag} ", d.row.name, d.row.key.pid));
+    let lines = detail_lines(&d, width.saturating_sub(2), now_ms());
+    let area = popup_area(full, width, &lines);
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proc_ledger::EnergyTally;
+    use crate::proc_view::{ExitInfo, ProcKey};
+    use gpuviewer_core::ProcessKind;
+
+    fn row() -> ProcRow {
+        ProcRow {
+            key: ProcKey {
+                dev: 0,
+                pid: 1,
+                gone_ms: None,
+            },
+            name: "p".into(),
+            cmdline: None,
+            container: None,
+            user: None,
+            kind: ProcessKind::Compute,
+            mem: None,
+            util: None,
+            cpu: None,
+            start_ms: None,
+            exit: None,
+        }
+    }
+
+    fn names(cols: &[(Col, u16)]) -> Vec<Col> {
+        cols.iter().map(|c| c.0).collect()
+    }
+
+    /// Wide panes get every column; narrowing drops user/type/runtime first, then cpu
+    /// and util, and never the name, pid or mem.
+    #[test]
+    fn narrow_panes_drop_least_important_columns_first() {
+        let rows = vec![row()];
+        let cols = table_columns(&rows, false, false);
+        assert_eq!(
+            names(&fit_columns(74, &cols)),
+            vec![
+                Col::Pid,
+                Col::Name,
+                Col::User,
+                Col::Kind,
+                Col::Mem,
+                Col::Util,
+                Col::Cpu,
+                Col::Runtime
+            ]
+        );
+        assert_eq!(
+            names(&fit_columns(45, &cols)),
+            vec![Col::Pid, Col::Name, Col::Mem, Col::Util, Col::Cpu],
+            "the nice-to-haves go first"
+        );
+        assert_eq!(
+            names(&fit_columns(28, &cols)),
+            vec![Col::Pid, Col::Name, Col::Mem]
+        );
+        assert_eq!(names(&fit_columns(12, &cols)), vec![Col::Name]);
+        let combined = table_columns(&rows, true, false);
+        assert!(names(&fit_columns(40, &combined)).contains(&Col::Gpu));
+        // Replay never offers columns the recording does not hold.
+        let replay = table_columns(&rows, false, true);
+        let r = names(&fit_columns(200, &replay));
+        assert!(!r.contains(&Col::User) && !r.contains(&Col::Runtime));
+    }
+
+    #[test]
+    fn scroll_keeps_selection_visible_and_counts_hidden_rows() {
+        assert_eq!(scroll_offset(5, 10, Some(4)), 0);
+        assert_eq!(scroll_offset(20, 5, None), 0);
+        assert_eq!(scroll_offset(20, 5, Some(2)), 0);
+        assert_eq!(scroll_offset(20, 5, Some(9)), 5);
+        assert_eq!(scroll_offset(20, 5, Some(19)), 15);
+        assert_eq!(more_label(0, 0), None);
+        assert_eq!(more_label(0, 15).as_deref(), Some(" +15 more ↓ "));
+        assert_eq!(more_label(5, 10).as_deref(), Some(" +15 more ↑↓ "));
+    }
+
+    #[test]
+    fn sparkline_scales_averages_and_leaves_gaps_blank() {
+        assert_eq!(sparkline(&[Some(0.0), Some(100.0)], 10, 100.0), "▁█");
+        assert_eq!(
+            sparkline(&[Some(50.0), None, Some(100.0)], 10, 100.0),
+            "▅ █"
+        );
+        // 4 points into 2 columns: averaged pairwise.
+        assert_eq!(
+            sparkline(&[Some(0.0), Some(0.0), Some(100.0), Some(100.0)], 2, 100.0),
+            "▁█"
+        );
+        assert_eq!(sparkline(&[], 10, 1.0), "");
+    }
+
+    fn detail() -> ProcDetail {
+        ProcDetail::from_row(row(), false)
+    }
+
+    #[test]
+    fn energy_text_labels_measured_shared_unobservable_and_partial() {
+        let mut d = detail();
+        assert_eq!(
+            energy_text(&d),
+            "device energy while it ran: — (device power not observable)"
+        );
+        d.energy = EnergyTally {
+            mj: Some(3_600_000.0 * 0.42),
+            ..Default::default()
+        };
+        assert_eq!(energy_text(&d), "device energy while it ran: 0.420 Wh");
+        d.others = 2;
+        assert_eq!(
+            energy_text(&d),
+            "device energy while it ran: 0.420 Wh (shared with 2 other processes)"
+        );
+        d.others = 1;
+        d.energy.unobserved_ms = 120_000;
+        assert_eq!(
+            energy_text(&d),
+            "device energy while it ran: 0.420 Wh (shared with 1 other process) \
+             (power unobserved for 2m of it)"
+        );
+        let mut r = detail();
+        r.replay = true;
+        r.energy.mj = Some(3_600_000.0 * 12.5);
+        assert_eq!(
+            energy_text(&r),
+            "device energy while it ran: ~12.5 Wh (from 10s power averages)"
+        );
+    }
+
+    #[test]
+    fn detail_lines_never_render_none_as_zero() {
+        let mut d = detail();
+        d.row.exit = Some(ExitInfo {
+            gone_ms: 0,
+            seen_for_ms: 0,
+            peak_mem: None,
+            before_session: false,
+        });
+        let text: String = detail_lines(&d, 80, 0)
+            .iter()
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        assert!(text.contains("user —"), "{text}");
+        assert!(text.contains("last — · peak — (observed)"), "{text}");
+        assert!(text.contains("command line not captured"), "{text}");
+        assert!(text.contains("start time unreadable"), "{text}");
+        assert!(!text.contains(" 0%") && !text.contains("0 MiB"), "{text}");
+    }
 }

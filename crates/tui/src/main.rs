@@ -15,6 +15,8 @@
 mod app;
 mod collector;
 mod doctor;
+mod proc_ledger;
+mod proc_view;
 mod signals;
 mod ui;
 
