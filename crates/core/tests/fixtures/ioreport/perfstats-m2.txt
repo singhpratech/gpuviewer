@@ -1,0 +1,17 @@
+# SYNTHETIC PerformanceStatistics dictionary, M2-class, "at idle".
+# Key set modeled on publicly posted ioreg dumps; VALUES hand-chosen. Zeros are real
+# readings (an idle GPU) and must decode as Some(0), never as absence.
+stat|Device Utilization %|0
+stat|Renderer Utilization %|0
+stat|Tiler Utilization %|0
+# Decoy: a real key on some chips that answers a different question (utilization at
+# the current p-state) — it must NOT be read as device utilization.
+stat|Device Utilization at cur p-state|87
+stat|In use system memory|402653184
+stat|Alloc system memory|671088640
+stat|In use system memory (driver)|0
+stat|Allocated PB Size|1310720
+stat|TiledSceneBytes|0
+stat|SplitSceneCount|0
+stat|recoveryCount|0
+stat|lastRecoveryTime|0

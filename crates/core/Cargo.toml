@@ -18,9 +18,9 @@ nvidia = ["dep:nvml-wrapper"]
 # Effective on windows targets only (the `windows` dependency below is target-gated);
 # enabling it elsewhere just turns on the wddm module's pure, any-OS-tested half.
 wddm = ["dep:windows"]
-# macOS Apple Silicon backend (design §4/§8). dlopen2 + core-foundation are pre-staged
-# for the §4.6-gated Tier C (private libIOReport via dlopen2 Option<fn>); Tier A needs
-# only the objc2 family. They may be deferred to the unfreeze without breaking anything.
+# macOS Apple Silicon backend (design §4/§8). Tier A = the objc2 family (Metal);
+# core-foundation = CF plumbing for Tier B (IOKit PerformanceStatistics) and Tier C;
+# dlopen2 (default `derive` feature) = Tier C, private libIOReport via Option<fn> fields.
 apple = [
     "dep:core-foundation",
     "dep:dlopen2",

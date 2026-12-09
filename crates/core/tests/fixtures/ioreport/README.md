@@ -1,9 +1,10 @@
 # IOReport / Apple-telemetry fixtures
 
-**All but one of these fixtures are SYNTHETIC** — hand-written for deterministic tests of
+**All but two of these fixtures are SYNTHETIC** — hand-written for deterministic tests of
 the pure parsing/maths layer in `crates/core/src/apple.rs` (`apple::parse`), not captured
-from real hardware. The exception is `channels-paravirt-macos15.txt`, a verbatim capture
-from the CI runner (see below). They deliberately include decoy entries that a wrong code path would match
+from real hardware. The exceptions are `channels-paravirt-macos15.txt`, a verbatim capture
+from the CI runner, and `perfstats-paravirt-macos15.txt`, real values from that runner
+transcribed into the `stat|` line form (see below). They deliberately include decoy entries that a wrong code path would match
 (`CPU Energy`, `GPU SRAM Energy`, a `GPUPH` under the wrong subgroup, `Device Utilization
 at cur p-state`). Per the repo's fixture policy, replace/augment them with real captures
 per chip and macOS release once hardware passes through the manual pre-release checklist.
@@ -21,8 +22,18 @@ ioreg -r -c IOAccelerator -d 2     # Tier B PerformanceStatistics ground truth
 ```
 
 The probe prints `channel|…` lines in exactly the format below — commit its output
-verbatim as `channels-<chip>-<macos>.txt`. Residency (`state|…`) and `voltage-states9`
-captures are part of the Tier B/C unfreeze (design §4.6), after the WWDC26 re-check.
+verbatim as `channels-<chip>-<macos>.txt`.
+
+For Tier B, the macOS-only test that drives the real backend prints the live
+PerformanceStatistics dictionary as `stat|…` lines (plus one `apple-ci|tick=…` line per
+tick); commit the `stat|` lines verbatim as `perfstats-<chip>-<macos>.txt`:
+
+```sh
+cargo test -p gpuviewer-core --lib apple_backend_real -- --nocapture
+```
+
+Residency (`state|…`) and `voltage-states9` captures are still hand-made; the Tier C
+plumbing does not print them yet.
 
 ## File formats (must stay line-compatible with `apple::parse` and the probe)
 
@@ -33,6 +44,9 @@ captures are part of the Tier B/C unfreeze (design §4.6), after the WWDC26 re-c
 - `gpuph-*.txt` — one GPUPH performance-state residency per line, as an **interval
   delta** (i.e. `IOReportCreateSamplesDelta` output, not cumulative counters):
   `state|<name>|<delta_ticks>`.
+- `perfstats-*.txt` — one IOAccelerator `PerformanceStatistics` number entry per line:
+  `stat|<key>|<value>` (the value is the LAST `|` field, so keys may contain `|`;
+  non-numeric lines are skipped, as non-number CF values are on the live path).
 - `voltage-states9-*.hex` — the raw IOKit pmgr `voltage-states9` property blob as hex
   bytes (whitespace/`#`-comments ignored): little-endian `(u32 freq, u32 voltage)` rows.
   Frequency units have churned per chip family (Hz observed on M1-era; kHz elsewhere) —
@@ -60,3 +74,18 @@ captures are part of the Tier B/C unfreeze (design §4.6), after the WWDC26 re-c
   bug; the `Internal Statistics` group that Tier B memory reads from IS present. If a
   future runner image starts exposing GPU channels, its test fails and the CI assertions
   get tightened to match reality (design §4.5). Recapture rather than hand-edit.
+- `perfstats-m1.txt` / `perfstats-m2.txt` / `perfstats-m3.txt` — **SYNTHETIC**
+  PerformanceStatistics dictionaries for M1/M2/M3-class chips. The KEY SETS are modeled on
+  publicly posted `ioreg -r -c IOAccelerator -d 2` dumps (`Device`/`Renderer`/`Tiler
+  Utilization %`, `In use system memory`, `Alloc system memory`, `In use system memory
+  (driver)`, `Allocated PB Size`, `TiledSceneBytes`, `SplitSceneCount`, `recoveryCount`,
+  `lastRecoveryTime`); the VALUES are hand-chosen and none was captured by this project.
+  Planted cases: M1 = every Tier B key at mid load; M2 = an idle GPU (zeros must decode as
+  `Some(0)`) plus the `Device Utilization at cur p-state` decoy; M3 = full load (100 is the
+  inclusive bound) plus an out-of-range `Tiler Utilization %` of 250 (→ `None`, never
+  clamped). Replace with real captures per chip/macOS release.
+- `perfstats-paravirt-macos15.txt` — **TRANSCRIBED real values**: the PerformanceStatistics
+  numbers recorded in `docs/design/cross-platform.md`'s 2026-08-09 addendum (macos-15
+  runner, AppleParavirtDevice). Memory keys only — no utilization keys exist on the guest,
+  so util must read `None`. Recapture from the CI test's `stat|` lines rather than
+  hand-edit.

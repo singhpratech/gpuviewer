@@ -1,0 +1,15 @@
+# SYNTHETIC PerformanceStatistics dictionary, M3-class, "under full load".
+# Key set modeled on publicly posted ioreg dumps; VALUES hand-chosen. 100 is the
+# inclusive upper bound of a percentage and must survive; the planted 250 is garbage.
+stat|Device Utilization %|100
+stat|Renderer Utilization %|98
+# Decoy: an out-of-range percentage is a broken reading -> None, never clamped to 100.
+stat|Tiler Utilization %|250
+stat|In use system memory|12884901888
+stat|Alloc system memory|13958643712
+stat|In use system memory (driver)|0
+stat|Allocated PB Size|2621440
+stat|TiledSceneBytes|1048576
+stat|SplitSceneCount|3
+stat|recoveryCount|0
+stat|lastRecoveryTime|0

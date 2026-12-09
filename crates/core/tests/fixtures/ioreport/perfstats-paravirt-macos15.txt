@@ -1,0 +1,10 @@
+# TRANSCRIBED — neither synthetic nor a verbatim dump: the PerformanceStatistics values
+# recorded in docs/design/cross-platform.md's 2026-08-09 addendum, from the macos-15
+# Actions runner (AppleParavirtDevice, Apple Virtualization.framework guest; Actions
+# run 31321190309). The values are the machine's; only the line format is ours.
+# No utilization keys at all on this guest: util must read None, not 0.
+stat|Alloc system memory|28278784
+stat|In use system memory|35195904
+stat|In use system memory (driver)|0
+stat|recoveryCount|0
+stat|lastRecoveryTime|0
