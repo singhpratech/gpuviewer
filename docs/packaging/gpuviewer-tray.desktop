@@ -1,0 +1,13 @@
+# gpuviewer tray launcher entry. See gpuviewer.desktop for the install layout.
+# Starts the background recorder once from the app menu; "Start at login" is then a
+# checkbox in the tray's own menu (it writes ~/.config/autostart/, not this file).
+[Desktop Entry]
+Type=Application
+Name=gpuviewer tray
+GenericName=GPU Recorder
+Comment=Keep the gpuviewer flight recorder running in the background
+Exec=gpuviewer-tray
+Icon=gpuviewer
+Terminal=false
+Categories=System;Monitor;
+Keywords=GPU;recorder;tray;

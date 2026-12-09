@@ -1,6 +1,7 @@
 //! The tray's actions and the snapshot the frontends render — everything both the
 //! StatusNotifierItem (Linux) and the tray-icon (Windows/macOS) frontends share.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -108,7 +109,8 @@ impl Controller {
 
     pub fn toggle_autostart(&self) {
         let want = !self.autostart.load(Ordering::SeqCst);
-        let r = autostart::set_enabled(want, &self_exe(), &self.opts.self_args());
+        let (exe, args) = autostart_command(self.opts.self_args());
+        let r = autostart::set_enabled(want, &exe, &args);
         // Re-read the truth rather than trusting the request: the check mark must show
         // what will actually happen at login.
         self.autostart
@@ -140,12 +142,75 @@ fn resolve_gpuviewer(o: &Options) -> Option<PathBuf> {
     )
 }
 
-/// The path autostart should launch. Inside an AppImage, `current_exe` is a path in the
-/// transient mount; `$APPIMAGE` names the file that survives a reboot.
-fn self_exe() -> PathBuf {
-    std::env::var_os("APPIMAGE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from("gpuviewer-tray"))
+/// What autostart should launch: program and arguments.
+fn autostart_command(self_args: Vec<OsString>) -> (PathBuf, Vec<OsString>) {
+    autostart_command_from(
+        std::env::var_os("APPIMAGE"),
+        std::env::current_exe().ok(),
+        self_args,
+    )
+}
+
+/// Inside an AppImage, `current_exe` is a path in the transient mount; `$APPIMAGE` names
+/// the file that survives a reboot. Run bare, that file opens the GUI (its AppRun is
+/// tools/appimage/AppRun), so the entry must lead with `--tray` to come back as this tray.
+fn autostart_command_from(
+    appimage: Option<OsString>,
+    current_exe: Option<PathBuf>,
+    self_args: Vec<OsString>,
+) -> (PathBuf, Vec<OsString>) {
+    if let Some(image) = appimage.filter(|v| !v.is_empty()) {
+        let mut args = vec![OsString::from("--tray")];
+        args.extend(self_args);
+        return (PathBuf::from(image), args);
+    }
+    let exe = current_exe.unwrap_or_else(|| PathBuf::from("gpuviewer-tray"));
+    (exe, self_args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strs(v: &[OsString]) -> Vec<String> {
+        v.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn autostart_outside_an_appimage_relaunches_this_exe_with_its_flags() {
+        let (exe, args) = autostart_command_from(
+            None,
+            Some(PathBuf::from("/usr/bin/gpuviewer-tray")),
+            vec!["--mock".into()],
+        );
+        assert_eq!(exe, PathBuf::from("/usr/bin/gpuviewer-tray"));
+        assert_eq!(strs(&args), ["--mock"]);
+    }
+
+    #[test]
+    fn autostart_inside_an_appimage_names_the_image_and_routes_to_the_tray() {
+        // The AppImage's AppRun opens the GUI when run bare: without `--tray` first, a
+        // login would open a window instead of restarting the recorder.
+        let (exe, args) = autostart_command_from(
+            Some("/home/u/Apps/gpuviewer-0.3.0-x86_64.AppImage".into()),
+            Some(PathBuf::from("/tmp/.mount_gpuvXYZ/usr/bin/gpuviewer-tray")),
+            vec!["--interval".into(), "500".into()],
+        );
+        assert_eq!(
+            exe,
+            PathBuf::from("/home/u/Apps/gpuviewer-0.3.0-x86_64.AppImage")
+        );
+        assert_eq!(strs(&args), ["--tray", "--interval", "500"]);
+    }
+
+    #[test]
+    fn an_empty_appimage_var_counts_as_unset() {
+        let (exe, args) = autostart_command_from(
+            Some(OsString::new()),
+            Some(PathBuf::from("/opt/gv/gpuviewer-tray")),
+            Vec::new(),
+        );
+        assert_eq!(exe, PathBuf::from("/opt/gv/gpuviewer-tray"));
+        assert!(args.is_empty());
+    }
 }

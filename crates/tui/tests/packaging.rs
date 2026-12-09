@@ -1,0 +1,556 @@
+//! Packaging contract: every channel ships the whole product — `gpuviewer` (this crate),
+//! `gpuviewer-tray` and `gpuviewer-gui` — and nothing can silently drop one.
+//!
+//! Pure checks (every OS): the deb/rpm asset lists in this crate's Cargo.toml, the three
+//! launcher entries, release.yml's build/package steps, and the install docs. Script
+//! checks (unix — they need `sh`/`tar`): tools/package-archive.sh with stub binaries
+//! (a missing companion is a warning locally, fatal under `CI=true`), the AppImage's
+//! routing AppRun, and tools/verify-release-assets.sh over the archives produced here.
+
+use std::path::{Path, PathBuf};
+
+const BINS: [&str; 3] = ["gpuviewer", "gpuviewer-tray", "gpuviewer-gui"];
+const DESKTOP: [&str; 3] = [
+    "gpuviewer.desktop",
+    "gpuviewer-tui.desktop",
+    "gpuviewer-tray.desktop",
+];
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn read(rel: &str) -> String {
+    let p = repo().join(rel);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
+}
+
+/// The `{ source = "...", dest = "..." }` pairs of one `[package.metadata.*]` table.
+/// Hand-parsed (no toml dev-dependency: the lockfile/MSRV stay untouched) — the asset
+/// lists are one inline table per line by convention.
+fn assets(section: &str) -> Vec<(String, String)> {
+    let manifest = read("crates/tui/Cargo.toml");
+    let start = manifest
+        .find(&format!("[{section}]"))
+        .unwrap_or_else(|| panic!("no [{section}] in crates/tui/Cargo.toml"));
+    let body = &manifest[start + section.len() + 2..];
+    let body = &body[..body.find("\n[").unwrap_or(body.len())];
+    let field = |line: &str, key: &str| -> Option<String> {
+        let i = line.find(&format!("{key} = \""))? + key.len() + 4;
+        Some(line[i..i + line[i..].find('"')?].to_string())
+    };
+    body.lines()
+        .filter_map(|l| Some((field(l, "source")?, field(l, "dest")?)))
+        .collect()
+}
+
+/// Installed paths, normalised: a deb `dest` ending in `/` keeps the source's file name.
+fn installed(list: &[(String, String)]) -> Vec<String> {
+    let mut v: Vec<String> = list
+        .iter()
+        .map(|(src, dest)| {
+            let dest = dest.trim_start_matches('/');
+            if dest.ends_with('/') {
+                format!("/{dest}{}", src.rsplit('/').next().unwrap())
+            } else {
+                format!("/{dest}")
+            }
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn deb_and_rpm_install_all_three_binaries_and_launchers() {
+    let deb = installed(&assets("package.metadata.deb"));
+    let rpm = installed(&assets("package.metadata.generate-rpm"));
+    for b in BINS {
+        assert!(
+            deb.contains(&format!("/usr/bin/{b}")),
+            "deb lacks {b}: {deb:?}"
+        );
+    }
+    for d in DESKTOP {
+        assert!(
+            deb.contains(&format!("/usr/share/applications/{d}")),
+            "deb lacks {d}: {deb:?}"
+        );
+    }
+    assert!(deb.contains(&"/usr/share/icons/hicolor/scalable/apps/gpuviewer.svg".to_string()));
+    assert_eq!(deb, rpm, "the deb and the rpm must install the same files");
+}
+
+#[test]
+fn every_packaged_non_binary_source_exists() {
+    // cargo-deb resolves sources against crates/tui (target/release special-cased);
+    // cargo-generate-rpm against the workspace root.
+    for (src, _) in assets("package.metadata.deb") {
+        if !src.starts_with("target/") {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(&src);
+            assert!(p.is_file(), "deb asset missing on disk: {src}");
+        }
+    }
+    for (src, _) in assets("package.metadata.generate-rpm") {
+        if !src.starts_with("target/") {
+            assert!(
+                repo().join(&src).is_file(),
+                "rpm asset missing on disk: {src}"
+            );
+        }
+    }
+}
+
+#[test]
+fn packages_declare_no_nvidia_dependency() {
+    // The dlopen'd libnvidia-ml.so.1 is optional by design: never a package dependency.
+    let manifest = read("crates/tui/Cargo.toml");
+    let meta = &manifest[manifest.find("[package.metadata.deb]").unwrap()..];
+    for line in meta.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let key = line.split('=').next().unwrap_or("").trim();
+        if ["depends", "pre-depends", "recommends", "requires"].contains(&key) {
+            assert!(
+                !line.to_lowercase().contains("nvidia"),
+                "NVIDIA dependency: {line}"
+            );
+        }
+    }
+}
+
+/// `key=value` lines of the `[Desktop Entry]` group.
+fn desktop_entry(name: &str) -> Vec<(String, String)> {
+    let text = read(&format!("docs/packaging/{name}"));
+    let group = &text[text.find("[Desktop Entry]").expect("no [Desktop Entry]")..];
+    group
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let (k, v) = l.split_once('=').expect("key=value");
+            (k.to_string(), v.to_string())
+        })
+        .collect()
+}
+
+fn key(entry: &[(String, String)], k: &str) -> String {
+    entry
+        .iter()
+        .find(|(kk, _)| kk == k)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| panic!("missing {k}"))
+}
+
+#[test]
+fn launcher_entries_point_at_the_right_binaries() {
+    // (file, Exec, Terminal)
+    for (file, exec, terminal) in [
+        ("gpuviewer.desktop", "gpuviewer-gui", "false"),
+        ("gpuviewer-tui.desktop", "gpuviewer", "true"),
+        ("gpuviewer-tray.desktop", "gpuviewer-tray", "false"),
+    ] {
+        let e = desktop_entry(file);
+        assert_eq!(key(&e, "Type"), "Application", "{file}");
+        assert_eq!(key(&e, "Exec"), exec, "{file}");
+        assert_eq!(key(&e, "Terminal"), terminal, "{file}");
+        assert_eq!(
+            key(&e, "Icon"),
+            "gpuviewer",
+            "{file}: Icon is a hicolor theme name"
+        );
+        assert!(
+            key(&e, "Categories").starts_with("System;Monitor;"),
+            "{file}: Categories"
+        );
+    }
+}
+
+#[test]
+fn release_workflow_builds_and_ships_all_three_everywhere() {
+    let wf = read(".github/workflows/release.yml");
+    let build =
+        "cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui";
+    assert_eq!(
+        wf.matches(build).count(),
+        3,
+        "linux, windows and macos must each build all three binaries"
+    );
+    assert!(
+        !wf.lines()
+            .any(|l| l.trim_end().ends_with("cargo build --release --locked")),
+        "a bare release build skips the non-default-member tray and GUI"
+    );
+    assert_eq!(
+        wf.matches("tools/package-archive.sh \"$TARGET\"").count(),
+        2
+    );
+    for exe in ["gpuviewer.exe", "gpuviewer-tray.exe", "gpuviewer-gui.exe"] {
+        assert!(wf.contains(&format!("'{exe}'")), "windows zip lacks {exe}");
+    }
+    assert!(wf.contains("docs/packaging/README-windows.txt"));
+    assert!(wf.contains("tools/verify-release-assets.sh assets"));
+    assert!(wf.contains("tools/make-appimage.sh target/release/gpuviewer"));
+}
+
+#[test]
+fn verify_script_still_expects_the_nine_stable_asset_names() {
+    let v = read("tools/verify-release-assets.sh");
+    let block = &v[v.find("# --- 1. presence").unwrap()..v.find("# --- 2. checksums").unwrap()];
+    let names = block
+        .lines()
+        .filter(|l| l.trim_start().starts_with("\""))
+        .count();
+    assert_eq!(
+        names, 9,
+        "the release asset NAMES are a stable contract: {block}"
+    );
+}
+
+#[test]
+fn install_docs_cover_every_channel() {
+    let doc = read("docs/packaging/installing.md");
+    for needle in [
+        "brew install singhpratech/tap/gpuviewer",
+        "install.sh",
+        "install.ps1",
+        "apt install ./gpuviewer_",
+        "dnf install ./gpuviewer-",
+        ".AppImage",
+        "--tui",
+        "x86_64-pc-windows-msvc.zip",
+        "aarch64-apple-darwin.tar.gz",
+        "gpuviewer-gui",
+        "gpuviewer-tray",
+        "cargo install --locked --git https://github.com/singhpratech/gpuviewer gpuviewer-tui",
+    ] {
+        assert!(
+            doc.contains(needle),
+            "installing.md does not mention {needle:?}"
+        );
+    }
+    let mac = read("docs/packaging/INSTALL-macos.txt");
+    let win = read("docs/packaging/README-windows.txt");
+    for b in BINS {
+        assert!(mac.contains(b), "INSTALL-macos.txt does not mention {b}");
+        assert!(
+            win.contains(&format!("{b}.exe")),
+            "README-windows.txt lacks {b}.exe"
+        );
+    }
+    assert!(
+        win.contains("Start Menu"),
+        "README-windows.txt: the Start-menu note"
+    );
+}
+
+#[test]
+fn distribution_drafts_track_the_workspace_version_and_all_three_binaries() {
+    let v = env!("CARGO_PKG_VERSION");
+    let pkgbuild = read("packaging/aur/PKGBUILD");
+    assert!(
+        pkgbuild.contains(&format!("\npkgver={v}\n")),
+        "PKGBUILD pkgver != {v}"
+    );
+    let srcinfo = read("packaging/aur/.SRCINFO");
+    assert!(
+        srcinfo.contains(&format!("pkgver = {v}\n")),
+        ".SRCINFO pkgver != {v}"
+    );
+    for b in BINS {
+        assert!(pkgbuild.contains(b), "PKGBUILD does not install {b}");
+    }
+    assert!(
+        !pkgbuild.to_lowercase().contains("depends=('nvidia"),
+        "no NVIDIA hard dependency"
+    );
+
+    let dir = format!("packaging/winget/manifests/s/singhpratech/gpuviewer/{v}");
+    for f in [
+        "singhpratech.gpuviewer.yaml",
+        "singhpratech.gpuviewer.installer.yaml",
+        "singhpratech.gpuviewer.locale.en-US.yaml",
+    ] {
+        let m = read(&format!("{dir}/{f}"));
+        assert!(
+            m.contains(&format!("PackageVersion: {v}\n")),
+            "{f}: PackageVersion != {v}"
+        );
+    }
+    let installer = read(&format!("{dir}/singhpratech.gpuviewer.installer.yaml"));
+    for b in BINS {
+        assert!(
+            installer.contains(&format!("RelativeFilePath: {b}.exe")),
+            "winget lacks {b}.exe"
+        );
+    }
+    assert!(installer.contains(&format!("gpuviewer-{v}-x86_64-pc-windows-msvc.zip")));
+}
+
+#[cfg(unix)]
+mod scripts {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+
+    /// Serializes this module's tests. They write stub executables and then exec them; a
+    /// fork in a parallel test thread inherits the momentarily-open write fd and the exec
+    /// fails with ETXTBSY ("Text file busy"). One script test at a time closes that race.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let d =
+            std::env::temp_dir().join(format!("gpuviewer-pkg-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A stub executable that prints its own name and arguments.
+    fn stub(dir: &Path, name: &str) {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\necho \"{name} $*\"\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn package(bins: &Path, out: &Path, target: &str, ci: bool) -> Output {
+        let mut cmd = Command::new("sh");
+        cmd.arg(repo().join("tools/package-archive.sh"))
+            .arg(target)
+            .arg(bins)
+            .env("VERSION", "9.9.9")
+            .env("OUT", out);
+        if ci {
+            cmd.env("CI", "true");
+        } else {
+            cmd.env_remove("CI");
+        }
+        cmd.output().expect("spawn sh")
+    }
+
+    fn tar_list(archive: &Path) -> Vec<String> {
+        let o = Command::new("tar")
+            .arg("-tzf")
+            .arg(archive)
+            .output()
+            .unwrap();
+        assert!(o.status.success());
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn linux_archive_carries_three_binaries_launchers_and_icons() {
+        let _serial = serial();
+        let (bins, out) = (scratch("bins"), scratch("out"));
+        for b in BINS {
+            stub(&bins, b);
+        }
+        let o = package(&bins, &out, "x86_64-unknown-linux-gnu", true);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let list = tar_list(&out.join("gpuviewer-9.9.9-x86_64-unknown-linux-gnu.tar.gz"));
+        let d = "gpuviewer-9.9.9-x86_64-unknown-linux-gnu";
+        for b in BINS {
+            assert!(list.contains(&format!("{d}/{b}")), "{b} missing: {list:?}");
+        }
+        for f in DESKTOP {
+            assert!(list.contains(&format!("{d}/share/applications/{f}")));
+        }
+        assert!(list.contains(&format!(
+            "{d}/share/icons/hicolor/512x512/apps/gpuviewer.png"
+        )));
+        assert!(!list.iter().any(|l| l.ends_with("INSTALL-macos.txt")));
+
+        // And the release verifier accepts exactly this archive, strictly.
+        let v = Command::new("sh")
+            .arg(repo().join("tools/verify-release-assets.sh"))
+            .args(["--only-present"])
+            .arg(&out)
+            .arg("9.9.9")
+            .env("CI", "true")
+            .output()
+            .unwrap();
+        assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stdout));
+        let _ = std::fs::remove_dir_all(&bins);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn macos_archive_carries_the_install_note() {
+        let _serial = serial();
+        let (bins, out) = (scratch("mbins"), scratch("mout"));
+        for b in BINS {
+            stub(&bins, b);
+        }
+        let o = package(&bins, &out, "aarch64-apple-darwin", true);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let list = tar_list(&out.join("gpuviewer-9.9.9-aarch64-apple-darwin.tar.gz"));
+        let d = "gpuviewer-9.9.9-aarch64-apple-darwin";
+        for f in BINS
+            .iter()
+            .copied()
+            .chain(["INSTALL-macos.txt", "README.md"])
+        {
+            assert!(list.contains(&format!("{d}/{f}")), "{f} missing: {list:?}");
+        }
+        assert!(
+            !list.iter().any(|l| l.contains("/share/")),
+            "no Linux share/ tree on macOS"
+        );
+        assert!(
+            !list.iter().any(|l| l.contains("/._")),
+            "no AppleDouble entries"
+        );
+        let _ = std::fs::remove_dir_all(&bins);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn missing_gui_is_fatal_in_ci_and_a_loud_warning_locally() {
+        let _serial = serial();
+        let (bins, out) = (scratch("nogui"), scratch("noguiout"));
+        stub(&bins, "gpuviewer");
+        stub(&bins, "gpuviewer-tray");
+        let archive = out.join("gpuviewer-9.9.9-x86_64-unknown-linux-gnu.tar.gz");
+
+        let ci = package(&bins, &out, "x86_64-unknown-linux-gnu", true);
+        assert!(
+            !ci.status.success(),
+            "CI must refuse a release without the GUI"
+        );
+        assert!(String::from_utf8_lossy(&ci.stderr).contains("gpuviewer-gui is missing"));
+        assert!(!archive.exists(), "no partial archive under CI");
+
+        let local = package(&bins, &out, "x86_64-unknown-linux-gnu", false);
+        assert!(
+            local.status.success(),
+            "{}",
+            String::from_utf8_lossy(&local.stderr)
+        );
+        let err = String::from_utf8_lossy(&local.stderr);
+        assert!(
+            err.contains("WARNING") && err.contains("gpuviewer-gui"),
+            "{err}"
+        );
+        let list = tar_list(&archive);
+        assert!(!list.iter().any(|l| l.ends_with("/gpuviewer-gui")));
+        assert!(list.iter().any(|l| l.ends_with("/gpuviewer-tray")));
+
+        // The strict verifier catches that incomplete archive.
+        let v = Command::new("sh")
+            .arg(repo().join("tools/verify-release-assets.sh"))
+            .args(["--only-present"])
+            .arg(&out)
+            .arg("9.9.9")
+            .env("CI", "true")
+            .output()
+            .unwrap();
+        assert!(
+            !v.status.success(),
+            "verify must reject an archive without the GUI"
+        );
+        let _ = std::fs::remove_dir_all(&bins);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn missing_main_binary_is_always_fatal() {
+        let _serial = serial();
+        let (bins, out) = (scratch("nomain"), scratch("nomainout"));
+        stub(&bins, "gpuviewer-tray");
+        stub(&bins, "gpuviewer-gui");
+        assert!(!package(&bins, &out, "x86_64-unknown-linux-gnu", false)
+            .status
+            .success());
+        let _ = std::fs::remove_dir_all(&bins);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// An AppDir with the real AppRun and stub binaries; returns its AppRun path.
+    fn appdir(with_gui: bool) -> PathBuf {
+        let root = scratch("appdir");
+        let bin = root.join("usr/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        stub(&bin, "gpuviewer");
+        stub(&bin, "gpuviewer-tray");
+        if with_gui {
+            stub(&bin, "gpuviewer-gui");
+        }
+        let apprun = root.join("AppRun");
+        std::fs::copy(repo().join("tools/appimage/AppRun"), &apprun).unwrap();
+        std::fs::set_permissions(&apprun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        apprun
+    }
+
+    /// Run AppRun with a controlled display environment; (exit ok, stdout).
+    fn apprun(path: &Path, args: &[&str], display: Option<(&str, &str)>) -> (bool, String) {
+        let mut cmd = Command::new(path);
+        cmd.args(args)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY");
+        if let Some((k, v)) = display {
+            cmd.env(k, v);
+        }
+        let o = cmd.output().unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        )
+    }
+
+    #[test]
+    fn appimage_opens_the_gui_by_default_and_routes_the_rest() {
+        let _serial = serial();
+        let a = appdir(true);
+        let x11 = Some(("DISPLAY", ":0"));
+        let wl = Some(("WAYLAND_DISPLAY", "wayland-0"));
+        assert_eq!(apprun(&a, &[], x11), (true, "gpuviewer-gui".into()));
+        assert_eq!(apprun(&a, &[], wl), (true, "gpuviewer-gui".into()));
+        // No display (SSH, VT, container): the terminal UI instead of a failed window.
+        assert_eq!(apprun(&a, &[], None), (true, "gpuviewer".into()));
+        assert_eq!(apprun(&a, &["--tui"], x11), (true, "gpuviewer".into()));
+        assert_eq!(
+            apprun(&a, &["--tui", "--mock"], x11),
+            (true, "gpuviewer --mock".into())
+        );
+        // The tray's autostart entry is `<AppImage> --tray [flags]`.
+        assert_eq!(
+            apprun(&a, &["--tray", "--interval", "500"], x11),
+            (true, "gpuviewer-tray --interval 500".into())
+        );
+        assert_eq!(apprun(&a, &["--gui"], None), (true, "gpuviewer-gui".into()));
+        // Any other arguments are CLI arguments.
+        assert_eq!(
+            apprun(&a, &["report", "--since", "12h"], x11),
+            (true, "gpuviewer report --since 12h".into())
+        );
+        assert_eq!(
+            apprun(&a, &["--version"], x11),
+            (true, "gpuviewer --version".into())
+        );
+        let _ = std::fs::remove_dir_all(a.parent().unwrap());
+    }
+
+    #[test]
+    fn appimage_without_a_gui_falls_back_to_the_tui() {
+        let _serial = serial();
+        let a = appdir(false);
+        assert_eq!(
+            apprun(&a, &[], Some(("DISPLAY", ":0"))),
+            (true, "gpuviewer".into())
+        );
+        let (ok, _) = apprun(&a, &["--gui"], Some(("DISPLAY", ":0")));
+        assert!(
+            !ok,
+            "an explicit --gui with no GUI inside must fail, not open something else"
+        );
+        let _ = std::fs::remove_dir_all(a.parent().unwrap());
+    }
+}

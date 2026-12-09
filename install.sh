@@ -5,9 +5,10 @@
 #
 # What it does, in order: detect OS/arch -> resolve the latest GitHub release (or
 # $GPUVIEWER_VERSION) -> download the matching artifact AND its SHA256SUMS file ->
-# verify the checksum -> install a single `gpuviewer` binary into the bin dir ->
-# tell you if that dir is not on PATH. Nothing else: no sudo, no root, no config
-# files, no shell-profile edits behind your back.
+# verify the checksum -> install the binaries into the bin dir (`gpuviewer`, plus
+# `gpuviewer-gui` and `gpuviewer-tray` from 0.3 on) -> tell you if that dir is not on
+# PATH. Nothing else: no sudo, no root, no config files, no launcher entries, no
+# shell-profile edits behind your back.
 #
 # Environment overrides:
 #   GPUVIEWER_VERSION   install this tag (e.g. v0.1.0) instead of the latest release
@@ -131,14 +132,19 @@ say "verifying checksum ..."
 sha_check "$work" "$sums" >/dev/null || fail "SHA256 verification FAILED — refusing to install"
 
 tar -xzf "$work/$asset" -C "$work" || fail "could not extract $asset (corrupt archive?)"
-bin="$work/$NAME-$version-$target/$NAME"
-[ -f "$bin" ] || fail "archive did not contain the expected binary"
+src="$work/$NAME-$version-$target"
+[ -f "$src/$NAME" ] || fail "archive did not contain the expected binary"
 
 # --- install ---------------------------------------------------------------------------------
+# gpuviewer is mandatory; the window app and the tray recorder ship from 0.3 on, so a
+# pinned older GPUVIEWER_VERSION simply has fewer binaries — install whatever it carries.
 bin_dir="${GPUVIEWER_BIN_DIR:-$HOME/.local/bin}"
 mkdir -p "$bin_dir"
-install -m 0755 "$bin" "$bin_dir/$NAME"
-say "installed: $bin_dir/$NAME"
+for b in "$NAME" "$NAME-gui" "$NAME-tray"; do
+  [ -f "$src/$b" ] || continue
+  install -m 0755 "$src/$b" "$bin_dir/$b"
+  say "installed: $bin_dir/$b"
+done
 
 # PATH hint, never a shell-profile edit: tell the user exactly what to add, once.
 case ":$PATH:" in
@@ -151,3 +157,7 @@ esac
 say ""
 say "run: $NAME            (live TUI — already recording)"
 say "     $NAME demo       (8h simulated incident, opens at the throttle onset)"
+if [ -f "$src/$NAME-gui" ]; then
+  say "     $NAME-gui        (the desktop window app)"
+  say "     $NAME-tray &     (background recorder in the tray; \"Start at login\" is in its menu)"
+fi

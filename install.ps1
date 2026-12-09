@@ -4,9 +4,11 @@
 #
 # What it does, in order: resolve the latest GitHub release (or -Version /
 # $env:GPUVIEWER_VERSION) -> download the zip AND its SHA256SUMS file -> verify the
-# checksum -> extract gpuviewer.exe into %LOCALAPPDATA%\Programs\gpuviewer -> add that
-# directory to the USER Path (idempotent; never touches the machine Path). No admin
-# rights required, nothing else is changed.
+# checksum -> extract gpuviewer.exe (plus gpuviewer-gui.exe and gpuviewer-tray.exe from
+# 0.3 on) into %LOCALAPPDATA%\Programs\gpuviewer -> add that directory to the USER Path
+# (idempotent; never touches the machine Path) -> create a per-user Start-menu shortcut
+# "gpuviewer" for the window app (skip with -NoShortcut). No admin rights required,
+# nothing else is changed.
 #
 # SmartScreen note: the exe is not code-signed. Running it from a terminal does not
 # trip SmartScreen the way double-clicking does; if Windows still flags it, choose
@@ -19,7 +21,9 @@ param(
     # Install this tag (e.g. v0.1.0) instead of the latest release.
     [string]$Version = $env:GPUVIEWER_VERSION,
     # Install directory (default: %LOCALAPPDATA%\Programs\gpuviewer).
-    [string]$BinDir = $env:GPUVIEWER_BIN_DIR
+    [string]$BinDir = $env:GPUVIEWER_BIN_DIR,
+    # Do not create the Start-menu shortcut for gpuviewer-gui.exe.
+    [switch]$NoShortcut
 )
 
 $ErrorActionPreference = 'Stop'
@@ -103,10 +107,36 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
     Expand-Archive -Path (Join-Path $work $asset) -DestinationPath $work -Force
-    $exe = Join-Path $work 'gpuviewer.exe'
-    if (-not (Test-Path $exe)) { throw "archive did not contain the expected binary (gpuviewer.exe)" }
-    Copy-Item $exe (Join-Path $BinDir 'gpuviewer.exe') -Force
-    Write-Host "installed: $(Join-Path $BinDir 'gpuviewer.exe')"
+    if (-not (Test-Path (Join-Path $work 'gpuviewer.exe'))) {
+        throw "archive did not contain the expected binary (gpuviewer.exe)"
+    }
+    # gpuviewer.exe is mandatory; the window app and the tray ship from 0.3 on, so a
+    # pinned older -Version simply has fewer files. Keep them together: the tray runs
+    # gpuviewer.exe from its own folder.
+    $installed = @()
+    foreach ($name in 'gpuviewer.exe', 'gpuviewer-gui.exe', 'gpuviewer-tray.exe', 'README-windows.txt') {
+        $from = Join-Path $work $name
+        if (Test-Path $from) {
+            Copy-Item $from (Join-Path $BinDir $name) -Force
+            $installed += $name
+            Write-Host "installed: $(Join-Path $BinDir $name)"
+        }
+    }
+
+    # --- Start-menu shortcut (per-user, idempotent) -------------------------------------
+    # %APPDATA%\Microsoft\Windows\Start Menu\Programs is the current user's Start-menu
+    # folder: no admin, and Start-menu search finds "gpuviewer" from then on.
+    $gui = Join-Path $BinDir 'gpuviewer-gui.exe'
+    if (-not $NoShortcut -and ($installed -contains 'gpuviewer-gui.exe') -and $env:APPDATA) {
+        $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+        New-Item -ItemType Directory -Force -Path $programs | Out-Null
+        $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $programs 'gpuviewer.lnk'))
+        $lnk.TargetPath = $gui
+        $lnk.WorkingDirectory = $BinDir
+        $lnk.Description = 'gpuviewer - the GPU task manager that remembers'
+        $lnk.Save()
+        Write-Host "Start menu: added 'gpuviewer' (the window app)"
+    }
 
     # --- user PATH (idempotent, user scope only) ---------------------------------------
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -121,6 +151,10 @@ try {
     Write-Host ''
     Write-Host 'run: gpuviewer            (live TUI - already recording)'
     Write-Host '     gpuviewer demo       (8h simulated incident, opens at the throttle onset)'
+    if ($installed -contains 'gpuviewer-gui.exe') {
+        Write-Host '     gpuviewer-gui        (the desktop window app - also in the Start menu)'
+        Write-Host '     gpuviewer-tray       (background recorder in the notification area)'
+    }
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }

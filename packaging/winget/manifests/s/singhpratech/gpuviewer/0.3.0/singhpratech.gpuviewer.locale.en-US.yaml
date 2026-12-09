@@ -1,0 +1,32 @@
+# DRAFT — not submitted to microsoft/winget-pkgs (see packaging/README.md).
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: singhpratech.gpuviewer
+PackageVersion: 0.3.0
+PackageLocale: en-US
+Publisher: singhpratech
+PublisherUrl: https://github.com/singhpratech
+PublisherSupportUrl: https://github.com/singhpratech/gpuviewer/issues
+PackageName: gpuviewer
+PackageUrl: https://github.com/singhpratech/gpuviewer
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/singhpratech/gpuviewer#license
+ShortDescription: GPU task manager that remembers - history, narrated events, per-process telemetry.
+Description: |-
+  gpuviewer is a cross-vendor GPU monitor that records what it sees: scroll back to any
+  moment and see why a run stalled. Throttling, VRAM pressure, idle gaps and process
+  starts/exits are narrated as events, with facts stated plainly and inferences labeled
+  "likely". Ships gpuviewer (CLI and terminal UI), gpuviewer-gui (desktop window app)
+  and gpuviewer-tray (background recorder in the notification area).
+Moniker: gpuviewer
+Tags:
+  - gpu
+  - nvidia
+  - amd
+  - intel
+  - monitor
+  - vram
+  - nvidia-smi
+ReleaseNotesUrl: https://github.com/singhpratech/gpuviewer/releases/tag/v0.3.0
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

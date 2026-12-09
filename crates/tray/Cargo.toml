@@ -8,8 +8,9 @@ readme.workspace = true
 homepage.workspace = true
 repository.workspace = true
 description = "gpuviewer background tray: keeps the flight recorder running after the terminal closes"
-# Packaging (deb/rpm/AppImage/zip, crates.io) is a later decision — release.yml's 9-asset
-# verify does not know this binary yet, and must not until that decision is made.
+# Shipped inside every release asset (tar.gz/zip/deb/rpm/AppImage — see release.yml and
+# tools/verify-release-assets.sh) beside gpuviewer and gpuviewer-gui. crates.io is still
+# a later decision.
 publish = false
 
 [[bin]]

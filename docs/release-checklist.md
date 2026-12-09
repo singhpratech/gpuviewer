@@ -275,3 +275,24 @@ Tip: smoke tests on real GPUs record to the default `history.db`. Use
   the tooltip is ≤127 chars with "+N more", "Start at login" writes/removes the HKCU Run value.
 - [ ] **macOS** (never run before 0.3) — Pass: menu-bar icon, `open -a Terminal` launches the
   TUI, the LaunchAgent starts the tray at the next login.
+
+## Packaging (every channel ships all three binaries)
+
+`verify-assets` already proves each draft asset CONTAINS `gpuviewer`, `gpuviewer-tray` and
+`gpuviewer-gui` (tools/verify-release-assets.sh). These checks cover what only a real
+desktop can show.
+
+- [ ] **deb/rpm launchers** — `sudo apt install ./gpuviewer_<ver>-1_amd64.deb` (and the
+  rpm on Fedora). Pass: the app menu lists "gpuviewer" (opens the window app),
+  "gpuviewer (terminal)" (opens the TUI in a terminal) and "gpuviewer tray"; the icon
+  renders; the open window groups under the "gpuviewer" launcher (StartupWMClass).
+- [ ] **AppImage routing** — Pass: a double-click opens the GUI; `--tui` opens the TUI;
+  over `ssh` (no DISPLAY/WAYLAND_DISPLAY) a bare run opens the TUI; `report --since 1h`
+  prints a report; "Start at login" from `--tray` writes an autostart entry whose Exec is
+  the AppImage path followed by `--tray`, and the next login starts the tray, not the GUI.
+- [ ] **Windows zip / install.ps1** — Pass: the one-liner installs three exes, the Start
+  menu finds "gpuviewer" and it opens the window app without a console window; the zip's
+  README-windows.txt pin-to-Start steps work by hand.
+- [ ] **macOS tar.gz / Homebrew** — Pass: `brew install singhpratech/tap/gpuviewer` (after
+  the tap's bump workflow picks up the release) installs all three and `brew test` passes;
+  a browser-downloaded archive runs after `xattr -dr com.apple.quarantine .`.
