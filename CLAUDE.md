@@ -100,11 +100,19 @@ A `.gpvr` **is** a standalone SQLite db with the identical schema (meta/devices 
 process, and event rows window-filtered; `export_from_ms`/`export_to_ms` stamped in meta), so
 `view` just `open_readonly`s it — there is no separate import format. Retention (public
 constants): 10s detail and per-process rows 48h; 1m rollups and events 30d; the Recorder
-auto-prunes roughly hourly. `--json` treats a closed stdout (`| head`) as a clean shutdown with
-the recording tail persisted, and a `--once` run ends with the `recording_stopped` stop-mark as
-its final NDJSON line. SIGTERM/SIGINT/SIGHUP (`signals.rs`, live modes only) set a cooperative
-flag the loops poll — same clean exit as `q`, stop mark included; a second signal exits at
-once. In raw mode Ctrl-C arrives as a key, and the event loop quits on it before dispatch.
+auto-prunes roughly hourly against the CURRENT frame's ts bounded by monotonic progress (never
+a sticky max — one fast-clock frame must not prune all history). Re-written buckets MERGE
+(upsert: n/throttle tallies add, min/max fold, n-weighted avgs) — a restart inside a bucket
+must never replace the earlier session's samples; a wall clock stepped back >10s re-buckets at
+the new time. Only SQLITE_CORRUPT/NOTADB or a failed quick_check quarantine a db: read-only,
+disk-full and I/O errors leave it untouched. `--json` treats a closed stdout (`| head`) as a
+clean shutdown with the recording tail persisted, and a `--once` run ends with the
+`recording_stopped` stop-mark as its final NDJSON line. SIGTERM/SIGINT/SIGHUP (`signals.rs`,
+live modes only) set a cooperative flag the loops poll — same clean exit as `q`, stop mark
+included; signals within `ESCALATE_AFTER` (2s) of the first are the same request (a burst from
+a supervisor + systemd's cgroup kill must not lose the tail), a later one exits at once. SIGXFSZ
+is caught in every mode, so a write past `ulimit -f` degrades the recording instead of killing
+the process. In raw mode Ctrl-C arrives as a key, and the event loop quits on it before dispatch.
 
 Process command lines (`proc_meta::parse_cmdline`) have argv0 reduced to its basename and
 secret-looking argument values redacted to `***` **at capture**; `export` writes them NULL
@@ -377,7 +385,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   (hardcoded 20-kind event list; `recording_stopped` must be the final line of a `--once` run).
   `ndjson-v1.schema.json` has **no automated consumer** — stream changes must update spec,
   schema, and suite together by hand; the suite only enforces the first and third.
-- CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — 15 tests running the real
+- CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — 18 tests running the real
   built binary hermetically (`XDG_DATA_HOME`/`HOME`/`LOCALAPPDATA`/`USERPROFILE` all redirected
   to a scratch dir): `demo --seed-only` without a tty, export window math + overwrite refusal,
   `view` junk-file rejection, EPIPE clean exit, the mock/real DB contamination guard in both
@@ -387,7 +395,10 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   the stop mark as its last line; plus `--help` coverage of the 0.3 flags, human
   `--once --mock`, `config` with a hermetic config dir, and a malformed config never
   crashing; and the tray handoff (a session beside a `GPUVIEWER_RECORDER=gpuviewer-tray`
-  holder says the tray records). Keep new CLI surfaces covered there.
+  holder says the tray records); and the break-it regressions — a corrupt explicit `--db`
+  narrates `history_reset`, a 100-signal storm still ends with exactly one stop mark (unix),
+  and `ulimit -f` degrades the recording without killing the collector (Linux). Keep new
+  CLI surfaces covered there.
 - The tray (`crates/tray`, 52 tests on Linux/macOS, 47 on Windows): tooltip honesty,
   terminal order, autostart files + the AppImage `--tray` entry, single-instance lock,
   NDJSON folding, icon pixels, and (unix) the supervisor against a fake gpuviewer script

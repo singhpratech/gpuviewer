@@ -524,6 +524,11 @@ pub struct EngineConfig {
     /// timeline something to read, read-only and lock-free, so a TUI opened next to a
     /// background recorder (`gpuviewer-tray`, a `--json` service) can still rewind.
     pub replay_db_path: Option<PathBuf>,
+    /// The caller's own recording open of `db_path` (main.rs's explicit-`--db` preflight)
+    /// already found the file corrupt and quarantined it. The engine's reopen then sees a
+    /// fresh, healthy file and would report no reset — silently starting history over.
+    /// Set, it narrates the `history_reset` fact exactly as an engine-side reset does.
+    pub preflight_reset: bool,
 }
 
 impl Default for EngineConfig {
@@ -535,6 +540,7 @@ impl Default for EngineConfig {
             interval: Duration::from_millis(1000),
             on_event: None,
             replay_db_path: None,
+            preflight_reset: false,
         }
     }
 }
@@ -700,7 +706,7 @@ impl Engine {
                             info.mem_total_bytes,
                         );
                     }
-                    if was_reset {
+                    if was_reset || config.preflight_reset {
                         // Fold a one-shot HistoryReset into the first tick: the gap from a
                         // quarantined-and-recreated file must not masquerade as device idleness.
                         let path_note = db_path
@@ -1294,7 +1300,12 @@ impl Engine {
     pub fn finish(&mut self) -> Option<Event> {
         let stop = if self.recorder.is_some() && !self.finished {
             self.finished = true;
-            let ev = self.stop_event();
+            // Flush BEFORE composing the mark: its evidence states whether the tail
+            // actually reached the store. Composed first, it claimed "the partial rollup
+            // tail was flushed" even on a full disk where that very flush then failed.
+            self.flush();
+            let tail_written = self.recorder.as_ref().is_some_and(|r| !r.is_degraded());
+            let ev = self.stop_event(tail_written);
             if let Some(rec) = &mut self.recorder {
                 rec.record_events(std::slice::from_ref(&ev));
             }
@@ -1313,7 +1324,7 @@ impl Engine {
     /// edge, twin of `recording_started`. Info/FACT for the same reasons; the evidence
     /// spells out what the mark means for the timeline: time past it is "gpuviewer not
     /// running", never "the GPU sat idle".
-    fn stop_event(&self) -> Event {
+    fn stop_event(&self, tail_written: bool) -> Event {
         let now = now_ms();
         let dur = Duration::from_millis(now.saturating_sub(self.session_start_ms));
         let frames_word = if self.frames_folded == 1 {
@@ -1329,12 +1340,19 @@ impl Engine {
             confidence: Confidence::Fact,
             title: format!("recording stopped — clean shutdown after {}", fmt_dur(dur)),
             evidence: format!(
-                "session started {}; {} {frames_word} folded over {}; the partial rollup \
-                 tail was flushed; time between this mark and the next recording_started \
-                 is gpuviewer not running, not the GPU sitting idle",
+                "session started {}; {} {frames_word} folded over {}; {}; time between \
+                 this mark and the next recording_started is gpuviewer not running, not \
+                 the GPU sitting idle",
                 fmt_stamp(self.session_start_ms),
                 self.frames_folded,
                 fmt_dur(dur),
+                if tail_written {
+                    "the partial rollup tail was flushed"
+                } else {
+                    "history writes were FAILING at shutdown (see recording_degraded) — \
+                     the partial rollup tail could not be written and the end of this \
+                     session is missing from replay"
+                },
             ),
         }
     }
@@ -3571,6 +3589,49 @@ mod tests {
             "a recovered (fast) probe must stay silent"
         );
         assert!(third.devices[0].sample.is_some());
+    }
+
+    // ---- the stop mark on a failing disk ----
+
+    /// The stop mark used to be composed BEFORE the tail flush and always claimed "the
+    /// partial rollup tail was flushed" — on a full disk that very flush then failed. It
+    /// is now composed after the flush and states what actually happened.
+    #[test]
+    fn stop_mark_admits_a_tail_that_could_not_be_written() {
+        let path = scratch_db();
+        let mut engine = flaky_engine_persisting(&path);
+        let TickOutcome::Frame(_) = engine.tick_guarded() else {
+            panic!("scripted to never fail");
+        };
+        engine
+            .recorder
+            .as_ref()
+            .unwrap()
+            .store()
+            .set_query_only(true)
+            .unwrap();
+        let stop = engine
+            .finish()
+            .expect("a recording session ends with a mark");
+        assert!(
+            stop.evidence.contains("could not be written")
+                && !stop.evidence.contains("tail was flushed"),
+            "{}",
+            stop.evidence
+        );
+
+        // Control: a healthy disk still says the tail was flushed.
+        let path2 = scratch_db();
+        let mut healthy = flaky_engine_persisting(&path2);
+        let TickOutcome::Frame(_) = healthy.tick_guarded() else {
+            panic!("scripted to never fail");
+        };
+        let stop = healthy.finish().unwrap();
+        assert!(
+            stop.evidence.contains("tail was flushed"),
+            "{}",
+            stop.evidence
+        );
     }
 
     // ---- history reset (corrupt-db quarantine narration) ----

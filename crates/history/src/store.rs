@@ -741,6 +741,15 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Test seam (also used by the collector's tests in gpuviewer-tui): make every write
+    /// on this connection fail (`PRAGMA query_only`) — the in-process stand-in for a full
+    /// disk, so the degraded-recording paths are testable without filling one.
+    #[doc(hidden)]
+    pub fn set_query_only(&self, on: bool) -> Result<(), StoreError> {
+        self.conn.pragma_update(None, "query_only", on)?;
+        Ok(())
+    }
+
     /// `PRAGMA quick_check` — the cheap integrity probe (skips the full index
     /// cross-check); a healthy database returns the single row "ok". A check that could
     /// not RUN (I/O error, lock, permissions) is not a verdict on the contents.

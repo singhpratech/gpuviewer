@@ -454,6 +454,9 @@ fn parse_view_args(it: impl Iterator<Item = String>) -> Result<PathBuf> {
 }
 
 fn main() -> Result<()> {
+    // Before anything writes a file: a write past RLIMIT_FSIZE must fail with EFBIG (and
+    // be narrated as recording_degraded), never kill the process with SIGXFSZ.
+    signals::survive_file_size_limit();
     // Subcommands dispatch before the flag parser so their own options (which overlap names
     // like --db/--mock) are parsed in the right context.
     let mut raw = std::env::args().skip(1).peekable();
@@ -515,11 +518,14 @@ fn main() -> Result<()> {
     // Set when the preflight below loses the instance lock: this session records nothing,
     // but its replay/timeline still read the holder's file (read-only, lock-free).
     let mut replay_db_path = None;
+    // Set when the preflight itself quarantined a corrupt --db: the engine's reopen finds
+    // the fresh file healthy, so the reset must be handed over or it is never narrated.
+    let mut preflight_reset = false;
     if persist {
         if let Some(db) = &args.db {
             match SqliteStore::open_recording(db, session_source) {
                 // Stamped/verified; drop the handle — the engine reopens it for the session.
-                Ok(_) => {}
+                Ok((_, was_reset)) => preflight_reset = was_reset,
                 // The mismatch is the one error that MUST stop the run: recording would
                 // corrupt the file. Anything else (permissions, disk full) keeps the
                 // engine's existing best-effort behavior — it retries the open itself and
@@ -564,6 +570,7 @@ fn main() -> Result<()> {
         interval: args.interval,
         on_event: args.on_event.clone(),
         replay_db_path,
+        preflight_reset,
     };
     let engine = Engine::new(config);
 
@@ -1321,6 +1328,8 @@ fn run_demo(args: DemoArgs) -> Result<()> {
         interval,
         on_event: None,
         replay_db_path: None,
+        // The demo file was just deleted and reseeded: nothing was reset behind the user.
+        preflight_reset: false,
     });
     let collector = Collector::start(engine, interval, true);
     let mut app = app::App::new(collector);

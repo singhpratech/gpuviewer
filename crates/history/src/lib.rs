@@ -484,7 +484,8 @@ impl Recorder {
             let r = self.store.insert_sample_rollups(tier, &[rollup]);
             self.note_write(r);
         }
-        if let Some(rows) = proc_flush {
+        // A bucket with no processes writes nothing — and nothing is not a success.
+        if let Some(rows) = proc_flush.filter(|rows| !rows.is_empty()) {
             let r = self.store.insert_process_rollups(&rows);
             self.note_write(r);
         }
@@ -523,6 +524,13 @@ impl Recorder {
 
     /// Append derived events to the store. Pass-through to [`SqliteStore::insert_events`].
     pub fn record_events(&mut self, events: &[Event]) {
+        // Nothing to write is not a write. The collector calls this every tick, usually
+        // with no events; counting that no-op as a SUCCESS declared "recording resumed —
+        // history writes are succeeding again" one tick after every failed rollup flush
+        // on a full disk, a false fact that then flapped degraded/resumed all session.
+        if events.is_empty() {
+            return;
+        }
         let r = self.store.insert_events(events);
         self.note_write(r);
     }
@@ -563,12 +571,19 @@ impl Recorder {
             .filter(|(t, _)| *t == Tier::OneMin)
             .map(|(_, r)| r.clone())
             .collect();
-        let r = self.store.insert_sample_rollups(Tier::TenSec, &tens);
-        self.note_write(r);
-        let r = self.store.insert_sample_rollups(Tier::OneMin, &mins);
-        self.note_write(r);
-        let r = self.store.insert_process_rollups(&procs);
-        self.note_write(r);
+        // Empty batches are skipped, not counted as successful writes (see record_events).
+        if !tens.is_empty() {
+            let r = self.store.insert_sample_rollups(Tier::TenSec, &tens);
+            self.note_write(r);
+        }
+        if !mins.is_empty() {
+            let r = self.store.insert_sample_rollups(Tier::OneMin, &mins);
+            self.note_write(r);
+        }
+        if !procs.is_empty() {
+            let r = self.store.insert_process_rollups(&procs);
+            self.note_write(r);
+        }
     }
 }
 
@@ -2319,6 +2334,43 @@ mod tests {
                 .is_some_and(|n| n.starts_with(&format!("{stem}.corrupt-")))
         });
         assert!(!quarantined, "a read-only file must never be quarantined");
+    }
+
+    /// A tick with nothing to write is not a successful write. The collector records the
+    /// (usually empty) event list every tick; counting that no-op as success narrated
+    /// "recording resumed — history writes are succeeding again" one tick after every
+    /// failed flush on a full disk — false — and the pair then flapped all session.
+    #[test]
+    fn empty_writes_never_announce_a_recovery() {
+        let scratch = Scratch::new();
+        let (store, _) = SqliteStore::open(&scratch.path).unwrap();
+        let mut rec = Recorder::new(store);
+        let d = dev("full-disk");
+        rec.store().set_query_only(true).unwrap();
+        rec.observe(&d, &full_sample(1_000, 5.0, 1, None), &[]);
+        rec.observe(&d, &full_sample(11_000, 5.0, 1, None), &[]); // flush fails
+        assert!(matches!(
+            rec.take_write_transition(),
+            Some(WriteTransition::Degraded { .. })
+        ));
+        for i in 0..5 {
+            rec.record_events(&[]);
+            rec.observe(&d, &full_sample(12_000 + i * 1_000, 5.0, 1, None), &[]);
+        }
+        rec.flush(); // only the 10s/1m sample rows exist to write; they fail too
+        assert_eq!(
+            rec.take_write_transition(),
+            None,
+            "no write succeeded, so nothing may claim recording resumed"
+        );
+        assert!(rec.is_degraded());
+        // A REAL write succeeding is the recovery edge.
+        rec.store().set_query_only(false).unwrap();
+        rec.record_events(&[event_at(&d, 30_000, EventKind::ThrottleStart, "real")]);
+        assert!(matches!(
+            rec.take_write_transition(),
+            Some(WriteTransition::Recovered { .. })
+        ));
     }
 
     /// The other half of the classification: real damage (a truncated file) still
