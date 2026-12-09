@@ -10,8 +10,10 @@ use super::vendor_color;
 use crate::app::App;
 use crate::collector::Shared;
 
-pub(super) fn render_tabs(f: &mut Frame, area: Rect, app: &App, shared: &Shared) {
-    let titles: Vec<Line> = shared
+/// One title per device: the index badge, the name, and the LOST flag. Shared by the
+/// renderer and [`tab_at`] so a click maps onto exactly what was drawn.
+fn tab_titles(shared: &Shared) -> Vec<Line<'static>> {
+    shared
         .infos
         .iter()
         .enumerate()
@@ -36,9 +38,30 @@ pub(super) fn render_tabs(f: &mut Frame, area: Rect, app: &App, shared: &Shared)
             }
             Line::from(spans)
         })
-        .collect();
-    let tabs = Tabs::new(titles)
+        .collect()
+}
+
+pub(super) fn render_tabs(f: &mut Frame, area: Rect, app: &App, shared: &Shared) {
+    let tabs = Tabs::new(tab_titles(shared))
         .select(app.selected)
         .highlight_style(Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
     f.render_widget(tabs, area);
+}
+
+/// The device tab under column `x` of a tab strip drawn in `area`, mirroring the `Tabs`
+/// widget's default geometry: one cell of padding either side of each title and a
+/// one-cell divider between titles (a click on the divider selects nothing).
+pub(super) fn tab_at(shared: &Shared, area: Rect, x: u16) -> Option<usize> {
+    let mut start = area.x;
+    for (i, title) in tab_titles(shared).iter().enumerate() {
+        let end = start.saturating_add(title.width() as u16 + 2);
+        if x >= start && x < end.min(area.right()) {
+            return Some(i);
+        }
+        start = end.saturating_add(1);
+        if start >= area.right() {
+            break;
+        }
+    }
+    None
 }

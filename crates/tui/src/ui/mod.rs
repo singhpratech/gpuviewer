@@ -8,11 +8,14 @@
 //! Module map: `tabs` (device strip), `charts` (live/replay util + VRAM charts and the
 //! step/wave segment builders), `gauges` (power · temp · fan/clock row), `procs` (process
 //! tables), `story` (event feeds), `timeline` (the overview mode), `footer` (key hints and
-//! banners). Shared formatting helpers live here.
+//! banners), `help` (the `?` overlay). Shared formatting helpers live here, plus the
+//! screen-size policy (too-small notice, compact layout), mouse hit-testing, and the
+//! no-color pass.
 
 mod charts;
 mod footer;
 mod gauges;
+pub(crate) mod help;
 mod procs;
 mod story;
 mod tabs;
@@ -20,8 +23,11 @@ mod timeline;
 
 use chrono::{Local, TimeZone};
 use gpuviewer_core::{Severity, Vendor};
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::Color;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::App;
@@ -46,7 +52,128 @@ fn vendor_color(v: Vendor) -> Color {
     }
 }
 
+/// Below this size nothing renders but a "terminal too small" notice. 60 columns is the
+/// narrowest the gauge row (three gauges of ~20 cells: "power 312/450 W") and the
+/// footer's essential keys stay legible; 16 rows is tabs + footer + a 4-row story pane +
+/// the 10 rows the chart column needs to plot anything at all (two bordered charts with
+/// at least one data row each, plus the 3-row gauge strip). Below that the panes
+/// collapse into bare borders that would read as "no data", which is a lie.
+pub const MIN_W: u16 = 60;
+pub const MIN_H: u16 = 16;
+/// At or above this size the full dashboard layout applies; between [`MIN_W`]×[`MIN_H`]
+/// and this, the compact layout (shorter story pane; side-by-side processes from 80
+/// columns, stacked or hidden-with-a-note below that).
+pub const FULL_W: u16 = 100;
+pub const FULL_H: u16 = 30;
+/// Narrowest width that keeps the process pane beside the charts in the compact layout.
+const SIDE_BY_SIDE_W: u16 = 80;
+/// Main-area height from which a narrow terminal stacks the process pane under the charts
+/// instead of hiding it.
+const STACK_MIN_H: u16 = 20;
+
+/// Where the dashboard's panes go at a given frame size. `procs` is `None` when the
+/// terminal is too narrow and short for a process pane; `note` is then the one-row strip
+/// that says so (a hidden list must never pass for an empty one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DashLayout {
+    pub tabs: Rect,
+    pub charts: Rect,
+    pub procs: Option<Rect>,
+    pub note: Option<Rect>,
+    pub story: Rect,
+    pub footer: Rect,
+}
+
+pub(crate) fn dashboard_layout(area: Rect) -> DashLayout {
+    if area.width >= FULL_W && area.height >= FULL_H {
+        // The full layout — unchanged from 0.2 so every existing size keeps its panes.
+        let [tabs, main, story, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(12),
+            Constraint::Length(9),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let [charts, procs] =
+            Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
+                .areas(main);
+        return DashLayout {
+            tabs,
+            charts,
+            procs: Some(procs),
+            note: None,
+            story,
+            footer,
+        };
+    }
+    // Compact: the story pane gives rows back first (2..7 visible events).
+    let story_h = (area.height / 4).clamp(4, 9);
+    let [tabs, main, story, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(10),
+        Constraint::Length(story_h),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let (charts, procs, note) = if area.width >= SIDE_BY_SIDE_W {
+        let [c, p] = Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .areas(main);
+        (c, Some(p), None)
+    } else if main.height >= STACK_MIN_H {
+        let [c, p] =
+            Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(main);
+        (c, Some(p), None)
+    } else {
+        let [c, n] = Layout::vertical([Constraint::Min(9), Constraint::Length(1)]).areas(main);
+        (c, None, Some(n))
+    };
+    DashLayout {
+        tabs,
+        charts,
+        procs,
+        note,
+        story,
+        footer,
+    }
+}
+
 pub fn render(f: &mut Frame, app: &App, shared: &Shared) {
+    let area = f.area();
+    if area.width < MIN_W || area.height < MIN_H {
+        render_too_small(f, area);
+    } else {
+        render_screen(f, app, shared);
+        // The help overlay draws last so it sits above every pane (and any other popup).
+        if app.help_open {
+            help::render_help(f, app);
+        }
+    }
+    if !app.color {
+        strip_color(f.buffer_mut());
+    }
+}
+
+/// One centered line instead of a dashboard squeezed into illegibility.
+fn render_too_small(f: &mut Frame, area: Rect) {
+    let msg = format!(
+        "terminal too small ({}x{}) — need ≥ {MIN_W}x{MIN_H} · q quits",
+        area.width, area.height
+    );
+    let line = Rect {
+        x: area.x,
+        y: area.y + area.height / 2,
+        width: area.width,
+        height: area.height.min(1),
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(msg))
+            .alignment(Alignment::Center)
+            .style(Style::default().add_modifier(Modifier::BOLD)),
+        line,
+    );
+}
+
+fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
     // The timeline overview replaces the whole dashboard below the tabs; like
     // `replay_window()`, the accessor is `Some` only in its own mode.
     if let Some(w) = app.timeline_window() {
@@ -54,18 +181,8 @@ pub fn render(f: &mut Frame, app: &App, shared: &Shared) {
         return;
     }
 
-    let [tabs_a, main_a, story_a, footer_a] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(12),
-        Constraint::Length(9),
-        Constraint::Length(1),
-    ])
-    .areas(f.area());
-
-    render_tabs(f, tabs_a, app, shared);
-
-    let [charts_a, procs_a] =
-        Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(main_a);
+    let lay = dashboard_layout(f.area());
+    render_tabs(f, lay.tabs, app, shared);
 
     // `replay_window()` is `Some` only in replay mode, so a stale cache can never shadow
     // the live panes.
@@ -73,21 +190,105 @@ pub fn render(f: &mut Frame, app: &App, shared: &Shared) {
     if let Some(info) = shared.infos.get(app.selected) {
         match replay {
             Some(w) => {
-                render_charts_replay(f, charts_a, app, w, info);
-                render_processes_replay(f, procs_a, app, w, info);
+                render_charts_replay(f, lay.charts, app, w, info);
+                if let Some(p) = lay.procs {
+                    render_processes_replay(f, p, app, w, info);
+                }
             }
             None => {
-                render_charts(f, charts_a, app, shared, info);
-                render_processes(f, procs_a, app, shared, info);
+                render_charts(f, lay.charts, app, shared, info);
+                if let Some(p) = lay.procs {
+                    render_processes(f, p, app, shared, info);
+                }
             }
         }
     }
+    if let Some(n) = lay.note {
+        f.render_widget(
+            Line::from(" processes hidden at this size (need ≥80 cols or ≥29 rows)")
+                .style(Style::default().fg(Color::DarkGray)),
+            n,
+        );
+    }
 
     match replay {
-        Some(w) => render_story_replay(f, story_a, app, w),
-        None => render_story(f, story_a, app, shared),
+        Some(w) => render_story_replay(f, lay.story, app, w),
+        None => render_story(f, lay.story, app, shared),
     }
-    render_footer(f, footer_a, app, shared);
+    render_footer(f, lay.footer, app, shared);
+}
+
+/// What a mouse position lands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hit {
+    /// A device tab, by index.
+    Tab(usize),
+    Story,
+    Procs,
+    /// A timeline strip/lane column, as the timestamp the column owns.
+    TimelineAt(u64),
+    Nothing,
+}
+
+/// Map a terminal cell to the pane drawn there, using the same layout functions the
+/// renderer uses (so a click can never disagree with what is on screen).
+pub(crate) fn hit_test(app: &App, shared: &Shared, area: Rect, x: u16, y: u16) -> Hit {
+    let inside = |r: Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
+    if area.width < MIN_W || area.height < MIN_H || !inside(area) {
+        return Hit::Nothing;
+    }
+    if let Some(w) = app.timeline_window() {
+        if y == area.y {
+            let strip = Rect { height: 1, ..area };
+            return tabs::tab_at(shared, strip, x).map_or(Hit::Nothing, Hit::Tab);
+        }
+        // Strips and the event lane: every row below the tabs down to the lane (the
+        // bottom three rows are lane, status, footer — the lane counts).
+        let ncols = timeline_strip_cols(area.width) as u64;
+        let col_x = x.saturating_sub(area.x + 1) as u64;
+        if y < area.bottom().saturating_sub(2) && x > area.x && col_x < ncols {
+            let span = w.to_ms.saturating_sub(w.from_ms).max(1);
+            // Ceil, so the renderer's floor mapping lands back on this very column.
+            let off = (col_x * span).div_ceil(ncols);
+            return Hit::TimelineAt((w.from_ms + off).min(w.to_ms));
+        }
+        return Hit::Nothing;
+    }
+    let lay = dashboard_layout(area);
+    if inside(lay.tabs) {
+        return tabs::tab_at(shared, lay.tabs, x).map_or(Hit::Nothing, Hit::Tab);
+    }
+    if inside(lay.story) {
+        return Hit::Story;
+    }
+    if lay.procs.is_some_and(inside) {
+        return Hit::Procs;
+    }
+    Hit::Nothing
+}
+
+/// The no-color pass (`NO_COLOR`, `--color never`): every color leaves the buffer, and
+/// the meaning colors carried moves to modifiers — colored backgrounds (tab badges,
+/// gauge fills) become reverse video, red/yellow text (LOST, THROTTLING, critical and
+/// warning rows) becomes bold, dark gray stays dim. Done once over the finished frame so
+/// every pane, present and future, is covered without each one branching on it.
+fn strip_color(buf: &mut Buffer) {
+    for cell in buf.content.iter_mut() {
+        let mut m = cell.modifier;
+        if cell.bg != Color::Reset {
+            m.insert(Modifier::REVERSED);
+        }
+        match cell.fg {
+            Color::Red | Color::LightRed | Color::Yellow | Color::LightYellow | Color::Magenta => {
+                m.insert(Modifier::BOLD)
+            }
+            Color::DarkGray => m.insert(Modifier::DIM),
+            _ => {}
+        }
+        cell.modifier = m;
+        cell.fg = Color::Reset;
+        cell.bg = Color::Reset;
+    }
 }
 
 /// Compact duration label: "45s", "2m", "1h30m", "7d". Sub-second spans (a very narrow
@@ -348,12 +549,147 @@ mod tests {
     }
 
     fn draw(app: &App, shared: &Arc<std::sync::Mutex<crate::collector::Shared>>) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
+        draw_sized(app, shared, 200, 40).0
+    }
+
+    /// Render at `w`×`h`; returns the screen text and the raw buffer.
+    fn draw_sized(
+        app: &App,
+        shared: &Arc<std::sync::Mutex<crate::collector::Shared>>,
+        w: u16,
+        h: u16,
+    ) -> (String, ratatui::buffer::Buffer) {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         {
             let sh = shared.lock().unwrap();
             terminal.draw(|f| super::render(f, app, &sh)).unwrap();
         }
-        terminal.backend().to_string()
+        (
+            terminal.backend().to_string(),
+            terminal.backend().buffer().clone(),
+        )
+    }
+
+    /// Below the minimum size only the notice renders — with the actual and the needed
+    /// size — never a dashboard crushed into borders that would read as "no data".
+    #[test]
+    fn too_small_terminal_says_so_instead_of_drawing() {
+        let collector = test_collector(None);
+        let shared = Arc::clone(&collector.shared);
+        let app = App::new(collector);
+        let (screen, _) = draw_sized(&app, &shared, 59, 20);
+        assert!(
+            screen.contains("terminal too small (59x20)") && screen.contains("need ≥ 60x16"),
+            "{screen}"
+        );
+        assert!(
+            !screen.contains("story"),
+            "no panes below the minimum:\n{screen}"
+        );
+        let (screen, _) = draw_sized(&app, &shared, 80, 15);
+        assert!(screen.contains("terminal too small (80x15)"), "{screen}");
+        // Exactly the minimum renders the dashboard.
+        let (screen, _) = draw_sized(&app, &shared, 60, 16);
+        assert!(!screen.contains("too small"), "{screen}");
+    }
+
+    /// The layout policy: the full layout from 100x30 up (the existing test sizes keep
+    /// their panes), side-by-side processes in the compact layout from 80 columns, a
+    /// stacked process pane on narrow-but-tall terminals, and an explicit "hidden" note
+    /// when there is room for neither.
+    #[test]
+    fn compact_layout_keeps_or_announces_the_process_pane() {
+        use super::{dashboard_layout, Rect};
+        let full = dashboard_layout(Rect::new(0, 0, 200, 40));
+        assert_eq!(full.story.height, 9);
+        assert_eq!(full.charts.width, 124, "62% of 200 — unchanged from 0.2");
+        assert!(full.procs.is_some() && full.note.is_none());
+        assert_eq!(
+            dashboard_layout(Rect::new(0, 0, 144, 32)).story.height,
+            9,
+            "the screenshot size keeps the full layout"
+        );
+
+        let classic = dashboard_layout(Rect::new(0, 0, 80, 24));
+        let p = classic.procs.expect("80 columns keep the process pane");
+        assert_eq!(p.y, classic.charts.y, "side by side");
+        assert_eq!(classic.story.height, 6);
+
+        let tall_narrow = dashboard_layout(Rect::new(0, 0, 70, 40));
+        let p = tall_narrow
+            .procs
+            .expect("tall terminals stack the process pane");
+        assert!(p.y > tall_narrow.charts.y, "stacked under the charts");
+
+        let tiny = dashboard_layout(Rect::new(0, 0, 60, 16));
+        assert!(tiny.procs.is_none());
+        assert!(
+            tiny.note.is_some(),
+            "a hidden pane is announced, never silent"
+        );
+        assert!(tiny.charts.height >= 9);
+
+        let collector = test_collector(None);
+        let shared = Arc::clone(&collector.shared);
+        let app = App::new(collector);
+        let (screen, _) = draw_sized(&app, &shared, 60, 16);
+        assert!(screen.contains("processes hidden at this size"), "{screen}");
+        let (screen, _) = draw_sized(&app, &shared, 80, 24);
+        assert!(screen.contains("processes"), "{screen}");
+        assert!(!screen.contains("processes hidden"), "{screen}");
+    }
+
+    /// The live footer fits an 80-column terminal with "? help" and the quit key on it,
+    /// even with the mock tag; the full key map lives in the help overlay.
+    #[test]
+    fn footer_fits_eighty_columns_and_points_at_help() {
+        let collector = test_collector(None);
+        let shared = Arc::clone(&collector.shared);
+        let app = App::new(collector);
+        let (screen, _) = draw_sized(&app, &shared, 80, 24);
+        let footer = screen.lines().last().unwrap();
+        for needle in ["? help", "q quit", "r replay", "t timeline", "gpuviewer"] {
+            assert!(footer.contains(needle), "footer lacks {needle:?}: {footer}");
+        }
+    }
+
+    /// No-color mode: no cell keeps a color, and the meaning moves to modifiers — a lost
+    /// device's LOST flag (red) turns bold, tab badges (colored background) turn reverse.
+    #[test]
+    fn no_color_mode_strips_colors_but_keeps_emphasis() {
+        use ratatui::style::{Color, Modifier};
+        let collector = test_collector(None);
+        let shared = Arc::clone(&collector.shared);
+        let mut app = App::new(collector);
+        shared.lock().unwrap().lost[1] = Some(1_000_000_000_000);
+
+        let (_, colored) = draw_sized(&app, &shared, 120, 32);
+        assert!(
+            colored.content.iter().any(|c| c.fg != Color::Reset),
+            "precondition: the default render uses color"
+        );
+
+        app.color = false;
+        let (_, buf) = draw_sized(&app, &shared, 120, 32);
+        assert!(
+            buf.content
+                .iter()
+                .all(|c| c.fg == Color::Reset && c.bg == Color::Reset),
+            "no-color mode must leave no colored cell"
+        );
+        let row0: Vec<_> = (0..buf.area.width).map(|x| &buf[(x, 0)]).collect();
+        let lost_at = row0
+            .windows(4)
+            .position(|w| w.iter().map(|c| c.symbol()).collect::<String>() == "LOST")
+            .expect("LOST flag on the tab strip");
+        assert!(
+            row0[lost_at].modifier.contains(Modifier::BOLD),
+            "LOST stays emphasized without color"
+        );
+        assert!(
+            row0.iter().any(|c| c.modifier.contains(Modifier::REVERSED)),
+            "tab badges become reverse video"
+        );
     }
 
     /// The LIVE process table carries the cpu column and shows the container after the

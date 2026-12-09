@@ -34,6 +34,12 @@ pub fn install() {
     #[cfg(windows)]
     let signals: &[i32] = &[signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT];
     for &sig in signals {
+        // The immediate-exit path skips the TUI's own restore, so before it runs, hand
+        // the terminal back (mouse reporting off, main screen, cursor shown) — otherwise
+        // the shell keeps receiving mouse escape sequences. Registered FIRST so it runs
+        // before the conditional shutdown below; it only acts on that second signal.
+        #[cfg(unix)]
+        register_terminal_escape_hatch(sig, Arc::clone(flag));
         // Order matters: the conditional shutdown must be registered BEFORE the flag
         // setter, so the first signal only sets the flag and the second (flag already
         // true) exits.
@@ -42,6 +48,39 @@ pub fn install() {
         if let Err(e) = ok {
             eprintln!("gpuviewer: could not install handler for signal {sig}: {e}");
         }
+    }
+}
+
+/// Set while the TUI owns the terminal (raw mode, alternate screen, maybe mouse
+/// capture) — the second-signal escape hatch only writes to a terminal it dirtied.
+static TERMINAL_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_terminal_dirty(dirty: bool) {
+    TERMINAL_DIRTY.store(dirty, Ordering::Relaxed);
+}
+
+/// Mouse reporting off (every mode crossterm's EnableMouseCapture turns on), leave the
+/// alternate screen, show the cursor.
+#[cfg(unix)]
+const TERMINAL_RELEASE: &[u8] =
+    b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h";
+
+#[cfg(unix)]
+fn register_terminal_escape_hatch(sig: i32, flag: Arc<AtomicBool>) {
+    // SAFETY: the action only loads two atomics and issues one write(2) on fd 1 through a
+    // never-dropped `File` (no allocation, no locks) — async-signal-safe.
+    let res = unsafe {
+        signal_hook::low_level::register(sig, move || {
+            if flag.load(Ordering::Relaxed) && TERMINAL_DIRTY.load(Ordering::Relaxed) {
+                use std::io::Write;
+                use std::os::fd::FromRawFd;
+                let out = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(1));
+                let _ = (&*out).write(TERMINAL_RELEASE);
+            }
+        })
+    };
+    if let Err(e) = res {
+        eprintln!("gpuviewer: could not install terminal restore for signal {sig}: {e}");
     }
 }
 

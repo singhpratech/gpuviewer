@@ -9,7 +9,10 @@ use std::time::Duration;
 use anyhow::Result;
 use gpuviewer_core::{now_ms, Event};
 use gpuviewer_history::{ProcessRollup, SampleRollup, SqliteStore, Tier};
-use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use ratatui::layout::Rect;
 use ratatui::{TerminalOptions, Viewport};
 
@@ -249,7 +252,33 @@ pub struct App {
     /// keeps appending). Opened lazily on the first replay entry; stays `None` when
     /// persistence is off or the store cannot be opened.
     store: Option<SqliteStore>,
+    /// The `?` help overlay is open: it consumes every key first (highest overlay
+    /// precedence) and Esc closes it instead of quitting.
+    pub help_open: bool,
+    /// Lines scrolled off the top of the help overlay.
+    pub help_scroll: u16,
+    /// Paint colors (`false` under `NO_COLOR` / `--color never`: the renderer moves the
+    /// meaning of color onto bold/reverse/dim instead).
+    pub color: bool,
+    /// Capture the mouse (`--no-mouse` / config `mouse = false` turn it off, for
+    /// terminals where capture breaks text selection).
+    pub mouse: bool,
+    /// The frame area of the last draw — the mouse hit-test maps clicks against it.
+    pub last_area: Rect,
     collector: Collector,
+}
+
+/// Turn terminal mouse reporting on or off. Best-effort: a terminal that cannot do it
+/// simply keeps working keyboard-only.
+fn set_mouse_capture(on: bool) {
+    use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+    use ratatui::crossterm::execute;
+    let mut out = std::io::stdout();
+    let _ = if on {
+        execute!(out, EnableMouseCapture)
+    } else {
+        execute!(out, DisableMouseCapture)
+    };
 }
 
 /// Ctrl-C in raw mode: quit, in every mode — including the file viewer and timeline,
@@ -276,6 +305,11 @@ impl App {
             timeline: None,
             timeline_built_seq: 0,
             store: None,
+            help_open: false,
+            help_scroll: 0,
+            color: true,
+            mouse: true,
+            last_area: Rect::new(0, 0, FALLBACK_SIZE.0, FALLBACK_SIZE.1),
             collector,
         }
     }
@@ -337,8 +371,27 @@ impl App {
         } else {
             ratatui::init()
         };
+        // Mouse capture must be released on EVERY way out, or the user's shell receives
+        // raw mouse escape sequences after we exit: the normal return below, a panic
+        // (the hook wraps ratatui's own restoring hook), the first termination signal
+        // (it leaves the loop through the normal return), and the second, immediate-exit
+        // signal (signals.rs writes the release sequence while `terminal_dirty` is set).
+        let mouse = self.mouse;
+        if mouse {
+            set_mouse_capture(true);
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                set_mouse_capture(false);
+                prev(info);
+            }));
+        }
+        crate::signals::set_terminal_dirty(true);
         let res = self.event_loop(&mut terminal);
+        if mouse {
+            set_mouse_capture(false);
+        }
         ratatui::restore();
+        crate::signals::set_terminal_dirty(false);
         // A detached collector thread would be killed mid-recording when main returns —
         // losing the partial rollup tail AND the session's `recording_stopped` mark, so
         // every TUI quit would read as a crash to the next session. Stop it cooperatively
@@ -353,20 +406,18 @@ impl App {
             // Re-query the timeline overview if the collector ticked since it was built
             // — a stale window presented as "ending now" would be a quiet lie.
             self.timeline_tick();
-            let width = {
+            let area = {
                 let shared = self.collector.shared.lock().unwrap();
                 let n = shared.infos.len();
                 if n > 0 && self.selected >= n {
                     self.selected = n - 1;
                 }
-                terminal
-                    .draw(|f| crate::ui::render(f, self, &shared))?
-                    .area
-                    .width
+                terminal.draw(|f| crate::ui::render(f, self, &shared))?.area
             };
             // The timeline cursor steps by one rendered column, so the key handler needs
-            // the width the strips were actually drawn at.
-            self.timeline_cols = crate::ui::timeline_strip_cols(width);
+            // the width the strips were actually drawn at; the mouse needs the whole area.
+            self.timeline_cols = crate::ui::timeline_strip_cols(area.width);
+            self.last_area = area;
 
             // SIGTERM/SIGHUP (a dropped SSH session, `kill`): leave through the same door
             // as `q`, so `run` restores the terminal and the collector writes its stop
@@ -375,7 +426,12 @@ impl App {
                 return Ok(());
             }
             if event::poll(Duration::from_millis(250))? {
-                if let TermEvent::Key(key) = event::read()? {
+                let ev = event::read()?;
+                if let TermEvent::Mouse(m) = ev {
+                    self.handle_mouse(m);
+                    continue;
+                }
+                if let TermEvent::Key(key) = ev {
                     if key.kind != KeyEventKind::Press {
                         continue;
                     }
@@ -404,11 +460,96 @@ impl App {
     /// arrows, shifted `A`/`D` mirror PgUp/PgDn (a bigger step of the same motion), and
     /// `g`/`G` mirror Home/End. Chart style lives on `c` — `s` is wasd-down.
     pub fn handle_key(&mut self, code: KeyCode) -> KeyOutcome {
+        // Overlays first, highest precedence first (help > process detail > filter
+        // input > mode handlers): an open overlay consumes the key, and Esc closes it
+        // rather than quitting or leaving the mode underneath.
+        if self.help_open {
+            return self.handle_key_help(code);
+        }
+        if code == KeyCode::Char('?') {
+            self.help_open = true;
+            self.help_scroll = 0;
+            return KeyOutcome::Continue;
+        }
         match self.mode {
             Mode::Live => self.handle_key_live(code),
             Mode::Replay => self.handle_key_replay(code),
             Mode::Timeline => self.handle_key_timeline(code),
         }
+    }
+
+    /// Keys while the help overlay is open: close on `?`/Esc/`q` (q closes the overlay
+    /// like a pager's help, it does not quit underneath it — Ctrl-C still quits), scroll
+    /// on the arrows and their aliases; everything else is swallowed.
+    fn handle_key_help(&mut self, code: KeyCode) -> KeyOutcome {
+        let max = crate::ui::help::line_count() as u16;
+        match code {
+            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.help_open = false;
+                self.help_scroll = 0;
+            }
+            KeyCode::Up | KeyCode::Char('w' | 'k') => {
+                self.help_scroll = self.help_scroll.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('s' | 'j') => {
+                self.help_scroll = (self.help_scroll + 1).min(max)
+            }
+            KeyCode::PageUp | KeyCode::Char('A') => {
+                self.help_scroll = self.help_scroll.saturating_sub(10)
+            }
+            KeyCode::PageDown | KeyCode::Char('D') => {
+                self.help_scroll = (self.help_scroll + 10).min(max)
+            }
+            KeyCode::Home | KeyCode::Char('g') => self.help_scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => self.help_scroll = max,
+            _ => {}
+        }
+        KeyOutcome::Continue
+    }
+
+    /// Mouse dispatch, mapped through the same layout the renderer drew
+    /// ([`crate::ui::hit_test`] against [`Self::last_area`]): a click on a tab selects
+    /// that GPU, the wheel over the story feed moves its selection, the wheel over the
+    /// process pane goes to [`Self::process_scroll`], and a click on the timeline strips
+    /// moves the timeline cursor. With the help overlay open the wheel scrolls it and
+    /// clicks do nothing underneath it.
+    pub fn handle_mouse(&mut self, m: MouseEvent) {
+        let delta: i64 = match m.kind {
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::Down(MouseButton::Left) => 0,
+            _ => return,
+        };
+        if self.help_open {
+            if delta != 0 {
+                let max = crate::ui::help::line_count() as u16;
+                self.help_scroll = self
+                    .help_scroll
+                    .saturating_add_signed(delta as i16)
+                    .min(max);
+            }
+            return;
+        }
+        let hit = {
+            let sh = self.collector.shared.lock().unwrap();
+            crate::ui::hit_test(self, &sh, self.last_area, m.column, m.row)
+        };
+        use crate::ui::Hit;
+        match (hit, delta) {
+            (Hit::Tab(i), 0) => self.selected = i,
+            (Hit::TimelineAt(ts), 0) => self.timeline_cursor_ms = ts,
+            (Hit::TimelineAt(_), d) => self.timeline_step(d),
+            (Hit::Story, d) if d != 0 => self.move_story_selection(d),
+            (Hit::Procs, d) if d != 0 => self.process_scroll(d),
+            _ => {}
+        }
+    }
+
+    /// Mouse-wheel hook for the process pane (`delta` rows; negative = up). The process
+    /// selection itself belongs to the process-table work; until it lands this is a
+    /// deliberate no-op, so a wheel over the pane is harmless.
+    pub fn process_scroll(&mut self, delta: i64) {
+        let _ = delta;
     }
 
     fn handle_key_live(&mut self, code: KeyCode) -> KeyOutcome {
@@ -1781,10 +1922,14 @@ mod tests {
             has_braille(&screen),
             "braille mode draws the step outline:\n{screen}"
         );
+        // The footer keeps only the essentials now; the help overlay advertises 'c'.
+        app.handle_key(KeyCode::Char('?'));
+        let screen = draw(&app);
         assert!(
-            screen.contains("c style"),
-            "the footer advertises the toggle:\n{screen}"
+            screen.contains("chart style (braille / solid)"),
+            "the help overlay advertises the toggle:\n{screen}"
         );
+        app.handle_key(KeyCode::Esc);
 
         app.handle_key(KeyCode::Char('t'));
         app.handle_key(KeyCode::Char('c'));
@@ -1875,6 +2020,172 @@ mod tests {
             app.timeline_cursor_ms, from,
             "'g' jumps back to the oldest edge"
         );
+        cleanup(&path);
+    }
+
+    fn draw_at(app: &App, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        {
+            let sh = app.collector.shared.lock().unwrap();
+            terminal.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
+        }
+        terminal.backend().to_string()
+    }
+
+    /// '?' opens the help overlay from every mode; while open it swallows keys (Esc and
+    /// q close it instead of quitting or leaving the mode underneath), and the mode
+    /// beneath is untouched when it closes.
+    #[test]
+    fn help_overlay_has_top_precedence_and_esc_closes_it() {
+        let (mut app, path) = seeded_app();
+
+        assert_eq!(app.handle_key(KeyCode::Char('?')), KeyOutcome::Continue);
+        assert!(app.help_open);
+        let screen = draw(&app);
+        for needle in [
+            "gpuviewer help",
+            "Live",
+            "Replay",
+            "Timeline",
+            "Processes",
+            "jump to GPU N",
+        ] {
+            assert!(
+                screen.contains(needle),
+                "help must list {needle:?}:\n{screen}"
+            );
+        }
+        assert_eq!(
+            app.handle_key(KeyCode::Esc),
+            KeyOutcome::Continue,
+            "Esc closes help, it must not quit live"
+        );
+        assert!(!app.help_open);
+
+        // Keys are swallowed while open: 'r' must not enter replay, 'd' must not switch.
+        app.handle_key(KeyCode::Char('?'));
+        app.handle_key(KeyCode::Char('d'));
+        app.handle_key(KeyCode::Char('r'));
+        assert_eq!(app.mode, Mode::Live);
+        assert_eq!(app.selected, 0);
+        assert_eq!(
+            app.handle_key(KeyCode::Char('q')),
+            KeyOutcome::Continue,
+            "q closes the overlay like a pager's help"
+        );
+        assert!(!app.help_open);
+
+        // In replay: Esc closes help and stays in replay; a second Esc goes live.
+        app.handle_key(KeyCode::Char('r'));
+        app.handle_key(KeyCode::Char('?'));
+        app.handle_key(KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Replay, "Esc closed the overlay, not replay");
+        app.handle_key(KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Live);
+        cleanup(&path);
+    }
+
+    /// A help list taller than the terminal must say how much is hidden, and scrolling
+    /// reveals the rest.
+    #[test]
+    fn help_overlay_announces_hidden_lines_and_scrolls() {
+        let mut app = App::new(test_collector(None));
+        app.handle_key(KeyCode::Char('?'));
+        let screen = draw_at(&app, 80, 24);
+        assert!(
+            screen.contains("more lines"),
+            "truncation must be announced:\n{screen}"
+        );
+        assert!(
+            !screen.contains("click strips"),
+            "the last rows start hidden"
+        );
+        app.handle_key(KeyCode::Char('G'));
+        let screen = draw_at(&app, 80, 24);
+        assert!(
+            screen.contains("click strips"),
+            "End scrolls to the last rows:\n{screen}"
+        );
+        assert!(!screen.contains("more lines"));
+    }
+
+    fn mouse(kind: super::MouseEventKind, column: u16, row: u16) -> super::MouseEvent {
+        super::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    /// Clicking a tab selects that GPU; the wheel over the story feed moves its
+    /// selection; the wheel over the process pane reaches the (no-op) hook harmlessly;
+    /// with help open, the wheel scrolls help and clicks do nothing underneath.
+    #[test]
+    fn mouse_clicks_tabs_and_scrolls_panes() {
+        use super::{MouseButton, MouseEventKind};
+        let (mut app, path) = seeded_app();
+        app.last_area = ratatui::layout::Rect::new(0, 0, 200, 40);
+        // The second tab starts after tab 0: pad + " 0 " + " name " + pad + divider.
+        let name0 = app.collector.shared.lock().unwrap().infos[0].name.clone();
+        let col = (1 + 3 + name0.chars().count() + 2 + 1 + 1) as u16 + 2;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, 0));
+        assert_eq!(app.selected, 1, "click on the second tab selects GPU1");
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 0));
+        assert_eq!(app.selected, 0, "click on the first tab selects GPU0");
+
+        // Story pane: rows 30..39 at 200x40 (tabs 1 + main 29 + story 9 + footer 1).
+        app.handle_key(KeyCode::Char('r'));
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 33));
+        assert_eq!(
+            app.story_selected,
+            Some(0),
+            "wheel down selects the first event"
+        );
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 33));
+        assert_eq!(app.story_selected, Some(1));
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 33));
+        assert_eq!(app.story_selected, Some(0));
+
+        // Process pane (right 38%): the hook is a no-op today; it must not disturb state.
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 190, 10));
+        assert_eq!(app.story_selected, Some(0));
+        assert_eq!(app.mode, Mode::Replay);
+
+        // Help open: wheel scrolls help, a click on a tab does nothing underneath.
+        app.handle_key(KeyCode::Char('?'));
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 100, 20));
+        assert_eq!(app.help_scroll, 1);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, 0));
+        assert_eq!(app.selected, 0, "clicks never reach through the overlay");
+        cleanup(&path);
+    }
+
+    /// A click on the timeline strips moves the cursor to the clicked column — exactly
+    /// the column the renderer maps that timestamp back to.
+    #[test]
+    fn mouse_click_moves_the_timeline_cursor() {
+        use super::{MouseButton, MouseEventKind};
+        let (mut app, path) = seeded_app();
+        app.handle_key(KeyCode::Char('t'));
+        app.last_area = ratatui::layout::Rect::new(0, 0, 102, 40);
+        let (from, to) = {
+            let w = app.timeline_window().unwrap();
+            (w.from_ms, w.to_ms)
+        };
+        // 100 strip columns; column 25 is at x = 26 (left border at x = 0).
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 26, 5));
+        let span = to - from;
+        let ts = app.timeline_cursor_ms;
+        assert_eq!(
+            ((ts - from) * 100 / span) as usize,
+            25,
+            "cursor lands in column 25"
+        );
+        // The border and the footer rows are not strip columns.
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 5));
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 50, 39));
+        assert_eq!(app.timeline_cursor_ms, ts);
         cleanup(&path);
     }
 
