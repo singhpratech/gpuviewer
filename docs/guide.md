@@ -93,7 +93,10 @@ and its history behind it.
 - **Device info panel.** `i` lists everything the driver will say: PCIe link as
   "Gen4 x8 of Gen4 x16" (width shown, never judged), power limit now vs at startup,
   clocks, P-state, memory-controller busy, ECC, edge/junction/memory temps, voltage, fan
-  % and rpm. Every unreadable field is "—".
+  % and rpm. Every unreadable field is "—", with its per-source reason. When at least
+  half of a device's readings are "—" (an Intel iGPU has no hwmon, for one), the live
+  dashboard prints the most common reason on a line above the gauges, so the dashes
+  explain themselves without pressing `i`.
 - **Chart panels.** `v` cycles util·VRAM → power·temp → clocks·fan → engines; `+`/`-`
   zoom the live window from 1m to 1h, backfilled from the 10s rollups once it reaches
   past the in-memory ring (and labeled as such). A throttle strip under the chart marks

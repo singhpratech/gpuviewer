@@ -48,7 +48,17 @@ pub(super) fn render_charts(
     shared: &Shared,
     info: &StaticInfo,
 ) {
-    let [top_a, bottom_a, gauges_a] = chart_layout(area);
+    let latest = shared.latest.get(app.selected).and_then(Option::as_ref);
+    // A pane that is mostly "—" says WHY on a line of its own, right where the dashes
+    // are — not only behind the 'i' panel.
+    let why = latest.and_then(|s| absence_summary(&info.backend, s));
+    let [top_a, bottom_a, why_a, gauges_a] = chart_layout_why(area, why.is_some());
+    if let Some(text) = why {
+        f.render_widget(
+            Line::styled(text, Style::default().fg(Color::Yellow)),
+            why_a,
+        );
+    }
 
     let now_ms = gpuviewer_core::now_ms() as f64;
 
@@ -64,7 +74,6 @@ pub(super) fn render_charts(
     };
 
     let window = live_window(app, shared, info, now_ms);
-    let latest = shared.latest.get(app.selected).and_then(Option::as_ref);
     let at = latest.map(|s| row_from_sample(s, now_ms));
     let zoom = CHART_ZOOMS[app.chart_zoom].label;
     let ctx = PanelCtx {
@@ -180,6 +189,58 @@ pub(super) fn render_charts_replay(
             pstate: None,
         },
     );
+}
+
+/// The live layout, plus a one-row strip above the gauges for the absence summary when
+/// there is one (and the pane is tall enough to spare the row).
+fn chart_layout_why(area: Rect, why: bool) -> [Rect; 4] {
+    if !why || area.height < 12 {
+        let [a, b, g] = chart_layout(area);
+        return [a, b, Rect::default(), g];
+    }
+    Layout::vertical([
+        Constraint::Percentage(45),
+        Constraint::Percentage(40),
+        Constraint::Length(1),
+        Constraint::Length(3),
+    ])
+    .areas(area)
+}
+
+/// The metrics that count toward "mostly unavailable" — every per-tick reading except
+/// `util engine`, which only the WDDM source headlines.
+const SUMMARY_METRICS: usize = gpuviewer_core::absence::METRICS.len() - 1;
+
+/// "13/22 readings unavailable (i: every reason) · power, temp, fan +5: no Intel hwmon
+/// here…" — when at least half of this tick's readings are absent, the reason shared by
+/// the MOST of them (first-listed on a tie), from the same table `doctor` and the 'i'
+/// panel use. `None` when most readings are present: a couple of dashes need no banner.
+pub(super) fn absence_summary(backend: &str, s: &DynamicSample) -> Option<String> {
+    let groups = gpuviewer_core::absence::absent_grouped(backend, s);
+    let absent: usize = groups.iter().map(|(_, ms)| ms.len()).sum();
+    if absent * 2 < SUMMARY_METRICS {
+        return None;
+    }
+    let mut top: Option<&(&str, Vec<&str>)> = None;
+    for g in &groups {
+        if top.is_none_or(|t| g.1.len() > t.1.len()) {
+            top = Some(g);
+        }
+    }
+    let (why, metrics) = top?;
+    let shown = metrics
+        .iter()
+        .take(3)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match metrics.len().saturating_sub(3) {
+        0 => String::new(),
+        n => format!(" +{n}"),
+    };
+    Some(format!(
+        " {absent}/{SUMMARY_METRICS} readings unavailable (i: every reason) · {shown}{more}: {why} "
+    ))
 }
 
 fn chart_layout(area: Rect) -> [Rect; 3] {
@@ -1841,5 +1902,70 @@ mod tests {
         shared.lock().unwrap().latest[0].as_mut().unwrap().pstate = None;
         let screen = draw(&app, &shared);
         assert!(!screen.contains(" · P"), "{screen}");
+    }
+
+    /// A sample carrying nearly every reading (the dev RTX 4090 Laptop's shape).
+    fn rich_sample(ts: u64) -> DynamicSample {
+        DynamicSample {
+            power_mw: Some(30_000),
+            power_limit_mw: Some(80_000),
+            temp_c: Some(50.0),
+            sm_clock_mhz: Some(1410),
+            mem_clock_mhz: Some(8001),
+            encoder_pct: Some(0.0),
+            decoder_pct: Some(0.0),
+            throttle: Some(ThrottleReasons::default()),
+            pcie_gen: Some(4),
+            pcie_width: Some(8),
+            mem_bw_util_pct: Some(3.0),
+            energy_mj: Some(1),
+            pstate: Some(8),
+            ..util_sample(ts)
+        }
+    }
+
+    /// The real Intel iGPU case: the live pane is mostly "—", and the TOP reason is
+    /// printed inline on the dashboard — not only behind 'i'. A mostly-present source
+    /// (NVIDIA) gets no banner for its few dashes.
+    #[test]
+    fn a_mostly_dashed_pane_says_why_inline() {
+        let collector = test_collector(None);
+        let shared = Arc::clone(&collector.shared);
+        let app = App::new(collector);
+        shared.lock().unwrap().infos[0].backend = "intel".into();
+        fill_ring(&shared, 3, |_, ts| util_sample(ts));
+        let screen = draw(&app, &shared);
+        assert!(
+            screen.contains("· power, power limit, temp +4: no Intel hwmon"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("20/22 readings unavailable (i: every reason)"),
+            "{screen}"
+        );
+
+        shared.lock().unwrap().infos[0].backend = "nvidia".into();
+        fill_ring(&shared, 3, |_, ts| rich_sample(ts));
+        let screen = draw(&app, &shared);
+        assert!(!screen.contains("readings unavailable"), "{screen}");
+    }
+
+    #[test]
+    fn absence_summary_threshold_and_top_reason() {
+        let s = util_sample(0);
+        let line = absence_summary("intel", &s).expect("20 of 22 absent");
+        assert!(line.starts_with(" 20/22 readings unavailable"), "{line}");
+        assert!(line.contains("hwmon"), "{line}");
+        assert_eq!(absence_summary("nvidia", &rich_sample(0)), None);
+        // Exactly half absent is "mostly": the banner shows.
+        let half = DynamicSample {
+            fan_pct: Some(10.0),
+            ..rich_sample(0)
+        };
+        let absent = gpuviewer_core::absence::absent_with_reasons("nvidia", &half).len();
+        assert_eq!(
+            absence_summary("nvidia", &half).is_some(),
+            absent * 2 >= SUMMARY_METRICS
+        );
     }
 }
