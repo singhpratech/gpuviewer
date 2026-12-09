@@ -145,7 +145,8 @@ fn main() -> ExitCode {
         Ok(l) => l,
         Err(e) => {
             log!("gpuviewer-tray: {e}");
-            return ExitCode::from(1);
+            // 3 = already running (gpuviewer-gui tells it apart from a failure).
+            return ExitCode::from(e.exit_code());
         }
     };
     let term = install_signals();

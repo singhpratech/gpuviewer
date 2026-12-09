@@ -24,6 +24,11 @@ serde_json.workspace = true
 chrono.workspace = true
 iced = { version = "=0.14.0", features = ["canvas", "fira-sans"] }
 
+# build.rs embeds docs/assets/icon/gpuviewer.ico into the .exe (Windows targets only;
+# gated on env CARGO_CFG_TARGET_OS like crates/tui/build.rs).
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1.31"
+
 [dev-dependencies]
 iced_test = "=0.14.0"
 rusqlite.workspace = true

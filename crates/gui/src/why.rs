@@ -39,6 +39,9 @@ pub struct Why {
     pub level: Level,
     pub basis: Basis,
     pub headline: String,
+    /// The compact form the chart's "why" pill shows ("Thermal throttling since
+    /// 02:14:31 · clocks −28%"); the headline and detail are one hover away.
+    pub short: String,
     pub detail: String,
     /// The provenance chip: "FACT · driver throttle bit", "LIKELY · …".
     pub chip: String,
@@ -67,6 +70,7 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
             level: Level::Critical,
             basis: Basis::Fact,
             headline: format!("This GPU stopped answering{since}"),
+            short: format!("Stopped answering{since}"),
             detail: "No samples are arriving from the driver; the last values are frozen. \
                      The cause (driver reset, unplug, library failure) is not asserted."
                 .into(),
@@ -80,6 +84,7 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
             level: Level::Calm,
             basis: Basis::Fact,
             headline: "Waiting for the first reading".into(),
+            short: "Waiting for the first reading".into(),
             detail: "No sample has arrived from this device yet.".into(),
             chip: "no data yet".into(),
             onset_ms: None,
@@ -89,9 +94,19 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
     if let (Some(t), Some(onset)) = (s.throttle.filter(|t| t.any()), d.throttle_since) {
         let reasons = t.labels().join(" + ");
         let mut parts = Vec::new();
+        let mut short = format!(
+            "{} throttling since {}",
+            capitalize(&reasons),
+            fmt::clock(onset)
+        );
         if let (Some(was), Some(now)) = (d.clock_before_throttle, s.sm_clock_mhz) {
             if was > 0 {
                 let delta = (now as f64 - was as f64) / was as f64 * 100.0;
+                short.push_str(&format!(
+                    " · clocks {}{:.0}%",
+                    if delta < 0.0 { "−" } else { "+" },
+                    delta.abs()
+                ));
                 parts.push(format!(
                     "SM clock {was} → {now} MHz ({}{:.0}%)",
                     if delta < 0.0 { "−" } else { "+" },
@@ -137,6 +152,7 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
                 "Why it's slow: {reasons} throttling since {}",
                 fmt::clock(onset)
             ),
+            short,
             detail: parts.join(" · "),
             chip: "FACT · driver throttle bit".into(),
             onset_ms: Some(onset),
@@ -153,6 +169,9 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
                     basis: Basis::Likely,
                     headline: format!(
                         "Likely held back by the PCIe link: Gen{gen}{width} under load (supports Gen{max})"
+                    ),
+                    short: format!(
+                        "Likely PCIe-limited: Gen{gen}{width} under load, max Gen{max}"
                     ),
                     detail: "Busy ≥50% for a minute with the link below its maximum generation. \
                              Width is shown, never judged. A riser, loose seat or signal \
@@ -182,6 +201,11 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
                         frac * 100.0,
                         fmt::dur((eta_min * 60_000.0) as u64)
                     ),
+                    short: format!(
+                        "VRAM {:.0}% and climbing · likely full in ~{}",
+                        frac * 100.0,
+                        fmt::dur((eta_min * 60_000.0) as u64)
+                    ),
                     detail: format!(
                         "+{}/min over the last 3 minutes, extrapolated linearly — an \
                          allocation pattern change would move this estimate.",
@@ -202,6 +226,7 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
                 level: Level::Info,
                 basis: Basis::Fact,
                 headline: format!("Idle — sampling every {} to save power", fmt::dur(c)),
+                short: format!("Idle · sampling every {}", fmt::dur(c)),
                 detail: "Every GPU has been idle for a minute, so the collector stretched its \
                          cadence (polling keeps GPUs awake). Any activity snaps it back."
                     .into(),
@@ -217,6 +242,7 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
             level: Level::Calm,
             basis: Basis::Fact,
             headline: "Throttling is not observable on this source".into(),
+            short: "Throttling not observable here".into(),
             detail: d.info.source_caveat.clone().unwrap_or_else(|| {
                 "This driver does not report throttle reasons, so a slowdown can be \
                  neither ruled in nor out here."
@@ -231,9 +257,18 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
         level: Level::Calm,
         basis: Basis::Fact,
         headline: "Nothing is holding this GPU back right now".into(),
+        short: "No throttle reason active".into(),
         detail: "The driver reports no active throttle reason.".into(),
         chip: "FACT · throttle bits clear".into(),
         onset_ms: None,
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
     }
 }
 
@@ -306,6 +341,11 @@ mod tests {
             w.headline
         );
         assert!(w.detail.contains("2520 → 1815 MHz (−28%)"), "{}", w.detail);
+        assert!(
+            w.short.starts_with("Thermal throttling since") && w.short.ends_with("· clocks −28%"),
+            "{}",
+            w.short
+        );
         assert!(w.detail.contains("slowdown at 87 °C"), "{}", w.detail);
         assert_eq!(w.onset_ms, Some(30_000));
         assert_eq!(badge(&w).as_deref(), Some("THERMAL THROTTLE"));

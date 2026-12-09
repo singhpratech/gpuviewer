@@ -38,6 +38,12 @@ serde_json.workspace = true
 # thread's NSApplication loop). tray-icon/tao are cfg-gated off Linux, where they would
 # pull GTK. Versions are exact-pinned to releases published at least two weeks before
 # adoption; none enables objc2's banned `exception` feature (see crates/core/Cargo.toml).
+# build.rs embeds docs/assets/icon/gpuviewer.ico into the .exe (Windows targets only;
+# gated on env CARGO_CFG_TARGET_OS like crates/tui/build.rs). Pure Rust, host-built: it
+# never brings a C toolchain into this crate's cross-checks.
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1.31"
+
 [target.'cfg(unix)'.dependencies]
 # SIGTERM to the child (its clean-shutdown path) and our own termination signals.
 libc = "0.2"

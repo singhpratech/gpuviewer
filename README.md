@@ -21,10 +21,10 @@ job held it, a process that died.
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/singhpratech/gpuviewer/main/docs/assets/gui-dashboard.png" width="920" alt="gpuviewer-gui live dashboard on simulated GPUs: device cards with a thermal-throttle badge, a 'Why it's slow: thermal throttling since 09:24:48' banner marked FACT with a Rewind to onset button, reading tiles, the utilization and VRAM chart with throttle shading and event markers, and power, temperature and clock charts" />
+  <img src="https://raw.githubusercontent.com/singhpratech/gpuviewer/main/docs/assets/gui-dashboard.png" width="920" alt="gpuviewer-gui live dashboard on simulated GPUs: a device rail with a thermal-throttle badge, one large utilization and VRAM chart headed 'Thermal throttling since 09:24:48' marked FACT with a Rewind to onset link, legend chips showing each live reading, throttle shading and event markers, sparklines for power, temperature, clock and fan, and the Processes and events drawer" />
 </p>
 <p align="center"><sub><em>The desktop app on simulated GPUs (<code>gpuviewer-gui --mock</code>, labeled "Simulated data").
-The banner names the cause, says it is a FACT from the driver's throttle bit, and rewinds to the moment it started.</em></sub></p>
+The chart's heading names the cause, says it is a FACT from the driver's throttle bit, and rewinds to the moment it started.</em></sub></p>
 
 <p align="center">
   <a href="#install">Install</a> ·

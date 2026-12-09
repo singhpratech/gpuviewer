@@ -20,7 +20,7 @@ use iced::{Settings, Theme};
 use iced_test::selector::Candidate;
 use iced_test::Simulator;
 
-use crate::app::{App, ChildState, Message, Range, Screen};
+use crate::app::{App, ChildState, Message, Metric, Range, Screen};
 use crate::cli::Options;
 use crate::history::tests::{scratch, seed};
 use crate::ledger::ProcKey;
@@ -250,12 +250,23 @@ fn dashboard_renders_the_story() {
         &app,
         &[
             "Simulated data",
-            "Why it's slow",
+            // The why pill on the chart, with its provenance chip.
+            "Thermal throttling since",
             "FACT",
-            "Utilization",
+            "Rewind to onset →",
+            // Legend-as-readings: labels with their live context.
+            "Util",
+            "duty cycle",
             "SM clock",
-            "PCIe link",
+            "PCIe",
             "width not judged",
+            // The sparkline strip.
+            "Power vs limit",
+            "Temperature",
+            "Fan",
+            // The drawer, open by default, with its summary line.
+            "Processes & events",
+            "events in range",
             "Running ·",
             "What happened",
             "Recording ·",
@@ -263,6 +274,116 @@ fn dashboard_renders_the_story() {
             "All GPUs overview",
         ],
     );
+}
+
+/// The legend chips are the readings AND the series switches; the sparklines promote.
+#[test]
+fn legend_chips_toggle_and_sparklines_promote() {
+    let mut app = app_on(Screen::Live, false);
+    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    sim.click("Power").expect("the Power chip is clickable");
+    sim.click("Temperature")
+        .expect("the temperature sparkline is clickable");
+    let msgs: Vec<Message> = sim.into_messages().collect();
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, Message::ToggleSeries(Metric::Power))),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, Message::Promote(Metric::Temp))),
+        "{msgs:?}"
+    );
+    for m in msgs {
+        let _ = app.update(m);
+    }
+    // Promote wins: the main chart now plots temperature only.
+    assert_eq!(app.shown.sole(), Some(Metric::Temp));
+    render(&app, &["Temp", "slowdown"]);
+    let _ = app.update(Message::ToggleSeries(Metric::Temp));
+    render(&app, &["Util"]);
+}
+
+/// The device rail: collapsed by the chevron (and persisted), or automatically on a
+/// narrow window — chips, util and status dots instead of full cards.
+#[test]
+fn the_device_rail_collapses() {
+    let mut app = app_on(Screen::Live, false);
+    let name = crate::fmt::ellipsize(&app.model.devices[1].name, 24);
+    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    assert!(has_text(&mut sim, &name), "expanded: full cards");
+    drop(sim);
+    let _ = app.update(Message::ToggleRail { narrow: false });
+    assert!(app.settings.rail_collapsed, "the choice is a setting");
+    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    assert!(!has_text(&mut sim, &name), "collapsed: no names");
+    assert!(!has_text(&mut sim, "Closing this window keeps recording"));
+    assert!(has_text(&mut sim, "All"), "the overview stays reachable");
+    drop(sim);
+    let _ = app.update(Message::ToggleRail { narrow: false });
+    // A narrow window collapses it without touching the setting.
+    let mut sim = Simulator::with_size(settings(), (820.0, 700.0), view::view(&app));
+    assert!(!has_text(&mut sim, &name), "auto-collapsed below 900 px");
+    sim.snapshot(&app.pal().iced_theme())
+        .expect("narrow renders");
+    drop(sim);
+    let _ = app.update(Message::ToggleRail { narrow: true });
+    assert!(!app.settings.rail_collapsed && app.rail_narrow_open);
+    let mut sim = Simulator::with_size(settings(), (820.0, 700.0), view::view(&app));
+    assert!(
+        has_text(&mut sim, &name),
+        "opened by hand on a narrow window"
+    );
+}
+
+/// The bottom drawer closes to its summary line.
+#[test]
+fn the_drawer_collapses_to_a_summary() {
+    let mut app = app_on(Screen::Live, false);
+    let _ = app.update(Message::ToggleDrawer);
+    assert!(!app.settings.drawer_open);
+    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    assert!(has_text(&mut sim, "Processes & events"));
+    let d = crate::view::dashboard::live(&app);
+    let summary = crate::view::dashboard::drawer_summary(&app, &d);
+    assert!(
+        summary.contains(" running · ") && summary.ends_with("events in range"),
+        "{summary}"
+    );
+    assert!(has_text(&mut sim, &summary), "{summary}");
+    assert!(!has_text(&mut sim, "What happened"), "closed");
+}
+
+/// Review regression: with "Keep recording in the tray" Off, Settings said this window
+/// records and recording stops when it closes — false while a tray still runs and
+/// records. It now says the tray is still recording and offers to quit it.
+#[test]
+fn settings_tell_the_truth_about_a_running_tray() {
+    let mut app = app_on(Screen::Settings, false);
+    app.settings.keep_tray = false;
+    let lock = scratch("tray-running").with_file_name("gpuviewer-tray.lock");
+    app.tray_lock = Some(lock.clone());
+    app.probe_tray();
+    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    assert!(has_text(&mut sim, "recording stops when the window"));
+    assert!(!has_text(&mut sim, "still running"));
+    drop(sim);
+    let held = crate::trayctl::hold(&lock, 4242);
+    app.probe_tray();
+    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    assert!(has_text(&mut sim, "still running and keeps recording"));
+    assert!(!has_text(&mut sim, "recording stops when the window"));
+    if crate::trayctl::CAN_QUIT {
+        sim.click("Quit gpuviewer-tray").expect("a quit button");
+        assert!(sim.into_messages().any(|m| matches!(m, Message::QuitTray)));
+    } else {
+        assert!(has_text(&mut sim, "tray icon menu"));
+        drop(sim);
+    }
+    let _ = app.update(Message::Nav(Screen::Live));
+    assert!(crate::view::dashboard::recording_note(&app).contains("still running"));
+    drop(held);
 }
 
 #[test]
@@ -273,7 +394,7 @@ fn dashboard_light_theme_and_other_devices() {
     let _ = app.update(Message::Range(Range::H1));
     // The 1h range reaches past the live buffer into the recording.
     assert!(!app.range_cache.rows.is_empty());
-    render(&app, &["Utilization", "VRAM", "Simulated data"]);
+    render(&app, &["Util", "VRAM", "Simulated data"]);
     let _ = app.update(Message::ProcTab(crate::app::ProcTab::Exited));
     render(&app, &["Recently exited"]);
 }
@@ -289,7 +410,10 @@ fn replay_is_labeled_and_shows_recorded_rows() {
     let app = app_on(Screen::Replay, false);
     assert_eq!(app.screen, Screen::Replay);
     assert!(!app.replay.rows.is_empty());
-    render(&app, &["REPLAY", "Back to live", "10s avg"]);
+    render(
+        &app,
+        &["REPLAY", "Back to live", "10s avg", "Processes & events"],
+    );
 }
 
 #[test]
@@ -352,7 +476,7 @@ fn clicking_a_device_card_selects_it() {
     let app = app_on(Screen::Live, false);
     let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
     let name = app.model.devices[1].name.clone();
-    sim.click(crate::fmt::ellipsize(&name, 28).as_str())
+    sim.click(crate::fmt::ellipsize(&name, 24).as_str())
         .expect("card name is clickable");
     let msgs: Vec<Message> = sim.into_messages().collect();
     assert!(

@@ -1837,6 +1837,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "winresource",
 ]
 
 [[package]]
@@ -1860,6 +1861,7 @@ dependencies = [
  "tao",
  "tray-icon",
  "windows-sys 0.61.2",
+ "winresource",
 ]
 
 [[package]]

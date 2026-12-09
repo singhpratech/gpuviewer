@@ -236,6 +236,15 @@ pub enum Icon {
     Logo,
     Gear,
     Warning(Color),
+    /// A chevron pointing left / right / down.
+    Chevron(Dir),
+}
+
+#[derive(Clone, Copy)]
+pub enum Dir {
+    Left,
+    Right,
+    Down,
 }
 
 pub fn icon<'a>(i: Icon, size: f32, pal: Pal) -> El<'a> {
@@ -336,6 +345,26 @@ impl canvas::Program<Message> for IconProg {
                 f.stroke(&tri, st);
                 f.stroke(&Path::line(p(13.0, 10.0), p(13.0, 15.0)), st);
                 f.fill(&Path::circle(p(13.0, 18.5), 1.3 * s), col);
+            }
+            Icon::Chevron(dir) => {
+                let pts = match dir {
+                    Dir::Left => [(16.0, 6.0), (9.0, 13.0), (16.0, 20.0)],
+                    Dir::Right => [(10.0, 6.0), (17.0, 13.0), (10.0, 20.0)],
+                    Dir::Down => [(6.0, 10.0), (13.0, 17.0), (20.0, 10.0)],
+                };
+                let path = Path::new(|bd| {
+                    bd.move_to(p(pts[0].0, pts[0].1));
+                    bd.line_to(p(pts[1].0, pts[1].1));
+                    bd.line_to(p(pts[2].0, pts[2].1));
+                });
+                f.stroke(
+                    &path,
+                    Stroke::default()
+                        .with_color(self.pal.text2)
+                        .with_width(2.4 * s)
+                        .with_line_cap(canvas::LineCap::Round)
+                        .with_line_join(canvas::LineJoin::Round),
+                );
             }
         }
         vec![f.into_geometry()]

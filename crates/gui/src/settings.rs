@@ -20,6 +20,11 @@ pub struct Settings {
     /// Recording lives in the tray (default). Off = this window's child records, and
     /// recording stops with the window.
     pub keep_tray: bool,
+    /// The dashboard's device rail is collapsed to index chips (the chevron toggles it).
+    /// A narrow window collapses it regardless — see [`rail_collapsed`].
+    pub rail_collapsed: bool,
+    /// The "Processes & events" drawer under the main chart is open.
+    pub drawer_open: bool,
 }
 
 impl Default for Settings {
@@ -29,7 +34,23 @@ impl Default for Settings {
             units: Units::default(),
             interval_ms: 1000,
             keep_tray: true,
+            rail_collapsed: false,
+            drawer_open: true,
         }
+    }
+}
+
+/// Below this window width the device rail collapses on its own: the hero chart needs
+/// the room more than the full cards do.
+pub const RAIL_AUTO_COLLAPSE_W: f32 = 900.0;
+
+/// Whether the rail renders collapsed: the saved choice on a wide window; on a narrow one
+/// collapsed unless the user opened it for this session (`narrow_open`).
+pub fn rail_collapsed(saved: bool, width: f32, narrow_open: bool) -> bool {
+    if width < RAIL_AUTO_COLLAPSE_W {
+        !narrow_open
+    } else {
+        saved
     }
 }
 
@@ -99,6 +120,8 @@ impl Settings {
                     }
                 }
                 "keep_recording_in_tray" => s.keep_tray = v != "false",
+                "device_rail" => s.rail_collapsed = v == "collapsed",
+                "drawer" => s.drawer_open = v != "closed",
                 _ => {}
             }
         }
@@ -112,7 +135,9 @@ impl Settings {
              memory_units = {}\n\
              temperature_units = {}\n\
              interval_ms = {}\n\
-             keep_recording_in_tray = {}\n",
+             keep_recording_in_tray = {}\n\
+             device_rail = {}\n\
+             drawer = {}\n",
             match self.theme {
                 ThemePref::Auto => "auto",
                 ThemePref::Dark => "dark",
@@ -127,7 +152,13 @@ impl Settings {
                 TempUnits::Fahrenheit => "fahrenheit",
             },
             self.interval_ms,
-            self.keep_tray
+            self.keep_tray,
+            if self.rail_collapsed {
+                "collapsed"
+            } else {
+                "expanded"
+            },
+            if self.drawer_open { "open" } else { "closed" },
         )
     }
 
@@ -161,6 +192,8 @@ mod tests {
             },
             interval_ms: 2000,
             keep_tray: false,
+            rail_collapsed: true,
+            drawer_open: false,
         };
         assert_eq!(Settings::parse(&s.render()), s);
         let junk = Settings::parse("what\ntheme = neon\ninterval_ms = soon\n= =\nfoo = 1");
@@ -169,6 +202,28 @@ mod tests {
             Settings::parse("interval_ms = 5").interval_ms,
             100,
             "clamped"
+        );
+    }
+
+    /// The rail: the saved choice rules a wide window; a narrow one collapses it unless
+    /// the user opened it this session — and the saved choice survives either way.
+    #[test]
+    fn the_rail_auto_collapses_on_a_narrow_window() {
+        assert!(!rail_collapsed(false, 1440.0, false));
+        assert!(rail_collapsed(true, 1440.0, false));
+        assert!(rail_collapsed(false, 800.0, false), "narrow: collapsed");
+        assert!(
+            !rail_collapsed(true, 800.0, true),
+            "narrow but opened by hand"
+        );
+        assert!(rail_collapsed(false, RAIL_AUTO_COLLAPSE_W - 1.0, false));
+        assert!(!rail_collapsed(false, RAIL_AUTO_COLLAPSE_W, false));
+        let s = Settings::parse("device_rail = collapsed\ndrawer = closed\n");
+        assert!(s.rail_collapsed && !s.drawer_open);
+        let d = Settings::parse("");
+        assert!(
+            !d.rail_collapsed && d.drawer_open,
+            "defaults: rail open, drawer open"
         );
     }
 

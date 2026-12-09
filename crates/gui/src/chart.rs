@@ -231,6 +231,7 @@ pub enum Fmt {
     /// Raw °C (shown in the user's unit).
     Temp,
     Mhz,
+    Rpm,
 }
 
 impl Fmt {
@@ -241,6 +242,7 @@ impl Fmt {
             Fmt::Watts => format!("{:.0} W", v / 1000.0),
             Fmt::Temp => u.temp(v as f32),
             Fmt::Mhz => format!("{v:.0} MHz"),
+            Fmt::Rpm => format!("{v:.0} rpm"),
         }
     }
 }
@@ -318,14 +320,24 @@ impl Series {
     }
 }
 
-/// A horizontal reference (limit, slowdown temperature, pre-throttle clock), in the
-/// FIRST series' scale.
+/// A horizontal reference (limit, slowdown temperature, pre-throttle clock), drawn in
+/// `scale` — the `(lo, hi)` of the series it belongs to — or, when `None`, in the FIRST
+/// series' scale. A multi-series chart must name the scale: series have independent
+/// y-ranges, so a limit in watts drawn against a 0–100% scale would be a lie.
 #[derive(Clone, Debug)]
 pub struct RefLine {
     pub v: f64,
     pub color: Color,
     pub dash: Dash,
     pub label: String,
+    pub scale: Option<(f64, f64)>,
+}
+
+impl RefLine {
+    /// The y-range this line is drawn in: its own scale, else the first series'.
+    pub fn range(&self, first: Option<&Series>) -> Option<(f64, f64)> {
+        self.scale.or_else(|| first.map(|s| (s.lo, s.hi)))
+    }
 }
 
 /// An event on the time axis.
@@ -388,8 +400,23 @@ impl<Message> TimeChart<Message> {
         }
     }
 
+    /// The series whose scale labels the right axis: the second one, when its scale or
+    /// unit differs from the first's.
+    pub fn right_axis(&self) -> Option<&Series> {
+        if !self.y_labels {
+            return None;
+        }
+        let (a, b) = (self.series.first()?, self.series.get(1)?);
+        (a.fmt != b.fmt || a.lo != b.lo || a.hi != b.hi).then_some(b)
+    }
+
     fn layout(&self, size: Size) -> Map {
         let left = if self.y_labels { 34.0 } else { 0.0 };
+        let right = if self.right_axis().is_some() {
+            40.0
+        } else {
+            2.0
+        };
         let lane = if self.markers.is_empty() { 0.0 } else { 16.0 };
         let axis = if self.axis { 16.0 } else { 0.0 };
         let top = 4.0;
@@ -399,7 +426,7 @@ impl<Message> TimeChart<Message> {
             plot: Rectangle {
                 x: left,
                 y: top,
-                width: (size.width - left - 2.0).max(1.0),
+                width: (size.width - left - right).max(1.0),
                 height: (size.height - lane - axis - top).max(1.0),
             },
         }
@@ -516,10 +543,13 @@ impl<Message> TimeChart<Message> {
                 }
             }
         }
-        // Reference lines in the first series' scale.
-        if let Some(first) = self.series.first() {
+        // Reference lines, each in its own series' scale.
+        {
             for r in &self.refs {
-                let y = map.y(r.v, first.lo, first.hi);
+                let Some((lo, hi)) = r.range(self.series.first()) else {
+                    continue;
+                };
+                let y = map.y(r.v, lo, hi);
                 frame.stroke(
                     &Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y)),
                     Stroke {
@@ -571,16 +601,39 @@ impl<Message> TimeChart<Message> {
                 frame.fill(&Path::circle(Point::new(map.x(m.t), y), 4.5), m.color);
             }
         }
-        // Y labels.
+        // Y labels: the first series' scale on the left; a second, differently scaled
+        // series gets its own axis on the right in its color (and the left axis takes the
+        // first series' color, so neither can be read against the wrong line).
         if self.y_labels {
+            let right = self.right_axis();
+            if let Some(s) = right {
+                for i in 0..=2 {
+                    let v = s.lo + (s.hi - s.lo) * i as f64 / 2.0;
+                    frame.fill_text(Text {
+                        content: axis_value(s.fmt, v, self.units),
+                        position: Point::new(plot.x + plot.width + 4.0, map.y(v, s.lo, s.hi)),
+                        color: s.color,
+                        size: Pixels(10.0),
+                        align_x: iced::alignment::Horizontal::Left.into(),
+                        align_y: alignment::Vertical::Center,
+                        font: iced::Font::MONOSPACE,
+                        ..Text::default()
+                    });
+                }
+            }
             if let Some(first) = self.series.first() {
+                let color = if right.is_some() {
+                    first.color
+                } else {
+                    p.muted
+                };
                 for i in 0..=2 {
                     let v = first.lo + (first.hi - first.lo) * i as f64 / 2.0;
                     let y = map.y(v, first.lo, first.hi);
                     frame.fill_text(Text {
                         content: axis_value(first.fmt, v, self.units),
                         position: Point::new(plot.x - 4.0, y),
-                        color: p.muted,
+                        color,
                         size: Pixels(10.0),
                         align_x: iced::alignment::Horizontal::Right.into(),
                         align_y: alignment::Vertical::Center,
@@ -685,7 +738,7 @@ fn axis_value(f: Fmt, v: f64, u: Units) -> String {
         Fmt::Pct => format!("{v:.0}%"),
         Fmt::Watts => format!("{:.0}W", v / 1000.0),
         Fmt::Temp => format!("{:.0}°", u.temp_value(v)),
-        Fmt::Mhz => format!("{v:.0}"),
+        Fmt::Mhz | Fmt::Rpm => format!("{v:.0}"),
         // Compact: the label gutter is narrow.
         Fmt::Bytes => {
             let g = u.gib_value(v.max(0.0) as u64);
@@ -945,6 +998,53 @@ mod tests {
         assert_eq!(m.y(100.0, 0.0, 100.0), 0.0);
         assert_eq!(m.y(250.0, 0.0, 100.0), 0.0, "clamped, never drawn outside");
         assert_eq!(m.t_at(60.0), 50);
+    }
+
+    /// A multi-series chart: each series keeps its own y-range, a second, differently
+    /// scaled series gets the right axis, and a reference line is drawn in the scale it
+    /// names — never in whichever series happens to be first.
+    #[test]
+    fn independent_scales_get_their_own_axis_and_refs() {
+        let mut c: TimeChart<()> = TimeChart::new(0, 100, Pal::DARK, Units::default());
+        c.y_labels = true;
+        c.series.push(Series::line(
+            "util",
+            Pal::DARK.util,
+            vec![],
+            0.0,
+            100.0,
+            Fmt::Pct,
+        ));
+        assert!(c.right_axis().is_none(), "one series: one axis");
+        c.series.push(Series::line(
+            "power",
+            Pal::DARK.amber,
+            vec![],
+            0.0,
+            200_000.0,
+            Fmt::Watts,
+        ));
+        assert_eq!(c.right_axis().map(|s| s.label.as_str()), Some("power"));
+        let limit = RefLine {
+            v: 150_000.0,
+            color: Pal::DARK.muted,
+            dash: Dash::Dashed,
+            label: String::new(),
+            scale: Some((0.0, 200_000.0)),
+        };
+        assert_eq!(limit.range(c.series.first()), Some((0.0, 200_000.0)));
+        let bare = RefLine {
+            scale: None,
+            ..limit
+        };
+        assert_eq!(bare.range(c.series.first()), Some((0.0, 100.0)));
+        assert_eq!(bare.range(None), None);
+        let narrow = c.layout(Size::new(500.0, 100.0)).plot.width;
+        c.y_labels = false;
+        assert!(
+            c.layout(Size::new(500.0, 100.0)).plot.width > narrow,
+            "the right axis takes a gutter"
+        );
     }
 
     #[test]

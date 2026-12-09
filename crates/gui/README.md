@@ -3,12 +3,12 @@
 **The GPU task manager that remembers — as a desktop app.**
 
 `gpuviewer-gui` is the window for [gpuviewer](https://github.com/singhpratech/gpuviewer):
-a live dashboard with a "why it's slow" banner, an all-GPUs overview, a timeline of the
+a live dashboard built around one chart that says why the GPU is slow, an all-GPUs overview, a timeline of the
 whole recording, replay of any recorded moment, and a per-process record that outlives the
 process.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/singhpratech/gpuviewer/main/docs/assets/gui-dashboard.png" width="880" alt="gpuviewer-gui live dashboard on simulated GPUs: device cards, the why-it-is-slow banner marked FACT, reading tiles, the utilization and VRAM chart with throttle shading, and power, temperature and clock charts" />
+  <img src="https://raw.githubusercontent.com/singhpratech/gpuviewer/main/docs/assets/gui-dashboard.png" width="880" alt="gpuviewer-gui live dashboard on simulated GPUs: a collapsible device rail, one large utilization and VRAM chart headed 'Thermal throttling since 09:24:48' marked FACT with Rewind to onset, legend chips that show each reading and toggle its series, throttle shading and event dots, sparklines for power, temperature, clock and fan, and the Processes and events drawer" />
 </p>
 
 ```sh
@@ -22,6 +22,9 @@ The window needs the other two programs:
 - recording is the job of `gpuviewer-tray`, which the window starts if it is not already
   running, so closing the window never stops the recording (`--no-tray` makes the window
   record instead).
+
+Without a graphical session (no X11 or Wayland display) the window exits 1 with a clear
+message; use the terminal UI, `gpuviewer`, there.
 
 History is read only. A reading that the driver does not report shows "—" with the reason
 on hover, never 0. Inferences are labeled LIKELY, observed facts FACT.
