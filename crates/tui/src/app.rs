@@ -232,6 +232,11 @@ pub struct App {
     /// Columns the timeline strips spanned at the last draw — written by the event loop
     /// before each draw so the cursor keys step exactly one rendered column.
     pub timeline_cols: usize,
+    /// The 'o' multi-GPU overview is open. Live-only: read it through
+    /// [`Self::overview_active`], and leaving live closes it.
+    pub overview: bool,
+    /// The 'i' device info panel is open (live and replay).
+    pub info_open: bool,
     /// The recording file this session is pinned to (`gpuviewer view`); `Some` means there
     /// is no live source behind the UI, so the app never leaves replay.
     view_file: Option<String>,
@@ -271,6 +276,8 @@ impl App {
             timeline_cursor_ms: 0,
             timeline_zoom: TIMELINE_DEFAULT_ZOOM,
             timeline_cols: (FALLBACK_SIZE.0 - 2) as usize,
+            overview: false,
+            info_open: false,
             view_file: None,
             replay: None,
             timeline: None,
@@ -318,6 +325,12 @@ impl App {
             Mode::Timeline => self.timeline.as_ref(),
             Mode::Live | Mode::Replay => None,
         }
+    }
+
+    /// Whether the full-screen multi-GPU overview should render: only in live mode — it
+    /// shows the present, so it never stands in for a replay or timeline view.
+    pub fn overview_active(&self) -> bool {
+        self.mode == Mode::Live && self.overview
     }
 
     pub fn run(mut self) -> Result<()> {
@@ -404,16 +417,56 @@ impl App {
     /// arrows, shifted `A`/`D` mirror PgUp/PgDn (a bigger step of the same motion), and
     /// `g`/`G` mirror Home/End. Chart style lives on `c` — `s` is wasd-down.
     pub fn handle_key(&mut self, code: KeyCode) -> KeyOutcome {
-        match self.mode {
+        let out = match self.mode {
             Mode::Live => self.handle_key_live(code),
             Mode::Replay => self.handle_key_replay(code),
             Mode::Timeline => self.handle_key_timeline(code),
+        };
+        // The overview is live-only: leaving live closes it rather than parking it.
+        if self.mode != Mode::Live {
+            self.overview = false;
+        }
+        out
+    }
+
+    /// Keys while the multi-GPU overview is open: row selection (the row IS the selected
+    /// GPU), Enter/o/Esc back to the dashboard. Esc closes, never quits. Anything else
+    /// (digits, p, r, t…) falls through to the live handler (`None`).
+    fn handle_key_overview(&mut self, code: KeyCode) -> Option<KeyOutcome> {
+        let n = self.collector.shared.lock().unwrap().infos.len().max(1);
+        match code {
+            KeyCode::Char('q') => return Some(KeyOutcome::Quit),
+            KeyCode::Char('o') | KeyCode::Esc | KeyCode::Enter => self.overview = false,
+            KeyCode::Up | KeyCode::Char('w' | 'k') => {
+                self.selected = self.selected.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('s' | 'j') => {
+                self.selected = (self.selected + 1).min(n - 1)
+            }
+            _ => return None,
+        }
+        Some(KeyOutcome::Continue)
+    }
+
+    /// '0'-'9': jump to the GPU with that index — the number its tab chip shows (and the
+    /// "GPU<N>" in event titles). Out-of-range digits are ignored.
+    fn jump_to_gpu(&mut self, c: char) {
+        let n = self.collector.shared.lock().unwrap().infos.len();
+        if let Some(d) = c.to_digit(10).map(|d| d as usize).filter(|d| *d < n) {
+            self.selected = d;
         }
     }
 
     fn handle_key_live(&mut self, code: KeyCode) -> KeyOutcome {
+        if self.overview {
+            if let Some(out) = self.handle_key_overview(code) {
+                return out;
+            }
+        }
         let n = self.collector.shared.lock().unwrap().infos.len().max(1);
         match code {
+            // An open info panel is closed by Esc first — Esc never quits past a panel.
+            KeyCode::Esc if self.info_open => self.info_open = false,
             KeyCode::Char('q') | KeyCode::Esc => return KeyOutcome::Quit,
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('d') => {
                 self.selected = (self.selected + 1) % n
@@ -449,6 +502,9 @@ impl App {
             KeyCode::Char('t') => self.enter_timeline(),
             KeyCode::Char('c') => self.chart_style = self.chart_style.toggled(),
             KeyCode::Char('f') => self.cycle_story_filter(),
+            KeyCode::Char('o') => self.overview = true,
+            KeyCode::Char('i') => self.info_open = !self.info_open,
+            KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
             _ => {}
         }
         KeyOutcome::Continue
@@ -503,6 +559,8 @@ impl App {
             KeyCode::Char('t') => self.enter_timeline(),
             KeyCode::Char('c') => self.chart_style = self.chart_style.toggled(),
             KeyCode::Char('f') => self.cycle_story_filter(),
+            KeyCode::Char('i') => self.info_open = !self.info_open,
+            KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
             _ => {}
         }
         KeyOutcome::Continue
@@ -546,6 +604,7 @@ impl App {
             KeyCode::Tab => self.selected = (self.selected + 1) % n,
             KeyCode::BackTab => self.selected = (self.selected + n - 1) % n,
             KeyCode::Enter => self.enter_replay(Some(self.timeline_cursor_ms)),
+            KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
             _ => {}
         }
         KeyOutcome::Continue
