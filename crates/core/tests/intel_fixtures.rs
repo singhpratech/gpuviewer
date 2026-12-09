@@ -1131,6 +1131,280 @@ fn no_intel_devices_is_a_clean_unavailable() {
     }
 }
 
+// ---- 0.3: hwmon fan RPM / VRAM temp, and the device per-engine split ----
+
+#[test]
+fn i915_arc_fan_rpm_is_read_and_has_no_vram_sensor() {
+    let mut b = IntelBackend::with_root(fixture("intel-i915-kernel6.12-arc")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    // fan1_input is the tach RPM (no fan1_max, so fan_pct stays None).
+    assert_eq!(s.fan_rpm, Some(2_100));
+    assert_eq!(s.fan_pct, None);
+    // i915 exposes no VRAM sensor: temp2_input is a decoy, never a memory temp.
+    assert_eq!(s.temp_mem_c, None);
+    assert_eq!(
+        (s.temp_junction_c, s.voltage_mv, s.pstate),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn xe_bmg_vram_temp_is_temp3_and_fan_rpm_is_read() {
+    let mut b = IntelBackend::with_root(fixture("intel-xe-kernel6.15-bmg")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(
+        s.temp_mem_c,
+        Some(64.0),
+        "xe temp3_input is the VRAM sensor"
+    );
+    assert_eq!(s.temp_c, Some(58.0), "…and never the device temp");
+    assert_eq!(s.fan_rpm, Some(1_450));
+}
+
+#[test]
+fn xe_relabeled_temp3_is_not_a_vram_temp() {
+    let scratch = scratch_copy("vramlabel", "intel-xe-kernel6.15-bmg");
+    let hw = scratch.join("sys/class/drm/card0/device/hwmon/hwmon6");
+    std::fs::write(hw.join("temp3_label"), "pkg\n").unwrap();
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().temp_mem_c, None);
+    // The ABI label keeps it.
+    std::fs::write(hw.join("temp3_label"), "vram\n").unwrap();
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().temp_mem_c, Some(64.0));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Make a scratch tree's fdinfo scan COMPLETE: `proc/self/status` says euid 0.
+fn make_privileged(scratch: &Path) {
+    std::fs::create_dir_all(scratch.join("proc/self")).unwrap();
+    std::fs::write(
+        scratch.join("proc/self/status"),
+        "Name:\tgpuviewer\nUid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n",
+    )
+    .unwrap();
+}
+
+/// Advance one `key:\t<n>[ ns]` fdinfo counter by `by`.
+fn bump_fdinfo(path: &Path, key: &str, by: u64) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut hit = false;
+    let out: Vec<String> = text
+        .lines()
+        .map(|l| match l.split_once(":\t") {
+            Some((k, v)) if k == key => {
+                hit = true;
+                let (num, unit) = v.split_once(' ').map_or((v, ""), |(n, u)| (n, u));
+                let n: u64 = num.parse().unwrap();
+                if unit.is_empty() {
+                    format!("{k}:\t{}", n + by)
+                } else {
+                    format!("{k}:\t{} {unit}", n + by)
+                }
+            }
+            _ => l.to_string(),
+        })
+        .collect();
+    assert!(hit, "{key} not in {}", path.display());
+    std::fs::write(path, out.join("\n") + "\n").unwrap();
+}
+
+fn engine_pct(s: &gpuviewer_core::DynamicSample, name: &str) -> Option<f32> {
+    s.engines
+        .as_ref()?
+        .iter()
+        .find(|e| e.name == name)
+        .map(|e| e.pct)
+}
+
+#[test]
+fn engine_split_is_none_without_full_fdinfo_visibility() {
+    // Unprivileged (the committed trees carry no proc/self/status): a sum over only
+    // your own clients would understate the device — None, and no headline, even with
+    // a baseline and moving counters.
+    let scratch = scratch_copy("split-unpriv", "intel-xe-kernel6.15-bmg");
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    assert!(b.refresh_dynamic(&dev).unwrap().engines.is_none());
+    bump_fdinfo(
+        &scratch.join("proc/4400/fdinfo/9"),
+        "drm-cycles-rcs",
+        600_000,
+    );
+    bump_fdinfo(
+        &scratch.join("proc/4400/fdinfo/9"),
+        "drm-total-cycles-rcs",
+        1_200_000,
+    );
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.engines, None);
+    assert_eq!((s.util_pct, s.util_engine), (None, None));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn xe_engine_split_sums_clients_per_class_over_total_cycles() {
+    let scratch = scratch_copy("split-xe", "intel-xe-kernel6.15-bmg");
+    make_privileged(&scratch);
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(b.static_info(&dev).unwrap().process_hint, None);
+
+    let first = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(
+        first.engines, None,
+        "first scan is a baseline, never a reading"
+    );
+    assert_eq!(first.util_pct, None);
+
+    // Every class's elapsed base advances 1.2M GT ticks for both clients.
+    let shell = scratch.join("proc/2600/fdinfo/6");
+    let py = scratch.join("proc/4400/fdinfo/9");
+    for class in ["rcs", "vcs", "ccs"] {
+        bump_fdinfo(&shell, &format!("drm-total-cycles-{class}"), 1_200_000);
+    }
+    for class in ["rcs", "bcs", "vcs", "vecs", "ccs"] {
+        bump_fdinfo(&py, &format!("drm-total-cycles-{class}"), 1_200_000);
+    }
+    // python: rcs +600k of 1.2M = 50%; ccs +2.4M busy over capacity 4 × 1.2M = 50%.
+    // gnome-shell: rcs +240k = 20% → render sums to 70%.
+    bump_fdinfo(&py, "drm-cycles-rcs", 600_000);
+    bump_fdinfo(&py, "drm-cycles-ccs", 2_400_000);
+    bump_fdinfo(&shell, "drm-cycles-rcs", 240_000);
+
+    let s = b.refresh_dynamic(&dev).unwrap();
+    let names: Vec<&str> = s
+        .engines
+        .as_ref()
+        .expect("complete view + stable clients → a split")
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    // xe's rcs/bcs/vcs/vecs/ccs reported under the one Intel vocabulary, in order.
+    assert_eq!(
+        names,
+        ["render", "copy", "video", "video-enhance", "compute"]
+    );
+    let pct = |n| engine_pct(&s, n).unwrap();
+    assert!((pct("render") - 70.0).abs() < 1e-3, "{}", pct("render"));
+    assert!((pct("compute") - 50.0).abs() < 1e-3, "{}", pct("compute"));
+    assert_eq!(pct("copy"), 0.0, "bcs counter did not move: a measured 0");
+    assert_eq!(pct("video"), 0.0);
+    assert_eq!(pct("video-enhance"), 0.0);
+    // The headline is the busiest engine, named.
+    assert!((s.util_pct.unwrap() - 70.0).abs() < 1e-3);
+    assert_eq!(s.util_engine.as_deref(), Some("render"));
+
+    // The same tick's process scan is reused and still lists both clients with the
+    // per-process render-only util (python 50%, shell 20%).
+    let procs = b.refresh_processes(&dev).unwrap();
+    assert_eq!(
+        procs.iter().map(|p| p.pid).collect::<Vec<_>>(),
+        [2600, 4400]
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn i915_engine_split_is_busy_ns_over_wall_time_and_clamps() {
+    let scratch = scratch_copy("split-i915", "intel-i915-kernel6.12-arc");
+    make_privileged(&scratch);
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().engines, None);
+
+    // blender's render-ns jumps far past any wall delta: render saturates at 100%,
+    // proving delta/wall (not the raw counter) — and every class that did not move is
+    // a measured 0.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    bump_fdinfo(
+        &scratch.join("proc/5200/fdinfo/11"),
+        "drm-engine-render",
+        900_000_000_000,
+    );
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(engine_pct(&s, "render"), Some(100.0));
+    for idle in ["copy", "video", "video-enhance", "compute"] {
+        assert_eq!(engine_pct(&s, idle), Some(0.0), "{idle}");
+    }
+    // The other-device client (pid 980, pdev 0000:00:02.0) is not this device's.
+    assert_eq!(s.util_engine.as_deref(), Some("render"));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn engine_split_refuses_an_interval_whose_client_set_changed() {
+    // i915: the split is busy-ns over WALL time, so an unchanged tree is a valid 0%
+    // interval as long as wall time passes between scans.
+    let scratch = scratch_copy("split-churn", "intel-i915-kernel6.12-arc");
+    make_privileged(&scratch);
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let mut tick = || {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        b.refresh_dynamic(&dev).unwrap().engines
+    };
+    assert_eq!(tick(), None, "baseline");
+    assert!(tick().is_some(), "stable clients → a reading");
+
+    // A new client appears: it has no baseline, so this interval is not fully
+    // accounted for → None (not a low reading).
+    let fdinfo = scratch.join("proc/5200/fdinfo");
+    let blob = std::fs::read_to_string(fdinfo.join("11")).unwrap();
+    std::fs::write(
+        fdinfo.join("12"),
+        blob.replace("drm-client-id:\t91", "drm-client-id:\t92"),
+    )
+    .unwrap();
+    assert_eq!(tick(), None);
+    assert!(tick().is_some(), "stable again → a reading");
+
+    // A client vanishes: its last busy slice left with it → None.
+    std::fs::remove_file(fdinfo.join("12")).unwrap();
+    assert_eq!(tick(), None);
+    assert!(tick().is_some());
+
+    // A client without drm-client-id cannot be deduped against dup'd fds → None, and
+    // the tick after it has no baseline either.
+    std::fs::write(fdinfo.join("13"), blob.replace("drm-client-id:\t91\n", "")).unwrap();
+    assert_eq!(tick(), None);
+    std::fs::remove_file(fdinfo.join("13")).unwrap();
+    assert_eq!(tick(), None, "no baseline after an unaccountable scan");
+    assert!(tick().is_some());
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn dupd_fds_of_one_client_are_counted_once() {
+    let scratch = scratch_copy("split-dup", "intel-xe-kernel6.15-bmg");
+    make_privileged(&scratch);
+    // A dup'd fd of client 77: same drm-client-id, identical counters.
+    std::fs::copy(
+        scratch.join("proc/4400/fdinfo/9"),
+        scratch.join("proc/4400/fdinfo/11"),
+    )
+    .unwrap();
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let _ = b.refresh_dynamic(&dev).unwrap();
+    for fd in ["9", "11"] {
+        let p = scratch.join(format!("proc/4400/fdinfo/{fd}"));
+        bump_fdinfo(&p, "drm-cycles-rcs", 600_000);
+        bump_fdinfo(&p, "drm-total-cycles-rcs", 1_200_000);
+    }
+    bump_fdinfo(
+        &scratch.join("proc/2600/fdinfo/6"),
+        "drm-total-cycles-rcs",
+        1_200_000,
+    );
+    let s = b.refresh_dynamic(&dev).unwrap();
+    // 50%, not the 100% a per-fd sum would claim.
+    assert!((engine_pct(&s, "render").unwrap() - 50.0).abs() < 1e-3);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// A fresh scratch copy of a committed fixture tree, for tests that mutate counters.
 /// `tag` must be unique per test (tests run in parallel within one process).
 fn scratch_copy(tag: &str, tree: &str) -> PathBuf {

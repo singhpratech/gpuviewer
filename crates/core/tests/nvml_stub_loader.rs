@@ -107,6 +107,49 @@ fn stub_init_via_lib_path_and_graceful_per_symbol_degradation() {
     drop(nvml);
 }
 
+/// The real `NvidiaBackend::refresh_dynamic` against the partial stub: every 0.3 metric
+/// maps exactly — a passed-through value where the stub answers (energy counter, P2), a
+/// per-FIELD NOT_SUPPORTED inside a successful batch call (memory temp), and missing
+/// symbols (utilization → mem-bandwidth busy, fan RPM) — all `None`, never an `Err` and
+/// never a fabricated 0.
+#[test]
+fn backend_maps_new_metrics_through_a_partial_nvml() {
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::GpuBackend;
+
+    let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str())
+        .expect("the backend initializes on the stub");
+    let devs = b.devices();
+    // No nvmlDeviceGetPciInfo in the stub → the honest non-PCI fallback id.
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0].0, "nvml:0");
+
+    let s = b
+        .refresh_dynamic(&devs[0])
+        .expect("a partial NVML is a sample with gaps, never an error");
+    assert_eq!(
+        s.energy_mj,
+        Some(123_456_789),
+        "counter passes through in mJ"
+    );
+    assert_eq!(s.pstate, Some(2), "NVML_PSTATE_2 → P2");
+    assert_eq!(s.temp_mem_c, None, "per-field NOT_SUPPORTED → None");
+    assert_eq!(s.fan_rpm, None, "missing nvmlDeviceGetFanSpeedRPM → None");
+    assert_eq!(
+        s.mem_bw_util_pct, None,
+        "missing nvmlDeviceGetUtilizationRates → None for util AND memory busy"
+    );
+    assert_eq!(s.util_pct, None);
+    // NVML has no public junction/voltage/per-engine source at all.
+    assert_eq!(
+        (s.temp_junction_c, s.voltage_mv, s.engines.is_none()),
+        (None, None, true)
+    );
+    // The pre-existing metrics degrade the same way.
+    assert_eq!((s.temp_c, s.fan_pct, s.mem_used_bytes), (None, None, None));
+    assert_eq!(s.throttle, None, "unobservable, never asserted quiet");
+}
+
 #[test]
 fn missing_library_is_an_error_not_a_panic() {
     // The no-driver case: load failure is a normal, reportable outcome (the backend maps

@@ -225,6 +225,197 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
     })
 }
 
+// ---- process identity: owning user + OS-recorded start time -----------------------------
+
+/// The EFFECTIVE uid from `/proc/<pid>/status` (`Uid:\treal\teffective\tsaved\tfs`) — the
+/// identity `ps`'s USER column shows, and the one access checks use. `None` when the line
+/// is missing or malformed.
+pub fn parse_status_uid(status: &str) -> Option<u32> {
+    let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// uid → user name from `/etc/passwd` content (`name:pw:uid:gid:gecos:home:shell`).
+/// Comments, blank lines, NIS `+`/`-` include lines and malformed rows are skipped; when a
+/// uid appears twice the FIRST row wins, as `getpwuid` resolves it. Users that live only in
+/// LDAP/SSSD are not in the file and resolve to nothing — the caller reports `None`, never
+/// a guessed name.
+pub fn parse_passwd(content: &str) -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with('+')
+            || line.starts_with('-')
+        {
+            continue;
+        }
+        let mut f = line.split(':');
+        let (Some(name), Some(_pw), Some(uid)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let Ok(uid) = uid.parse::<u32>() else {
+            continue;
+        };
+        if !name.is_empty() {
+            out.entry(uid).or_insert_with(|| name.to_string());
+        }
+    }
+    out
+}
+
+/// `starttime` (stat field 22): clock ticks after boot at which the process started. Same
+/// comm-with-parens trap as [`parse_stat_ticks`], same fix — field-count the tail after the
+/// LAST `)`, where field 22 is tail position 19 (the tail begins at field 3, `state`).
+pub fn parse_stat_starttime(stat: &str) -> Option<u64> {
+    let tail = stat.rsplit_once(')')?.1;
+    tail.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Boot time, unix SECONDS, from `/proc/stat`'s `btime` line.
+pub fn parse_btime(proc_stat: &str) -> Option<u64> {
+    proc_stat
+        .lines()
+        .find_map(|l| l.strip_prefix("btime"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Wall-clock start, unix ms: boot time + starttime ticks / CLK_TCK. Overflow-checked
+/// (a corrupt stat must not wrap into a plausible-looking date); a zero tick rate is no
+/// rate at all → `None`.
+pub fn start_ms_from(starttime_ticks: u64, btime_s: u64, clk_tck: u64) -> Option<u64> {
+    if clk_tck == 0 {
+        return None;
+    }
+    let since_boot_ms = starttime_ticks.checked_mul(1000)? / clk_tck;
+    btime_s.checked_mul(1000)?.checked_add(since_boot_ms)
+}
+
+/// `sysconf(_SC_CLK_TCK)` — the unit of `/proc/<pid>/stat` times. `None` if the call
+/// fails (returns ≤ 0), so a start time is never computed against a made-up rate.
+pub fn clk_tck() -> Option<u64> {
+    // SAFETY: sysconf takes no pointers and has no preconditions.
+    let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (v > 0).then_some(v as u64)
+}
+
+/// How long an unresolved uid waits before `/etc/passwd` is re-read: a user added while
+/// gpuviewer runs resolves within a minute, and a uid that is genuinely not in the file
+/// (LDAP/SSSD) does not cost a file read per process per tick.
+const PASSWD_RELOAD_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Per-PID identity cache: what [`ProcIdentity::lookup`] read last time, keyed by the
+/// process's start tick so a recycled PID never inherits its predecessor's owner.
+struct PidIdentity {
+    starttime: u64,
+    uid: Option<u32>,
+}
+
+/// Resolves a GPU process's owning user and its OS-recorded start time (`ProcessSample`'s
+/// `user`/`start_ms`). Stateful only as a cache: the passwd map, the boot time (constant
+/// for a boot — read once), and per-PID uids. Every path derives from `root` so the whole
+/// thing runs against a fixture tree; production is `new()` = the live `/`.
+///
+/// `start_ms` is the kernel's own record of when the process started — never when
+/// gpuviewer first saw it — so a process older than the session is never implied to have
+/// started with it. Any unreadable piece is `None` for that field only.
+pub struct ProcIdentity {
+    root: std::path::PathBuf,
+    clk_tck: Option<u64>,
+    btime_s: Option<u64>,
+    users: HashMap<u32, String>,
+    users_loaded_at: Option<Instant>,
+    per_pid: HashMap<u32, PidIdentity>,
+}
+
+impl Default for ProcIdentity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcIdentity {
+    /// The live system: `/proc`, `/etc/passwd`, and this kernel's CLK_TCK.
+    pub fn new() -> Self {
+        Self::with_root("/", clk_tck())
+    }
+
+    /// Fixture entry point: `{root}/proc/...` and `{root}/etc/passwd`, with an explicit
+    /// tick rate (`None` = unknown, which leaves every `start_ms` `None`).
+    pub fn with_root(root: impl Into<std::path::PathBuf>, clk_tck: Option<u64>) -> Self {
+        let root = root.into();
+        let btime_s = std::fs::read_to_string(root.join("proc/stat"))
+            .ok()
+            .as_deref()
+            .and_then(parse_btime);
+        Self {
+            root,
+            clk_tck,
+            btime_s,
+            users: HashMap::new(),
+            users_loaded_at: None,
+            per_pid: HashMap::new(),
+        }
+    }
+
+    /// `(user, start_ms)` for a live PID. A PID whose stat is unreadable (exited, hidden
+    /// by `hidepid`) yields `(None, None)` and forgets any cached identity.
+    pub fn lookup(&mut self, pid: u32) -> (Option<String>, Option<u64>) {
+        let proc_dir = self.root.join(format!("proc/{pid}"));
+        let Some(starttime) = std::fs::read_to_string(proc_dir.join("stat"))
+            .ok()
+            .as_deref()
+            .and_then(parse_stat_starttime)
+        else {
+            self.per_pid.remove(&pid);
+            return (None, None);
+        };
+        let start_ms = self
+            .btime_s
+            .zip(self.clk_tck)
+            .and_then(|(b, hz)| start_ms_from(starttime, b, hz));
+
+        let uid = match self.per_pid.get(&pid) {
+            Some(c) if c.starttime == starttime => c.uid,
+            _ => {
+                let uid = std::fs::read_to_string(proc_dir.join("status"))
+                    .ok()
+                    .as_deref()
+                    .and_then(parse_status_uid);
+                self.per_pid.insert(pid, PidIdentity { starttime, uid });
+                uid
+            }
+        };
+        (uid.and_then(|u| self.user_name(u)), start_ms)
+    }
+
+    /// uid → name through the cached passwd map, re-reading the file at most once per
+    /// [`PASSWD_RELOAD_AFTER`] when the uid is unknown.
+    fn user_name(&mut self, uid: u32) -> Option<String> {
+        if let Some(n) = self.users.get(&uid) {
+            return Some(n.clone());
+        }
+        let stale = self
+            .users_loaded_at
+            .is_none_or(|t| t.elapsed() >= PASSWD_RELOAD_AFTER);
+        if stale {
+            self.users = std::fs::read_to_string(self.root.join("etc/passwd"))
+                .map(|c| parse_passwd(&c))
+                .unwrap_or_default();
+            self.users_loaded_at = Some(Instant::now());
+        }
+        self.users.get(&uid).cloned()
+    }
+
+    /// Forget PIDs no longer present, so the cache does not grow over a long session.
+    pub fn prune(&mut self, live_pids: &[u32]) {
+        self.per_pid.retain(|pid, _| live_pids.contains(pid));
+    }
+}
+
 /// Tracks per-PID CPU time across ticks to turn the kernel's *cumulative* counter into an
 /// instantaneous rate. A single `/proc/<pid>/stat` read only gives total ticks consumed since
 /// the process started; the rate is the delta between two reads over the wall time between them.
@@ -425,6 +616,162 @@ mod tests {
         assert!(!t.seen.contains_key(&111));
         assert!(t.seen.contains_key(&222));
         assert!(!t.seen.contains_key(&333));
+    }
+
+    // ---- process identity: uid/passwd/starttime parsers + the fixture-rooted cache ----
+
+    #[test]
+    fn status_uid_is_the_effective_uid() {
+        // A setuid helper: real 1000, effective 0 — `ps` shows root, so do we.
+        let s = "Name:\tsudo\nUmask:\t0022\nState:\tS (sleeping)\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_status_uid(s), Some(0));
+        assert_eq!(
+            parse_status_uid("Uid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+        assert_eq!(parse_status_uid("Name:\tx\n"), None, "no Uid line");
+        assert_eq!(parse_status_uid("Uid:\t1000\n"), None, "truncated Uid line");
+        assert_eq!(parse_status_uid("Uid:\tabc\tdef\n"), None, "garbage uid");
+    }
+
+    #[test]
+    fn passwd_parse_skips_junk_and_first_row_wins() {
+        let p = "# comment\n\nroot:x:0:0:root:/root:/bin/bash\n\
+                 alice:x:1000:1000:Alice:/home/alice:/bin/zsh\n\
+                 +nisuser::::::\n\
+                 broken-line-without-colons\n\
+                 baduid:x:notanumber:1:::\n\
+                 alias:x:1000:1000::/:/bin/false\n\
+                 :x:1001:1001::/:/bin/false\n";
+        let m = parse_passwd(p);
+        assert_eq!(m.get(&0).map(String::as_str), Some("root"));
+        assert_eq!(
+            m.get(&1000).map(String::as_str),
+            Some("alice"),
+            "duplicate uid: getpwuid returns the first row"
+        );
+        assert_eq!(m.get(&1001), None, "an empty name is no name");
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn stat_starttime_survives_the_comm_trap() {
+        // Field 22 (starttime) = 98765 after a comm containing ") (" and spaces.
+        let line = "1234 ((my proc) worker) S 1 1234 1234 0 -1 4194560 \
+                    1000 0 5 0 111 22 0 0 20 0 1 0 98765 123456 789\n";
+        assert_eq!(parse_stat_starttime(line), Some(98765));
+        assert_eq!(parse_stat_starttime("1 (x) S 1 1 1"), None, "truncated");
+        assert_eq!(parse_stat_starttime("no parens at all"), None);
+    }
+
+    #[test]
+    fn btime_and_start_ms_arithmetic() {
+        let stat = "cpu  1 2 3 4 5 6 7 0 0 0\ncpu0 1 2 3 4 5 6 7 0 0 0\nintr 5\nbtime 1700000000\nprocesses 9\n";
+        assert_eq!(parse_btime(stat), Some(1_700_000_000));
+        assert_eq!(parse_btime("cpu 1 2 3\n"), None);
+        // 98765 ticks at 100 Hz = 987.65 s after boot.
+        assert_eq!(
+            start_ms_from(98_765, 1_700_000_000, 100),
+            Some(1_700_000_987_650)
+        );
+        assert_eq!(start_ms_from(1, 1, 0), None, "zero tick rate is no rate");
+        assert_eq!(start_ms_from(u64::MAX, 1, 100), None, "overflow refuses");
+        assert_eq!(start_ms_from(1, u64::MAX, 100), None, "overflow refuses");
+    }
+
+    #[test]
+    fn clk_tck_is_a_real_rate_here() {
+        // Every Linux arch gpuviewer ships on reports a positive USER_HZ.
+        assert!(clk_tck().is_some_and(|hz| hz > 0));
+    }
+
+    /// A throwaway `{root}/proc` + `{root}/etc/passwd` tree.
+    fn ident_tree(tag: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("gpuviewer-procident-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("proc/4521")).unwrap();
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::write(root.join("proc/stat"), "cpu  1 2 3 4\nbtime 1700000000\n").unwrap();
+        std::fs::write(
+            root.join("etc/passwd"),
+            "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("proc/4521/stat"),
+            "4521 (python3) S 1 1 1 0 -1 0 0 0 0 0 50 10 0 0 20 0 8 0 360000 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("proc/4521/status"),
+            "Name:\tpython3\nUid:\t1000\t1000\t1000\t1000\n",
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn proc_identity_resolves_user_and_os_start_time() {
+        let root = ident_tree("resolve");
+        let mut id = ProcIdentity::with_root(&root, Some(100));
+        // 360000 ticks / 100 Hz = 3600 s after boot.
+        assert_eq!(
+            id.lookup(4521),
+            (Some("alice".into()), Some(1_700_003_600_000))
+        );
+        // Gone pid → nothing, never a stale identity.
+        assert_eq!(id.lookup(9999), (None, None));
+        // Unknown tick rate → start unknown, the user still resolves.
+        let mut no_hz = ProcIdentity::with_root(&root, None);
+        assert_eq!(no_hz.lookup(4521), (Some("alice".into()), None));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proc_identity_never_carries_an_owner_across_pid_reuse() {
+        let root = ident_tree("reuse");
+        let mut id = ProcIdentity::with_root(&root, Some(100));
+        assert_eq!(id.lookup(4521).0.as_deref(), Some("alice"));
+        // pid 4521 exits and is recycled by a root process with a later start tick.
+        std::fs::write(
+            root.join("proc/4521/stat"),
+            "4521 (Xorg) S 1 1 1 0 -1 0 0 0 0 0 50 10 0 0 20 0 8 0 720000 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("proc/4521/status"), "Uid:\t0\t0\t0\t0\n").unwrap();
+        assert_eq!(
+            id.lookup(4521),
+            (Some("root".into()), Some(1_700_007_200_000))
+        );
+        // A uid absent from passwd (LDAP-only user) is None, never a guessed name.
+        std::fs::write(
+            root.join("proc/4521/stat"),
+            "4521 (job) S 1 1 1 0 -1 0 0 0 0 0 50 10 0 0 20 0 8 0 800000 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("proc/4521/status"), "Uid:\t55555\t55555\t0\t0\n").unwrap();
+        assert_eq!(id.lookup(4521).0, None);
+        id.prune(&[]);
+        assert!(id.per_pid.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proc_identity_on_the_live_system_names_ourselves() {
+        // Our own process is always readable: a start time in the past and SOME user
+        // resolution attempt that does not panic (CI runners may lack a passwd row).
+        let mut id = ProcIdentity::new();
+        let (_user, start) = id.lookup(std::process::id());
+        let start = start.expect("own /proc/self/stat is readable");
+        assert!(
+            start <= crate::model::now_ms() + 2_000,
+            "start is not in the future"
+        );
+        assert!(
+            start > 1_000_000_000_000,
+            "start is a plausible unix-ms date"
+        );
     }
 
     #[test]

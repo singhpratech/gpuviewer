@@ -12,7 +12,9 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use anyhow::Result;
-use gpuviewer_core::{probe_backends, DynamicSample, StaticInfo, Vendor};
+use gpuviewer_core::{
+    probe_backends, DynamicSample, HostSample, ProcessSample, StaticInfo, Vendor,
+};
 use gpuviewer_history::{DataSource, SqliteStore};
 
 use crate::collector::{Engine, EngineConfig, FrameDevice};
@@ -79,6 +81,9 @@ pub fn report(mock: bool, db: Option<std::path::PathBuf>) -> Result<String> {
         device_section(&mut out, i, info, fd)?;
     }
 
+    writeln!(out, "\nhost")?;
+    host_section(&mut out, frame.host.as_ref())?;
+
     writeln!(out, "\nevent sources")?;
     let any_nvidia = !mock && infos.iter().any(|i| i.vendor == Vendor::Nvidia);
     let xid = if any_nvidia {
@@ -117,6 +122,10 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
             let (have, missing) = metric_split(s);
             writeln!(out, "        available     {}", list_or_none(&have))?;
             writeln!(out, "        unavailable   {}", list_or_none(&missing))?;
+            if let Some(engines) = &s.engines {
+                let names: Vec<&str> = engines.iter().map(|e| e.name.as_str()).collect();
+                writeln!(out, "        engines       {}", list_or_none(&names))?;
+            }
         }
         None => writeln!(
             out,
@@ -132,7 +141,12 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
     };
     writeln!(out, "        pcie max      {link_baseline}")?;
     match &fd.processes {
-        Some(p) => writeln!(out, "        processes     {} visible", p.len())?,
+        Some(p) => {
+            writeln!(out, "        processes     {} visible", p.len())?;
+            if !p.is_empty() {
+                writeln!(out, "        process cols  {}", process_columns(p))?;
+            }
+        }
         None => writeln!(out, "        processes     probe FAILED — list unknown")?,
     }
     if let Some(h) = &info.process_hint {
@@ -146,7 +160,7 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
 
 /// Every per-tick metric, split by whether this source reported it.
 fn metric_split(s: &DynamicSample) -> (Vec<&'static str>, Vec<&'static str>) {
-    let fields: [(&'static str, bool); 15] = [
+    let fields: [(&'static str, bool); 23] = [
         ("util", s.util_pct.is_some()),
         ("vram used", s.mem_used_bytes.is_some()),
         ("power", s.power_mw.is_some()),
@@ -161,6 +175,14 @@ fn metric_split(s: &DynamicSample) -> (Vec<&'static str>, Vec<&'static str>) {
         ("pcie gen", s.pcie_gen.is_some()),
         ("pcie width", s.pcie_width.is_some()),
         ("ecc", s.ecc_uncorrected.is_some()),
+        ("mem busy", s.mem_bw_util_pct.is_some()),
+        ("energy counter", s.energy_mj.is_some()),
+        ("pstate", s.pstate.is_some()),
+        ("fan rpm", s.fan_rpm.is_some()),
+        ("junction temp", s.temp_junction_c.is_some()),
+        ("mem temp", s.temp_mem_c.is_some()),
+        ("voltage", s.voltage_mv.is_some()),
+        ("engines", s.engines.is_some()),
         ("util engine", s.util_engine.is_some()),
     ];
     let mut have = Vec::new();
@@ -178,6 +200,51 @@ fn metric_split(s: &DynamicSample) -> (Vec<&'static str>, Vec<&'static str>) {
         }
     }
     (have, missing)
+}
+
+/// How many of the visible process rows carry each per-process column — "user 2/3"
+/// says one row's owner could not be resolved, which a bare "available" would hide.
+fn process_columns(p: &[ProcessSample]) -> String {
+    let n = p.len();
+    let count = |f: fn(&ProcessSample) -> bool| p.iter().filter(|x| f(x)).count();
+    let cols: [(&str, usize); 6] = [
+        ("vram", count(|x| x.mem_bytes.is_some())),
+        ("util", count(|x| x.util_pct.is_some())),
+        ("cpu", count(|x| x.cpu_pct.is_some())),
+        ("user", count(|x| x.user.is_some())),
+        ("start time", count(|x| x.start_ms.is_some())),
+        ("cmdline", count(|x| x.cmdline.is_some())),
+    ];
+    cols.iter()
+        .map(|(name, have)| format!("{name} {have}/{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The host CPU/RAM reading the live views draw beside the GPUs.
+fn host_section(out: &mut String, host: Option<&HostSample>) -> Result<()> {
+    let Some(h) = host else {
+        writeln!(
+            out,
+            "  host          unavailable — CPU/RAM could not be read here"
+        )?;
+        return Ok(());
+    };
+    let cpu = h.cpu_pct.map_or("unavailable".to_string(), |c| {
+        format!("{c:.0}% busy (all cores)")
+    });
+    writeln!(out, "  cpu           {cpu}")?;
+    let ram = match (h.mem_used_bytes, h.mem_total_bytes) {
+        (Some(u), Some(t)) => format!(
+            "{} used of {}",
+            gpuviewer_core::fmt_bytes(u),
+            gpuviewer_core::fmt_bytes(t)
+        ),
+        (None, Some(t)) => format!("total {} (used unavailable)", gpuviewer_core::fmt_bytes(t)),
+        _ => "unavailable".to_string(),
+    };
+    writeln!(out, "  ram           {ram}")?;
+    Ok(())
 }
 
 fn list_or_none(v: &[&str]) -> String {

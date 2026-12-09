@@ -12,6 +12,9 @@
 //! - a MISSING symbol (`nvmlDeviceGetTemperature`, `nvmlDeviceGetMemoryInfo_v2` — the
 //!   latter is the documented pre-R510 driver floor) → `FailedToLoadSymbol`, which the
 //!   backend's `opt()` must map to `None`, never a failure.
+//! - value pass-through for the 0.3 metrics (`nvmlDeviceGetTotalEnergyConsumption`,
+//!   `nvmlDeviceGetPerformanceState`) and a per-FIELD NOT_SUPPORTED inside a successful
+//!   `nvmlDeviceGetFieldValues` batch (the GeForce memory-temperature outcome).
 //!
 //! `nvmlShutdown` is load-bearing: nvml-wrapper's `Drop for Nvml` calls it through a
 //! generated binding that panics if the symbol is absent.
@@ -105,6 +108,70 @@ pub extern "C" fn nvmlDeviceGetFanSpeed_v2(
     NVML_ERROR_NOT_SUPPORTED
 }
 
+/// The cumulative energy counter (mJ) the backend's `energy_mj` must pass through.
+pub const STUB_ENERGY_MJ: u64 = 123_456_789;
+
+/// # Safety
+/// `energy` must be a valid pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetTotalEnergyConsumption(
+    _device: *mut c_void,
+    energy: *mut u64,
+) -> c_uint {
+    if energy.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe { *energy = STUB_ENERGY_MJ };
+    NVML_SUCCESS
+}
+
+/// # Safety
+/// `pstate` must be a valid pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetPerformanceState(
+    _device: *mut c_void,
+    pstate: *mut c_uint,
+) -> c_uint {
+    if pstate.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe { *pstate = 2 }; // NVML_PSTATE_2
+    NVML_SUCCESS
+}
+
+/// `nvmlFieldValue_t`, laid out as nvml.h declares it (40 bytes on LP64).
+#[repr(C)]
+pub struct FieldValue {
+    pub field_id: c_uint,
+    pub scope_id: c_uint,
+    pub timestamp: i64,
+    pub latency_usec: i64,
+    pub value_type: c_uint,
+    pub nvml_return: c_uint,
+    pub value: u64,
+}
+
+/// The batch call succeeds while every requested field answers NOT_SUPPORTED — the
+/// per-FIELD outcome consumer GeForce boards give for `NVML_FI_DEV_MEMORY_TEMP`.
+///
+/// # Safety
+/// `values` must point to `count` writable `nvmlFieldValue_t`s, or be null.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetFieldValues(
+    _device: *mut c_void,
+    count: i32,
+    values: *mut FieldValue,
+) -> c_uint {
+    if values.is_null() || count <= 0 {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    for i in 0..count as usize {
+        unsafe { (*values.add(i)).nvml_return = NVML_ERROR_NOT_SUPPORTED };
+    }
+    NVML_SUCCESS
+}
+
 // Deliberately NOT exported (do not add without updating the loader test's
 // FailedToLoadSymbol assertions): nvmlDeviceGetTemperature, nvmlDeviceGetMemoryInfo_v2,
+// nvmlDeviceGetUtilizationRates, nvmlDeviceGetFanSpeedRPM, nvmlDeviceGetPciInfo_v3,
 // and everything else.

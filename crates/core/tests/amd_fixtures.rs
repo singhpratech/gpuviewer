@@ -1122,6 +1122,86 @@ fn no_amd_devices_is_a_clean_unavailable() {
     }
 }
 
+// ---- 0.3 hwmon/sysfs metrics: junction/mem temps, vddgfx, fan RPM, memory busy ----
+
+#[test]
+fn rx7900xtx_new_metrics_come_from_their_labeled_channels() {
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    // This tree numbers its channels out of the usual order (temp1 = junction 61,
+    // temp2 = edge 53, temp3 = mem 59): a channel-number read would swap them.
+    assert_eq!(s.temp_junction_c, Some(61.0));
+    assert_eq!(s.temp_mem_c, Some(59.0));
+    assert_eq!(s.temp_c, Some(53.0), "edge stays the headline temp");
+    // in0 is labeled vddgfx: millivolts as-is.
+    assert_eq!(s.voltage_mv, Some(1_050));
+    // fan1_input is the tach RPM — the same file fan_pct divides by fan1_max.
+    assert_eq!(s.fan_rpm, Some(1_650));
+    assert_eq!(s.mem_bw_util_pct, Some(37.0));
+    // No energy counter and no NVML-style P-state on amdgpu; no device engine split.
+    assert_eq!((s.energy_mj, s.pstate), (None, None));
+    assert_eq!(s.engines, None);
+}
+
+#[test]
+fn mi300_junction_and_hbm_temps_are_both_reported_by_label() {
+    let mut b = AmdBackend::with_root(fixture("amd-mi300-kernel6.12")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    // The 74 °C HBM sensor is never the device temp — but it IS the memory temp.
+    assert_eq!(s.temp_mem_c, Some(74.0));
+    assert_eq!(s.temp_junction_c, Some(68.0));
+    // No fan, no in0, no mem_busy_percent in this tree: absent, never zero.
+    assert_eq!(
+        (s.fan_rpm, s.voltage_mv, s.mem_bw_util_pct),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn phoenix_apu_voltage_is_vddgfx_never_the_vddnb_rail() {
+    let mut b = AmdBackend::with_root(fixture("amd-phoenix-apu-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    // in0 = vddgfx 1105 mV; in1 = vddnb 905 mV is the SoC rail decoy.
+    assert_eq!(s.voltage_mv, Some(1_105));
+    // APU: edge only, no junction/mem channel, no fan.
+    assert_eq!(
+        (s.temp_junction_c, s.temp_mem_c, s.fan_rpm),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn voltage_needs_the_vddgfx_label_and_mem_busy_rejects_junk() {
+    let scratch = std::env::temp_dir().join(format!("gpuviewer-amd-volt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    copy_tree(&fixture("amd-rx7900xtx-kernel6.8"), &scratch);
+    let dev_dir = scratch.join("sys/class/drm/card1/device");
+    let hw = dev_dir.join("hwmon/hwmon3");
+
+    // An unlabeled in0 is not confirmed to be the core rail.
+    std::fs::remove_file(hw.join("in0_label")).unwrap();
+    // A busy percentage past 100 is not a percentage.
+    std::fs::write(dev_dir.join("mem_busy_percent"), "150\n").unwrap();
+    let mut b = AmdBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.voltage_mv, None);
+    assert_eq!(s.mem_bw_util_pct, None);
+
+    // A differently-labeled in0 (some other rail) is refused too.
+    std::fs::write(hw.join("in0_label"), "vddnb\n").unwrap();
+    // Zero-RPM idle stops the fans: 0 RPM is a reading, kept as Some(0).
+    std::fs::write(hw.join("fan1_input"), "0\n").unwrap();
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.voltage_mv, None);
+    assert_eq!(s.fan_rpm, Some(0));
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 fn copy_tree(src: &Path, dst: &Path) {
     std::fs::create_dir_all(dst).unwrap();
     for entry in std::fs::read_dir(src).unwrap().flatten() {

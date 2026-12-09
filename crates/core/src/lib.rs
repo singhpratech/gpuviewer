@@ -63,7 +63,7 @@ mod tests {
     fn mock_backend_produces_samples_and_processes() {
         let mut b = mock::MockBackend::new();
         let devs = b.devices();
-        assert_eq!(devs.len(), 2);
+        assert_eq!(devs.len(), 3);
         for d in &devs {
             let info = b.static_info(d).unwrap();
             assert!(info.mem_total_bytes.is_some());

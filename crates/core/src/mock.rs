@@ -4,11 +4,19 @@
 //! checkpoint pattern), VRAM climbing toward OOM, temperature chasing util until a thermal
 //! throttle cycle kicks in. Device 1 simulates a desktop/inference box: bursty util and an
 //! `ollama` process that periodically attaches with a large allocation, then exits.
+//! Device 2 simulates an Intel Arc media box: a long `ffmpeg` transcode on the video
+//! engines that comes and goes, and a `blender` render that bursts the render/compute
+//! engines — the per-engine split a real Intel device exposes (privileged fdinfo).
+//!
+//! The 0.3 fields (energy counter, P-state, junction/memory temps, voltage, fan RPM,
+//! memory-controller busy, per-process user/start time) are DERIVED from each sim's
+//! existing state without extra random draws, so the seeded story of devices 0 and 1 is
+//! the one earlier versions told.
 
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
-    now_ms, DeviceId, DynamicSample, ProcessKind, ProcessSample, StaticInfo, ThrottleReasons,
-    Vendor,
+    now_ms, DeviceId, DynamicSample, EngineUtil, ProcessKind, ProcessSample, StaticInfo,
+    ThrottleReasons, Vendor,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -37,6 +45,39 @@ impl Rng {
     }
 }
 
+/// Cumulative device-energy counter in millijoules, integrated from the sim's own power
+/// draw over the ACTUAL time between steps (so `Δenergy / Δt` is always the power the
+/// samples reported). Starts at a nonzero "since the driver loaded" value, like NVML's.
+struct EnergyMeter {
+    mj: u64,
+    last: Option<(u64, u32)>,
+}
+
+impl EnergyMeter {
+    fn new(start_mj: u64) -> Self {
+        Self {
+            mj: start_mj,
+            last: None,
+        }
+    }
+
+    /// Account the interval since the previous step at the PREVIOUS step's power (the
+    /// power that was actually drawing during it), then remember this step's.
+    fn step(&mut self, ts_ms: u64, power_mw: u32) -> u64 {
+        if let Some((prev_ts, prev_mw)) = self.last {
+            // A clock that stepped backwards accrues nothing — never a negative energy.
+            let dt_ms = ts_ms.saturating_sub(prev_ts);
+            self.mj += u64::from(prev_mw) * dt_ms / 1000;
+        }
+        self.last = Some((ts_ms, power_mw));
+        self.mj
+    }
+}
+
+/// How long before the sim's first step a long-running process "started" — processes
+/// that predate the session must carry a start time older than it.
+const PREEXISTING_MS: u64 = 2 * 3600 * 1000 + 17 * 60 * 1000;
+
 struct TrainSim {
     rng: Rng,
     tick: u64,
@@ -46,6 +87,9 @@ struct TrainSim {
     fan_pct: f64,
     /// tick at which the current idle gap ends (0 = not idle).
     idle_until: u64,
+    energy: EnergyMeter,
+    /// Timestamp of the first step — anchors the pre-existing processes' start times.
+    first_ts: Option<u64>,
 }
 
 struct DesktopSim {
@@ -54,12 +98,37 @@ struct DesktopSim {
     ollama_present: bool,
     ollama_toggle_at: u64,
     util_level: f64,
+    first_ts: Option<u64>,
+    /// When the current `ollama` instance attached (its OS start time); 0 = the first
+    /// instance has not attached yet.
+    ollama_started_ms: u64,
 }
 
+/// Device 2: an Intel Arc on i915, seen with full (privileged) fdinfo visibility.
+struct IntelSim {
+    rng: Rng,
+    tick: u64,
+    first_ts: Option<u64>,
+    /// The current `ffmpeg` job: (pid, OS start ms) while one runs.
+    ffmpeg: Option<(u32, u64)>,
+    /// Tick at which the transcode starts or stops next.
+    ffmpeg_toggle_at: u64,
+    next_pid: u32,
+    /// Ticks left in the current blender render burst (0 = viewport idle).
+    render_left: u64,
+    temp_c: f64,
+    /// Smoothed busy % per engine, in [`INTEL_ENGINES`] order.
+    engines: [f64; 5],
+}
+
+/// Display order of [`IntelSim::engines`], matching the Intel backend's classes.
+const INTEL_ENGINES: [&str; 5] = ["render", "copy", "video", "video-enhance", "compute"];
+
 pub struct MockBackend {
-    ids: [DeviceId; 2],
+    ids: [DeviceId; 3],
     train: TrainSim,
     desktop: DesktopSim,
+    intel: IntelSim,
 }
 
 impl MockBackend {
@@ -68,6 +137,7 @@ impl MockBackend {
             ids: [
                 DeviceId("mock:0000:01:00.0".into()),
                 DeviceId("mock:0000:03:00.0".into()),
+                DeviceId("mock:0000:05:00.0".into()),
             ],
             train: TrainSim {
                 rng: Rng(0x9E37_79B9_7F4A_7C15),
@@ -77,6 +147,8 @@ impl MockBackend {
                 throttling: false,
                 fan_pct: 35.0,
                 idle_until: 0,
+                energy: EnergyMeter::new(1_843_000_000),
+                first_ts: None,
             },
             desktop: DesktopSim {
                 rng: Rng(0xD1B5_4A32_D192_ED03),
@@ -84,6 +156,19 @@ impl MockBackend {
                 ollama_present: false,
                 ollama_toggle_at: 45,
                 util_level: 12.0,
+                first_ts: None,
+                ollama_started_ms: 0,
+            },
+            intel: IntelSim {
+                rng: Rng(0xA076_1D64_78BD_642F),
+                tick: 0,
+                first_ts: None,
+                ffmpeg: None,
+                ffmpeg_toggle_at: 20,
+                next_pid: 6120,
+                render_left: 0,
+                temp_c: 41.0,
+                engines: [0.0; 5],
             },
         }
     }
@@ -106,6 +191,11 @@ impl MockBackend {
                 self.ids[1].clone(),
                 self.desktop.step(ts_ms),
                 self.desktop.processes(),
+            ),
+            (
+                self.ids[2].clone(),
+                self.intel.step(ts_ms),
+                self.intel.processes(),
             ),
         ]
     }
@@ -159,6 +249,23 @@ impl GpuBackend for MockBackend {
                 pcie_max_gen: None,
                 pcie_max_width: None,
             })
+        } else if *dev == self.ids[2] {
+            Ok(StaticInfo {
+                id: dev.clone(),
+                vendor: Vendor::Intel,
+                name: "Intel Arc A770 (mock)".into(),
+                backend: "mock".into(),
+                mem_total_bytes: Some(16 * GIB),
+                power_limit_mw: Some(190_000),
+                max_sm_clock_mhz: Some(2_400),
+                // Like the real i915 backend: no sysfs source for the slowdown knee.
+                temp_slowdown_c: None,
+                driver_version: None,
+                process_hint: None,
+                source_caveat: None,
+                pcie_max_gen: None,
+                pcie_max_width: None,
+            })
         } else {
             Err(BackendError::DeviceNotFound(dev.clone()))
         }
@@ -170,6 +277,8 @@ impl GpuBackend for MockBackend {
             Ok(self.train.step(ts))
         } else if *dev == self.ids[1] {
             Ok(self.desktop.step(ts))
+        } else if *dev == self.ids[2] {
+            Ok(self.intel.step(ts))
         } else {
             Err(BackendError::DeviceNotFound(dev.clone()))
         }
@@ -180,6 +289,8 @@ impl GpuBackend for MockBackend {
             Ok(self.train.processes())
         } else if *dev == self.ids[1] {
             Ok(self.desktop.processes())
+        } else if *dev == self.ids[2] {
+            Ok(self.intel.processes())
         } else {
             Err(BackendError::DeviceNotFound(dev.clone()))
         }
@@ -189,6 +300,7 @@ impl GpuBackend for MockBackend {
 impl TrainSim {
     fn step(&mut self, ts_ms: u64) -> DynamicSample {
         self.tick += 1;
+        self.first_ts.get_or_insert(ts_ms);
 
         // Idle gaps: every ~90 ticks, go idle for 8-20 ticks (checkpoint/validation pattern).
         if self.idle_until == 0 && self.tick.is_multiple_of(90) {
@@ -270,19 +382,26 @@ impl TrainSim {
             pcie_width: Some(16),
             // GeForce has no ECC: absent, never zero.
             ecc_uncorrected: None,
-            mem_bw_util_pct: None,
-            energy_mj: None,
-            pstate: None,
-            fan_rpm: None,
-            temp_junction_c: None,
-            temp_mem_c: None,
-            voltage_mv: None,
+            // Training is compute-bound: the memory controller runs at about half duty.
+            mem_bw_util_pct: Some((util * 0.52) as f32),
+            energy_mj: Some(self.energy.step(ts_ms, power as u32)),
+            // P0 under load, P8 parked at idle.
+            pstate: Some(if idle { 8 } else { 0 }),
+            fan_rpm: Some((self.fan_pct * 30.0) as u32),
+            // Hotspot runs ~8 °C over edge at idle and ~14 °C under load; the memory a
+            // few degrees over edge.
+            temp_junction_c: Some((self.temp_c + 8.0 + util * 0.06) as f32),
+            temp_mem_c: Some((self.temp_c + 4.0 + util * 0.04) as f32),
+            // Core voltage follows the V/F curve: ~1.05 V at boost, ~0.7 V parked.
+            voltage_mv: Some((650.0 + clock * 0.16) as u32),
+            // NVML exposes no per-engine split.
             engines: None,
         }
     }
 
     fn processes(&mut self) -> Vec<ProcessSample> {
         let idle = self.idle_until > self.tick;
+        let first = self.first_ts.unwrap_or(0);
         vec![
             ProcessSample {
                 pid: 4521,
@@ -295,8 +414,9 @@ impl TrainSim {
                 cpu_pct: Some(if idle { 320.0 } else { 180.0 }),
                 container: None,
                 cmdline: Some("python train.py --config configs/llama-7b.yaml".into()),
-                user: None,
-                start_ms: None,
+                user: Some("alice".into()),
+                // Launched before the session began — its start predates the first tick.
+                start_ms: Some(first.saturating_sub(PREEXISTING_MS)),
             },
             ProcessSample {
                 pid: 1203,
@@ -307,8 +427,8 @@ impl TrainSim {
                 cpu_pct: Some(6.0),
                 container: None,
                 cmdline: None,
-                user: None,
-                start_ms: None,
+                user: Some("root".into()),
+                start_ms: Some(first.saturating_sub(3 * PREEXISTING_MS)),
             },
         ]
     }
@@ -317,10 +437,14 @@ impl TrainSim {
 impl DesktopSim {
     fn step(&mut self, ts_ms: u64) -> DynamicSample {
         self.tick += 1;
+        self.first_ts.get_or_insert(ts_ms);
 
         // ollama attaches/leaves on a cycle to exercise process lifecycle events.
         if self.tick >= self.ollama_toggle_at {
             self.ollama_present = !self.ollama_present;
+            if self.ollama_present {
+                self.ollama_started_ms = ts_ms;
+            }
             let hold = if self.ollama_present { 70 } else { 50 };
             self.ollama_toggle_at = self.tick + hold + (self.rng.next() % 30);
         }
@@ -355,13 +479,16 @@ impl DesktopSim {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
-            mem_bw_util_pct: None,
+            // amdgpu mem_busy_percent: inference streams weights, so memory runs busy.
+            mem_bw_util_pct: Some((self.util_level * 0.35) as f32),
+            // amdgpu hwmon has no energy counter and no NVML-style P-states.
             energy_mj: None,
             pstate: None,
-            fan_rpm: None,
-            temp_junction_c: None,
-            temp_mem_c: None,
-            voltage_mv: None,
+            // Zero-RPM idle: the fans genuinely stop — a measured 0, not a missing value.
+            fan_rpm: Some(if self.ollama_present { 1_650 } else { 0 }),
+            temp_junction_c: Some(if self.ollama_present { 84.0 } else { 50.0 }),
+            temp_mem_c: Some(if self.ollama_present { 78.0 } else { 48.0 }),
+            voltage_mv: Some(if self.ollama_present { 1_050 } else { 750 }),
             engines: None,
         }
     }
@@ -376,8 +503,8 @@ impl DesktopSim {
             cpu_pct: Some(12.0),
             container: None,
             cmdline: None,
-            user: None,
-            start_ms: None,
+            user: Some("alice".into()),
+            start_ms: Some(self.first_ts.unwrap_or(0).saturating_sub(PREEXISTING_MS)),
         }];
         if self.ollama_present {
             v.push(ProcessSample {
@@ -391,8 +518,143 @@ impl DesktopSim {
                 cpu_pct: Some(140.0),
                 container: Some("docker:3f2a9c1b4d5e".into()),
                 cmdline: Some("ollama serve".into()),
-                user: None,
-                start_ms: None,
+                user: Some("ollama".into()),
+                start_ms: Some(self.ollama_started_ms),
+            });
+        }
+        v
+    }
+}
+
+impl IntelSim {
+    fn step(&mut self, ts_ms: u64) -> DynamicSample {
+        self.tick += 1;
+        self.first_ts.get_or_insert(ts_ms);
+
+        // A transcode job runs ~25 min, then the box sits ~8 min before the next one —
+        // long enough that the 8h demo narrates a handful of jobs, not a flood.
+        if self.tick >= self.ffmpeg_toggle_at {
+            if self.ffmpeg.is_some() {
+                self.ffmpeg = None;
+                self.ffmpeg_toggle_at = self.tick + 420 + self.rng.next() % 240;
+            } else {
+                self.ffmpeg = Some((self.next_pid, ts_ms));
+                self.next_pid += 7;
+                self.ffmpeg_toggle_at = self.tick + 1_300 + self.rng.next() % 400;
+            }
+        }
+        // Blender renders a frame every so often: a burst on render + compute.
+        if self.render_left == 0 && self.rng.next().is_multiple_of(200) {
+            self.render_left = 40 + self.rng.next() % 80;
+        }
+        let rendering = self.render_left > 0;
+        self.render_left = self.render_left.saturating_sub(1);
+        let transcoding = self.ffmpeg.is_some();
+
+        let mut busy = |on: bool, lo: f64, hi: f64, idle_hi: f64| {
+            if on {
+                self.rng.range(lo, hi)
+            } else {
+                self.rng.range(0.0, idle_hi)
+            }
+        };
+        let target = [
+            busy(rendering, 72.0, 96.0, 5.0), // render (the desktop composites on it)
+            busy(transcoding, 3.0, 8.0, 1.0), // copy
+            busy(transcoding, 55.0, 80.0, 0.0), // video
+            busy(transcoding, 18.0, 34.0, 0.0), // video-enhance
+            busy(rendering, 8.0, 24.0, 0.0),  // compute
+        ];
+        for (e, t) in self.engines.iter_mut().zip(target) {
+            *e += (t - *e) * 0.5;
+        }
+        let (busiest, peak) =
+            self.engines
+                .iter()
+                .enumerate()
+                .fold(
+                    (0, 0.0f64),
+                    |(bi, bv), (i, &v)| {
+                        if v > bv {
+                            (i, v)
+                        } else {
+                            (bi, bv)
+                        }
+                    },
+                );
+        self.temp_c += (40.0 + peak * 0.32 - self.temp_c) * 0.05;
+
+        DynamicSample {
+            ts_ms,
+            // The busiest engine is the headline, named — the real backend's convention
+            // when it can see every fdinfo client.
+            util_pct: Some(peak as f32),
+            util_engine: Some(INTEL_ENGINES[busiest].into()),
+            // i915 has no device-wide VRAM-used counter.
+            mem_used_bytes: None,
+            power_mw: Some((34_000.0 + peak * 1_300.0) as u32),
+            temp_c: Some(self.temp_c as f32),
+            // RPM only: i915 hwmon has no fan1_max to make a percentage from.
+            fan_pct: None,
+            sm_clock_mhz: Some(if peak > 10.0 { 2_250 } else { 300 }),
+            mem_clock_mhz: None,
+            encoder_pct: None,
+            decoder_pct: None,
+            throttle: Some(ThrottleReasons::default()),
+            power_limit_mw: Some(190_000),
+            pcie_gen: None,
+            pcie_width: None,
+            ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: Some((900.0 + peak * 14.0) as u32),
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: Some(
+                INTEL_ENGINES
+                    .iter()
+                    .zip(self.engines)
+                    .map(|(name, pct)| EngineUtil {
+                        name: (*name).into(),
+                        pct: pct as f32,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn processes(&mut self) -> Vec<ProcessSample> {
+        let first = self.first_ts.unwrap_or(0);
+        let mut v = vec![ProcessSample {
+            pid: 5310,
+            name: "blender".into(),
+            // Render-only activity: the Intel backend honestly cannot call it 3D or GPGPU.
+            kind: ProcessKind::Unknown,
+            mem_bytes: Some(3 * GIB + 200 * 1024 * 1024),
+            // Per-process Intel util is the render engine only (as on real i915).
+            util_pct: Some(self.engines[0] as f32),
+            cpu_pct: Some(if self.render_left > 0 { 95.0 } else { 4.0 }),
+            container: None,
+            cmdline: Some("blender scenes/shot_040.blend".into()),
+            user: Some("alice".into()),
+            start_ms: Some(first.saturating_sub(PREEXISTING_MS / 2)),
+        }];
+        if let Some((pid, started)) = self.ffmpeg {
+            v.push(ProcessSample {
+                pid,
+                name: "ffmpeg".into(),
+                kind: ProcessKind::Graphics,
+                mem_bytes: Some(420 * 1024 * 1024),
+                util_pct: Some(1.5),
+                cpu_pct: Some(38.0),
+                container: None,
+                cmdline: Some(
+                    "ffmpeg -hwaccel qsv -i in/raw_0412.mov -c:v hevc_qsv out/0412.mp4".into(),
+                ),
+                user: Some("media".into()),
+                start_ms: Some(started),
             });
         }
         v
@@ -416,7 +678,7 @@ mod tests {
             let fa = a.tick_at(ts);
             let fb = b.tick_at(ts);
             assert_eq!(fa, fb, "frames diverged at tick {i}");
-            assert_eq!(fa.len(), 2, "tick_at must cover BOTH mock devices");
+            assert_eq!(fa.len(), 3, "tick_at must cover EVERY mock device");
             for (_, sample, procs) in &fa {
                 assert_eq!(sample.ts_ms, ts, "samples carry the synthetic timestamp");
                 assert!(!procs.is_empty(), "mock devices always have processes");
@@ -441,7 +703,10 @@ mod tests {
             let (_, s, _) = &frame[0];
             let mut l = live.refresh_dynamic(&train).unwrap();
             // Same evolution apart from the clock: align it and compare everything else.
+            // The energy counter integrates power over the ACTUAL clock, so it is
+            // clock-dependent by design and aligned too (its own test pins its math).
             l.ts_ms = s.ts_ms;
+            l.energy_mj = s.energy_mj;
             assert_eq!(*s, l, "sim state diverged at tick {i}");
             let _ = live.refresh_processes(&train).unwrap();
             seeded_throttled |= s.throttle.is_some_and(|t| t.any());
@@ -450,5 +715,120 @@ mod tests {
             seeded_throttled,
             "500 ticks of the training sim must include a throttle episode"
         );
+    }
+
+    /// The simulated NVIDIA board's energy counter is what a real one is: monotonic, and
+    /// its deltas are exactly the reported power integrated over the real time between
+    /// samples (so "device energy while it ran" built on it is self-consistent).
+    #[test]
+    fn nvidia_energy_counter_integrates_the_reported_power() {
+        let mut m = MockBackend::new();
+        let mut prev: Option<DynamicSample> = None;
+        let mut ts = 1_700_000_000_000u64;
+        for i in 0..400u64 {
+            // Uneven steps, like a backed-off collector: mostly 1s, every third 5s.
+            ts += if i % 3 == 0 { 5_000 } else { 1_000 };
+            let s = m.tick_at(ts).remove(0).1;
+            let e = s.energy_mj.expect("the mock NVIDIA board reports energy");
+            if let Some(p) = &prev {
+                let pe = p.energy_mj.unwrap();
+                assert!(e >= pe, "energy never runs backwards");
+                let expect = u64::from(p.power_mw.unwrap()) * (s.ts_ms - p.ts_ms) / 1000;
+                assert_eq!(e - pe, expect, "Δenergy = previous power × Δt at tick {i}");
+            }
+            prev = Some(s);
+        }
+    }
+
+    #[test]
+    fn nvidia_sim_fills_every_new_field_plausibly() {
+        let mut m = MockBackend::new();
+        let (mut saw_p0, mut saw_p8) = (false, false);
+        for i in 0..400u64 {
+            let s = m.tick_at(i * 1_000).remove(0).1;
+            let util = s.util_pct.unwrap();
+            match s.pstate {
+                Some(0) => {
+                    saw_p0 = true;
+                    assert!(util > 50.0, "P0 only under load");
+                }
+                Some(8) => {
+                    saw_p8 = true;
+                    assert!(util < 10.0, "P8 only at idle");
+                }
+                other => panic!("unexpected pstate {other:?}"),
+            }
+            let edge = s.temp_c.unwrap();
+            assert!(
+                s.temp_junction_c.unwrap() > edge,
+                "junction runs above edge"
+            );
+            assert!(s.temp_mem_c.unwrap() > edge);
+            assert!((0.0..=100.0).contains(&s.mem_bw_util_pct.unwrap()));
+            assert!((600..1_200).contains(&s.voltage_mv.unwrap()));
+            assert!(s.fan_rpm.unwrap() > 0);
+            assert_eq!(s.engines, None, "NVML has no per-engine split");
+        }
+        assert!(saw_p0 && saw_p8, "both load and idle P-states occur");
+    }
+
+    /// Device 2 is the per-engine source: every tick carries all five named classes, the
+    /// headline IS the busiest of them, and the transcode/render workloads both occur.
+    #[test]
+    fn intel_sim_reports_a_named_engine_split() {
+        let mut m = MockBackend::new();
+        let intel = m.devices()[2].clone();
+        let info = m.static_info(&intel).unwrap();
+        assert_eq!(info.vendor, Vendor::Intel);
+        let (mut video_busy, mut render_busy, mut ffmpeg_pids) =
+            (false, false, std::collections::BTreeSet::new());
+        for i in 0..3_000u64 {
+            let (_, s, procs) = m.tick_at(1_000_000 + i * 1_000).remove(2);
+            let engines = s.engines.expect("intel sim exposes engines");
+            let names: Vec<&str> = engines.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, INTEL_ENGINES);
+            let max = engines.iter().map(|e| e.pct).fold(0.0f32, f32::max);
+            assert_eq!(s.util_pct, Some(max), "headline is the busiest engine");
+            let named = engines
+                .iter()
+                .find(|e| Some(e.name.as_str()) == s.util_engine.as_deref())
+                .expect("util_engine names one of the engines");
+            assert_eq!(named.pct, max);
+            assert!(engines.iter().all(|e| (0.0..=100.0).contains(&e.pct)));
+            video_busy |= engines[2].pct > 40.0;
+            render_busy |= engines[0].pct > 60.0;
+            assert_eq!(
+                s.mem_used_bytes, None,
+                "i915 has no device VRAM-used counter"
+            );
+            for p in &procs {
+                assert!(p.user.is_some() && p.start_ms.is_some());
+                if p.name == "ffmpeg" {
+                    ffmpeg_pids.insert(p.pid);
+                    assert!(p.start_ms.unwrap() >= 1_000_000, "a job starts in-session");
+                }
+            }
+        }
+        assert!(video_busy && render_busy);
+        assert!(ffmpeg_pids.len() >= 2, "transcode jobs come and go");
+    }
+
+    /// Processes that predate the session carry an OS start time older than the first
+    /// tick — never "started when gpuviewer did".
+    #[test]
+    fn preexisting_processes_start_before_the_session() {
+        let mut m = MockBackend::new();
+        let first_ts = 1_700_000_000_000;
+        let frame = m.tick_at(first_ts);
+        for (_, _, procs) in &frame {
+            for p in procs {
+                assert!(p.user.is_some(), "{} has an owner", p.name);
+                assert!(
+                    p.start_ms.unwrap() < first_ts,
+                    "{} predates the session",
+                    p.name
+                );
+            }
+        }
     }
 }
