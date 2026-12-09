@@ -18,6 +18,9 @@ use crate::wire::{self, Line};
 pub struct ChildSpec {
     pub bin: Option<PathBuf>,
     pub args: Vec<String>,
+    /// Bumped to restart a child that died: the subscription is keyed by this whole
+    /// spec, so a new generation is a new child.
+    pub generation: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -75,7 +78,12 @@ fn run_child(spec: ChildSpec, tx: mpsc::UnboundedSender<Feed>) {
         let tx = tx.clone();
         let tail = tail.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
+            // Bytes, decoded lossily: `lines()` ends on the first non-UTF-8 line, closing
+            // the pipe under the child.
+            for line in BufReader::new(err).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line)
+                    .trim_end_matches('\r')
+                    .to_string();
                 if let Ok(mut t) = tail.lock() {
                     t.push(line.clone());
                     if t.len() > 6 {
@@ -90,9 +98,11 @@ fn run_child(spec: ChildSpec, tx: mpsc::UnboundedSender<Feed>) {
     }
     let mut consumer_gone = false;
     if let Some(out) = child.stdout.take() {
-        for line in BufReader::new(out).lines() {
+        // Bytes, decoded lossily: `lines()` yields an error for a non-UTF-8 line, which
+        // ended this loop and got the child killed — one junk line killed the live view.
+        for line in BufReader::new(out).split(b'\n') {
             let Ok(line) = line else { break };
-            let parsed = wire::parse_line(&line);
+            let parsed = wire::parse_line(&String::from_utf8_lossy(&line));
             if matches!(parsed, Line::Ignored) {
                 continue;
             }
@@ -296,6 +306,7 @@ mod tests {
         let spec = ChildSpec {
             bin: None,
             args: vec![],
+            generation: 0,
         };
         let first = iced::futures::executor::block_on(child_stream(&spec).next());
         assert!(matches!(first, Some(Feed::Failed(m)) if m.contains("not found")));
@@ -303,6 +314,7 @@ mod tests {
         let bad = ChildSpec {
             bin: Some(PathBuf::from("/definitely/not/here/gpuviewer")),
             args: vec![],
+            generation: 0,
         };
         let first = iced::futures::executor::block_on(child_stream(&bad).next());
         assert!(matches!(first, Some(Feed::Failed(_))));
@@ -341,6 +353,7 @@ mod tests {
         let spec = ChildSpec {
             bin: Some(script),
             args: vec![],
+            generation: 0,
         };
         let all: Vec<Feed> = iced::futures::executor::block_on(child_stream(&spec).collect());
         assert!(matches!(all[0], Feed::Started { .. }));
@@ -360,5 +373,60 @@ mod tests {
         });
         let exit = exit.expect("exit reported");
         assert!(exit.contains("exited"), "{exit}");
+    }
+
+    /// Break-it regression: one non-UTF-8 line on the child's stdout ended the reader
+    /// (`lines()` yields an error for it), which killed the child 5 s later — the live
+    /// view died on a single junk line. Junk is skipped; the frames after it arrive.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_line_is_skipped_not_fatal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gpuviewer-gui-junk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("gpuviewer");
+        let frame = "{\"v\":1,\"type\":\"frame\",\"ts_ms\":5,\"devices\":[],\"host\":null}";
+        let body = format!(
+            "#!/bin/sh\necho '{frame}'\nprintf '\\377\\376 junk\\n'\nprintf '\\377 err\\n' >&2\n\
+             echo '{frame}'\necho '{frame}'\nexit 0\n"
+        );
+        // Written through `sh`, never an fd of this process (see the test above).
+        let mut w = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\"", "sh"])
+            .arg(&script)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            w.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        }
+        assert!(w.wait().unwrap().success());
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = ChildSpec {
+            bin: Some(script),
+            args: vec![],
+            generation: 0,
+        };
+        let t = Instant::now();
+        let all: Vec<Feed> = iced::futures::executor::block_on(child_stream(&spec).collect());
+        let frames = all
+            .iter()
+            .filter(|f| matches!(f, Feed::Line(Line::Frame(_))))
+            .count();
+        assert_eq!(
+            frames, 3,
+            "every frame around the junk line arrives: {all:?}"
+        );
+        assert!(
+            t.elapsed() < Duration::from_secs(4),
+            "the child exited on its own, it was not killed"
+        );
+        let exit = all.iter().find_map(|f| match f {
+            Feed::Exited(m) => Some(m.clone()),
+            _ => None,
+        });
+        assert!(exit.expect("exit reported").contains("exited"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

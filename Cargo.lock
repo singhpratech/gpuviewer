@@ -1834,6 +1834,7 @@ dependencies = [
  "gpuviewer-history",
  "iced",
  "iced_test",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

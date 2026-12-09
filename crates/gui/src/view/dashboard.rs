@@ -934,6 +934,11 @@ pub fn view<'a>(app: &'a App, d: Dash) -> El<'a> {
     if let Some(at) = d.replay_at {
         main = main.push(super::replay_bar(app, at));
     }
+    if d.replay_at.is_none() && !d.tiles.is_empty() {
+        if let Some(msg) = collector_down(app) {
+            main = main.push(collector_down_banner(app, msg));
+        }
+    }
     if let Some(w) = &d.why {
         main = main.push(banner(app, w, d.replay_at.is_some()));
     }
@@ -979,13 +984,49 @@ pub fn view<'a>(app: &'a App, d: Dash) -> El<'a> {
     .into()
 }
 
-fn waiting<'a>(app: &'a App) -> El<'a> {
-    let pal = app.pal();
-    let msg = match &app.child {
+/// The live collector is down: what happened, and when it is retried. `None` while it
+/// runs (or before it ever started).
+pub fn collector_down(app: &App) -> Option<String> {
+    let what = match &app.child {
         crate::app::ChildState::Failed(e) => format!("Could not start the live collector: {e}"),
         crate::app::ChildState::Exited(e) => format!("The live collector stopped: {e}"),
-        _ => "Waiting for the first frame from gpuviewer…".into(),
+        _ => return None,
     };
+    Some(match app.child_restart.due_ms {
+        Some(due) => format!(
+            "{what} — restarting in {}",
+            fmt::dur(due.saturating_sub(app.now()).max(1000))
+        ),
+        None => what,
+    })
+}
+
+/// Shown above the (now frozen) live panes when the collector died after frames had
+/// arrived: the STALE pill alone said "old numbers" but never why, or that a restart is
+/// coming.
+fn collector_down_banner<'a>(app: &'a App, msg: String) -> El<'a> {
+    let pal = app.pal();
+    container(
+        column![
+            semi(msg, 14.0, pal.red_text),
+            t(
+                "The numbers below are the last ones received — not current.",
+                12.0,
+                pal.muted
+            ),
+        ]
+        .spacing(4),
+    )
+    .padding([10, 14])
+    .width(Length::Fill)
+    .style(pal.banner(pal.red, true))
+    .into()
+}
+
+fn waiting<'a>(app: &'a App) -> El<'a> {
+    let pal = app.pal();
+    let msg =
+        collector_down(app).unwrap_or_else(|| "Waiting for the first frame from gpuviewer…".into());
     container(
         column![
             semi(msg, 15.0, pal.text),

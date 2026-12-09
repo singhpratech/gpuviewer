@@ -515,12 +515,23 @@ impl SqliteStore {
     /// NOT take the instance lock: only concurrent WRITERS double-record; `report`, `view`,
     /// and replay must keep working alongside a live recording instance.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_readonly_waiting(path, 5000)
+    }
+
+    /// [`Self::open_readonly`] with a caller-chosen busy timeout: how long a query waits
+    /// for a lock another program holds before failing with "database is locked". A GUI
+    /// reading on its UI thread passes a short one — a foreign exclusive lock must cost
+    /// it a brief stall and a clear error, never a frozen window.
+    pub fn open_readonly_waiting(
+        path: impl AsRef<Path>,
+        busy_timeout_ms: u32,
+    ) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
         // A WAL database in a directory this reader cannot write (a read-only share, a
         // mounted image, someone else's folder) fails its first read with "attempt to
         // write a readonly database": WAL readers create the `-shm` index beside the
@@ -540,7 +551,7 @@ impl SqliteStore {
                         | OpenFlags::SQLITE_OPEN_NO_MUTEX
                         | OpenFlags::SQLITE_OPEN_URI,
                 )?;
-                conn.pragma_update(None, "busy_timeout", 5000)?;
+                conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
                 conn
             }
             // Anything else (junk bytes, a missing file) surfaces at the caller's first

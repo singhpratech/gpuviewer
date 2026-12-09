@@ -24,6 +24,8 @@ mod wire;
 
 #[cfg(test)]
 mod snapshots;
+#[cfg(test)]
+mod torture;
 
 use app::App;
 
