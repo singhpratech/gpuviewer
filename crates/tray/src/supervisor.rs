@@ -1,0 +1,476 @@
+//! Supervises the `gpuviewer --json` child that holds the recording.
+//!
+//! The child is the whole collector: backends, event engine, Recorder, the history db's
+//! instance lock. The tray only reads its NDJSON stdout (status) and stderr (reasons),
+//! restarts it with a backoff when it dies, and stops it the way a service manager
+//! does — a clean stop, so the recording's tail and `recording_stopped` mark land:
+//!
+//! - unix: SIGTERM, the child's tested cooperative-shutdown path (`signals.rs`);
+//! - Windows (no SIGTERM between processes): close our end of its stdout. Its next write
+//!   fails, which `--json` treats as the consumer hanging up — the same clean shutdown.
+//!
+//! Either way, if the child has not exited within [`STOP_GRACE`] it is killed; the next
+//! session then narrates the missing stop mark, as it would after any crash.
+
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::opts::Options;
+use crate::status::{truncate, Collector, Recording, Status};
+
+const POLL: Duration = Duration::from_millis(250);
+const RESTART_MIN: Duration = Duration::from_secs(1);
+const RESTART_MAX: Duration = Duration::from_secs(60);
+/// A child that ran this long before dying resets the restart backoff.
+const HEALTHY_RUN: Duration = Duration::from_secs(60);
+/// While another instance holds the history lock, the child runs live-only (it records
+/// nothing, so restarting it costs nothing); retry this often so the tray takes the
+/// recording over once that instance quits.
+pub const LOCK_RETRY: Duration = Duration::from_secs(60);
+/// SIGTERM is honoured within ~100ms; the closed-pipe path needs the child's next write,
+/// which a backed-off idle cadence can delay by up to 10s (twice, worst case).
+#[cfg(unix)]
+pub const STOP_GRACE: Duration = Duration::from_secs(5);
+#[cfg(not(unix))]
+pub const STOP_GRACE: Duration = Duration::from_secs(25);
+
+pub enum Cmd {
+    SetPaused(bool),
+    Quit,
+}
+
+pub struct Supervisor {
+    tx: Sender<Cmd>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Supervisor {
+    /// `resolve` finds the gpuviewer binary (re-run before every spawn, so installing it
+    /// while the tray waits is picked up).
+    pub fn start(
+        opts: Options,
+        status: Arc<Mutex<Status>>,
+        resolve: impl Fn() -> Option<PathBuf> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("supervisor".into())
+            .spawn(move || run(&opts, &status, &rx, &resolve))
+            .expect("spawn supervisor thread");
+        Self {
+            tx,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let _ = self.tx.send(Cmd::SetPaused(paused));
+    }
+
+    /// Stop the child cleanly and wait for it (bounded by [`STOP_GRACE`]).
+    pub fn shutdown(mut self) {
+        let _ = self.tx.send(Cmd::Quit);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+enum Outcome {
+    Quit,
+    Restart,
+    Exited(String),
+}
+
+fn set(status: &Mutex<Status>, f: impl FnOnce(&mut Status)) {
+    f(&mut status.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Wait up to `d` for a command. `true` = quit. A pause change returns early so the
+/// caller respawns in the new mode at once.
+fn wait_cmd(rx: &Receiver<Cmd>, d: Duration, paused: &mut bool) -> bool {
+    let deadline = Instant::now() + d;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => return true,
+            Ok(Cmd::SetPaused(p)) => {
+                let changed = p != *paused;
+                *paused = p;
+                if changed {
+                    return false;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => return false,
+        }
+    }
+}
+
+fn run(
+    opts: &Options,
+    status: &Arc<Mutex<Status>>,
+    rx: &Receiver<Cmd>,
+    resolve: &dyn Fn() -> Option<PathBuf>,
+) {
+    let mut paused = false;
+    let mut backoff = RESTART_MIN;
+    loop {
+        let Some(bin) = resolve() else {
+            set(status, |s| {
+                s.collector = Collector::Failed(
+                    "the gpuviewer binary was not found (next to gpuviewer-tray, on PATH, \
+                     or via --gpuviewer / $GPUVIEWER_BIN)"
+                        .into(),
+                )
+            });
+            if wait_cmd(rx, RESTART_MAX, &mut paused) {
+                return;
+            }
+            continue;
+        };
+        // Reset BEFORE the spawn: the reader threads start folding lines immediately.
+        set(status, |s| s.child_spawned(paused));
+        let mut running = match spawn_child(&bin, &opts.child_args(paused), status) {
+            Ok(r) => r,
+            Err(e) => {
+                set(status, |s| {
+                    s.collector = Collector::Failed(format!("cannot start {}: {e}", bin.display()))
+                });
+                if wait_cmd(rx, RESTART_MAX, &mut paused) {
+                    return;
+                }
+                continue;
+            }
+        };
+        let started = Instant::now();
+
+        let outcome = loop {
+            match rx.recv_timeout(POLL) {
+                Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break Outcome::Quit,
+                Ok(Cmd::SetPaused(p)) if p != paused => {
+                    paused = p;
+                    break Outcome::Restart;
+                }
+                Ok(Cmd::SetPaused(_)) | Err(RecvTimeoutError::Timeout) => {}
+            }
+            match running.child.try_wait() {
+                Ok(Some(st)) => break Outcome::Exited(st.to_string()),
+                Ok(None) => {}
+                Err(e) => break Outcome::Exited(e.to_string()),
+            }
+            let locked_out = {
+                let s = status.lock().unwrap_or_else(|e| e.into_inner());
+                matches!(&s.recording, Recording::Off(why) if why.starts_with("another gpuviewer"))
+            };
+            if locked_out && started.elapsed() >= LOCK_RETRY {
+                break Outcome::Restart;
+            }
+        };
+
+        match outcome {
+            Outcome::Quit => {
+                set(status, |s| s.collector = Collector::Stopping);
+                running.stop();
+                return;
+            }
+            Outcome::Restart => {
+                running.stop();
+                backoff = RESTART_MIN;
+            }
+            Outcome::Exited(exit) => {
+                running.join_readers();
+                if started.elapsed() >= HEALTHY_RUN {
+                    backoff = RESTART_MIN;
+                }
+                set(status, |s| {
+                    let why = match s.stderr.last() {
+                        Some(last) => format!("{exit}: {}", truncate(last, 80)),
+                        None => exit,
+                    };
+                    s.collector = Collector::Restarting(why);
+                });
+                if wait_cmd(rx, backoff, &mut paused) {
+                    return;
+                }
+                backoff = (backoff * 2).min(RESTART_MAX);
+            }
+        }
+    }
+}
+
+struct Running {
+    child: Child,
+    /// Windows' stop path: tells the stdout reader to drop the pipe after its next line.
+    stop: Arc<AtomicBool>,
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl Running {
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            #[cfg(unix)]
+            {
+                // SAFETY: plain FFI call. The pid belongs to our own not-yet-reaped child,
+                // so it cannot have been recycled for an unrelated process.
+                unsafe {
+                    libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+                }
+            }
+            let deadline = Instant::now() + STOP_GRACE;
+            loop {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    log!(
+                        "gpuviewer-tray: collector did not stop within {}s — killing it \
+                         (its next session will report the missing stop mark)",
+                        STOP_GRACE.as_secs()
+                    );
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        self.join_readers();
+    }
+
+    fn join_readers(&mut self) {
+        for h in self.readers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_child(
+    bin: &Path,
+    args: &[OsString],
+    status: &Arc<Mutex<Status>>,
+) -> std::io::Result<Running> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        // Its own process group: a Ctrl-C in the terminal that started the tray reaches
+        // only the tray, which then stops the child through the one clean path above.
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+
+    if let Some(out) = child.stdout.take() {
+        let (status, stop) = (Arc::clone(status), Arc::clone(&stop));
+        readers.push(std::thread::spawn(move || {
+            let mut r = BufReader::new(out);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match r.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => set(&status, |s| s.apply_line(&line)),
+                }
+                if cfg!(not(unix)) && stop.load(Ordering::SeqCst) {
+                    break; // dropping `r` closes the pipe: the child's next write ends it
+                }
+            }
+        }));
+    }
+    if let Some(err) = child.stderr.take() {
+        let status = Arc::clone(status);
+        readers.push(std::thread::spawn(move || {
+            for line in BufReader::new(err).lines() {
+                let Ok(line) = line else { break };
+                log!("{line}");
+                set(&status, |s| s.push_stderr(&line));
+            }
+        }));
+    }
+    Ok(Running {
+        child,
+        stop,
+        readers,
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A fake `gpuviewer` — a shell script that speaks two NDJSON frames plus a start
+    /// mark, then idles until SIGTERM, on which it prints a stop mark and exits 0. Tests
+    /// the supervisor loop end to end without the real binary.
+    fn fake_gpuviewer(dir: &Path, script_body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join("gpuviewer");
+        std::fs::write(&p, format!("#!/bin/sh\n{script_body}")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("gpuviewer-tray-test-{}-{name}", std::process::id()))
+    }
+
+    fn wait_for(status: &Mutex<Status>, what: &str, f: impl Fn(&Status) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if f(&status.lock().unwrap()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for {what}: {:?}", status.lock().unwrap());
+    }
+
+    const FRAME: &str = r#"{"v":1,"type":"frame","ts_ms":1,"devices":[{"id":"mock:0","name":"Sim","mem_total_bytes":null,"sample":null,"processes":null}],"host":null}"#;
+
+    #[test]
+    fn quit_stops_the_child_through_sigterm_and_reads_its_stop_mark() {
+        let dir = scratch("sup-quit");
+        let marker = dir.join("args");
+        let script = r#"echo "$@" > 'MARKER'
+STOP='{"v":1,"type":"event","kind":"recording_stopped","severity":"info"}'
+trap 'echo "$STOP"; exit 0' TERM
+echo 'FRAME'
+echo '{"v":1,"type":"event","kind":"recording_started","severity":"info"}'
+echo 'FRAME'
+while :; do sleep 0.05; done
+"#
+        .replace("MARKER", &marker.display().to_string())
+        .replace("FRAME", FRAME);
+        let bin = fake_gpuviewer(&dir, &script);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let b = bin.clone();
+        let sup = Supervisor::start(
+            Options {
+                mock: true,
+                ..Default::default()
+            },
+            Arc::clone(&status),
+            move || Some(b.clone()),
+        );
+        wait_for(&status, "recording", |s| s.recording == Recording::On);
+        assert_eq!(status.lock().unwrap().collector, Collector::Running);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap().trim(),
+            "--json --mock"
+        );
+        let t = Instant::now();
+        sup.shutdown();
+        assert!(
+            t.elapsed() < STOP_GRACE,
+            "SIGTERM path, not the kill fallback"
+        );
+        let s = status.lock().unwrap();
+        assert_eq!(s.recording, Recording::Stopped, "the stop mark was read");
+        assert_eq!(s.collector, Collector::Stopping);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pausing_respawns_with_no_persist() {
+        let dir = scratch("sup-pause");
+        let marker = dir.join("args");
+        let bin = fake_gpuviewer(
+            &dir,
+            &format!(
+                "echo \"$@\" > '{m}'\ntrap 'exit 0' TERM\necho '{FRAME}'\n\
+                 while :; do sleep 0.05; done\n",
+                m = marker.display()
+            ),
+        );
+        let status = Arc::new(Mutex::new(Status::default()));
+        let b = bin.clone();
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), move || {
+            Some(b.clone())
+        });
+        wait_for(&status, "first frame", |s| s.frames == 1);
+        sup.set_paused(true);
+        wait_for(&status, "paused respawn", |s| {
+            s.recording == Recording::Paused && s.frames == 1
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .contains("--no-persist")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "child never respawned with --no-persist"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sup.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dying_child_is_reported_and_restarted() {
+        let dir = scratch("sup-die");
+        let count = dir.join("count");
+        let bin = fake_gpuviewer(
+            &dir,
+            &format!(
+                "echo x >> '{c}'\necho 'gpuviewer: boom' >&2\nexit 3\n",
+                c = count.display()
+            ),
+        );
+        let status = Arc::new(Mutex::new(Status::default()));
+        let b = bin.clone();
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), move || {
+            Some(b.clone())
+        });
+        wait_for(
+            &status,
+            "restarting",
+            |s| matches!(&s.collector, Collector::Restarting(why) if why.contains("gpuviewer: boom")),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&count)
+            .unwrap_or_default()
+            .lines()
+            .count()
+            < 2
+        {
+            assert!(Instant::now() < deadline, "never restarted");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sup.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_binary_is_a_stated_failure() {
+        let status = Arc::new(Mutex::new(Status::default()));
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), || None);
+        wait_for(
+            &status,
+            "failed",
+            |s| matches!(&s.collector, Collector::Failed(why) if why.contains("not found")),
+        );
+        sup.shutdown();
+    }
+}

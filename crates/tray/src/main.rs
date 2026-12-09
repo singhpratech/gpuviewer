@@ -1,0 +1,121 @@
+//! gpuviewer-tray — keeps the flight recorder running in the background.
+//!
+//! Closing a gpuviewer window never stops recording: this process supervises a
+//! `gpuviewer --json` child that holds the history database, shows per-GPU state in a
+//! tray icon, opens the TUI in a terminal on click, and stops only through its menu's
+//! Quit (or SIGTERM/SIGINT) — a clean stop that writes the recording's tail and its
+//! `recording_stopped` mark. A TUI opened meanwhile runs as the live-only lock loser and
+//! replays the same database read-only.
+
+// Release builds on Windows are GUI-subsystem: no console window behind the tray icon.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+/// stderr logging that never panics. `eprintln!` panics when the write fails — which it
+/// does once the terminal the tray was started from has closed — and the tray must
+/// outlive that terminal.
+macro_rules! log {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
+mod app;
+mod autostart;
+mod icon;
+mod instance;
+#[cfg(any(windows, target_os = "macos"))]
+mod native;
+mod opts;
+#[cfg(target_os = "linux")]
+mod sni;
+mod status;
+mod supervisor;
+mod terminal;
+
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+/// SIGTERM/SIGINT request the clean quit (a second one exits at once, as in gpuviewer).
+/// SIGHUP is deliberately swallowed: the tray must survive the terminal it was started
+/// from closing — only Quit stops it.
+#[cfg(unix)]
+fn install_signals() -> Arc<AtomicBool> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let flag = Arc::new(AtomicBool::new(false));
+    for sig in [SIGTERM, SIGINT] {
+        let ok = signal_hook::flag::register_conditional_shutdown(sig, 1, Arc::clone(&flag))
+            .and_then(|_| signal_hook::flag::register(sig, Arc::clone(&flag)));
+        if let Err(e) = ok {
+            log!("gpuviewer-tray: could not install handler for signal {sig}: {e}");
+        }
+    }
+    let ignored = Arc::new(AtomicBool::new(false));
+    if let Err(e) = signal_hook::flag::register(SIGHUP, ignored) {
+        log!("gpuviewer-tray: could not ignore SIGHUP: {e}");
+    }
+    flag
+}
+
+#[cfg(not(unix))]
+fn install_signals() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+#[cfg(target_os = "linux")]
+fn run_frontend(ctl: Arc<app::Controller>, term: Arc<AtomicBool>) -> Result<(), String> {
+    sni::run(ctl, term)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn run_frontend(ctl: Arc<app::Controller>, term: Arc<AtomicBool>) -> Result<(), String> {
+    native::run(ctl, term)
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+fn run_frontend(_ctl: Arc<app::Controller>, _term: Arc<AtomicBool>) -> Result<(), String> {
+    Err("no tray backend for this OS — run `gpuviewer --json` as a service instead".into())
+}
+
+fn print_stdout(text: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{text}");
+}
+
+fn main() -> ExitCode {
+    let o = match opts::parse(std::env::args().skip(1)) {
+        Ok(opts::Parsed::Run(o)) => o,
+        Ok(opts::Parsed::Help) => {
+            print_stdout(&opts::help_text());
+            return ExitCode::SUCCESS;
+        }
+        Ok(opts::Parsed::Version) => {
+            print_stdout(concat!("gpuviewer-tray ", env!("CARGO_PKG_VERSION")));
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            log!("gpuviewer-tray: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let _instance = match instance::acquire(&instance::default_lock_path(o.mock)) {
+        Ok(l) => l,
+        Err(e) => {
+            log!("gpuviewer-tray: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let term = install_signals();
+    let ctl = app::Controller::start(o);
+    match run_frontend(Arc::clone(&ctl), term) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // A tray that cannot show itself must not leave an unstoppable recorder
+            // behind: stop the child cleanly and say why.
+            ctl.quit();
+            log!("gpuviewer-tray: {e}");
+            ExitCode::from(1)
+        }
+    }
+}

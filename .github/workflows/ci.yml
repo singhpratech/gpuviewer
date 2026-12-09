@@ -51,6 +51,25 @@ jobs:
       # exercise the absence-is-normal paths for free).
       - run: cargo test
 
+      # gpuviewer-tray (crates/tray) is a workspace member, so the clippy and test steps
+      # above already build, lint, and test it on every leg — each leg compiles its own
+      # tray frontend (Linux: ksni over D-Bus, pure Rust, no apt packages; Windows/macOS:
+      # tray-icon + tao). Its pure tests (tooltip honesty, terminal order, autostart
+      # files, NDJSON folding) run everywhere; the supervisor tests are unix-only and the
+      # registry round trip Windows-only. Guard the count like the fixture suites below:
+      # a cfg gate that silently drops the crate's tests must fail, not pass green.
+      # Floor = the smallest per-OS count on 2026-12-08 (Windows: 36; Linux/macOS: 39).
+      - name: Tray test-count floor
+        shell: bash
+        run: |
+          set -euo pipefail
+          n="$(cargo test -p gpuviewer-tray -- --list | grep -c ': test$' || true)"
+          echo "gpuviewer-tray enumerates $n tests (floor: 36)"
+          if [ "$n" -lt 36 ]; then
+            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 36"
+            exit 1
+          fi
+
       # Lying-green guard (research 07 §P1-13): the fixture-driven suites only prove
       # anything if cargo actually enumerates their tests — an accidental cfg gate or a
       # silently-missing fixture tree can shrink a suite toward zero and still exit

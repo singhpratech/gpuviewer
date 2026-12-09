@@ -12,7 +12,9 @@ use gpuviewer_core::{
     EventEngine, EventKind, GpuBackend, HostSample, HostSampler, ProcessSample, Severity,
     StaticInfo,
 };
-use gpuviewer_history::{DataSource, HistoryStore, Recorder, SqliteStore, WriteTransition};
+use gpuviewer_history::{
+    DataSource, HistoryStore, Recorder, SqliteStore, StoreError, WriteTransition,
+};
 use serde::Serialize;
 
 /// One collection tick's output for one device.
@@ -496,6 +498,11 @@ pub struct EngineConfig {
     /// Shell command run for every emitted event (`sh -c CMD`; `cmd /C CMD` on Windows),
     /// or `None`.
     pub on_event: Option<String>,
+    /// A database ANOTHER instance is recording into (this session lost its instance lock
+    /// before the engine was built). Never written here — it only gives replay and the
+    /// timeline something to read, read-only and lock-free, so a TUI opened next to a
+    /// background recorder (`gpuviewer-tray`, a `--json` service) can still rewind.
+    pub replay_db_path: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -506,6 +513,7 @@ impl Default for EngineConfig {
             db_path: None,
             interval: Duration::from_millis(1000),
             on_event: None,
+            replay_db_path: None,
         }
     }
 }
@@ -517,7 +525,8 @@ pub struct Engine {
     event_engine: EventEngine,
     /// SQLite recorder, present only when persistence opened successfully.
     recorder: Option<Recorder>,
-    /// Path of the open store, for the UI/replay (`None` when not persisting).
+    /// The database replay reads: the open store's path when recording, or — for a lock
+    /// loser — the file the lock holder is recording into. `None` when neither exists.
     db_path: Option<PathBuf>,
     /// The configured interval, for the stall threshold.
     interval: Duration,
@@ -746,8 +755,18 @@ impl Engine {
                 }
                 Err(e) => {
                     eprintln!("gpuviewer: history persistence disabled (store open failed): {e}");
+                    // Someone else is recording into this very file: this session writes
+                    // nothing, but replay can still read it (open_readonly takes no lock).
+                    if let StoreError::Locked { path } = e {
+                        db_path = Some(path);
+                    }
                 }
             }
+        }
+        // The caller already lost the lock (main.rs's explicit---db preflight): same
+        // replay-only fallback, decided before the engine was built.
+        if db_path.is_none() {
+            db_path = config.replay_db_path;
         }
 
         let sink = config.on_event.map(EventSink::new);
@@ -798,8 +817,9 @@ impl Engine {
         self.backends.iter().any(|b| b.name() == "mock")
     }
 
-    /// The on-disk history path, for the UI/replay. `None` when not persisting (or the store
-    /// failed to open).
+    /// The on-disk history path, for the UI/replay: this session's own recording, or the
+    /// lock holder's file when another instance records (replay reads it read-only).
+    /// `None` when there is neither (`--no-persist`, or a store that failed to open).
     pub fn db_path(&self) -> Option<PathBuf> {
         self.db_path.clone()
     }
@@ -1696,7 +1716,8 @@ pub struct Shared {
     /// True when the data is simulated (mock backend active) — drives the footer's
     /// "(mock data)" tag, which must track the actual data source.
     pub mock: bool,
-    /// The on-disk history path (`None` when not persisting), for the replay view.
+    /// The on-disk history path for the replay view — this session's recording, or the
+    /// file another instance holds the recording lock on (`None` when there is neither).
     pub db_path: Option<PathBuf>,
     /// The configured tick interval in millis — the footer compares the effective cadence
     /// against this to decide whether low-power backoff is active.
@@ -3910,6 +3931,62 @@ mod tests {
                 .is_empty(),
             "no events either — including session marks"
         );
+        cleanup_db(&path);
+    }
+
+    /// A lock loser records nothing but keeps replay: its db_path names the holder's file,
+    /// so a TUI opened beside a background recorder (`gpuviewer-tray`, a `--json`
+    /// service) can still rewind — read-only, never as a second writer. The explicit
+    /// `replay_db_path` (main.rs's --db preflight already lost the lock) lands the same way.
+    #[test]
+    fn lock_loser_records_nothing_but_replay_reads_the_holders_file() {
+        let path = scratch_db();
+        let mock = || -> Vec<Box<dyn GpuBackend>> {
+            vec![Box::new(gpuviewer_core::mock::MockBackend::new())]
+        };
+        let recording = || EngineConfig {
+            persist: true,
+            db_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let mut holder = Engine::with_backends(mock(), recording());
+        assert!(
+            holder.recorder.is_some(),
+            "precondition: the first one records"
+        );
+        holder.tick();
+
+        let loser = Engine::with_backends(mock(), recording());
+        assert!(loser.recorder.is_none(), "the lock loser must never write");
+        assert_eq!(loser.db_path(), Some(path.clone()));
+        assert!(SqliteStore::open_readonly(loser.db_path().unwrap()).is_ok());
+
+        let preflighted = Engine::with_backends(
+            mock(),
+            EngineConfig {
+                persist: false,
+                replay_db_path: Some(path.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(preflighted.recorder.is_none());
+        assert_eq!(preflighted.db_path(), Some(path.clone()));
+        drop((loser, preflighted, holder));
+
+        let store = SqliteStore::open_readonly(&path).unwrap();
+        let events = store.events_between(0, now_ms() + 60_000).unwrap();
+        let count = |k: EventKind| events.iter().filter(|e| e.kind == k).count();
+        assert_eq!(
+            count(EventKind::RecordingStarted),
+            1,
+            "only the holder's session"
+        );
+        assert_eq!(
+            count(EventKind::RecordingStopped),
+            1,
+            "only the holder's stop mark"
+        );
+        drop(store);
         cleanup_db(&path);
     }
 

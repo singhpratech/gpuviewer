@@ -424,6 +424,9 @@ fn main() -> Result<()> {
         DataSource::Real
     };
     let mut persist = args.persist;
+    // Set when the preflight below loses the instance lock: this session records nothing,
+    // but its replay/timeline still read the holder's file (read-only, lock-free).
+    let mut replay_db_path = None;
     if persist {
         if let Some(db) = &args.db {
             match SqliteStore::open_recording(db, session_source) {
@@ -449,9 +452,10 @@ fn main() -> Result<()> {
                     eprintln!("gpuviewer: {e}");
                     eprintln!(
                         "gpuviewer: continuing live-only — history persistence disabled \
-                         for this session"
+                         for this session (replay still reads the recording)"
                     );
                     persist = false;
+                    replay_db_path = Some(db.clone());
                 }
                 Err(_) => {}
             }
@@ -467,6 +471,7 @@ fn main() -> Result<()> {
         db_path: args.db.clone(),
         interval: args.interval,
         on_event: args.on_event.clone(),
+        replay_db_path,
     };
     let engine = Engine::new(config);
 
@@ -1063,6 +1068,7 @@ fn run_demo(args: DemoArgs) -> Result<()> {
         db_path: Some(path),
         interval,
         on_event: None,
+        replay_db_path: None,
     });
     let collector = Collector::start(engine, interval, true);
     let mut app = app::App::new(collector);
