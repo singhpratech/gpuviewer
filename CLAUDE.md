@@ -559,7 +559,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   never stolen, end-to-end over a real socket), and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
   flake — any new test that execs a file it just wrote needs the same care).
-- The GUI (`crates/gui`, 103 tests on Linux; CI floor 86 = Windows — `--list` counts
+- The GUI (`crates/gui`, 104 tests on Linux; CI floor 86 = Windows — `--list` counts
   the ignored screenshot dump; `tests/no_display.rs` runs the real binary with no/an
   unreachable display): NDJSON folding, live source (hello match rules, foreign/loose
   endpoints refused, flavor-mismatch fallback, own-child→tray handover and back), ledger,
@@ -625,7 +625,7 @@ GUI likewise is a member, not a default member). The workflow sets
 lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 40,
 intel_fixtures 53, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
 every leg checks the tray's test count ≥ 62, the GUI's ≥ 86 and the ipc crate's ≥ 3 (the
-Windows counts; Linux enumerates 76, 103 and 5); the Linux leg mounts a 4 MiB tmpfs and runs
+Windows counts; Linux enumerates 76, 104 and 11); the Linux leg mounts a 4 MiB tmpfs and runs
 the ignored `real_enospc` test (a REAL full disk: Degraded → Recovered, file intact); the macOS leg also runs `apple_backend_real` as its own
 `--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them
 without a recorded reason. Two more jobs: `msrv` (`cargo +1.95.0 check --workspace
