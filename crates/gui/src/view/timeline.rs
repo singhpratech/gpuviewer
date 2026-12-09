@@ -1,0 +1,194 @@
+//! Timeline overview: one strip per recorded device, the event lane, the 1h–7d zoom
+//! ladder; a click drills into replay at that moment.
+
+use gpuviewer_core::EventKind;
+use gpuviewer_history::Tier;
+use iced::widget::{button, canvas, column, container, row, scrollable, Space};
+use iced::{Alignment, Length};
+
+use super::widgets::*;
+use crate::app::{App, Message, ZOOMS};
+use crate::chart::{auto_range, Fmt, Marker, Series, TimeChart};
+use crate::fmt;
+use crate::history;
+
+pub fn view(app: &App) -> El<'_> {
+    let pal = app.pal();
+    let units = app.settings.units;
+    let tl = &app.timeline;
+    let (t0, t1) = tl.window;
+    let zooms = row(ZOOMS.iter().enumerate().map(|(i, (_, label))| {
+        button(t(
+            *label,
+            12.0,
+            if i == tl.zoom { pal.text } else { pal.muted },
+        ))
+        .padding([5, 10])
+        .style(pal.seg(i == tl.zoom))
+        .on_press(Message::TlZoom(i))
+        .into()
+    }))
+    .spacing(2);
+    let nav = |label: &'static str, m: Message| -> El<'_> {
+        button(t(label, 12.0, pal.text))
+            .padding([5, 10])
+            .style(pal.ghost())
+            .on_press(m)
+            .into()
+    };
+    let head = row![
+        semi("Timeline", 18.0, pal.text),
+        mono(
+            if t1 > t0 {
+                format!("{} → {}", fmt::date_hm(t0), fmt::date_hm(t1))
+            } else {
+                String::new()
+            },
+            12.0,
+            pal.muted
+        ),
+        Space::new().width(Length::Fill),
+        nav("◀ earlier", Message::TlPan(-1)),
+        nav("later ▶", Message::TlPan(1)),
+        nav("now", Message::TlNow),
+        container(zooms).padding(2).style(pal.sunken()),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let mut body = column![head].spacing(14);
+    if app.db.is_none() {
+        body = body.push(
+            container(t(
+                format!(
+                    "No recording to show: {}",
+                    app.db_error
+                        .clone()
+                        .unwrap_or_else(|| "the history database is not readable yet".into())
+                ),
+                14.0,
+                pal.text,
+            ))
+            .padding(16)
+            .width(Length::Fill)
+            .style(pal.panel()),
+        );
+        return scrollable(body.padding([16, 20]))
+            .height(Length::Fill)
+            .into();
+    }
+
+    // Event lane across all devices.
+    let mut lane: TimeChart<Message> = TimeChart::new(t0, t1, pal, units);
+    lane.markers = tl
+        .events
+        .iter()
+        .filter(|e| {
+            !matches!(
+                e.kind,
+                EventKind::ProcessAttached | EventKind::ProcessExited
+            )
+        })
+        .map(|e| Marker {
+            t: e.ts_ms,
+            color: sev_color(e.severity, pal),
+            label: format!("{} · {}", app.device_label(&e.device), e.title),
+        })
+        .collect();
+    lane.axis = true;
+    lane.on_click = Some(Box::new(|t| Message::Rewind(None, t)));
+    let shown = lane.markers.len();
+    body = body.push(
+        container(
+            column![
+                row![
+                    semi("Events", 14.0, pal.text),
+                    Space::new().width(Length::Fill),
+                    t(
+                        format!("{shown} in view (process attach/exit hidden)"),
+                        12.0,
+                        pal.muted
+                    )
+                ],
+                canvas(lane).width(Length::Fill).height(54),
+            ]
+            .spacing(6),
+        )
+        .padding([12, 14])
+        .style(pal.panel()),
+    );
+
+    if tl.strips.is_empty() {
+        body = body.push(t("Nothing recorded in this window.", 13.0, pal.muted));
+    }
+    for (dev, tier, rows) in &tl.strips {
+        let util = history::pts(rows, *tier, |r| r.util_avg.map(f64::from));
+        let vram = history::pts(rows, *tier, |r| r.mem_avg.map(|v| v as f64));
+        let vhi = dev
+            .mem_total_bytes
+            .map(|v| v as f64)
+            .unwrap_or_else(|| auto_range(vram.iter().filter_map(|p| p.v), 0.0, 1.0, 1.1).1);
+        let gap = history::bucket_gap(*tier);
+        let mut ch: TimeChart<Message> = TimeChart::new(t0, t1, pal, units);
+        ch.series.push(
+            Series::line("VRAM", pal.vram, vram, 0.0, vhi, Fmt::Bytes)
+                .filled()
+                .gap(gap),
+        );
+        ch.series
+            .push(Series::line("util", pal.util, util, 0.0, 100.0, Fmt::Pct).gap(gap));
+        ch.throttle = history::throttle_spans(rows, *tier);
+        ch.holes = history::holes(rows, *tier, t0, t1);
+        ch.axis = true;
+        ch.empty_note = Some("Nothing recorded for this GPU in this window".into());
+        let id = dev.device_id.clone();
+        ch.on_click = Some(Box::new(move |t| Message::Rewind(Some(id.clone()), t)));
+        let thr = rows.iter().filter(|r| r.throttle_n > 0).count();
+        let observable = history::throttle_observable(rows);
+        let note = format!(
+            "{} rollups · {}",
+            if *tier == Tier::TenSec { "10s" } else { "1m" },
+            if !observable && !rows.is_empty() {
+                "throttling not observable".to_string()
+            } else if thr > 0 {
+                format!("{thr} throttled buckets")
+            } else {
+                "no throttling observed".to_string()
+            }
+        );
+        body = body.push(
+            container(
+                column![
+                    row![
+                        idx_badge(
+                            tl.strips
+                                .iter()
+                                .position(|s| s.0.device_id == dev.device_id)
+                                .unwrap_or(0),
+                            vendor_color(dev.vendor, pal),
+                            pal
+                        ),
+                        semi(dev.name.clone(), 14.0, pal.text),
+                        Space::new().width(Length::Fill),
+                        t(note, 12.0, pal.muted),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    canvas(ch).width(Length::Fill).height(120),
+                ]
+                .spacing(8),
+            )
+            .padding([12, 14])
+            .style(pal.panel()),
+        );
+    }
+    body = body.push(t(
+        "Blue = utilization, orange = VRAM, red bands = observed throttling, hatching = not recorded \
+         (gpuviewer off or the host asleep — not an idle GPU). Click anywhere to replay that moment.",
+        12.0,
+        pal.muted,
+    ));
+    scrollable(body.padding([16, 20]))
+        .height(Length::Fill)
+        .into()
+}

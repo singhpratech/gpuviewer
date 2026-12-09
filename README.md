@@ -233,6 +233,7 @@ gpuviewer doctor                     # what this build can see here — paste in
 gpuviewer --once                     # nvidia-smi-style plain-text snapshot (records nothing)
 gpuviewer config                     # where config.toml lives and each key's effective value
 gpuviewer-tray                       # keep recording in the background, from the system tray
+gpuviewer-gui                        # the desktop app (dashboard, timeline, replay, process records)
 ```
 
 Process rows carry the command line (`python train.py --config big.yaml`), so three
@@ -265,6 +266,22 @@ macOS LaunchAgent, Windows HKCU Run). It supervises `gpuviewer --json` as a chil
 the same recorder, lock and clean-shutdown path as the TUI. The tray is not in the release
 archives yet; build it with `cargo install --path crates/tray` (Linux needs a
 StatusNotifierItem host — KDE, Cinnamon, or GNOME with the AppIndicator extension).
+
+**The desktop app.** `gpuviewer-gui` is the same flight recorder with a window: a live
+dashboard (per-GPU cards with a why-badge, the "why it's slow" banner with its FACT/LIKELY
+basis, reading tiles, utilization + VRAM over 1m–24h with observed-throttle shading and
+event markers, power/temperature/clock mini charts, a process manager and the narrated
+feed), an all-GPUs overview, the timeline, replay of the 10s rollups, a per-process record
+(whole run, peak VRAM, throttled time, device energy "shared with N processes", Rewind,
+Export .gpvr), the report and settings. It reads the recording read-only and gets live data
+from a `gpuviewer --json` child; recording is the tray's job, so it starts `gpuviewer-tray`
+if it is not running — closing the window never stops the recorder (`--no-tray` makes the
+window record instead). Unavailable readings render "—" with the reason on hover. Not in the
+release archives yet: `cargo install --path crates/gui` (try `gpuviewer-gui --mock`).
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/singhpratech/gpuviewer/main/docs/assets/gui-dashboard.png" width="880" alt="gpuviewer-gui live dashboard over the mock sims: device cards with a thermal-throttle badge, the why-it-is-slow banner marked FACT, reading tiles, the utilization and VRAM chart with throttle shading, and power, temperature and SM-clock mini charts" />
+</p>
 
 **Config file.** Flags you retype every launch can live in `config.toml` (Linux
 `$XDG_CONFIG_HOME/gpuviewer/` else `~/.config/gpuviewer/`, macOS
@@ -496,6 +513,7 @@ gpuviewer-tui       ratatui — live · overview · timeline · replay, process 
                     (+ --json mode, --once snapshot)
 gpuviewer-tray      tray icon supervising `gpuviewer --json` (reads the NDJSON contract;
                     ksni on Linux, tray-icon + tao on Windows/macOS)
+gpuviewer-gui       iced desktop app over the same contract + a read-only history db
 ```
 
 Built in Rust, all-Rust dependency tree. Missing drivers degrade gracefully,

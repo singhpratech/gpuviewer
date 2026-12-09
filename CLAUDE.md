@@ -44,6 +44,7 @@ cargo run --release -- doctor               # what this build sees here (backend
 cargo run --release -- --once               # human plain-text snapshot (two ticks, records nothing)
 cargo run --release -- config               # config.toml path + each key's effective value/source
 cargo run --release -p gpuviewer-tray -- --mock   # tray icon supervising `gpuviewer --json`
+cargo run --release -p gpuviewer-gui -- --mock    # desktop GUI (iced); starts the tray unless --no-tray
 ```
 
 Flags: `--json`, `--once`, `--mock`, `--interval <ms>` (default 1000, clamped to min 100 with
@@ -151,6 +152,16 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   every 60s; Pause = respawn with `--no-persist`; autostart = XDG .desktop / LaunchAgent /
   HKCU Run. Linux frontend `ksni` (pure-Rust D-Bus SNI, no GTK); Windows/macOS
   `tray-icon` + `tao` (cfg-gated off Linux), all exact-pinned; no WebKit anywhere.
+- `crates/gui` — `gpuviewer-gui` (iced `=0.14.0`, not a default member). Same split as the
+  tray: live data = a `gpuviewer --json --no-persist` CHILD parsed as NDJSON v1 (`wire.rs`;
+  static facts come from the additive per-device `info` object); recording = the tray,
+  started detached at boot (`--no-tray` or the setting → the child records instead).
+  History screens open the db READ-ONLY via `gpuviewer_history` (`history.rs`) and load
+  into `App` in `update` — views never query. Report/export shell out to `gpuviewer
+  report --json` / `gpuviewer export`. Pure modules (`why.rs` banner logic, `ledger.rs`,
+  `chart.rs` geometry, `live.rs` folding) carry the unit tests; `snapshots.rs` renders every
+  screen with iced_test over the seeded mock sims (CI pins `ICED_TEST_BACKEND=tiny-skia`).
+  Fonts: bundled Fira Sans SemiBold + Fira Mono (OFL, `crates/gui/fonts/`).
 - `crates/tui` — `collector.rs` (Engine = tick loop shared by TUI thread and `--json` mode,
   adaptive backoff, collector self-honesty events incl. device-lost/returned and recording
   start/stop session marks), `app.rs` (**three** modes: live, scroll-back replay with
@@ -341,6 +352,10 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 - The tray (`crates/tray`, 39 tests on Linux/macOS, 36 on Windows): tooltip honesty,
   terminal order, autostart files, single-instance lock, NDJSON folding, icon pixels, and
   (unix) the supervisor against a fake gpuviewer script.
+- The GUI (`crates/gui`, 56 tests on Linux; CI floor 52): NDJSON folding, ledger, chart
+  geometry, banner logic, settings/CLI, and an iced_test snapshot of every screen. Its
+  screenshots `docs/assets/gui-*.png` come from the same fixture:
+  `ICED_TEST_BACKEND=tiny-skia cargo test -p gpuviewer-gui -- --ignored gui_screenshot_dump`.
 - NVML loader plumbing tested against a stub `.so` exporting a subset of NVML symbols:
   `crates/core/tests/nvml_stub_loader.rs` (Linux-only **and** gated on the default `nvidia`
   feature — a `--no-default-features` run silently drops it to zero tests) compiles

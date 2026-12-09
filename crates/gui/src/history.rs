@@ -1,0 +1,326 @@
+//! Read-only access to the recording (the tray's `history.db`, `history-mock.db` under
+//! `--mock`, or `--db`). The GUI never writes it and never takes its instance lock —
+//! `SqliteStore::open_readonly` is the same path `report`/`view`/replay use beside a
+//! live recorder.
+
+use std::path::{Path, PathBuf};
+
+use gpuviewer_core::{DeviceId, Event};
+use gpuviewer_history::store::default_data_dir;
+use gpuviewer_history::{
+    DataSource, DeviceRow, ProcessRollup, SampleRollup, SqliteStore, Tier, RETAIN_10S_MS,
+};
+
+use crate::chart::{merge_spans, Pt, GAP_BRIDGE_MS};
+
+/// The default history file for this data source (the same resolver every gpuviewer
+/// binary uses, so the GUI reads exactly what the tray records).
+pub fn default_path(mock: bool) -> Option<PathBuf> {
+    default_data_dir().ok().map(|d| {
+        d.join(if mock {
+            "history-mock.db"
+        } else {
+            "history.db"
+        })
+    })
+}
+
+pub struct Db {
+    store: SqliteStore,
+    pub path: PathBuf,
+    pub source: Option<DataSource>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").field("path", &self.path).finish()
+    }
+}
+
+impl Db {
+    /// Open an existing recording read-only. A missing file is an error ("nothing
+    /// recorded yet"), never created.
+    pub fn open(path: &Path) -> Result<Db, String> {
+        if !path.exists() {
+            return Err(format!("no recording at {} yet", path.display()));
+        }
+        let store = SqliteStore::open_readonly(path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        store
+            .devices()
+            .map_err(|_| format!("{} is not a gpuviewer recording", path.display()))?;
+        let source = store.data_source().ok().flatten();
+        Ok(Db {
+            store,
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    pub fn devices(&self) -> Vec<DeviceRow> {
+        self.store.devices().unwrap_or_default()
+    }
+
+    /// `[earliest bucket, end of latest bucket]` across both tiers.
+    pub fn span(&self) -> Option<(u64, u64)> {
+        let a = self.store.earliest_bucket_ms().ok().flatten()?;
+        let b = self.store.latest_bucket_ms().ok().flatten()?;
+        Some((a, b + Tier::TenSec.width_ms()))
+    }
+
+    pub fn rollups(&self, dev: &DeviceId, from: u64, to: u64, tier: Tier) -> Vec<SampleRollup> {
+        self.store
+            .samples_between(dev, from.saturating_sub(tier.width_ms()), to, tier)
+            .unwrap_or_default()
+    }
+
+    /// Rollups for a window at the tier that fits it, falling back to the other tier
+    /// when the preferred one holds nothing there (10s rows age out after 48h).
+    pub fn rollups_auto(
+        &self,
+        dev: &DeviceId,
+        from: u64,
+        to: u64,
+        now: u64,
+    ) -> (Tier, Vec<SampleRollup>) {
+        let tier = pick_tier(from, to, now);
+        let rows = self.rollups(dev, from, to, tier);
+        if !rows.is_empty() {
+            return (tier, rows);
+        }
+        let other = if tier == Tier::TenSec {
+            Tier::OneMin
+        } else {
+            Tier::TenSec
+        };
+        (other, self.rollups(dev, from, to, other))
+    }
+
+    pub fn events(&self, from: u64, to: u64) -> Vec<Event> {
+        self.store.events_between(from, to).unwrap_or_default()
+    }
+
+    pub fn processes_at(&self, dev: &DeviceId, at: u64) -> Vec<ProcessRollup> {
+        self.store.processes_at(dev, at).unwrap_or_default()
+    }
+
+    /// The recorded run of `pid` on `dev` that contains (or is nearest to) `around_ms`:
+    /// its 10s buckets, split from other runs of a recycled pid by a name change or a
+    /// gap longer than [`RUN_SPLIT_MS`].
+    pub fn process_run(&self, dev: &DeviceId, pid: u32, around_ms: u64) -> Vec<ProcessRollup> {
+        let rows = self
+            .store
+            .process_buckets(
+                dev,
+                pid,
+                around_ms.saturating_sub(RETAIN_10S_MS),
+                around_ms + RETAIN_10S_MS,
+            )
+            .unwrap_or_default();
+        split_runs(rows)
+            .into_iter()
+            .min_by_key(|run| {
+                let (a, b) = (run[0].bucket_ms, run[run.len() - 1].bucket_ms + 10_000);
+                if around_ms >= a && around_ms <= b {
+                    0
+                } else {
+                    around_ms.abs_diff(a).min(around_ms.abs_diff(b))
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn coresident(&self, dev: &DeviceId, pid: u32, from: u64, to: u64) -> Option<usize> {
+        self.store.coresident_pids(dev, pid, from, to).ok()
+    }
+}
+
+/// A recycled pid is a new run: split where the name changes or the pid was absent for
+/// longer than this.
+pub const RUN_SPLIT_MS: u64 = 30 * 60_000;
+
+pub fn split_runs(rows: Vec<ProcessRollup>) -> Vec<Vec<ProcessRollup>> {
+    let mut out: Vec<Vec<ProcessRollup>> = Vec::new();
+    for r in rows {
+        let new_run = out.last().and_then(|run| run.last()).is_none_or(|last| {
+            last.name != r.name || r.bucket_ms.saturating_sub(last.bucket_ms) > RUN_SPLIT_MS
+        });
+        if new_run {
+            out.push(vec![r]);
+        } else if let Some(run) = out.last_mut() {
+            run.push(r);
+        }
+    }
+    out
+}
+
+/// 10s detail while it exists and the window is short enough to want it (≤ 3h — the
+/// TUI timeline uses 10s only at its 1h rung; the GUI's wider canvas affords more), else
+/// the 1m tier.
+pub fn pick_tier(from: u64, to: u64, now: u64) -> Tier {
+    if to.saturating_sub(from) <= 3 * 3_600_000 && from + RETAIN_10S_MS >= now {
+        Tier::TenSec
+    } else {
+        Tier::OneMin
+    }
+}
+
+/// Bucket midpoint — where a bucket's aggregate is plotted.
+pub fn mid(r: &SampleRollup, tier: Tier) -> u64 {
+    r.bucket_ms + tier.width_ms() / 2
+}
+
+/// The gap beyond which two buckets are NOT adjacent (a hole between them).
+pub fn bucket_gap(tier: Tier) -> u64 {
+    (2 * tier.width_ms()).max(GAP_BRIDGE_MS)
+}
+
+pub fn pts(rows: &[SampleRollup], tier: Tier, f: impl Fn(&SampleRollup) -> Option<f64>) -> Vec<Pt> {
+    rows.iter().map(|r| Pt::new(mid(r, tier), f(r))).collect()
+}
+
+/// Observed throttling from rollups: a bucket in which any frame saw a throttle bit is a
+/// FACT and shades its whole width. `throttle_n == 0` shades nothing — whether that is
+/// "observed quiet" or "never observable" (`throttle_observed_n == 0`) is irrelevant to
+/// shading, and is reported by [`throttle_observable`].
+pub fn throttle_spans(rows: &[SampleRollup], tier: Tier) -> Vec<(u64, u64)> {
+    merge_spans(
+        rows.iter()
+            .filter(|r| r.throttle_n > 0)
+            .map(|r| (r.bucket_ms, r.bucket_ms + tier.width_ms()))
+            .collect(),
+    )
+}
+
+/// Whether any bucket in view could observe throttling at all (pre-v3 rows that
+/// recorded a throttle count are observable by construction).
+pub fn throttle_observable(rows: &[SampleRollup]) -> bool {
+    rows.iter()
+        .any(|r| r.throttle_observed_n > 0 || r.throttle_n > 0)
+}
+
+/// Unrecorded spans in `[t0, t1]` from bucket presence.
+pub fn holes(rows: &[SampleRollup], tier: Tier, t0: u64, t1: u64) -> Vec<(u64, u64)> {
+    let times: Vec<u64> = rows.iter().map(|r| mid(r, tier)).collect();
+    crate::chart::holes(&times, t0, t1, bucket_gap(tier))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use gpuviewer_core::mock::MockBackend;
+    use gpuviewer_core::{EventEngine, EventKind, GpuBackend};
+    use gpuviewer_history::Recorder;
+
+    /// Seed a recording the way `gpuviewer demo` does: the real mock sims through the
+    /// real event engine and recorder, at 1s steps over `[from, to]`, skipping
+    /// `skip` (a simulated suspend — the hole every honest chart must show).
+    pub fn seed(path: &Path, from: u64, to: u64, skip: Option<(u64, u64)>) -> Vec<Event> {
+        let (store, _) = SqliteStore::open_recording(path, DataSource::Mock).unwrap();
+        let mut rec = Recorder::new(store);
+        let mut mock = MockBackend::new();
+        let mut engine = EventEngine::new();
+        let mut infos = Vec::new();
+        for (i, id) in mock.devices().into_iter().enumerate() {
+            let info = mock.static_info(&id).unwrap();
+            rec.store_mut()
+                .register_device(&id, &info.name, info.vendor, info.mem_total_bytes)
+                .unwrap();
+            engine.register_device(id, format!("GPU{i}"));
+            infos.push(info);
+        }
+        let mut all = Vec::new();
+        for ts in (from..=to).step_by(1000) {
+            if skip.is_some_and(|(a, b)| ts >= a && ts < b) {
+                continue;
+            }
+            let mut evs = Vec::new();
+            for (id, s, procs) in &mock.tick_at(ts) {
+                let info = infos.iter().find(|i| i.id == *id).unwrap();
+                evs.extend(engine.observe(
+                    id,
+                    s,
+                    Some(procs.as_slice()),
+                    info.mem_total_bytes,
+                    info.temp_slowdown_c,
+                ));
+                rec.observe(id, s, procs);
+            }
+            rec.record_events(&evs);
+            all.extend(evs);
+        }
+        rec.flush();
+        all
+    }
+
+    pub fn scratch(name: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("gpuviewer-gui-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("h.db")
+    }
+
+    #[test]
+    fn reads_a_seeded_recording_with_its_hole() {
+        let path = scratch("db-read");
+        let t0 = 1_780_000_000_000u64;
+        let t1 = t0 + 20 * 60_000;
+        let evs = seed(&path, t0, t1, Some((t0 + 5 * 60_000, t0 + 9 * 60_000)));
+        assert!(evs.iter().any(|e| e.kind == EventKind::ProcessAttached));
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.source, Some(DataSource::Mock));
+        let devs = db.devices();
+        assert_eq!(devs.len(), 3);
+        let (a, b) = db.span().unwrap();
+        assert!(a <= t0 + 10_000 && b >= t1 - 10_000);
+        let (tier, rows) = db.rollups_auto(&devs[0].device_id, t0, t1, t1);
+        assert_eq!(tier, Tier::TenSec);
+        assert!(rows.len() > 60);
+        let h = holes(&rows, tier, t0, t1);
+        assert!(
+            h.iter()
+                .any(|&(x, y)| x <= t0 + 5 * 60_000 + 10_000 && y >= t0 + 9 * 60_000 - 10_000),
+            "the skipped 4 minutes must be a hole: {h:?}"
+        );
+        assert!(
+            throttle_observable(&rows),
+            "the mock NVIDIA board observes throttling"
+        );
+        let util = pts(&rows, tier, |r| r.util_avg.map(f64::from));
+        assert!(util.iter().all(|p| p.v.is_some()));
+        // A missing file is never created.
+        assert!(Db::open(&path.with_file_name("nope.db")).is_err());
+        assert!(!path.with_file_name("nope.db").exists());
+    }
+
+    #[test]
+    fn tier_choice_and_run_splitting() {
+        let now = 10 * 86_400_000;
+        assert_eq!(pick_tier(now - 3_600_000, now, now), Tier::TenSec);
+        assert_eq!(pick_tier(now - 86_400_000, now, now), Tier::OneMin);
+        assert_eq!(
+            pick_tier(now - 4 * 86_400_000, now - 4 * 86_400_000 + 600_000, now),
+            Tier::OneMin
+        );
+        let r = |t: u64, name: &str| ProcessRollup {
+            device_id: DeviceId("d".into()),
+            bucket_ms: t,
+            pid: 1,
+            name: name.into(),
+            kind: Default::default(),
+            mem_max: None,
+            util_avg: None,
+            cpu_avg: None,
+            container: None,
+            cmdline: None,
+        };
+        let runs = split_runs(vec![
+            r(0, "a"),
+            r(10_000, "a"),
+            r(20_000, "b"),
+            r(RUN_SPLIT_MS + 30_001, "b"),
+        ]);
+        assert_eq!(runs.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1, 1]);
+    }
+}

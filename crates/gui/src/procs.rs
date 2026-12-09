@@ -1,0 +1,354 @@
+//! The processes the GUI runs: the live `gpuviewer --json` child (as an iced
+//! subscription stream), the detached recording tray, and short-lived subcommands
+//! (`report --json`, `export`, `gpuviewer-tray --autostart`).
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use iced::futures::channel::{mpsc, oneshot};
+use iced::futures::Stream;
+
+use crate::wire::{self, Line};
+
+/// What the live child should be. Changing it (interval, recording owner) restarts the
+/// subscription, i.e. the child.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct ChildSpec {
+    pub bin: Option<PathBuf>,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Feed {
+    Started {
+        pid: u32,
+    },
+    Line(Line),
+    /// A stderr line from the child (lock notes, backend skips) — shown, never parsed.
+    Note(String),
+    /// The child ended; the string says how (and quotes its last stderr lines).
+    Exited(String),
+    /// It could not be started at all.
+    Failed(String),
+}
+
+/// The live feed. Dropping the stream (window closed, spec changed) closes the child's
+/// stdout — its tested clean-shutdown path (EPIPE → tail persisted, stop mark written) —
+/// and only kills it if it has not exited 5 seconds later.
+pub fn child_stream(spec: &ChildSpec) -> impl Stream<Item = Feed> + use<> {
+    let (tx, rx) = mpsc::unbounded();
+    let spec = spec.clone();
+    std::thread::Builder::new()
+        .name("gpuviewer-child".into())
+        .spawn(move || run_child(spec, tx))
+        .ok();
+    rx
+}
+
+fn run_child(spec: ChildSpec, tx: mpsc::UnboundedSender<Feed>) {
+    let Some(bin) = spec.bin else {
+        let _ = tx.unbounded_send(Feed::Failed(
+            "the gpuviewer binary was not found next to gpuviewer-gui or on PATH — \
+             install it, or pass --gpuviewer <path>"
+                .into(),
+        ));
+        return;
+    };
+    let mut child = match command(&bin)
+        .args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.unbounded_send(Feed::Failed(format!("{}: {e}", bin.display())));
+            return;
+        }
+    };
+    let _ = tx.unbounded_send(Feed::Started { pid: child.id() });
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    if let Some(err) = child.stderr.take() {
+        let tx = tx.clone();
+        let tail = tail.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Ok(mut t) = tail.lock() {
+                    t.push(line.clone());
+                    if t.len() > 6 {
+                        t.remove(0);
+                    }
+                }
+                if tx.unbounded_send(Feed::Note(line)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let mut consumer_gone = false;
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            let parsed = wire::parse_line(&line);
+            if matches!(parsed, Line::Ignored) {
+                continue;
+            }
+            if tx.unbounded_send(Feed::Line(parsed)).is_err() {
+                consumer_gone = true;
+                break;
+            }
+        }
+        // The reader (and with it our end of the pipe) is dropped here: the child's next
+        // write fails with EPIPE and it shuts down cleanly.
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+    if !consumer_gone {
+        let last = tail.lock().map(|t| t.join(" | ")).unwrap_or_default();
+        let how = status.map_or_else(|| "was killed".to_string(), |s| format!("exited ({s})"));
+        let _ = tx.unbounded_send(Feed::Exited(if last.is_empty() {
+            format!("gpuviewer {how}")
+        } else {
+            format!("gpuviewer {how}: {last}")
+        }));
+    }
+}
+
+/// A slow, periodic nudge so staleness ("STALE · last frame 12 s ago") and the
+/// recording status refresh even when no frame arrives. Every 5 s: each tick costs a
+/// view rebuild and a redraw, so it stays slow (the stall threshold is >= 5 s anyway).
+pub fn heartbeat_stream() -> impl Stream<Item = ()> {
+    let (tx, rx) = mpsc::unbounded();
+    std::thread::Builder::new()
+        .name("gpuviewer-heartbeat".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if tx.unbounded_send(()).is_err() {
+                break;
+            }
+        })
+        .ok();
+    rx
+}
+
+/// Run `f` on a worker thread; the future resolves with its result.
+pub fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> impl std::future::Future<Output = Result<T, String>> {
+    let (tx, rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    async move {
+        rx.await
+            .unwrap_or_else(|_| Err("worker thread failed".into()))
+    }
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+/// A `Command` for one of our binaries. On Windows the release GUI is a windows-subsystem
+/// app, and spawning the console-subsystem `gpuviewer.exe` from it would flash a console
+/// window per child (every report, export and collector restart): CREATE_NO_WINDOW.
+fn command(bin: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Run a subcommand to completion: stdout on success, a readable error otherwise.
+pub fn run_capture(bin: &Path, args: &[String]) -> Result<String, String> {
+    let out = command(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: {e}", bin.display()))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.lines().last().unwrap_or("").trim();
+        Err(if err.is_empty() {
+            format!("{} exited with {}", bin.display(), out.status)
+        } else {
+            err.trim_start_matches("Error: ").to_string()
+        })
+    }
+}
+
+/// What starting the tray did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrayLaunch {
+    /// Our launch is running (it now holds the recording).
+    Started,
+    /// It exited at once with the single-instance refusal: a tray was already running.
+    AlreadyRunning,
+    NotFound,
+    Failed(String),
+}
+
+/// Start `gpuviewer-tray` detached (own process group, no inherited stdio) so it outlives
+/// this window. Its single-instance lock turns a duplicate launch into a quick exit 1,
+/// which is how "already running" is told apart from "started". Blocks ≤ ~1.5 s.
+pub fn launch_tray(bin: Option<PathBuf>, args: Vec<String>) -> TrayLaunch {
+    let Some(bin) = bin else {
+        return TrayLaunch::NotFound;
+    };
+    let mut cmd = command(&bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Its own process group, so a Ctrl-C/close aimed at this window never reaches it.
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return TrayLaunch::Failed(format!("{}: {e}", bin.display())),
+    };
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.code() == Some(1) => return TrayLaunch::AlreadyRunning,
+            Ok(Some(s)) => return TrayLaunch::Failed(format!("gpuviewer-tray exited ({s})")),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => break,
+            Err(e) => return TrayLaunch::Failed(e.to_string()),
+        }
+    }
+    // Reap it whenever it eventually quits (no zombie while this window lives).
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    TrayLaunch::Started
+}
+
+/// `gpuviewer-tray --autostart on|off|status` → whether start-at-login is on.
+pub fn tray_autostart(
+    bin: &Path,
+    source_args: &[String],
+    want: Option<bool>,
+) -> Result<bool, String> {
+    let mut args = source_args.to_vec();
+    args.push("--autostart".into());
+    args.push(
+        match want {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "status",
+        }
+        .into(),
+    );
+    let out = run_capture(bin, &args)?;
+    parse_autostart(&out)
+}
+
+pub fn parse_autostart(out: &str) -> Result<bool, String> {
+    match out.trim() {
+        "autostart: on" => Ok(true),
+        "autostart: off" => Ok(false),
+        other => Err(format!("unexpected answer from gpuviewer-tray: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::futures::StreamExt;
+
+    #[test]
+    fn autostart_answers_parse() {
+        assert_eq!(parse_autostart("autostart: on\n"), Ok(true));
+        assert_eq!(parse_autostart("autostart: off"), Ok(false));
+        assert!(parse_autostart("unknown flag").is_err());
+    }
+
+    #[test]
+    fn a_missing_binary_is_a_stated_failure() {
+        let spec = ChildSpec {
+            bin: None,
+            args: vec![],
+        };
+        let first = iced::futures::executor::block_on(child_stream(&spec).next());
+        assert!(matches!(first, Some(Feed::Failed(m)) if m.contains("not found")));
+        assert_eq!(launch_tray(None, vec![]), TrayLaunch::NotFound);
+        let bad = ChildSpec {
+            bin: Some(PathBuf::from("/definitely/not/here/gpuviewer")),
+            args: vec![],
+        };
+        let first = iced::futures::executor::block_on(child_stream(&bad).next());
+        assert!(matches!(first, Some(Feed::Failed(_))));
+    }
+
+    /// The child protocol end to end against a fake gpuviewer: frames and events are
+    /// routed, junk is skipped, and the exit is reported with its stderr tail.
+    #[cfg(unix)]
+    #[test]
+    fn fake_child_streams_lines_then_reports_its_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gpuviewer-gui-fake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("gpuviewer");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             echo '{\"v\":1,\"type\":\"frame\",\"ts_ms\":5,\"devices\":[],\"host\":null}'\n\
+             echo 'garbage'\n\
+             echo '{\"v\":1,\"type\":\"event\",\"ts_ms\":5,\"device\":\"d\",\"kind\":\"recording_stopped\",\"severity\":\"info\",\"confidence\":\"fact\",\"title\":\"t\",\"evidence\":\"e\"}'\n\
+             echo 'bye' >&2\n\
+             exit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = ChildSpec {
+            bin: Some(script),
+            args: vec![],
+        };
+        let all: Vec<Feed> = iced::futures::executor::block_on(child_stream(&spec).collect());
+        assert!(matches!(all[0], Feed::Started { .. }));
+        let lines: Vec<_> = all
+            .iter()
+            .filter_map(|f| match f {
+                Feed::Line(l) => Some(l),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 2, "junk skipped: {all:?}");
+        assert!(matches!(lines[0], Line::Frame(_)));
+        assert!(matches!(lines[1], Line::Event(_)));
+        let exit = all.iter().find_map(|f| match f {
+            Feed::Exited(m) => Some(m.clone()),
+            _ => None,
+        });
+        let exit = exit.expect("exit reported");
+        assert!(exit.contains("exited"), "{exit}");
+    }
+}
