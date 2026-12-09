@@ -28,6 +28,10 @@ jobs:
           - os: macos-15
             lint: false
     runs-on: ${{ matrix.os }}
+    env:
+      # gpuviewer-gui's iced_test snapshots render headlessly: pin the CPU renderer so
+      # GPU-less runners never depend on a software wgpu adapter being present.
+      ICED_TEST_BACKEND: tiny-skia
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -68,6 +72,21 @@ jobs:
           echo "gpuviewer-tray enumerates $n tests (floor: 42)"
           if [ "$n" -lt 42 ]; then
             echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 42"
+            exit 1
+          fi
+
+      # gpuviewer-gui (crates/gui, iced) is likewise a non-default workspace member built,
+      # linted and tested by the --workspace steps on every leg; its tests include the
+      # headless iced_test snapshot of every screen. Same lying-green guard as the tray.
+      # Floor = the Linux count on 2026-12-08 (56) minus headroom for the unix-only tests.
+      - name: GUI test-count floor
+        shell: bash
+        run: |
+          set -euo pipefail
+          n="$(cargo test -p gpuviewer-gui -- --list | grep -c ': test$' || true)"
+          echo "gpuviewer-gui enumerates $n tests (floor: 52)"
+          if [ "$n" -lt 52 ]; then
+            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 52"
             exit 1
           fi
 

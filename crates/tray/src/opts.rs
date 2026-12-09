@@ -18,6 +18,10 @@ pub struct Options {
 
 pub enum Parsed {
     Run(Options),
+    /// `--autostart on|off|status`: set (or, with `None`, report) start-at-login for a
+    /// tray launched with these options, then exit — no tray, no recorder. The GUI's
+    /// "Start at login" setting delegates here so one implementation owns the entry.
+    Autostart(Option<bool>, Options),
     Help,
     Version,
 }
@@ -35,6 +39,9 @@ pub fn help_text() -> String {
          \x20 --interval <ms>     collector tick interval (gpuviewer's default otherwise)\n\
          \x20 --gpuviewer <path>  the gpuviewer binary (default: $GPUVIEWER_BIN, then the\n\
          \x20                     one next to this executable, then PATH)\n\
+         \x20 --autostart <on|off|status>\n\
+         \x20                     set or print start-at-login for a tray launched with\n\
+         \x20                     these flags, then exit (no tray is started)\n\
          \x20 --version, -V       print version and exit\n\
          \x20 --help, -h          show this help",
         env!("CARGO_PKG_VERSION")
@@ -43,6 +50,7 @@ pub fn help_text() -> String {
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let mut o = Options::default();
+    let mut autostart: Option<Option<bool>> = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         let mut value = |flag: &str| it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -57,12 +65,23 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
                     .map_err(|e| format!("--interval: invalid value {v:?}: {e}"))?;
                 o.interval_ms = Some(ms);
             }
+            "--autostart" => {
+                autostart = Some(match value("--autostart")?.as_str() {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    "status" => None,
+                    v => return Err(format!("--autostart: expected on|off|status, got {v:?}")),
+                });
+            }
             "--help" | "-h" => return Ok(Parsed::Help),
             "--version" | "-V" => return Ok(Parsed::Version),
             other => return Err(format!("unknown flag: {other} (see --help)")),
         }
     }
-    Ok(Parsed::Run(o))
+    Ok(match autostart {
+        Some(want) => Parsed::Autostart(want, o),
+        None => Parsed::Run(o),
+    })
 }
 
 /// `p` made absolute against `cwd` (unchanged when already absolute).
@@ -338,6 +357,25 @@ mod tests {
         assert!(parse(["--interval".to_string(), "x".to_string()]).is_err());
         assert!(matches!(parse(["-h".to_string()]), Ok(Parsed::Help)));
         assert!(matches!(parse(["-V".to_string()]), Ok(Parsed::Version)));
+    }
+
+    #[test]
+    fn autostart_flag_parses_and_keeps_the_launch_flags() {
+        let p = |a: &[&str]| parse(a.iter().map(|s| s.to_string()));
+        match p(&["--mock", "--autostart", "on"]) {
+            Ok(Parsed::Autostart(Some(true), o)) => assert!(o.mock),
+            _ => panic!("--autostart on"),
+        }
+        assert!(matches!(
+            p(&["--autostart", "off"]),
+            Ok(Parsed::Autostart(Some(false), _))
+        ));
+        assert!(matches!(
+            p(&["--autostart", "status"]),
+            Ok(Parsed::Autostart(None, _))
+        ));
+        assert!(p(&["--autostart", "maybe"]).is_err());
+        assert!(p(&["--autostart"]).is_err());
     }
 
     #[test]

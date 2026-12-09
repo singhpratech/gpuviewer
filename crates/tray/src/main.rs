@@ -83,20 +83,49 @@ fn print_stdout(text: &str) {
     let _ = writeln!(std::io::stdout(), "{text}");
 }
 
+/// Relative paths are resolved HERE, once: the child, the opened viewer, and the
+/// autostart entry must all name the same files.
+fn absolutize(o: opts::Options) -> Result<opts::Options, ExitCode> {
+    match std::env::current_dir() {
+        Ok(cwd) => Ok(o.absolutized(&cwd)),
+        Err(e) => {
+            if o.db.as_ref().is_some_and(|p| p.is_relative()) {
+                log!("gpuviewer-tray: cannot resolve a relative --db (no cwd: {e})");
+                return Err(ExitCode::from(2));
+            }
+            Ok(o)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let o = match opts::parse(std::env::args().skip(1)) {
-        // Relative paths are resolved HERE, once: the child, the opened TUI, and the
-        // autostart entry must all name the same files.
-        Ok(opts::Parsed::Run(o)) => match std::env::current_dir() {
-            Ok(cwd) => o.absolutized(&cwd),
-            Err(e) => {
-                if o.db.as_ref().is_some_and(|p| p.is_relative()) {
-                    log!("gpuviewer-tray: cannot resolve a relative --db (no cwd: {e})");
-                    return ExitCode::from(2);
-                }
-                o
-            }
+        Ok(opts::Parsed::Run(o)) => match absolutize(o) {
+            Ok(o) => o,
+            Err(code) => return code,
         },
+        Ok(opts::Parsed::Autostart(want, o)) => {
+            // The login entry must name the same absolute files a running tray would.
+            let o = match absolutize(o) {
+                Ok(o) => o,
+                Err(code) => return code,
+            };
+            // Before the instance lock: this only edits (or reads) the login entry, so it
+            // must work while a tray is already running.
+            if let Some(on) = want {
+                if let Err(e) = autostart::set_enabled(on, &app::self_exe(), &o.self_args()) {
+                    log!("gpuviewer-tray: autostart: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            let on = autostart::is_enabled();
+            print_stdout(if on {
+                "autostart: on"
+            } else {
+                "autostart: off"
+            });
+            return ExitCode::SUCCESS;
+        }
         Ok(opts::Parsed::Help) => {
             print_stdout(&opts::help_text());
             return ExitCode::SUCCESS;

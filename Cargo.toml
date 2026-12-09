@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/history", "crates/tui", "crates/tray"]
+members = ["crates/core", "crates/history", "crates/tui", "crates/tray", "crates/gui"]
 # The tray is a member but NOT a default member: with two binaries in the default set,
 # a bare `cargo run -- …` (every dev command in CLAUDE.md) stops knowing which to run, and
 # release.yml's `cargo build --release --locked` would start compiling an unpackaged GUI

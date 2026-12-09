@@ -1,0 +1,1090 @@
+//! Application state, messages, update and subscriptions. Rendering lives in `view/`.
+
+use std::path::PathBuf;
+
+use gpuviewer_core::{now_ms, DeviceId, Event, EventKind, Severity};
+use gpuviewer_history::{DeviceRow, ProcessRollup, SampleRollup, Tier};
+use iced::keyboard::{self, key::Named, Key};
+use iced::{Subscription, Task};
+
+use crate::cli::{self, Options};
+use crate::fmt::{MemUnits, TempUnits};
+use crate::history::Db;
+use crate::ledger::ProcKey;
+use crate::live::{ChildRecording, LiveModel};
+use crate::procs::{self, ChildSpec, Feed, TrayLaunch};
+use crate::record::{self, RecordData};
+use crate::settings::Settings;
+use crate::theme::{Pal, ThemePref};
+use crate::wire::{self, Line, Report};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Live,
+    Overview,
+    Timeline,
+    Replay,
+    Record,
+    Report,
+    Settings,
+}
+
+/// The live chart's time range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Range {
+    M1,
+    M5,
+    M15,
+    H1,
+    H24,
+}
+
+impl Range {
+    pub const ALL: [Range; 5] = [Range::M1, Range::M5, Range::M15, Range::H1, Range::H24];
+
+    pub fn ms(self) -> u64 {
+        match self {
+            Range::M1 => 60_000,
+            Range::M5 => 5 * 60_000,
+            Range::M15 => 15 * 60_000,
+            Range::H1 => 3_600_000,
+            Range::H24 => 24 * 3_600_000,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Range::M1 => "1m",
+            Range::M5 => "5m",
+            Range::M15 => "15m",
+            Range::H1 => "1h",
+            Range::H24 => "24h",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcTab {
+    Running,
+    Exited,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Col {
+    Pid,
+    Process,
+    User,
+    Vram,
+    Gpu,
+    Cpu,
+    Runtime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedFilter {
+    All,
+    Warnings,
+    Facts,
+}
+
+impl FeedFilter {
+    pub fn keeps(self, e: &Event) -> bool {
+        match self {
+            FeedFilter::All => true,
+            FeedFilter::Warnings => e.severity != Severity::Info,
+            FeedFilter::Facts => e.confidence == gpuviewer_core::Confidence::Fact,
+        }
+    }
+}
+
+/// Timeline zoom ladder (the TUI's 7 rungs, 1h–7d).
+pub const ZOOMS: [(u64, &str); 7] = [
+    (3_600_000, "1h"),
+    (3 * 3_600_000, "3h"),
+    (6 * 3_600_000, "6h"),
+    (12 * 3_600_000, "12h"),
+    (24 * 3_600_000, "24h"),
+    (3 * 86_400_000, "3d"),
+    (7 * 86_400_000, "7d"),
+];
+
+pub const REPORT_SPANS: [&str; 4] = ["1h", "12h", "24h", "7d"];
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Feed(Feed),
+    Heartbeat,
+    SystemDark(bool),
+    Nav(Screen),
+    SelectDevice(usize),
+    Range(Range),
+    ProcTab(ProcTab),
+    Filter(String),
+    Sort(Col),
+    SelectProc(ProcKey),
+    OpenProc(ProcKey),
+    OpenRecorded(DeviceId, u32, u64),
+    FeedFilter(FeedFilter),
+    /// Open replay at a moment (optionally on a device).
+    Rewind(Option<DeviceId>, u64),
+    TlZoom(usize),
+    TlPan(i64),
+    TlNow,
+    ReplayAt(u64),
+    ReplayStep(i64),
+    ReplayEvent(bool),
+    Export,
+    Exported(Result<String, String>),
+    ReportSpan(&'static str),
+    ReportLoaded(Result<Report, String>),
+    SetTheme(ThemePref),
+    SetMemUnits(MemUnits),
+    SetTempUnits(TempUnits),
+    SetInterval(u64),
+    SetKeepTray(bool),
+    SetAutostart(bool),
+    Autostart(Result<bool, String>),
+    TrayLaunched(TrayLaunch),
+    Key(Key),
+    DismissToast,
+}
+
+/// Where recording stands, for the header pill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecStatus {
+    /// The recording is being written: `kept` = how far back it reaches. `holder` is
+    /// the lock holder's own note (`<db>.lock.holder`, e.g. "gpuviewer-tray" or
+    /// "gpuviewer") when one is readable — so the pill never credits the tray with a
+    /// recording another gpuviewer is writing while the tray's child waits its turn.
+    Recording {
+        kept_ms: u64,
+        holder: Option<String>,
+    },
+    Paused(String),
+    Off(String),
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RangeCache {
+    pub dev: Option<DeviceId>,
+    pub range: Option<Range>,
+    pub fetched_ms: u64,
+    pub tier: Option<Tier>,
+    pub rows: Vec<SampleRollup>,
+    /// Recorded events in the window (the live feed only covers this session).
+    pub events: Vec<Event>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Replay {
+    pub at: u64,
+    pub span: Option<(u64, u64)>,
+    pub devices: Vec<DeviceRow>,
+    pub sel: usize,
+    /// Window rows for the selected device.
+    pub window: (u64, u64),
+    pub tier: Option<Tier>,
+    pub rows: Vec<SampleRollup>,
+    /// The bucket at the cursor, per device (cards).
+    pub at_rows: Vec<Option<SampleRollup>>,
+    pub procs: Vec<ProcessRollup>,
+    pub events: Vec<Event>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Timeline {
+    pub zoom: usize,
+    /// Right edge; `None` follows now.
+    pub end: Option<u64>,
+    pub strips: Vec<(DeviceRow, Tier, Vec<SampleRollup>)>,
+    pub events: Vec<Event>,
+    pub window: (u64, u64),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReportState {
+    pub span: &'static str,
+    pub loading: bool,
+    pub result: Option<Result<Report, String>>,
+}
+
+pub struct App {
+    pub opts: Options,
+    pub settings: Settings,
+    pub system_dark: bool,
+    pub model: LiveModel,
+    pub screen: Screen,
+    /// Where Back/Esc returns from the record/settings screens.
+    pub prev_screen: Screen,
+    pub sel: usize,
+    pub range: Range,
+    pub proc_tab: ProcTab,
+    pub filter: String,
+    pub sort: (Col, bool),
+    pub sel_proc: Option<ProcKey>,
+    pub feed_filter: FeedFilter,
+    pub db_path: Option<PathBuf>,
+    pub db: Option<Db>,
+    pub db_error: Option<String>,
+    pub gpuviewer_bin: Option<PathBuf>,
+    pub tray_bin: Option<PathBuf>,
+    pub tray: Option<TrayLaunch>,
+    pub autostart: Option<Result<bool, String>>,
+    pub child: ChildState,
+    pub notes: Vec<String>,
+    pub rec: RecStatus,
+    pub range_cache: RangeCache,
+    pub replay: Replay,
+    pub timeline: Timeline,
+    pub report: ReportState,
+    pub record: Option<RecordData>,
+    pub toast: Option<(String, bool, u64)>,
+    /// Tests pin the wall clock.
+    pub fixed_now: Option<u64>,
+    last_db_poll: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChildState {
+    Starting,
+    Running(u32),
+    Exited(String),
+    Failed(String),
+    /// No child (tests, screenshots).
+    Detached,
+}
+
+impl App {
+    /// The real boot: settings, binaries, the recording, the tray, the OS theme.
+    pub fn boot(opts: Options) -> (App, Task<Message>) {
+        let settings = Settings::load();
+        let mut app = App::with(opts, settings);
+        app.gpuviewer_bin = cli::resolve_gpuviewer(&app.opts);
+        app.tray_bin = cli::resolve_tray();
+        app.child = ChildState::Starting;
+        app.open_db();
+        let mut tasks =
+            vec![iced::system::theme().map(|m| Message::SystemDark(m == iced::theme::Mode::Dark))];
+        if app.tray_owns_recording() {
+            let (bin, args) = (
+                app.tray_bin.clone(),
+                app.opts.tray_args(app.gpuviewer_bin.as_deref()),
+            );
+            tasks.push(Task::perform(
+                procs::blocking(move || Ok(procs::launch_tray(bin, args))),
+                |r| Message::TrayLaunched(r.unwrap_or_else(TrayLaunch::Failed)),
+            ));
+        }
+        if let Some(bin) = app.tray_bin.clone() {
+            let src = app.opts.source_args();
+            tasks.push(Task::perform(
+                procs::blocking(move || procs::tray_autostart(&bin, &src, None)),
+                Message::Autostart,
+            ));
+        }
+        (app, Task::batch(tasks))
+    }
+
+    /// A bare app (tests and screenshots): no child, no tray, nothing spawned.
+    pub fn with(opts: Options, settings: Settings) -> App {
+        let db_path = opts.db_path();
+        App {
+            opts,
+            settings,
+            system_dark: true,
+            model: LiveModel::default(),
+            screen: Screen::Live,
+            prev_screen: Screen::Live,
+            sel: 0,
+            range: Range::M15,
+            proc_tab: ProcTab::Running,
+            filter: String::new(),
+            sort: (Col::Vram, true),
+            sel_proc: None,
+            feed_filter: FeedFilter::All,
+            db_path,
+            db: None,
+            db_error: None,
+            gpuviewer_bin: None,
+            tray_bin: None,
+            tray: None,
+            autostart: None,
+            child: ChildState::Detached,
+            notes: Vec::new(),
+            rec: RecStatus::Unknown,
+            range_cache: RangeCache::default(),
+            replay: Replay::default(),
+            timeline: Timeline::default(),
+            report: ReportState {
+                span: "24h",
+                ..Default::default()
+            },
+            record: None,
+            toast: None,
+            fixed_now: None,
+            last_db_poll: 0,
+        }
+    }
+
+    pub fn now(&self) -> u64 {
+        self.fixed_now.unwrap_or_else(now_ms)
+    }
+
+    pub fn pal(&self) -> Pal {
+        Pal::for_dark(match self.settings.theme {
+            ThemePref::Auto => self.system_dark,
+            ThemePref::Dark => true,
+            ThemePref::Light => false,
+        })
+    }
+
+    pub fn interval_ms(&self) -> u64 {
+        self.opts.interval_ms.unwrap_or(self.settings.interval_ms)
+    }
+
+    /// Recording is the tray's job unless `--no-tray` or the setting says otherwise.
+    pub fn tray_owns_recording(&self) -> bool {
+        !self.opts.no_tray && self.settings.keep_tray
+    }
+
+    pub fn child_spec(&self) -> ChildSpec {
+        ChildSpec {
+            bin: self.gpuviewer_bin.clone(),
+            args: self
+                .opts
+                .child_args(self.interval_ms(), !self.tray_owns_recording()),
+        }
+    }
+
+    pub fn open_db(&mut self) {
+        let Some(p) = self.db_path.clone() else {
+            self.db_error = Some("no data directory ($HOME unset)".into());
+            return;
+        };
+        match Db::open(&p) {
+            Ok(db) => {
+                self.db = Some(db);
+                self.db_error = None;
+            }
+            Err(e) => self.db_error = Some(e),
+        }
+    }
+
+    /// Re-derive the recording status from the database itself (the honest source: what
+    /// is actually being written), plus what we know about who should be writing it.
+    pub fn refresh_rec_status(&mut self) {
+        let now = self.now();
+        if self.db.is_none() {
+            self.open_db();
+        }
+        let span = self.db.as_ref().and_then(Db::span);
+        let fresh = |b: u64| now.saturating_sub(b) <= 90_000;
+        // The holder note is only meaningful while rows are still landing (a note left
+        // by a holder that has since exited is stale by construction).
+        let holder = match span {
+            Some((_, b)) if fresh(b) => self
+                .db_path
+                .as_deref()
+                .and_then(gpuviewer_history::store::lock_holder),
+            _ => None,
+        };
+        self.rec = match (self.tray_owns_recording(), span) {
+            (false, _) => match self.model.child_recording {
+                ChildRecording::Recording => RecStatus::Recording {
+                    kept_ms: span.map_or(0, |(a, _)| now.saturating_sub(a)),
+                    holder: None,
+                },
+                ChildRecording::Degraded => RecStatus::Off("history writes are failing".into()),
+                ChildRecording::Stopped => RecStatus::Off("recording stopped".into()),
+                // Our child never announced a recording, yet rows are landing and someone
+                // holds the lock: it lost the lock to that recorder (e.g. the tray).
+                ChildRecording::Unknown => match (span, holder) {
+                    (Some((a, _)), Some(h)) => RecStatus::Recording {
+                        kept_ms: now.saturating_sub(a),
+                        holder: Some(h),
+                    },
+                    _ => RecStatus::Unknown,
+                },
+            },
+            // The 10s buckets land when they close: fresh = within ~90 s.
+            (true, Some((a, b))) if fresh(b) => RecStatus::Recording {
+                kept_ms: now.saturating_sub(a),
+                holder,
+            },
+            (true, Some((_, b))) => RecStatus::Off(format!(
+                "last recorded {} ago — is gpuviewer-tray running (or paused)?",
+                crate::fmt::dur(now.saturating_sub(b))
+            )),
+            (true, None) => match &self.tray {
+                Some(TrayLaunch::NotFound) => {
+                    RecStatus::Off("gpuviewer-tray was not found — nothing is recording".into())
+                }
+                Some(TrayLaunch::Failed(e)) => RecStatus::Off(format!("tray failed: {e}")),
+                _ => RecStatus::Paused("starting — no rows recorded yet".into()),
+            },
+        };
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            Subscription::run(procs::heartbeat_stream).map(|()| Message::Heartbeat),
+            keyboard::listen().filter_map(|e| match e {
+                keyboard::Event::KeyPressed { key, .. } => Some(Message::Key(key)),
+                _ => None,
+            }),
+            iced::system::theme_changes()
+                .map(|m| Message::SystemDark(m == iced::theme::Mode::Dark)),
+        ];
+        if !matches!(self.child, ChildState::Detached) {
+            subs.push(
+                Subscription::run_with(self.child_spec(), procs::child_stream).map(Message::Feed),
+            );
+        }
+        Subscription::batch(subs)
+    }
+
+    pub fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::Feed(f) => self.on_feed(f),
+            Message::Heartbeat => {
+                let now = self.now();
+                if now.saturating_sub(self.last_db_poll) >= 10_000 {
+                    self.last_db_poll = now;
+                    self.refresh_rec_status();
+                    if self.screen == Screen::Live {
+                        self.refresh_range(false);
+                    }
+                    // A running process's record keeps growing: rebuild it.
+                    if self.screen == Screen::Record {
+                        if let Some(k) = self
+                            .record
+                            .as_ref()
+                            .filter(|r| r.running)
+                            .and_then(|r| r.key.clone())
+                        {
+                            self.open_record(k);
+                        }
+                    }
+                }
+                if self
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| now.saturating_sub(t.2) > 8_000)
+                {
+                    self.toast = None;
+                }
+            }
+            Message::SystemDark(d) => self.system_dark = d,
+            Message::Nav(s) => return self.nav(s),
+            Message::SelectDevice(i) => {
+                if self.screen == Screen::Replay {
+                    self.replay.sel = i;
+                    self.load_replay();
+                } else {
+                    self.sel = i;
+                    if self.screen == Screen::Overview {
+                        self.screen = Screen::Live;
+                    }
+                    self.refresh_range(true);
+                }
+            }
+            Message::Range(r) => {
+                self.range = r;
+                self.refresh_range(true);
+            }
+            Message::ProcTab(t) => self.proc_tab = t,
+            Message::Filter(f) => self.filter = f,
+            Message::Sort(c) => {
+                self.sort = if self.sort.0 == c {
+                    (c, !self.sort.1)
+                } else {
+                    (c, !matches!(c, Col::Pid | Col::Process | Col::User))
+                };
+            }
+            Message::SelectProc(k) => self.sel_proc = Some(k),
+            Message::OpenProc(k) => self.open_record(k),
+            Message::OpenRecorded(dev, pid, at) => {
+                self.open_record(ProcKey {
+                    dev,
+                    pid,
+                    first_seen_ms: at,
+                });
+            }
+            Message::FeedFilter(f) => self.feed_filter = f,
+            Message::Rewind(dev, at) => self.rewind(dev, at),
+            Message::TlZoom(z) => {
+                self.timeline.zoom = z.min(ZOOMS.len() - 1);
+                self.load_timeline();
+            }
+            Message::TlPan(dir) => {
+                let span = ZOOMS[self.timeline.zoom].0;
+                let end = self.timeline.end.unwrap_or_else(|| self.now());
+                let new = (end as i64 + dir * span as i64 / 2).max(span as i64) as u64;
+                self.timeline.end = (new < self.now()).then_some(new);
+                self.load_timeline();
+            }
+            Message::TlNow => {
+                self.timeline.end = None;
+                self.load_timeline();
+            }
+            Message::ReplayAt(t) => {
+                self.replay.at = t;
+                self.load_replay();
+            }
+            Message::ReplayStep(d) => {
+                let (a, b) = self.replay.span.unwrap_or((0, u64::MAX));
+                self.replay.at = ((self.replay.at as i64 + d).max(0) as u64).clamp(a, b);
+                self.load_replay();
+            }
+            Message::ReplayEvent(next) => {
+                let at = self.replay.at;
+                let evs = self.db.as_ref().map(|db| {
+                    if next {
+                        db.events(at + 1, self.now())
+                    } else {
+                        db.events(0, at.saturating_sub(1))
+                    }
+                });
+                let pick = evs.and_then(|v| {
+                    let v: Vec<_> = v
+                        .into_iter()
+                        .filter(|e| e.kind != EventKind::ProcessAttached)
+                        .collect();
+                    if next {
+                        v.first().cloned()
+                    } else {
+                        v.last().cloned()
+                    }
+                });
+                if let Some(e) = pick {
+                    self.replay.at = e.ts_ms;
+                    if let Some(i) = self
+                        .replay
+                        .devices
+                        .iter()
+                        .position(|d| d.device_id == e.device)
+                    {
+                        self.replay.sel = i;
+                    }
+                    self.load_replay();
+                }
+            }
+            Message::Export => return self.export(),
+            Message::Exported(r) => {
+                let now = self.now();
+                self.toast = Some(match r {
+                    Ok(p) => (format!("Exported {p}"), false, now),
+                    Err(e) => (format!("Export failed: {e}"), true, now),
+                });
+            }
+            Message::ReportSpan(s) => {
+                self.report.span = s;
+                return self.load_report();
+            }
+            Message::ReportLoaded(r) => {
+                self.report.loading = false;
+                self.report.result = Some(r);
+            }
+            Message::SetTheme(t) => {
+                self.settings.theme = t;
+                self.save_settings();
+            }
+            Message::SetMemUnits(u) => {
+                self.settings.units.mem = u;
+                self.save_settings();
+            }
+            Message::SetTempUnits(u) => {
+                self.settings.units.temp = u;
+                self.save_settings();
+            }
+            Message::SetInterval(ms) => {
+                // A new spec restarts the child at the new cadence.
+                self.settings.interval_ms = ms;
+                self.save_settings();
+            }
+            Message::SetKeepTray(on) => {
+                self.settings.keep_tray = on;
+                self.save_settings();
+                if self.tray_owns_recording() && !matches!(self.child, ChildState::Detached) {
+                    let (bin, args) = (
+                        self.tray_bin.clone(),
+                        self.opts.tray_args(self.gpuviewer_bin.as_deref()),
+                    );
+                    return Task::perform(
+                        procs::blocking(move || Ok(procs::launch_tray(bin, args))),
+                        |r| Message::TrayLaunched(r.unwrap_or_else(TrayLaunch::Failed)),
+                    );
+                }
+            }
+            Message::SetAutostart(on) => {
+                let Some(bin) = self.tray_bin.clone() else {
+                    self.autostart = Some(Err("gpuviewer-tray was not found".into()));
+                    return Task::none();
+                };
+                let src = self.opts.source_args();
+                return Task::perform(
+                    procs::blocking(move || procs::tray_autostart(&bin, &src, Some(on))),
+                    Message::Autostart,
+                );
+            }
+            Message::Autostart(r) => self.autostart = Some(r),
+            Message::TrayLaunched(t) => {
+                self.tray = Some(t);
+                self.refresh_rec_status();
+            }
+            Message::Key(k) => return self.on_key(k),
+            Message::DismissToast => self.toast = None,
+        }
+        Task::none()
+    }
+
+    fn on_feed(&mut self, f: Feed) {
+        match f {
+            Feed::Started { pid } => self.child = ChildState::Running(pid),
+            Feed::Line(Line::Frame(fr)) => {
+                let first = self.model.frames == 0;
+                self.model.fold_frame(*fr);
+                if first {
+                    self.refresh_rec_status();
+                }
+            }
+            Feed::Line(Line::Event(e)) => self.model.fold_event(*e),
+            Feed::Line(Line::Ignored) => {}
+            Feed::Note(n) => {
+                self.notes.push(n);
+                if self.notes.len() > 8 {
+                    self.notes.remove(0);
+                }
+            }
+            Feed::Exited(m) => self.child = ChildState::Exited(m),
+            Feed::Failed(m) => self.child = ChildState::Failed(m),
+        }
+    }
+
+    fn on_key(&mut self, k: Key) -> Task<Message> {
+        match k {
+            Key::Named(Named::Escape) => match self.screen {
+                Screen::Record | Screen::Settings => self.screen = self.prev_screen,
+                Screen::Replay | Screen::Timeline | Screen::Report | Screen::Overview => {
+                    self.screen = Screen::Live
+                }
+                Screen::Live => {
+                    if !self.filter.is_empty() {
+                        self.filter.clear();
+                    }
+                }
+            },
+            Key::Named(Named::Enter) => {
+                if matches!(self.screen, Screen::Live) {
+                    if let Some(k) = self.sel_proc.clone() {
+                        self.open_record(k);
+                    }
+                }
+            }
+            Key::Named(Named::ArrowDown) | Key::Named(Named::ArrowUp)
+                if self.screen == Screen::Live =>
+            {
+                let keys = crate::view::procs::visible_keys(self);
+                if keys.is_empty() {
+                    return Task::none();
+                }
+                let cur = self
+                    .sel_proc
+                    .as_ref()
+                    .and_then(|s| keys.iter().position(|k| k == s));
+                let down = matches!(k, Key::Named(Named::ArrowDown));
+                let next = match cur {
+                    None => 0,
+                    Some(i) if down => (i + 1).min(keys.len() - 1),
+                    Some(i) => i.saturating_sub(1),
+                };
+                self.sel_proc = Some(keys[next].clone());
+            }
+            Key::Named(Named::ArrowLeft) if self.screen == Screen::Replay => {
+                return self.update(Message::ReplayStep(-10_000));
+            }
+            Key::Named(Named::ArrowRight) if self.screen == Screen::Replay => {
+                return self.update(Message::ReplayStep(10_000));
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn nav(&mut self, s: Screen) -> Task<Message> {
+        if matches!(s, Screen::Record | Screen::Settings)
+            && !matches!(self.screen, Screen::Record | Screen::Settings)
+        {
+            self.prev_screen = self.screen;
+        }
+        self.screen = s;
+        match s {
+            Screen::Timeline => self.load_timeline(),
+            Screen::Replay => {
+                if self.replay.at == 0 {
+                    let at = self
+                        .db
+                        .as_ref()
+                        .and_then(Db::span)
+                        .map(|(_, b)| b)
+                        .unwrap_or(0);
+                    let dev = self.model.devices.get(self.sel).map(|d| d.id.clone());
+                    self.rewind(dev, at);
+                } else {
+                    self.load_replay();
+                }
+            }
+            Screen::Report => {
+                if self.report.result.is_none() && !self.report.loading {
+                    return self.load_report();
+                }
+            }
+            Screen::Live => self.refresh_range(true),
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn save_settings(&mut self) {
+        if self.fixed_now.is_some() {
+            return; // tests never write the user's config
+        }
+        if let Err(e) = self.settings.save() {
+            self.toast = Some((format!("Settings not saved: {e}"), true, self.now()));
+        }
+    }
+
+    /// (Re)load the recorded rows behind the 1h/24h ranges.
+    pub fn refresh_range(&mut self, force: bool) {
+        let Some(dev) = self.model.devices.get(self.sel).map(|d| d.id.clone()) else {
+            return;
+        };
+        let now = self.now();
+        let c = &self.range_cache;
+        if !force
+            && c.dev.as_ref() == Some(&dev)
+            && c.range == Some(self.range)
+            && now.saturating_sub(c.fetched_ms) < 30_000
+        {
+            return;
+        }
+        if self.db.is_none() {
+            self.open_db();
+        }
+        let Some(db) = &self.db else {
+            self.range_cache = RangeCache {
+                dev: Some(dev),
+                range: Some(self.range),
+                fetched_ms: now,
+                ..Default::default()
+            };
+            return;
+        };
+        let from = now.saturating_sub(self.range.ms());
+        let (tier, rows) = db.rollups_auto(&dev, from, now, now);
+        let events = db.events(from, now);
+        self.range_cache = RangeCache {
+            dev: Some(dev),
+            range: Some(self.range),
+            fetched_ms: now,
+            tier: Some(tier),
+            rows,
+            events,
+        };
+    }
+
+    pub fn rewind(&mut self, dev: Option<DeviceId>, at: u64) {
+        if self.db.is_none() {
+            self.open_db();
+        }
+        if self.db.is_none() {
+            self.toast = Some((
+                "Nothing to rewind: no recording is readable yet.".into(),
+                true,
+                self.now(),
+            ));
+            return;
+        }
+        if !matches!(self.screen, Screen::Replay) {
+            self.prev_screen = self.screen;
+        }
+        self.screen = Screen::Replay;
+        self.replay.at = at;
+        self.replay.devices = self.db.as_ref().map(Db::devices).unwrap_or_default();
+        if let Some(d) = dev {
+            if let Some(i) = self.replay.devices.iter().position(|r| r.device_id == d) {
+                self.replay.sel = i;
+            }
+        }
+        self.load_replay();
+    }
+
+    pub fn load_replay(&mut self) {
+        let Some(db) = &self.db else { return };
+        let r = &mut self.replay;
+        if r.devices.is_empty() {
+            r.devices = db.devices();
+        }
+        r.span = db.span();
+        if let Some((a, b)) = r.span {
+            r.at = r.at.clamp(a, b);
+        }
+        r.sel = r.sel.min(r.devices.len().saturating_sub(1));
+        let at = r.at;
+        let (from, to) = (at.saturating_sub(45 * 60_000), at + 15 * 60_000);
+        r.window = (from, to);
+        r.rows.clear();
+        r.procs.clear();
+        r.at_rows.clear();
+        let now = self.fixed_now.unwrap_or_else(now_ms);
+        for (i, d) in r.devices.iter().enumerate() {
+            let rows = db.rollups(
+                &d.device_id,
+                at.saturating_sub(20_000),
+                at + 10_000,
+                Tier::TenSec,
+            );
+            let at_row = rows
+                .iter()
+                .rev()
+                .find(|x| x.bucket_ms <= at)
+                .or(rows.first())
+                .cloned();
+            r.at_rows.push(at_row);
+            if i == r.sel {
+                let (tier, rows) = db.rollups_auto(&d.device_id, from, to, now.max(to));
+                r.tier = Some(tier);
+                r.rows = rows;
+                r.procs = db.processes_at(&d.device_id, at);
+            }
+        }
+        r.events = db.events(from, to);
+    }
+
+    pub fn load_timeline(&mut self) {
+        if self.db.is_none() {
+            self.open_db();
+        }
+        let Some(db) = &self.db else { return };
+        let now = self.now();
+        let span = ZOOMS[self.timeline.zoom].0;
+        let end = self.timeline.end.unwrap_or(now);
+        let from = end.saturating_sub(span);
+        let tier = if self.timeline.zoom == 0 || span <= 3 * 3_600_000 {
+            Tier::TenSec
+        } else {
+            Tier::OneMin
+        };
+        self.timeline.window = (from, end);
+        self.timeline.strips = db
+            .devices()
+            .into_iter()
+            .map(|d| {
+                let mut rows = db.rollups(&d.device_id, from, end, tier);
+                let mut t = tier;
+                if rows.is_empty() && tier == Tier::TenSec {
+                    t = Tier::OneMin;
+                    rows = db.rollups(&d.device_id, from, end, t);
+                }
+                (d, t, rows)
+            })
+            .collect();
+        self.timeline.events = db.events(from, end);
+    }
+
+    fn load_report(&mut self) -> Task<Message> {
+        let Some(bin) = self.gpuviewer_bin.clone() else {
+            self.report.result = Some(Err("the gpuviewer binary was not found".into()));
+            return Task::none();
+        };
+        self.report.loading = true;
+        let args = self.opts.report_args(self.report.span);
+        Task::perform(
+            procs::blocking(move || {
+                procs::run_capture(&bin, &args).and_then(|out| wire::parse_report(&out))
+            }),
+            Message::ReportLoaded,
+        )
+    }
+
+    pub fn open_record(&mut self, key: ProcKey) {
+        if self.db.is_none() {
+            self.open_db();
+        }
+        let live = self.model.ledger.find(&key);
+        let device = self.model.device(&key.dev);
+        let label = self.device_label(&key.dev);
+        let extra: Vec<Event> = self.model.events.iter().cloned().collect();
+        self.record = Some(record::build(
+            &key,
+            live,
+            device,
+            label,
+            self.db.as_ref(),
+            &extra,
+        ));
+        if !matches!(self.screen, Screen::Record) {
+            self.prev_screen = self.screen;
+        }
+        self.screen = Screen::Record;
+    }
+
+    pub fn device_label(&self, id: &DeviceId) -> String {
+        if let Some(i) = self.model.device_index(id) {
+            return format!("GPU{i} {}", self.model.devices[i].name);
+        }
+        let rows = self.db.as_ref().map(Db::devices).unwrap_or_default();
+        rows.iter()
+            .position(|d| d.device_id == *id)
+            .map(|i| format!("GPU{i} {}", rows[i].name))
+            .unwrap_or_else(|| id.0.clone())
+    }
+
+    fn export(&mut self) -> Task<Message> {
+        let Some(r) = &self.record else {
+            return Task::none();
+        };
+        let Some(bin) = self.gpuviewer_bin.clone() else {
+            self.toast = Some((
+                "Export needs the gpuviewer binary (not found)".into(),
+                true,
+                self.now(),
+            ));
+            return Task::none();
+        };
+        let Some(dir) = cli::downloads_dir() else {
+            self.toast = Some((
+                "No Downloads or data folder to export into".into(),
+                true,
+                self.now(),
+            ));
+            return Task::none();
+        };
+        let now = self.now();
+        let safe: String = r
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let out = dir.join(format!(
+            "gpuviewer-{}-{}-{}.gpvr",
+            if safe.is_empty() {
+                "process".into()
+            } else {
+                safe
+            },
+            r.pid,
+            crate::fmt::file_stamp(r.first_ms)
+        ));
+        let args = self
+            .opts
+            .export_args(r.first_ms, r.last_ms.min(now), now, &out);
+        Task::perform(
+            procs::blocking(move || {
+                procs::run_capture(&bin, &args).map(|_| out.display().to_string())
+            }),
+            Message::Exported,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::tests::{frame, sample};
+
+    #[test]
+    fn interval_and_recording_owner_drive_the_child_spec() {
+        let mut app = App::with(Options::default(), Settings::default());
+        app.gpuviewer_bin = Some(PathBuf::from("/x/gpuviewer"));
+        assert!(app.child_spec().args.contains(&"--no-persist".to_string()));
+        app.settings.keep_tray = false;
+        assert!(!app.child_spec().args.contains(&"--no-persist".to_string()));
+        app.settings.interval_ms = 2000;
+        assert!(app
+            .child_spec()
+            .args
+            .windows(2)
+            .any(|w| w == ["--interval", "2000"]));
+        let o = Options {
+            interval_ms: Some(500),
+            no_tray: true,
+            ..Default::default()
+        };
+        let app = App::with(o, Settings::default());
+        assert!(!app.tray_owns_recording());
+        assert_eq!(app.interval_ms(), 500);
+    }
+
+    #[test]
+    fn keys_and_sorting() {
+        let mut app = App::with(Options::default(), Settings::default());
+        app.fixed_now = Some(10_000);
+        let _ = app.update(Message::Sort(Col::Vram));
+        assert_eq!(app.sort, (Col::Vram, false), "same column flips");
+        let _ = app.update(Message::Sort(Col::Process));
+        assert_eq!(
+            app.sort,
+            (Col::Process, false),
+            "text columns start ascending"
+        );
+        let _ = app.update(Message::Nav(Screen::Settings));
+        let _ = app.update(Message::Key(Key::Named(Named::Escape)));
+        assert_eq!(app.screen, Screen::Live);
+        app.filter = "py".into();
+        let _ = app.update(Message::Key(Key::Named(Named::Escape)));
+        assert!(app.filter.is_empty(), "Esc clears the filter first");
+    }
+
+    #[test]
+    fn feed_folds_and_reports_child_state() {
+        let mut app = App::with(Options::default(), Settings::default());
+        app.fixed_now = Some(1000);
+        let _ = app.update(Message::Feed(Feed::Started { pid: 42 }));
+        assert_eq!(app.child, ChildState::Running(42));
+        let _ = app.update(Message::Feed(Feed::Line(Line::Frame(Box::new(frame(
+            1000,
+            Some(sample(1000, 50.0, Some(false), 2000)),
+            Some(vec![]),
+        ))))));
+        assert_eq!(app.model.frames, 1);
+        let _ = app.update(Message::Feed(Feed::Exited("gone".into())));
+        assert_eq!(app.child, ChildState::Exited("gone".into()));
+    }
+
+    #[test]
+    fn recording_status_comes_from_the_database() {
+        let path = crate::history::tests::scratch("recstatus");
+        let t0 = 1_780_000_000_000u64;
+        crate::history::tests::seed(&path, t0, t0 + 120_000, None);
+        let mut app = App::with(
+            Options {
+                db: Some(path.clone()),
+                mock: true,
+                ..Default::default()
+            },
+            Settings::default(),
+        );
+        app.fixed_now = Some(t0 + 150_000);
+        app.refresh_rec_status();
+        assert!(matches!(app.rec, RecStatus::Recording { kept_ms, .. } if kept_ms >= 140_000));
+        app.fixed_now = Some(t0 + 3_600_000);
+        app.refresh_rec_status();
+        assert!(matches!(&app.rec, RecStatus::Off(m) if m.contains("last recorded")));
+        // Rewind opens replay at the moment, with rows around it.
+        let _ = app.update(Message::Rewind(None, t0 + 60_000));
+        assert_eq!(app.screen, Screen::Replay);
+        assert!(!app.replay.rows.is_empty());
+        assert_eq!(app.replay.devices.len(), 3);
+        let _ = app.update(Message::ReplayStep(-3_600_000));
+        let (first, _) = app.replay.span.expect("span");
+        assert!(
+            first <= t0 && t0 - first < 60_000,
+            "span starts at the first bucket"
+        );
+        assert_eq!(app.replay.at, first, "clamped to the recording");
+        let _ = app.update(Message::Nav(Screen::Timeline));
+        assert_eq!(app.timeline.strips.len(), 3);
+    }
+}

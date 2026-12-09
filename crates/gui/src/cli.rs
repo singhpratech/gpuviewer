@@ -1,0 +1,332 @@
+//! Command line, binary resolution, and the argument lists for the processes the GUI
+//! runs: the live `gpuviewer --json` child, the recording tray, and the `report` /
+//! `export` subcommands.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Simulated GPUs (`gpuviewer --mock`), reading `history-mock.db`.
+    pub mock: bool,
+    /// Explicit history database (passed to every child, read for history screens).
+    pub db: Option<PathBuf>,
+    /// Do not start `gpuviewer-tray`; the GUI's own child records instead.
+    pub no_tray: bool,
+    /// Tick interval override (else Settings → Refresh interval).
+    pub interval_ms: Option<u64>,
+    /// Explicit `gpuviewer` binary.
+    pub gpuviewer: Option<PathBuf>,
+}
+
+pub enum Parsed {
+    Run(Options),
+    Help,
+    Version,
+}
+
+pub fn help_text() -> String {
+    format!(
+        "gpuviewer-gui {} — the GPU task manager that remembers\n\n\
+         Live dashboard, timeline, replay, process records and reports over gpuviewer's\n\
+         recording. Live data comes from a `gpuviewer --json` child; recording is the\n\
+         tray's job (gpuviewer-tray is started if it is not running), so closing this\n\
+         window never stops the flight recorder.\n\n\
+         USAGE: gpuviewer-gui [--mock] [--db <path>] [--no-tray] [--interval <ms>]\n\
+         \x20                    [--gpuviewer <path>]\n\n\
+         \x20 --mock              simulated GPUs (history-mock.db)\n\
+         \x20 --db <path>         history database to read (and record into)\n\
+         \x20 --no-tray           don't start the tray; this window's child records instead\n\
+         \x20                     (recording then stops when the window closes)\n\
+         \x20 --interval <ms>     collector tick interval (default: Settings, else 1000)\n\
+         \x20 --gpuviewer <path>  the gpuviewer binary (default: $GPUVIEWER_BIN, then the one\n\
+         \x20                     next to this executable, then PATH)\n\
+         \x20 --version, -V       print version and exit\n\
+         \x20 --help, -h          show this help",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
+    let mut o = Options::default();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let mut value = |flag: &str| it.next().ok_or_else(|| format!("{flag} needs a value"));
+        match a.as_str() {
+            "--mock" => o.mock = true,
+            "--no-tray" => o.no_tray = true,
+            "--db" => o.db = Some(PathBuf::from(value("--db")?)),
+            "--gpuviewer" => o.gpuviewer = Some(PathBuf::from(value("--gpuviewer")?)),
+            "--interval" => {
+                let v = value("--interval")?;
+                let ms = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("--interval: invalid value {v:?}: {e}"))?;
+                o.interval_ms = Some(ms);
+            }
+            "--help" | "-h" => return Ok(Parsed::Help),
+            "--version" | "-V" => return Ok(Parsed::Version),
+            other => return Err(format!("unknown flag: {other} (see --help)")),
+        }
+    }
+    Ok(Parsed::Run(o))
+}
+
+impl Options {
+    /// `--mock` / `--db` — the data source every child must agree on.
+    pub fn source_args(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if self.mock {
+            v.push("--mock".into());
+        }
+        if let Some(db) = &self.db {
+            v.push("--db".into());
+            v.push(db.display().to_string());
+        }
+        v
+    }
+
+    /// The live child. `record` = the GUI's child holds the recording (no tray);
+    /// otherwise `--no-persist`, so it never contends for the tray recorder's lock.
+    pub fn child_args(&self, interval_ms: u64, record: bool) -> Vec<String> {
+        let mut v: Vec<String> = vec!["--json".into()];
+        v.extend(self.source_args());
+        v.push("--interval".into());
+        v.push(interval_ms.to_string());
+        if !record {
+            v.push("--no-persist".into());
+        }
+        v
+    }
+
+    /// The tray: same data source, and the binary we resolved so it records with the
+    /// same build.
+    pub fn tray_args(&self, gpuviewer: Option<&Path>) -> Vec<String> {
+        let mut v = self.source_args();
+        if let Some(ms) = self.interval_ms {
+            v.push("--interval".into());
+            v.push(ms.to_string());
+        }
+        if let Some(g) = gpuviewer {
+            v.push("--gpuviewer".into());
+            v.push(g.display().to_string());
+        }
+        v
+    }
+
+    pub fn report_args(&self, since: &str) -> Vec<String> {
+        let mut v = vec![
+            "report".to_string(),
+            "--json".into(),
+            "--since".into(),
+            since.into(),
+        ];
+        v.extend(self.source_args());
+        v
+    }
+
+    /// `export` takes relative specs ("Ns" ago); the window is widened to whole seconds
+    /// so it always contains `[from_ms, to_ms]`.
+    pub fn export_args(&self, from_ms: u64, to_ms: u64, now_ms: u64, out: &Path) -> Vec<String> {
+        let ago = |t: u64| (now_ms.saturating_sub(t)).div_ceil(1000);
+        let since = ago(from_ms) + 1;
+        let until = (now_ms.saturating_sub(to_ms)) / 1000;
+        let mut v = vec![
+            "export".to_string(),
+            "--since".into(),
+            format!("{since}s"),
+            "--until".into(),
+            format!("{until}s"),
+        ];
+        v.extend(self.source_args());
+        v.push(out.display().to_string());
+        v
+    }
+
+    /// The history database the GUI reads.
+    pub fn db_path(&self) -> Option<PathBuf> {
+        self.db
+            .clone()
+            .or_else(|| crate::history::default_path(self.mock))
+    }
+}
+
+pub const GPUVIEWER_EXE: &str = if cfg!(windows) {
+    "gpuviewer.exe"
+} else {
+    "gpuviewer"
+};
+pub const TRAY_EXE: &str = if cfg!(windows) {
+    "gpuviewer-tray.exe"
+} else {
+    "gpuviewer-tray"
+};
+
+/// Resolve a sibling binary: explicit flag, then the env override, then next to this
+/// executable (the packaged layout), then `PATH`.
+pub fn resolve(
+    exe_name: &str,
+    flag: Option<&Path>,
+    env: Option<OsString>,
+    self_exe: Option<&Path>,
+    path_var: Option<OsString>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(f) = flag {
+        return Some(f.to_path_buf());
+    }
+    if let Some(e) = env.filter(|e| !e.is_empty()) {
+        return Some(PathBuf::from(e));
+    }
+    if let Some(sib) = self_exe.and_then(Path::parent).map(|d| d.join(exe_name)) {
+        if exists(&sib) {
+            return Some(sib);
+        }
+    }
+    std::env::split_paths(&path_var?)
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.join(exe_name))
+        .find(|c| exists(c))
+}
+
+pub fn is_executable(p: &Path) -> bool {
+    let Ok(md) = std::fs::metadata(p) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        md.is_file() && md.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        md.is_file()
+    }
+}
+
+pub fn resolve_gpuviewer(o: &Options) -> Option<PathBuf> {
+    resolve(
+        GPUVIEWER_EXE,
+        o.gpuviewer.as_deref(),
+        std::env::var_os("GPUVIEWER_BIN"),
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("PATH"),
+        is_executable,
+    )
+}
+
+pub fn resolve_tray() -> Option<PathBuf> {
+    resolve(
+        TRAY_EXE,
+        None,
+        std::env::var_os("GPUVIEWER_TRAY_BIN"),
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("PATH"),
+        is_executable,
+    )
+}
+
+/// Where "Export .gpvr" writes (no save dialog — that would need a native file-dialog
+/// dependency): the user's Downloads folder, else the data directory.
+pub fn downloads_dir() -> Option<PathBuf> {
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        std::env::var_os("HOME")
+    }
+    .filter(|v| !v.is_empty())
+    .map(PathBuf::from);
+    if let Some(d) = home.map(|h| h.join("Downloads")).filter(|d| d.is_dir()) {
+        return Some(d);
+    }
+    gpuviewer_history::store::default_data_dir().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(a: &[&str]) -> Options {
+        match parse(a.iter().map(|s| s.to_string())).unwrap() {
+            Parsed::Run(o) => o,
+            _ => panic!("run expected"),
+        }
+    }
+
+    #[test]
+    fn parses_flags_and_rejects_junk() {
+        let o = opts(&["--mock", "--db", "/x.db", "--no-tray", "--interval", "500"]);
+        assert!(o.mock && o.no_tray);
+        assert_eq!(o.db.as_deref(), Some(Path::new("/x.db")));
+        assert_eq!(o.interval_ms, Some(500));
+        assert!(parse(["--json".to_string()]).is_err());
+        assert!(parse(["--interval".to_string(), "x".into()]).is_err());
+        assert!(matches!(parse(["-h".to_string()]), Ok(Parsed::Help)));
+    }
+
+    #[test]
+    fn child_never_contends_for_the_trays_lock_unless_it_records() {
+        let o = opts(&["--mock"]);
+        assert_eq!(
+            o.child_args(1000, false),
+            ["--json", "--mock", "--interval", "1000", "--no-persist"]
+        );
+        assert!(!o
+            .child_args(1000, true)
+            .contains(&"--no-persist".to_string()));
+        assert_eq!(
+            opts(&["--db", "/h.db"]).tray_args(Some(Path::new("/opt/gpuviewer"))),
+            ["--db", "/h.db", "--gpuviewer", "/opt/gpuviewer"]
+        );
+        assert_eq!(
+            o.report_args("24h"),
+            ["report", "--json", "--since", "24h", "--mock"]
+        );
+    }
+
+    #[test]
+    fn export_window_always_contains_the_run() {
+        let o = Options::default();
+        let now = 1_000_000_000;
+        let a = o.export_args(now - 3_600_500, now - 60_400, now, Path::new("/o.gpvr"));
+        // since 3601+1 s ago (ceil, plus a second of margin), until 60 s ago (floor).
+        assert_eq!(
+            a,
+            ["export", "--since", "3602s", "--until", "60s", "/o.gpvr"]
+        );
+    }
+
+    #[test]
+    fn resolution_order() {
+        let exe = Path::new("/opt/gv/gpuviewer-gui");
+        let sib = Path::new("/opt/gv").join(GPUVIEWER_EXE);
+        let all = |_: &Path| true;
+        assert_eq!(
+            resolve(
+                GPUVIEWER_EXE,
+                Some(Path::new("/f")),
+                None,
+                Some(exe),
+                None,
+                all
+            ),
+            Some(PathBuf::from("/f"))
+        );
+        assert_eq!(
+            resolve(GPUVIEWER_EXE, None, Some("".into()), Some(exe), None, all),
+            Some(sib)
+        );
+        let path = std::env::join_paths(["/usr/bin"]).ok();
+        let in_path = Path::new("/usr/bin").join(GPUVIEWER_EXE);
+        let want = in_path.clone();
+        assert_eq!(
+            resolve(GPUVIEWER_EXE, None, None, Some(exe), path, move |p| p
+                == want),
+            Some(in_path)
+        );
+        assert_eq!(
+            resolve(GPUVIEWER_EXE, None, None, Some(exe), None, |_| false),
+            None
+        );
+    }
+}

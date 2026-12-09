@@ -1,0 +1,159 @@
+//! "What happened": the narrated event feed, FACT/LIKELY chips, the facts/warnings
+//! filter, and each event's evidence one hover away.
+
+use gpuviewer_core::{Confidence, Event, EventKind};
+use iced::widget::{button, column, container, row, Space};
+use iced::{Alignment, Length};
+
+use super::widgets::*;
+use crate::app::{App, FeedFilter, Message};
+use crate::fmt;
+
+pub const MAX_EVENTS: usize = 14;
+
+/// The events the feed shows, newest first, filtered. Live: this session's feed for the
+/// selected device (plus host-wide ones); Replay: the recorded window around the cursor.
+pub fn events(app: &App, replay_at: Option<u64>) -> Vec<Event> {
+    let mut v: Vec<Event> = match replay_at {
+        Some(at) => {
+            let dev = app
+                .replay
+                .devices
+                .get(app.replay.sel)
+                .map(|d| d.device_id.clone());
+            let mut v: Vec<Event> = app
+                .replay
+                .events
+                .iter()
+                .filter(|e| e.ts_ms <= at + 60_000)
+                .filter(|e| dev.as_ref().is_none_or(|d| e.device == *d) || host_wide(e))
+                .cloned()
+                .collect();
+            v.reverse();
+            v
+        }
+        None => {
+            let dev = app.model.devices.get(app.sel).map(|d| d.id.clone());
+            app.model.events_for(dev.as_ref()).cloned().collect()
+        }
+    };
+    v.retain(|e| app.feed_filter.keeps(e));
+    v
+}
+
+fn host_wide(e: &Event) -> bool {
+    matches!(
+        e.kind,
+        EventKind::HostSuspended
+            | EventKind::RecordingStarted
+            | EventKind::RecordingStopped
+            | EventKind::RecordingDegraded
+            | EventKind::CollectorStall
+    )
+}
+
+pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
+    let pal = app.pal();
+    let evs = events(app, replay_at);
+    let seg = |label: &'static str, f: FeedFilter| -> El<'a> {
+        button(t(
+            label,
+            12.0,
+            if app.feed_filter == f {
+                pal.text
+            } else {
+                pal.muted
+            },
+        ))
+        .padding([4, 9])
+        .style(pal.seg(app.feed_filter == f))
+        .on_press(Message::FeedFilter(f))
+        .into()
+    };
+    let head = row![
+        semi("What happened", 14.0, pal.text),
+        Space::new().width(Length::Fill),
+        container(
+            row![
+                seg("All", FeedFilter::All),
+                seg("Warnings", FeedFilter::Warnings),
+                seg("Facts", FeedFilter::Facts)
+            ]
+            .spacing(2)
+        )
+        .padding(2)
+        .style(pal.sunken()),
+    ]
+    .align_y(Alignment::Center);
+    let mut list = column![].spacing(12);
+    for e in evs.iter().take(MAX_EVENTS) {
+        let fact = e.confidence == Confidence::Fact;
+        let mut title = row![
+            dot(sev_color(e.severity, pal), 8.0),
+            mono(fmt::clock(e.ts_ms), 12.0, pal.muted),
+            conf_chip(fact, if fact { "FACT" } else { "LIKELY" }, pal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let dev_name = app.device_label(&e.device);
+        title = title.push(Space::new().width(Length::Fill));
+        let body = column![
+            title,
+            t(e.title.clone(), 13.0, pal.text),
+            t(fmt::ellipsize(&dev_name, 40), 11.0, pal.muted),
+        ]
+        .spacing(4);
+        let ev = format!(
+            "Evidence: {}{}",
+            e.evidence,
+            if fact {
+                ""
+            } else {
+                "\nAn inference — \"likely\", not asserted."
+            }
+        );
+        let item: El<'a> = if replay_at.is_none() && app.db.is_some() {
+            button(body)
+                .padding(0)
+                .style(pal.link_btn())
+                .on_press(Message::Rewind(Some(e.device.clone()), e.ts_ms))
+                .into()
+        } else if replay_at.is_some() {
+            button(body)
+                .padding(0)
+                .style(pal.link_btn())
+                .on_press(Message::ReplayAt(e.ts_ms))
+                .into()
+        } else {
+            body.into()
+        };
+        list = list.push(tip(item, ev, pal));
+    }
+    if evs.len() > MAX_EVENTS {
+        list = list.push(t(
+            format!("+{} more", evs.len() - MAX_EVENTS),
+            12.0,
+            pal.muted,
+        ));
+    }
+    if evs.is_empty() {
+        let msg = match (replay_at, app.feed_filter) {
+            (_, FeedFilter::All) if replay_at.is_some() => "No events recorded around this moment.",
+            (_, FeedFilter::All) => {
+                "Nothing has happened yet this session — quiet is the normal case."
+            }
+            _ => "No events match this filter.",
+        };
+        list = list.push(t(msg, 13.0, pal.muted));
+    }
+    let foot = if replay_at.is_some() {
+        "Click an event to move the cursor there. Hover for the evidence."
+    } else {
+        "FACT = read from the driver. LIKELY = an inference, dashed. Click to rewind; hover for evidence."
+    };
+    container(column![head, list, t(foot, 12.0, pal.muted)].spacing(12))
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(pal.panel())
+        .into()
+}

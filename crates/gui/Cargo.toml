@@ -1,0 +1,28 @@
+[package]
+name = "gpuviewer-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/gpuviewer-gui"
+description = "gpuviewer desktop GUI — the GPU task manager that remembers (live dashboard, timeline, replay, process records)"
+keywords = ["gpu", "nvidia", "monitoring", "gui", "observability"]
+categories = ["gui", "hardware-support", "visualization"]
+
+[[bin]]
+name = "gpuviewer-gui"
+path = "src/main.rs"
+
+[dependencies]
+gpuviewer-core.workspace = true
+gpuviewer-history.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+iced = { version = "=0.14.0", features = ["canvas", "fira-sans"] }
+
+[dev-dependencies]
+iced_test = "=0.14.0"

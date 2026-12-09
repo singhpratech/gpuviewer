@@ -1,0 +1,189 @@
+//! Settings: theme, units, refresh interval, keep-recording-in-tray, start-at-login.
+
+use iced::widget::{button, column, container, row, scrollable, Space};
+use iced::{Alignment, Length};
+
+use super::widgets::*;
+use crate::app::{App, Message};
+use crate::fmt::{MemUnits, TempUnits};
+use crate::settings::INTERVALS;
+use crate::theme::ThemePref;
+
+fn seg<'a, T: PartialEq + Copy>(
+    app: &'a App,
+    opts: &[(T, &'static str)],
+    cur: T,
+    msg: fn(T) -> Message,
+) -> El<'a> {
+    let pal = app.pal();
+    container(
+        row(opts.iter().map(|&(v, label)| {
+            button(t(label, 13.0, if v == cur { pal.text } else { pal.muted }))
+                .padding([6, 12])
+                .style(pal.seg(v == cur))
+                .on_press(msg(v))
+                .into()
+        }))
+        .spacing(2),
+    )
+    .padding(2)
+    .style(pal.sunken())
+    .into()
+}
+
+fn line<'a>(app: &'a App, title: &'static str, sub: String, control: El<'a>) -> El<'a> {
+    let pal = app.pal();
+    row![
+        column![semi(title, 14.0, pal.text), t(sub, 12.0, pal.muted)]
+            .spacing(3)
+            .width(Length::Fill),
+        control
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+pub fn view(app: &App) -> El<'_> {
+    let pal = app.pal();
+    let s = &app.settings;
+    let intervals: Vec<(u64, &'static str)> = INTERVALS
+        .iter()
+        .map(|&ms| {
+            (
+                ms,
+                match ms {
+                    500 => "0.5s",
+                    1000 => "1s",
+                    2000 => "2s",
+                    _ => "5s",
+                },
+            )
+        })
+        .collect();
+    let interval_note = match app.opts.interval_ms {
+        Some(ms) => format!("--interval {ms} overrides this for this run."),
+        None => "How often the live collector samples. Changing it restarts the collector.".into(),
+    };
+    let tray_note = if app.opts.no_tray {
+        "--no-tray is set for this run: this window's collector records, and stops when it closes."
+            .to_string()
+    } else if s.keep_tray {
+        "gpuviewer-tray records in the background; closing this window does not stop recording."
+            .to_string()
+    } else {
+        "Off: this window's collector records instead, and recording stops when the window closes."
+            .to_string()
+    };
+    let autostart: El<'_> = match &app.autostart {
+        Some(Ok(on)) => seg(
+            app,
+            &[(true, "On"), (false, "Off")],
+            *on,
+            Message::SetAutostart,
+        ),
+        Some(Err(e)) => tip(t("unavailable", 13.0, pal.muted), e.clone(), pal),
+        None => t("checking…", 13.0, pal.muted).into(),
+    };
+    let panel = container(
+        column![
+            line(
+                app,
+                "Theme",
+                "Auto follows the system light/dark preference.".into(),
+                seg(app, &[(ThemePref::Auto, "Auto"), (ThemePref::Dark, "Dark"), (ThemePref::Light, "Light")], s.theme, Message::SetTheme)
+            ),
+            line(
+                app,
+                "Memory units",
+                "GiB = 1024³ bytes (what drivers count in); GB = 10⁹.".into(),
+                seg(app, &[(MemUnits::Binary, "GiB"), (MemUnits::Decimal, "GB")], s.units.mem, Message::SetMemUnits)
+            ),
+            line(
+                app,
+                "Temperature",
+                "Thresholds convert too.".into(),
+                seg(app, &[(TempUnits::Celsius, "°C"), (TempUnits::Fahrenheit, "°F")], s.units.temp, Message::SetTempUnits)
+            ),
+            line(app, "Refresh interval", interval_note, seg(app, &intervals, s.interval_ms, Message::SetInterval)),
+            line(
+                app,
+                "Keep recording in the tray",
+                tray_note,
+                seg(app, &[(true, "On"), (false, "Off")], s.keep_tray, Message::SetKeepTray)
+            ),
+            line(
+                app,
+                "Start recording at login",
+                "Starts gpuviewer-tray when you log in (delegated to `gpuviewer-tray --autostart`).".into(),
+                autostart
+            ),
+        ]
+        .spacing(22),
+    )
+    .padding([18, 20])
+    .max_width(820)
+    .style(pal.panel());
+    let paths = column![
+        t(
+            format!(
+                "Settings file: {}",
+                crate::settings::default_path().map_or("— (no config directory)".into(), |p| p
+                    .display()
+                    .to_string())
+            ),
+            12.0,
+            pal.muted
+        ),
+        t(
+            format!(
+                "History database (read-only here): {}{}",
+                app.db_path
+                    .as_ref()
+                    .map_or("—".into(), |p| p.display().to_string()),
+                match app.db.as_ref().and_then(|d| d.source) {
+                    Some(gpuviewer_history::DataSource::Mock) => " · simulated recording",
+                    Some(gpuviewer_history::DataSource::Real) => " · real-hardware recording",
+                    None => "",
+                }
+            ),
+            12.0,
+            pal.muted
+        ),
+        t(
+            format!(
+                "gpuviewer: {} · gpuviewer-tray: {}",
+                app.gpuviewer_bin
+                    .as_ref()
+                    .map_or("not found".into(), |p| p.display().to_string()),
+                app.tray_bin
+                    .as_ref()
+                    .map_or("not found".into(), |p| p.display().to_string())
+            ),
+            12.0,
+            pal.muted
+        ),
+    ]
+    .spacing(4);
+    scrollable(
+        column![
+            row![
+                semi("Settings", 18.0, pal.text),
+                Space::new().width(Length::Fill),
+                button(t("Done", 13.0, pal.link))
+                    .style(pal.link_btn())
+                    .on_press(Message::Key(iced::keyboard::Key::Named(
+                        iced::keyboard::key::Named::Escape
+                    )))
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fixed(820.0)),
+            panel,
+            paths
+        ]
+        .spacing(16)
+        .padding([16, 20]),
+    )
+    .height(Length::Fill)
+    .into()
+}

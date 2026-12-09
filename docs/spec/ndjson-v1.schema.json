@@ -100,6 +100,17 @@
               "type": "null"
             }
           ]
+        },
+        "info": {
+          "description": "The device's static facts (additive). null only if the source exposes none.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/deviceInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -557,6 +568,87 @@
         },
         "evidence": {
           "type": "string"
+        }
+      }
+    },
+    "deviceInfo": {
+      "type": "object",
+      "required": [
+        "vendor",
+        "backend",
+        "driver_version",
+        "power_limit_mw",
+        "max_sm_clock_mhz",
+        "temp_slowdown_c",
+        "pcie_max_gen",
+        "pcie_max_width",
+        "process_hint",
+        "source_caveat"
+      ],
+      "properties": {
+        "vendor": {
+          "enum": [
+            "nvidia",
+            "amd",
+            "intel",
+            "apple",
+            "unknown"
+          ]
+        },
+        "backend": {
+          "type": "string"
+        },
+        "driver_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "power_limit_mw": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "max_sm_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "temp_slowdown_c": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "pcie_max_gen": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "pcie_max_width": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "process_hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_caveat": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     }

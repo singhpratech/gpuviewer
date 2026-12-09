@@ -104,6 +104,25 @@ One per collection tick. Example (wrapped for readability — the stream never w
 | `mem_total_bytes` | integer   | yes      | Total device memory in bytes, so consumers can compute used/total without a second query. VRAM on discrete boards; on unified-memory devices (Apple Silicon) this is a **working-set budget**, not a VRAM capacity — the TUI labels it per device. `null` when the source does not expose it. |
 | `sample`          | object    | yes      | This tick's metrics (below). `null` when the device failed to answer this tick — the device is still listed so consumers see the gap. |
 | `processes`       | array of process objects | **yes** | Processes attached to this device this tick. `[]` means the list was read and was empty. `null` means the process probe **failed** — the list is unknown, not empty. Consumers must not treat `null` as "nothing running". May be incomplete when non-null (see honesty notes). |
+| `info`            | object    | yes      | The device's static facts, queried once at startup and repeated on every frame (below). Lets a consumer judge a reading against its baseline (PCIe generation vs maximum, temperature vs slowdown) and say **why** a metric is absent. Additive. |
+
+### Device info object
+
+Static for the whole run. Every field except `vendor` and `backend` is nullable; `null`
+means the source does not expose it — never a default.
+
+| field              | JSON type | nullable | semantics |
+|--------------------|-----------|----------|-----------|
+| `vendor`           | string    | no       | `"nvidia"`, `"amd"`, `"intel"`, `"apple"`, or `"unknown"`. |
+| `backend`          | string    | no       | The collector backend that owns the device (`"nvidia"`, `"amd"`, `"intel"`, `"wddm"`, `"apple"`, `"mock"`). |
+| `driver_version`   | string    | yes      | Driver version as reported. |
+| `power_limit_mw`   | integer   | yes      | The power limit read at startup, milliwatts. The **current** enforced limit is the sample's `power_limit_mw`. |
+| `max_sm_clock_mhz` | integer   | yes      | Maximum SM/shader clock, MHz. |
+| `temp_slowdown_c`  | number    | yes      | Temperature at which the driver starts thermal slowdown, °C. |
+| `pcie_max_gen`     | integer   | yes      | Highest PCIe generation device and slot support together — the baseline `pcie_link_degraded` compares against. NVML only. |
+| `pcie_max_width`   | integer   | yes      | Widest PCIe link reported. Shown, never judged (laptop boards wired x8 report x16). |
+| `process_hint`     | string    | yes      | Why the process list may be incomplete or absent here (privilege wall, WSL2, macOS). `null` when there is nothing to explain. |
+| `source_caveat`    | string    | yes      | A mandatory qualification for reading this source's numbers (WDDM's busiest-engine `util_pct`, Apple's working-set `mem_total_bytes`). `null` when none is needed. |
 
 ### Sample object
 
