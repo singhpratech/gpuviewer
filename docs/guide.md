@@ -1,0 +1,362 @@
+# gpuviewer user guide
+
+The [README](../README.md) is the short version. This page is the long one: every view,
+every subcommand, the full key map, where the history lives and how long it is kept.
+
+- [Quick start](#quick-start)
+- [Three views on one recording](#three-views-on-one-recording)
+- [The task manager](#the-task-manager)
+- [What it tells you](#what-it-tells-you)
+- [The morning-after digest](#the-morning-after-digest)
+- [Sharing an incident: export and view](#sharing-an-incident-export-and-view)
+- [The desktop app](#the-desktop-app)
+- [The tray](#the-tray)
+- [Boot-time recording](#boot-time-recording)
+- [Config file](#config-file)
+- [Scripting and agents](#scripting-and-agents)
+- [Keybinds](#keybinds)
+- [Retention and where history lives](#retention-and-where-history-lives)
+
+## Quick start
+
+```sh
+gpuviewer                            # live TUI — already recording
+gpuviewer demo                       # 8h simulated incident, opens at the throttle onset
+gpuviewer report --since 12h         # plain-text digest of your real history
+gpuviewer export --since 2h oom.gpvr # shareable incident slice
+gpuviewer export --since 01:00 --until 03:00 night.gpvr   # just the incident
+gpuviewer view oom.gpvr              # replays anywhere — no GPU required
+gpuviewer doctor                     # what this build can see here — paste into bug reports
+gpuviewer --once                     # nvidia-smi-style plain-text snapshot (records nothing)
+gpuviewer config                     # where config.toml lives and each key's effective value
+gpuviewer-tray                       # keep recording in the background, from the system tray
+gpuviewer-gui                        # the desktop app (dashboard, timeline, replay, process records)
+```
+
+Time specs for `--since`/`--until` are `30s`, `45m`, `12h`, `7d`, or `HH:MM` (today, or
+yesterday if that time has not come yet today; daylight-saving transitions are resolved
+on the calendar). The default window is 24h. Subcommands must be the first argument:
+`gpuviewer --mock report` fails with "unknown flag: report".
+
+No GPU? `--mock` (also the automatic fallback) runs everything on simulated GPUs. Mock
+data is always labeled "(mock data)" and records to a separate database, never your real
+history.
+
+## Three views on one recording
+
+| view | question it answers |
+|---|---|
+| **Timeline** (`t`) | *"What did the whole night look like?"* — hours of history as solid strips, event markers underneath |
+| **Replay** (`r`, or `Enter` on anything) | *"What exactly happened at 02:14?"* — full charts, processes, gauges, story feed at any recorded moment |
+| **Live** | *"What is it doing right now?"* — and it is recording the other two views while you watch |
+
+You move between them with single keys: spot the anomaly on the timeline, `Enter` to drill
+into replay at that exact column, `Esc` back to live. The cursor line always shows the
+nearest recorded event.
+
+The timeline zooms from 1h to 7d (`+`/`-`). Each column is the recorded peak, and time
+that was not recorded stays blank, never painted as zero. The footer says exactly how much
+of the window is real: "12h (8h recorded)".
+
+<p align="center">
+  <img src="assets/timeline.svg" width="920" alt="gpuviewer timeline view: hours of utilization and VRAM history as solid strips with an event lane and time cursor">
+</p>
+
+## The task manager
+
+The live view is a full GPU task manager, and every number on it has its "why" next to it
+and its history behind it.
+
+- **Process table that remembers.** `j`/`k` select a row (the selection follows the
+  process, not the row number, across re-sorts and ticks), `S` cycles the sort
+  (mem · util · cpu · pid · name · runtime), `/` filters by name, command line, user,
+  container or pid, `u` merges every GPU's processes into one list. Processes that left
+  the GPU this session stay in a **recently exited** section (`x` toggles it) with when
+  they were gone by, how long they were seen and their peak VRAM. A list cut off by the
+  pane says "+N more", never stops silently.
+- **Per-process lifetime record.** `Space` opens the detail for the selected row: full
+  command line, user, container, start time and runtime, first seen and seen-for, VRAM and
+  util now and at peak with sparklines (their scale stated), and the **device energy
+  while it ran**. `Enter` there jumps to replay at the moment the process was first seen.
+- **Multi-GPU overview.** `o` shows one card per GPU — util, VRAM, temperature,
+  power/limit, fan, clock, process count, LOST/STALE status — plus host CPU and RAM. `0`-`9`
+  jump straight to a GPU in any mode.
+- **The "why" badge.** The selected GPU's tab says why it is where it is: `THERMAL
+  THROTTLE`, `POWER CAP`, `HW SLOWDOWN` (driver facts, shown plainly), or a recent
+  inference whose premise still holds — `VRAM pressure (likely)`, `HANG suspected
+  (likely)` — or `IDLE — low-power cadence`.
+- **Device info panel.** `i` lists everything the driver will say: PCIe link as
+  "Gen4 x8 of Gen4 x16" (width shown, never judged), power limit now vs at startup,
+  clocks, P-state, memory-controller busy, ECC, edge/junction/memory temps, voltage, fan
+  % and rpm. Every unreadable field is "—".
+- **Chart panels.** `v` cycles util·VRAM → power·temp → clocks·fan → engines; `[`/`]`
+  zoom the live window from 1m to 1h, backfilled from the 10s rollups once it reaches
+  past the in-memory ring (and labeled as such). A throttle strip under the chart marks
+  throttled time in red, readable-and-quiet time as a dim dot, and unobservable time as
+  blank.
+- **Quality of life.** `?` shows every key; the mouse selects tabs, scrolls the story and
+  process list and moves the timeline cursor; terminals down to 60×16 get a compact layout
+  (smaller ones get a one-line "terminal too small" notice, not a squashed lie);
+  `NO_COLOR`/`--color never` move every color's meaning onto bold/dim/reverse.
+
+Process rows carry the command line (`python train.py --config big.yaml`), so three
+`python` processes are told apart. Values of secret-looking arguments (`--hf-token=…`,
+`--password …`, `*_API_KEY=…`) are redacted at capture, including programs that rewrite
+their whole command line into argv0 (setproctitle).
+
+<p align="center">
+  <img src="assets/process.svg" width="880" alt="gpuviewer process detail popup in replay: the command line, first recorded time and seen-for span, VRAM and util peaks with sparklines, and device energy while it ran" />
+</p>
+
+<p align="center">
+  <img src="assets/overview.svg" width="880" alt="gpuviewer multi-GPU overview: host CPU and RAM, then one card per GPU with util and VRAM bars, temperature, power against its limit, fan, clock and process count" />
+</p>
+
+## What it tells you
+
+Example narrations, in the exact shape the event engine emits them. The tag is the
+confidence tier: facts are observed state transitions; inferences always say "likely" in
+the sentence itself and carry the raw numbers in an auditable evidence field.
+
+- `[fact]` GPU0 began throttling (thermal) — clocks 2520→1815 MHz
+- `[fact]` GPU0 stopped throttling after 1m 31s
+- `[likely]` GPU0 VRAM 92% and climbing ~270 MiB/min — likely full in ~8 min (largest holder: python pid 4521)
+- `[likely]` GPU0 sat idle 47s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall
+- `[likely]` GPU0: python (pid 4521) likely hung — held 20.1 GiB for 10m 12s with zero GPU activity, process still alive
+- `[likely]` ollama (pid 7777) loaded 11.3 GiB but GPU1 is ~idle while its CPU runs hot — likely partial CPU offload (model may not fit in VRAM)
+- `[fact]` GPU0 driver reported Xid 79: GPU has fallen off the bus (python pid 4521)
+- `[fact]` GPU0 reported 2 new uncorrectable ECC memory errors (3 since driver load)
+- `[fact]` GPU0 power limit lowered 450→350 W
+- `[likely]` GPU0 PCIe link likely degraded — Gen1 x16 under load for 1m 0s (supports Gen4)
+- `[likely]` host likely asleep for 6h 12m (23:58:10–06:10:31) — nothing was recorded; the gap is the machine suspended, not the GPU idle
+- `[fact]` collection stalled 42.0s — no frames were taken; the data gap is recorded, last good frame at 02:14:31
+- `[fact]` python (pid 4521) left GPU0, freeing 21.3 GiB
+
+Inference thresholds are deliberately conservative — a hang is only narrated after ten
+unbroken minutes of held VRAM with zero engine activity, and any break in the premise drops
+the claim silently. A degraded PCIe link is only judged while the GPU is busy (links slow
+down at idle by design), and only by generation — laptop boards wired x8 report a x16
+maximum, so the width is shown but never judged. A confidently-wrong narration is worse
+than no narration.
+
+Xid errors are read from the kernel log, which needs `CAP_SYSLOG` where
+`kernel.dmesg_restrict=1` (the Ubuntu/Debian default); without it gpuviewer simply records
+no Xid events, and `gpuviewer doctor` tells you which case you are in.
+
+## The morning-after digest
+
+Plain text, no ANSI, paste-able into Slack or a bug report:
+
+```console
+$ gpuviewer report --since 22:00
+gpuviewer report — 2026-06-06 22:00 .. 2026-06-07 08:41 (23 events: 17 facts, 6 inferences)
+
+GPU0 (GeForce RTX 4090): util avg 81% / max 99%, temp max 88°C, mem max 23.3 GiB, throttle buckets 14
+GPU1 (Radeon RX 7900 XTX): util avg 12% / max 87%, temp max 71°C, mem max 12.4 GiB, throttle buckets 0
+
+23:41:07  INFO  [fact]    ollama (pid 7777) attached to GPU1, using 11.3 GiB
+02:14:31  WARN  [fact]    GPU0 began throttling (thermal) — clocks 2520→1815 MHz
+02:14:48  INFO  [likely]  GPU0 sat idle 17s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall
+02:16:02  INFO  [fact]    GPU0 stopped throttling after 1m 31s
+03:02:11  WARN  [likely]  GPU0 VRAM 92% and climbing ~270 MiB/min — likely full in ~8 min (largest holder: python pid 4521)
+06:58:40  INFO  [fact]    python (pid 4521) left GPU0, freeing 21.3 GiB
+```
+
+(An illustration of the format; the numbers are an example, not a measurement.)
+`report --json` prints the same digest as one JSON object (`"type":"report"`) for scripts
+and dashboards.
+
+## Sharing an incident: export and view
+
+`gpuviewer export --since 01:00 --until 03:00 night.gpvr` writes the window to a `.gpvr`
+file. A `.gpvr` is a standalone SQLite database with the same schema as your history, so
+`gpuviewer view night.gpvr` replays it on any machine, with no GPU and nothing to import.
+
+A `.gpvr` is made to be shared, so command lines are left out unless you pass
+`--keep-cmdline`; redaction at capture is never relied on. An inverted window is refused,
+and an existing output file is never overwritten.
+
+## The desktop app
+
+`gpuviewer-gui` is the same flight recorder with a window:
+
+- a live dashboard: per-GPU cards with a why-badge, the "why it's slow" banner with its
+  FACT/LIKELY basis, reading tiles, utilization + VRAM over 1m–24h with observed-throttle
+  shading and event markers, power/temperature/clock mini charts, a process manager and the
+  narrated feed;
+- an all-GPUs overview, the timeline, replay of the 10s rollups;
+- a per-process record: the whole run, peak VRAM, throttled time, device energy "shared
+  with N processes", Rewind, Export .gpvr;
+- the report and settings.
+
+It reads the recording read-only and gets live data from a `gpuviewer --json` child.
+Recording is the tray's job, so it starts `gpuviewer-tray` if it is not running; closing
+the window never stops the recorder (`--no-tray` makes the window record instead). If the
+live child dies, a banner names the cause and the restart time, and the child is restarted
+with a backoff. Unavailable readings render "—" with the reason on hover.
+
+It ships in every release archive and package. The Linux menu entry, the AppImage's
+default, and the Windows Start-menu shortcut all open it (try `gpuviewer-gui --mock`). So
+far it has run on Linux only; the Windows and macOS builds are compiled and tested in CI
+but have not been run on a desktop yet.
+
+<p align="center">
+  <img src="assets/gui-overview.png" width="880" alt="gpuviewer-gui all-GPUs overview on simulated GPUs" />
+</p>
+
+## The tray
+
+`gpuviewer-tray` puts the recorder in your system tray. Closing a gpuviewer window no
+longer stops the recording; only the tray's right-click **Quit** does (a clean stop — the
+recording's tail and its stop mark are written).
+
+- The icon's color shows the GPUs' state (idle, busy, throttling, lost, unknown).
+- The tooltip lists util/VRAM/temperature per GPU ("—" for an unreadable value, never 0).
+- Left-click opens `gpuviewer-gui` when it is installed (else the TUI in a terminal), where
+  replay reads the tray's recording.
+- The menu has Pause/Resume recording and a "Start at login" checkbox (Linux autostart
+  entry, macOS LaunchAgent, Windows HKCU Run); `gpuviewer-tray --autostart on|off|status`
+  does the same from a shell.
+
+It supervises `gpuviewer --json` as a child, so it is the same recorder, lock and
+clean-shutdown path as the TUI. While the tray records, a gpuviewer you start does not
+compete for the history file: it runs live-only and says "recorded by gpuviewer-tray". If
+a gpuviewer was recording before the tray started, the tray takes over within about a
+second of it exiting. Linux needs a StatusNotifierItem host — KDE, Cinnamon, or GNOME with
+the AppIndicator extension.
+
+## Boot-time recording
+
+"Always-on" means by virtue of normal use; there is deliberately no daemon. If you want
+the recording running from login instead, use the tray's "Start at login", or run the
+headless stream under a systemd user unit. A ready-made example with mild, GPU-safe
+hardening (and a comment explaining every directive) ships at
+[`packaging/gpuviewer.service`](packaging/gpuviewer.service):
+`systemctl --user enable --now gpuviewer.service`.
+
+The per-database instance lock makes this safe alongside the interactive TUI: while the
+unit holds the recording, a TUI you open by hand runs live-only (and says so), and
+`report`/replay/`view` read the same history concurrently.
+
+## Config file
+
+Flags you retype every launch can live in `config.toml` (Linux
+`$XDG_CONFIG_HOME/gpuviewer/` else `~/.config/gpuviewer/`, macOS
+`~/Library/Application Support/gpuviewer/`, Windows `%APPDATA%\gpuviewer\`):
+
+```toml
+interval_ms = 1000
+chart_style = "solid"      # or "braille"
+story_filter = "warnings"  # "all" | "warnings" | "facts"
+mouse = true
+color = "auto"             # "auto" | "always" | "never" (auto honors NO_COLOR)
+no_backoff = false
+```
+
+Command-line flags win over the file. An unknown key or bad value is a warning, never a
+failed start; `gpuviewer config` prints the effective values and where each came from.
+
+## Scripting and agents
+
+One NDJSON frame per tick plus that tick's narrated events, every metric nullable,
+versioned and conformance-tested:
+
+```sh
+gpuviewer --json --once              # one frame + its events to stdout, then exit 0
+gpuviewer --json                     # a stream; `| head` is a clean shutdown
+```
+
+The stream contract — frames *and* events in one timestamped stream, JSON Schema, written
+compatibility promise — is [`spec/ndjson-v1.md`](spec/ndjson-v1.md). Events can also
+drive your own plumbing: `--on-event 'CMD'` runs a command per event with `GPV_EVENT_*` in
+the environment (capped at 60 spawns a minute), e.g.
+`--on-event 'curl -s -d "$GPV_EVENT_TITLE" ntfy.sh/mytopic'`.
+
+## Keybinds
+
+Every navigation key has a letter alias — Mac laptops have no `PgUp`/`PgDn`/`Home`/`End`
+and terminals tend to eat the `Fn`+arrow substitutes. One rule across all modes:
+`w`/`a`/`s`/`d` mirror the arrows, `A`/`D` (shifted) mirror `PgUp`/`PgDn`, `g`/`G`
+mirror `Home`/`End`.
+
+`?` opens the full key map in any mode. Overlays take keys first, in the order help →
+process detail → process filter → the mode underneath, and `Esc` closes the top overlay
+instead of quitting.
+
+| Live | |
+|---|---|
+| `q` / `Esc` | quit (`Esc` first closes the info panel / clears a process filter) |
+| `←` `→` / `a` `d` / `Tab` / `Shift-Tab` | switch device |
+| `0`–`9` | jump to GPU N (the number on its tab) |
+| `o` | multi-GPU overview (`↑` `↓` / `j` `k` select, `Enter` opens, `o` / `Esc` close) |
+| `i` | device info panel |
+| `p` | pause/resume collection |
+| `↑` `↓` / `w` `s` then `Enter` | jump to a story-feed event |
+| `r` | replay at the newest recorded moment |
+| `t` | timeline overview |
+| `v` | chart panels: util·VRAM · power·temp · clocks·fan · engines |
+| `[` / `]` | live chart window wider / narrower (1m · 5m · 15m · 1h) |
+| `c` | chart style: braille ↔ solid |
+| `f` | story filter: all · warnings+ · facts only |
+| `?` | help overlay |
+| `Ctrl-C` | quit (any mode) |
+
+| Processes (live and replay) | |
+|---|---|
+| `j` / `k` | select a process row |
+| `S` | sort: mem · util · cpu · pid · name · runtime |
+| `/` | filter (name, command line, user, container, pid); `Enter` keeps it, `Esc` clears it |
+| `Space` | process detail; `Enter` there rewinds to its first sighting, `Esc` closes |
+| `x` | show/hide recently exited processes (live) |
+| `u` | all GPUs' processes in one list |
+| mouse wheel | move the selection |
+
+| Replay | |
+|---|---|
+| `Esc` / `r` | back to live (inert in `view` — a file has no live mode behind it) |
+| `←` `→` / `a` `d` | scrub 10s |
+| `PgUp` / `PgDn` / `A` / `D` | scrub 5m |
+| `Home` / `g` | oldest recorded moment |
+| `End` / `G` | newest recorded moment |
+| `↑` `↓` / `w` `s` then `Enter` | jump to the selected event |
+| `0`–`9` / `i` / `v` | jump to GPU · info panel · chart panels |
+| `t` / `c` / `f` | timeline · chart style · story filter |
+
+| Timeline | |
+|---|---|
+| `t` / `Esc` | back to live (to the pinned replay in `view` — a file has no live mode) |
+| `+` / `-` | zoom: 1h · 3h · 6h · 12h · 24h · 48h · 7d |
+| `←` `→` / `a` `d` | move the time cursor (footer shows the nearest event) |
+| `PgUp` / `PgDn` / `A` / `D` | jump 10 columns |
+| `Home` / `End` / `g` / `G` | window edges |
+| `Tab` / `Shift-Tab` / `0`–`9` | switch device |
+| `Enter` | **drill into replay at the cursor** |
+| click / wheel | move the time cursor |
+
+## Retention and where history lives
+
+| | granularity | kept for |
+|---|---|---|
+| recent past | 10s rollups, per-process rows | 48 hours |
+| long tail | 1m rollups | 30 days |
+| event log | every event | 30 days |
+
+Raw 1 Hz samples never touch disk; the live window rides in RAM rings. The recorder
+prunes roughly hourly.
+
+| | default `history.db` location |
+|---|---|
+| Linux | `$XDG_DATA_HOME/gpuviewer` → `~/.local/share/gpuviewer` |
+| macOS | `~/Library/Application Support/gpuviewer` |
+| Windows | `%LOCALAPPDATA%\gpuviewer` |
+
+`--db` overrides it, `--no-persist` disables recording (which the replay view and `report`
+need). `--mock` records to `history-mock.db` and `demo` to `history-demo.db` — your real
+history is never polluted by simulations, and recording the wrong flavour into a database
+is refused before a single row lands. One recorder owns a database at a time (an exclusive
+lock on `<db>.lock`); a second gpuviewer opened by hand runs live-only and says so.
+
+A history file that is provably corrupt is renamed aside to `*.corrupt-<secs>` (never
+deleted) and a fresh one is started, with a `history_reset` event so the gap is explained.
+A file that is merely unwritable, busy, on a full disk, or from a newer gpuviewer is never
+touched: gpuviewer runs live-only and says why on stderr.

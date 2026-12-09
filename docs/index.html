@@ -3,20 +3,20 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>gpuviewer — the GPU flight recorder</title>
-<meta name="description" content="A cross-vendor GPU monitor that records persistent per-process history and a narrated event log just by being open. Your run stalled at 02:14 and you were asleep — scroll back and read why." />
+<title>gpuviewer — the GPU task manager that remembers</title>
+<meta name="description" content="The GPU task manager that remembers. Your training run stalled at 2am? Scroll back and see why. gpuviewer records your GPUs and their processes while it is open and narrates what happened, for NVIDIA, AMD, Intel and Apple." />
 <meta name="color-scheme" content="dark light" />
-<meta property="og:title" content="gpuviewer — the GPU flight recorder" />
-<meta property="og:description" content="Every other GPU monitor shows you a beautiful live gauge of a moment that no longer exists. gpuviewer was already recording. Scroll back to 02:14 — it'll tell you why." />
+<meta property="og:title" content="gpuviewer — the GPU task manager that remembers" />
+<meta property="og:description" content="Your training run stalled at 2am? Scroll back and see why. gpuviewer was already recording — and it tells you what happened in plain English." />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://singhpratech.github.io/gpuviewer/" />
-<meta property="og:image" content="https://singhpratech.github.io/gpuviewer/assets/icon/png/512x512/gpuviewer.png" />
-<meta property="og:image:width" content="512" />
-<meta property="og:image:height" content="512" />
+<meta property="og:image" content="https://singhpratech.github.io/gpuviewer/assets/gui-dashboard.png" />
+<meta property="og:image:width" content="2880" />
+<meta property="og:image:height" content="1960" />
 <meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:title" content="gpuviewer — the GPU flight recorder" />
-<meta name="twitter:description" content="Every other GPU monitor shows you a live gauge of a moment that no longer exists. gpuviewer was already recording. Scroll back to 02:14." />
-<meta name="twitter:image" content="https://singhpratech.github.io/gpuviewer/assets/icon/png/512x512/gpuviewer.png" />
+<meta name="twitter:title" content="gpuviewer — the GPU task manager that remembers" />
+<meta name="twitter:description" content="Your training run stalled at 2am? Scroll back and see why. NVIDIA, AMD, Intel and Apple; GUI, TUI and tray." />
+<meta name="twitter:image" content="https://singhpratech.github.io/gpuviewer/assets/gui-dashboard.png" />
 <script>
   // Applied before first paint so a stored choice never flashes the other theme.
   // Light is the DEFAULT: absent a stored choice this page is light regardless of the
@@ -393,10 +393,11 @@
       gpuviewer
     </a>
     <nav>
-      <a href="#recorder">The recording</a>
-      <a href="#altitudes">Three altitudes</a>
+      <a href="#why">Why</a>
+      <a href="#desktop">Desktop app</a>
+      <a href="#altitudes">Terminal</a>
       <a href="#honesty">Honesty</a>
-      <a href="#support">Support</a>
+      <a href="#support">Platforms</a>
       <a href="#install">Install</a>
       <a href="https://github.com/singhpratech/gpuviewer">GitHub&nbsp;↗</a>
       <button class="themeb" id="themeb" type="button" aria-pressed="false">
@@ -408,13 +409,13 @@
 
 <header class="hero" id="top">
   <div class="wrap">
-    <p class="chan on">The GPU flight recorder</p>
-    <h1>It was already <span class="hot">recording</span>.</h1>
+    <p class="chan on">The GPU task manager that remembers</p>
+    <h1>Your run stalled at 2am? <span class="hot">Scroll back</span> and see why.</h1>
     <p class="lede">
-      Your training run flatlined at 02:14. You were asleep. Every other GPU monitor would
-      show you a beautiful live gauge — <strong>of a moment that no longer exists</strong>.
-      gpuviewer keeps per-process history and a narrated event log just by being open, so the
-      next morning you scroll back and read what happened, in plain English.
+      Every other GPU monitor shows you a live gauge — <strong>of a moment that no longer
+      exists</strong>. gpuviewer records your GPUs and the processes on them just by being
+      open, so the next morning you scroll back to the moment it happened and read what went
+      wrong, in plain English. NVIDIA, AMD, Intel and Apple; desktop app, terminal UI and tray.
     </p>
 
     <!-- ============ SIGNATURE ELEMENT ============ -->
@@ -480,6 +481,15 @@
       <a class="btn btn-primary" href="#install">Install</a>
       <a class="btn" href="https://github.com/singhpratech/gpuviewer">Source</a>
     </div>
+    <p class="note">No GPU handy? <code>gpuviewer demo</code> seeds 8 hours of simulated history
+    (labeled as such) and opens scrolled back to the night's last throttle onset.</p>
+
+    <figure class="shot">
+      <img src="./assets/gui-dashboard.png" alt="gpuviewer-gui live dashboard on simulated GPUs: device cards with a thermal-throttle badge, a 'Why it's slow: thermal throttling' banner marked FACT with a Rewind to onset button, reading tiles, the utilization and VRAM chart with throttle shading and event markers, and power, temperature and clock charts" />
+      <figcaption>The desktop app on simulated GPUs (<code>gpuviewer-gui --mock</code>, labeled
+      “Simulated data”). The banner names the cause, says it is a FACT from the driver's throttle
+      bit, and rewinds to the moment it started.</figcaption>
+    </figure>
   </div>
 </header>
 
@@ -504,9 +514,74 @@
   </div>
 </section>
 
+<section class="band" id="why">
+  <div class="wrap">
+    <p class="chan cy">Why gpuviewer</p>
+    <h2>Six reasons to keep it open.</h2>
+    <div class="altitudes">
+      <div class="alt">
+        <h3>It remembers</h3>
+        <p class="d">Recording starts when gpuviewer opens. Replay any recorded moment of the last
+        48 hours in 10-second detail; 1-minute history and the event log are kept for 30 days.</p>
+      </div>
+      <div class="alt">
+        <h3>It explains why</h3>
+        <p class="d">Throttle onset with its cause and the clock drop, VRAM climbing toward full
+        with an ETA, an idle gap while your job held the GPU, a suspected hang, NVIDIA Xid errors —
+        as sentences, with the raw numbers attached.</p>
+      </div>
+      <div class="alt">
+        <h3>Exited processes stay</h3>
+        <p class="d">A process that left the GPU keeps its row: how long it was seen, its peak
+        VRAM. Any row opens a lifetime record and rewinds to the moment it appeared.</p>
+      </div>
+      <div class="alt">
+        <h3>Four vendors, one tool</h3>
+        <p class="d">NVIDIA, AMD and Intel (i915 and xe) on Linux; all three on Windows; Apple
+        Silicon at the device level. <a href="#support">What has been verified where</a>.</p>
+      </div>
+      <div class="alt">
+        <h3>Honest by design</h3>
+        <p class="d">Inferences say “likely” and show their evidence. A reading the driver won't
+        give is “—”, never 0. Unrecorded time is a gap, never a flat line.</p>
+      </div>
+      <div class="alt">
+        <h3>Runs in the tray</h3>
+        <p class="d"><code>gpuviewer-tray</code> keeps recording after you close every window,
+        until you choose Quit — and can start at login.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="desktop">
+  <div class="wrap">
+    <p class="chan cy">New in 0.3 · the desktop app</p>
+    <h2>Every process gets a lifetime record.</h2>
+    <p class="band-lede">
+      <code>gpuviewer-gui</code> is the same recorder with a window: a live dashboard that puts the
+      cause first, an all-GPUs overview, the timeline, replay, and a record for every process —
+      including the ones that already exited.
+    </p>
+    <figure class="shot">
+      <img src="./assets/gui-process.png" alt="gpuviewer-gui process record for 'python train.py --config configs/llama-7b.yaml': seen for 6h 0m, peak VRAM 22.8 GiB, mean util 81%, throttled 2h 41m, device energy about 1.75 kWh shared with 1 process, 25 minutes not recorded shown as a hatched gap, and the events during the run" />
+      <figcaption>Simulated data. The whole run, its peaks, how long the GPU was throttled while it
+      ran, and the device energy while it ran — labeled whole-GPU, shared with the other process,
+      from 10s averages. The 25 minutes gpuviewer wasn't running stay hatched.</figcaption>
+    </figure>
+    <figure class="shot">
+      <img src="./assets/gui-timeline.png" alt="gpuviewer-gui timeline over six hours for three simulated GPUs, with an event lane, throttle bands and a hatched gap where nothing was recorded" />
+      <figcaption>The timeline, 1 hour to 7 days. Red bands are observed throttling; hatching is time
+      nothing was recorded — gpuviewer off or the host asleep, never drawn as an idle GPU.</figcaption>
+    </figure>
+    <p class="note">So far the desktop app and the tray have run on Linux; the Windows and macOS
+    builds compile and pass their tests in CI.</p>
+  </div>
+</section>
+
 <section class="band" id="altitudes">
   <div class="wrap">
-    <p class="chan cy">One recording, three altitudes</p>
+    <p class="chan cy">The terminal UI · one recording, three altitudes</p>
     <h2>Zoom out to find it. Zoom in to read it.</h2>
     <p class="band-lede">
       The same recording answers three different questions. Single keys move between them —
@@ -590,7 +665,8 @@
     </div>
     <p class="note">
       Close the terminal and keep recording: <code>gpuviewer-tray</code> holds the recording
-      in your system tray until you choose Quit from its menu, and opens the TUI on click.
+      in your system tray until you choose Quit from its menu, and opens the desktop app (or the
+      TUI) on click.
       Press <code>?</code> in the TUI for every key; the mouse, small terminals, a
       <code>config.toml</code> and <code>NO_COLOR</code> are all supported.
     </p>
@@ -660,13 +736,14 @@
           <code>.gpvr</code> leaves command lines out entirely unless you ask for them.</p>
         </div>
     </div>
+    <p class="note"><a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/honesty.md">Read the full contract →</a></p>
   </div>
 </section>
 
 <section class="band" id="support">
   <div class="wrap">
     <p class="chan cy">Support</p>
-    <h2>Three platforms, four vendors, one binary.</h2>
+    <h2>Three platforms, four vendors — and what we have verified.</h2>
     <p class="band-lede">
       Missing drivers degrade instead of failing, so the fastest way to find out what you get
       on your machine is to run it — <code>gpuviewer --mock</code> works even with no GPU at
@@ -677,7 +754,7 @@
     <div class="tablewrap">
       <table>
         <thead>
-          <tr><th>Platform</th><th>Vendors</th><th>Sources</th><th>Per-process</th></tr>
+          <tr><th>Platform</th><th>Vendors</th><th>Sources</th><th>Per-process</th><th>Verified on real hardware</th></tr>
         </thead>
         <tbody>
           <tr>
@@ -685,18 +762,21 @@
             <td class="v">NVIDIA · AMD · Intel</td>
             <td class="v">NVML · sysfs / gpu_metrics · fdinfo (i915 + xe) · kernel log (Xid)</td>
             <td class="v">Yes — pid, user, runtime, VRAM, util, CPU%, container, command line</td>
+            <td class="v">NVIDIA: yes (RTX 4090 Laptop) · Intel: yes (an i915 iGPU); xe and Arc fixture-tested · AMD: fixture-tested only</td>
           </tr>
           <tr>
             <td class="v">Windows</td>
             <td class="v">NVIDIA · AMD · Intel</td>
             <td class="v">NVML · PDH · DXGI / D3DKMT</td>
             <td class="v">Yes — via PDH, where Task Manager misleads</td>
+            <td class="v">Not yet — compiles and passes CI on Windows</td>
           </tr>
           <tr>
             <td class="v">macOS<br /><span style="color:var(--ink-3)">Apple Silicon</span></td>
             <td class="v">Apple</td>
-            <td class="v">Metal</td>
+            <td class="v">Metal · IOKit · IOReport</td>
             <td class="v">No — the OS prohibits it for third-party tools</td>
+            <td class="v">Not yet — live but unverified, labeled as such in the app</td>
           </tr>
         </tbody>
       </table>
@@ -707,20 +787,37 @@
       memory there is Metal's unified-memory working-set budget, which is not the same thing as
       discrete VRAM, and it is labeled that way.
     </p>
+    <p class="note">
+      <strong>Help wanted.</strong> Have an AMD GPU, an Intel Arc card, a Windows machine or an
+      Apple Silicon Mac? Run <code>gpuviewer doctor</code> and
+      <a href="https://github.com/singhpratech/gpuviewer/issues/new?template=hardware-report.yml">open
+      a hardware report</a> with its output. That is how a row above becomes “verified”.
+    </p>
   </div>
 </section>
 
 <section class="band plate" id="install">
   <div class="wrap">
     <p class="chan on">Install</p>
-    <h2>One unprivileged binary.</h2>
+    <h2>Install in one line.</h2>
     <p class="band-lede">
-      No daemon, no root, no kernel module. The installers verify a SHA-256 checksum before
-      anything lands on disk. Prebuilt binaries are not code-signed — the release notes carry
-      the Gatekeeper and SmartScreen steps.
+      Every channel installs all three programs: <code>gpuviewer</code> (terminal UI and CLI),
+      <code>gpuviewer-gui</code> (desktop app) and <code>gpuviewer-tray</code> (background
+      recorder). No daemon, no root, no kernel module. The installers verify a SHA-256 checksum
+      before anything lands on disk. Prebuilt binaries are not code-signed — the release notes
+      carry the Gatekeeper and SmartScreen steps.
     </p>
 
     <div class="installs">
+      <div class="inst">
+        <h4>Homebrew (macOS &amp; Linux)</h4>
+<pre><span class="p">$</span> brew install singhpratech/tap/gpuviewer</pre>
+      </div>
+      <div class="inst">
+        <h4>Packages</h4>
+<pre><span class="c"># .deb · .rpm · AppImage · Windows .zip · .tar.gz</span>
+<a href="https://github.com/singhpratech/gpuviewer/releases">github.com/singhpratech/gpuviewer/releases</a></pre>
+      </div>
       <div class="inst">
         <h4>Linux &amp; macOS</h4>
 <pre><span class="p">$</span> curl -fsSL https://raw.githubusercontent.com/\
@@ -733,14 +830,15 @@ gpuviewer/main/install.ps1 | iex</pre>
       </div>
       <div class="inst">
         <h4>With cargo</h4>
-<pre><span class="p">$</span> cargo install gpuviewer-tui
+<pre><span class="p">$</span> cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray
 <span class="c"># from crates.io · needs Rust 1.95+</span></pre>
       </div>
       <div class="inst">
         <h4>Try it with no GPU</h4>
 <pre><span class="p">$</span> gpuviewer demo     <span class="c"># 8h of simulated history,</span>
                      <span class="c"># opens scrolled back</span>
-<span class="p">$</span> gpuviewer --mock   <span class="c"># simulated live GPUs</span></pre>
+<span class="p">$</span> gpuviewer --mock   <span class="c"># simulated live GPUs</span>
+<span class="p">$</span> gpuviewer-gui --mock</pre>
       </div>
     </div>
 
@@ -753,7 +851,8 @@ gpuviewer/main/install.ps1 | iex</pre>
 <span class="p">$</span> gpuviewer --json                      <span class="c"># NDJSON stream for scripting</span>
 <span class="p">$</span> gpuviewer doctor                      <span class="c"># what it can see on this box — for bug reports</span>
 <span class="p">$</span> gpuviewer --once                      <span class="c"># plain-text snapshot, nvidia-smi style</span>
-<span class="p">$</span> gpuviewer-tray                        <span class="c"># keep recording from the tray after you close it</span></pre>
+<span class="p">$</span> gpuviewer-tray                        <span class="c"># keep recording from the tray after you close it</span>
+<span class="p">$</span> gpuviewer-gui                         <span class="c"># the desktop app</span></pre>
     </div>
   </div>
 </section>
@@ -761,7 +860,10 @@ gpuviewer/main/install.ps1 | iex</pre>
 <footer>
   <div class="wrap frow">
     <a href="https://github.com/singhpratech/gpuviewer">GitHub</a>
+    <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/guide.md">User guide</a>
     <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md">Install docs</a>
+    <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/honesty.md">Honesty contract</a>
+    <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/architecture.md">Architecture</a>
     <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/spec/ndjson-v1.md">NDJSON spec</a>
     <a href="https://github.com/singhpratech/gpuviewer/releases">Releases</a>
     <span class="sig">MIT or Apache-2.0</span>
@@ -780,7 +882,7 @@ gpuviewer/main/install.ps1 | iex</pre>
   var SPAN = 480;
 
   var EVENTS = [
-    { t:   4, kind: 'recording_started', conf: 'fact',   title: 'Recording started — gpuviewer 0.2.0',
+    { t:   4, kind: 'recording_started', conf: 'fact',   title: 'Recording started — gpuviewer 0.3.0',
       ev: 'interval 1.0s · backends: nvml (1 device) · db ~/.local/share/gpuviewer/history.db' },
     { t: 150, kind: 'power_limit_changed', conf: 'fact', title: 'GPU0 power limit lowered 450→350 W',
       ev: 'enforced power limit read 450000 mW, now 350000 mW · drawing 431 W at the change · who changed it is not claimed' },

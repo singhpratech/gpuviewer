@@ -4,14 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-readme.workspace = true
+readme = "README.md"
 homepage.workspace = true
 repository.workspace = true
-description = "gpuviewer background tray: keeps the flight recorder running after the terminal closes"
+documentation = "https://github.com/singhpratech/gpuviewer/blob/main/crates/tray/README.md"
+description = "gpuviewer in the system tray: keeps recording GPU history after every window is closed"
+keywords = ["gpu", "nvidia", "monitoring", "tray", "recorder"]
+categories = ["command-line-utilities", "hardware-support"]
 # Shipped inside every release asset (tar.gz/zip/deb/rpm/AppImage — see release.yml and
-# tools/verify-release-assets.sh) beside gpuviewer and gpuviewer-gui. crates.io is still
-# a later decision.
-publish = false
+# tools/verify-release-assets.sh) beside gpuviewer and gpuviewer-gui, and publishable to
+# crates.io so `cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray` gets all three.
 
 [[bin]]
 name = "gpuviewer-tray"

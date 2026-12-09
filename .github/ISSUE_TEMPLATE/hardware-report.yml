@@ -1,0 +1,80 @@
+name: Hardware report
+description: Tell us how gpuviewer behaves on your GPU — it helps verify AMD, Intel Arc, Windows and Apple Silicon support.
+title: "[hardware] <GPU model> on <OS>"
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for running gpuviewer on real hardware. CI has no GPUs, so reports like this
+        are how a platform moves from "unverified" to "verified" in the README.
+
+        A report is useful whether everything looked right or something looked wrong.
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `gpuviewer doctor`
+      description: |
+        Run `gpuviewer doctor` and paste everything it prints. It lists your OS and kernel,
+        the backends that loaded, each GPU's model and driver, and which metrics read.
+        It also prints your history file's path — edit that out if you prefer.
+      render: text
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux — AMD
+        - Linux — Intel Arc (discrete)
+        - Linux — Intel integrated
+        - Linux — NVIDIA
+        - Windows — NVIDIA
+        - Windows — AMD
+        - Windows — Intel
+        - macOS — Apple Silicon
+        - WSL2
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: gpuviewer version and install channel
+      description: The first line of `gpuviewer --version`, and how you installed it (brew, cargo, .deb, .rpm, AppImage, zip, install script, source).
+      placeholder: "gpuviewer 0.3.0, installed with cargo"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: verdict
+    attributes:
+      label: Did the readings look right?
+      description: Compare with your vendor's tool (nvidia-smi, amd-smi, intel_gpu_top, Task Manager, Activity Monitor) if you can.
+      options:
+        - Yes, everything I checked matched
+        - Mostly — some values were missing or looked off
+        - No — values were wrong, or it crashed
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: What looked right, missing, or wrong?
+      description: Which values, compared with which tool, and what each showed. Screenshots welcome.
+    validations:
+      required: false
+
+  - type: textarea
+    id: json
+    attributes:
+      label: Optional — `gpuviewer --json --once`
+      description: One NDJSON frame from your machine. It includes process names and (redacted) command lines of GPU processes — remove anything you would rather not share.
+      render: json
+    validations:
+      required: false

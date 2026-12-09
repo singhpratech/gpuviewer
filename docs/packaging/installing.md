@@ -27,6 +27,7 @@ Windows from v1.5, macOS Apple Silicon from v2.
 | [AppImage](#appimage) | any x86_64 Linux with glibc ≥ 2.35 | `./gpuviewer-<ver>-x86_64.AppImage` |
 | [tar.gz / zip](#archives) | all three | extract and run |
 | [AUR, winget](#aur-and-winget) | Arch, Windows | drafts, not submitted yet |
+| [crates.io](#build-from-source-always-works) | anywhere Rust 1.95+ runs | `cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray` |
 | [From source](#build-from-source-always-works) | anywhere Rust 1.95+ runs | `cargo install --locked --git …` |
 
 ## Homebrew (macOS and Linux)
@@ -190,7 +191,13 @@ gh attestation verify <file> -R singhpratech/gpuviewer
 ## Build from source (always works)
 
 Needs Rust 1.95+ (the declared MSRV); no GPU, no vendor SDK, no system SQLite. All
-dependencies build from source.
+dependencies build from source. From crates.io, all three programs in one line:
+
+```sh
+cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray
+```
+
+Or straight from the repository:
 
 ```sh
 cargo install --locked --git https://github.com/singhpratech/gpuviewer gpuviewer-tui

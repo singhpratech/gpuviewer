@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-readme.workspace = true
+readme = "README.md"
 homepage.workspace = true
 repository.workspace = true
-documentation = "https://docs.rs/gpuviewer-gui"
-description = "gpuviewer desktop GUI — the GPU task manager that remembers (live dashboard, timeline, replay, process records)"
-keywords = ["gpu", "nvidia", "monitoring", "gui", "observability"]
+documentation = "https://github.com/singhpratech/gpuviewer/blob/main/crates/gui/README.md"
+description = "gpuviewer desktop app — the GPU task manager that remembers: live dashboard, timeline, replay and per-process records"
+keywords = ["gpu", "nvidia", "amd", "monitoring", "gui"]
 categories = ["gui", "hardware-support", "visualization"]
 
 [[bin]]

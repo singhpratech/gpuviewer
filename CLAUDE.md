@@ -23,6 +23,18 @@ macOS (v2) backends — `wddm.rs`/`apple.rs`/`nvidia.rs` cite it by section numb
 it extends 04-synthesis with the same re-litigate-only-with-new-evidence status.
 `docs/design/timeline-overview.md` is the design note for the shipped timeline view.
 
+User-facing docs: `README.md` is the short, marketing-led front page (also every crate's
+crates.io page except gui/tray, which carry their own `crates/{gui,tray}/README.md`);
+the long-form material lives in `docs/guide.md` (views, subcommands, full key map, config,
+retention), `docs/architecture.md` (workspace, testing, roadmap, the journey) and
+`docs/honesty.md` (the full honesty contract). `docs/index.html` is the Pages site. The
+honesty contract applies to marketing too: no invented numbers, no "fastest", and the
+README's platform table states hardware-verification status per platform (verified:
+RTX 4090 Laptop + an i915 Intel iGPU; AMD/xe/Arc fixture-only; Windows compile+CI;
+Apple live-but-unverified) — update it when a hardware report lands
+(`.github/ISSUE_TEMPLATE/hardware-report.yml` asks for `gpuviewer doctor` output).
+`docs/launch/` holds launch-post drafts that have NOT been posted.
+
 ## Commands
 
 ```sh
@@ -80,7 +92,8 @@ byte-identical to shipped v1 — users' `history.db` must not move); macOS
 `%LOCALAPPDATA%\gpuviewer` else `%USERPROFILE%\AppData\Local\gpuviewer`.
 
 Binary is `gpuviewer` (crate `gpuviewer-tui`); the tray is `gpuviewer-tray` (crate
-`crates/tray`, `publish = false`) and the GUI `gpuviewer-gui` (crate `crates/gui`) — all
+`crates/tray`, publishable like the rest so `cargo install gpuviewer-tui gpuviewer-gui
+gpuviewer-tray` works) and the GUI `gpuviewer-gui` (crate `crates/gui`) — all
 three ship inside every release asset (see Packaging & release). With no real
 backend available the mock is the automatic fallback, so the TUI always renders. The mock
 simulates **three** devices (NVIDIA, AMD, and an Intel Arc A770 at `mock:0000:05:00.0` that
@@ -235,7 +248,7 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   A TUI that loses the recording lock still replays the holder's db read-only
   (`EngineConfig::replay_db_path`) — that is how a TUI opened beside the tray replays.
 
-## Key map (0.3 — keep `ui/help.rs` SECTIONS, README, and this in sync)
+## Key map (0.3 — keep `ui/help.rs` SECTIONS, `docs/guide.md`, and this in sync)
 
 Live: `q`/`Esc` quit · Tab/←→/`a``d` GPU · `0`-`9` GPU by tab index (chips count from 0,
 so NOT 1-9) · `o` overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close —
@@ -351,8 +364,8 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 - WSL2: per-process GPU info is N/A **at the driver level** — detect WSL2 and explain the
   absence in-UI; never crash on it. Two distinct nvtop cautionary tales, both real — #432
   ("shows incorrect GPU memory and may abort when per-process memory is N/A", cited here and
-  in `docs/release-checklist.md`) and #459 ("core dump on wsl", cited in README's "The
-  journey"). They are different issues; neither citation is a typo for the other.
+  in `docs/release-checklist.md`) and #459 ("core dump on wsl", cited in `docs/architecture.md`'s
+  "The journey"). They are different issues; neither citation is a typo for the other.
 - Polling has side effects: NVML PCIe-throughput calls block ~20ms each; AMD GRBM register
   polling breaks GFXOFF; NVIDIA temp polling keeps GPUs awake (bottom #1291). Adaptive
   cadence and opt-in perf-counter polling are requirements.
@@ -518,7 +531,8 @@ without `rpm`). The
 AppImage bundles neither glibc (Linux builds on ubuntu-22.04 to hold the glibc 2.35 floor) nor
 `libnvidia-ml.so.1`; the target is **gnu, never musl** — musl cannot dlopen libnvidia-ml.
 Icons: `python3 tools/make-icons.py` (stdlib-only, but requires a locally installed headless
-Chrome/Chromium). README/site screenshots (`docs/assets/{replay,timeline,process,overview}.svg`) are rendered from the real
+Chrome/Chromium). README/site screenshots (`docs/assets/{replay,timeline,process,overview}.svg`; the GUI's
+`gui-*.png` come from `gui_screenshot_dump`, see the GUI test bullet) are rendered from the real
 `ui::render` over the seeded demo, never drawn by hand: `GPV_SHOTS_DIR=/tmp/shots cargo test -p
 gpuviewer-tui --bin gpuviewer -- --ignored screenshot_dump`, then `python3
 tools/make-screenshots.py /tmp/shots docs/assets` (stdlib-only; block glyphs become rects).
