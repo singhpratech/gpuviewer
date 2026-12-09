@@ -570,13 +570,31 @@ impl App {
             let b = std::sync::Arc::clone(&base);
             std::panic::set_hook(Box::new(move |info| b(info)));
         }
-        let mut terminal = if zero_sized {
+        let init = if zero_sized {
             let (w, h) = FALLBACK_SIZE;
-            ratatui::init_with_options(TerminalOptions {
+            ratatui::try_init_with_options(TerminalOptions {
                 viewport: Viewport::Fixed(Rect::new(0, 0, w, h)),
             })
         } else {
-            ratatui::init()
+            ratatui::try_init()
+        };
+        // No terminal to draw on (cron, a service, no controlling tty): `ratatui::init`
+        // panicked here ("failed to initialize terminal", exit 101). Say what is wrong and
+        // name the modes that need no terminal — after undoing what did get set up and
+        // stopping the collector cleanly, so the recording still gets its stop mark.
+        let mut terminal = match init {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = ratatui::crossterm::terminal::disable_raw_mode();
+                let _ = std::panic::take_hook();
+                let b = std::sync::Arc::clone(&base);
+                std::panic::set_hook(Box::new(move |info| b(info)));
+                self.collector.shutdown();
+                anyhow::bail!(
+                    "cannot open a terminal for the TUI ({e}) — run it in a terminal, or use \
+                     --json / --once (or `gpuviewer report`) for scripts, services and pipes"
+                );
+            }
         };
         // Mouse capture must be released on EVERY way out, or the user's shell receives
         // raw mouse escape sequences after we exit: the normal return below, a UI-thread

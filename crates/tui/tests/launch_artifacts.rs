@@ -278,6 +278,18 @@ fn view_rejects_missing_and_invalid_files() {
         stderr.contains("not a gpuviewer recording"),
         "the error must say the file is not a recording: {stderr}"
     );
+
+    // Break-it: a directory read as "sqlite: disk I/O error".
+    let out = bin()
+        .args(["view", dir.to_str().unwrap()])
+        .output()
+        .expect("failed to spawn gpuviewer");
+    assert_eq!(out.status.code(), Some(1), "a directory must exit 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is a directory") && !stderr.contains("disk I/O"),
+        "the error must say it is a directory: {stderr}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1059,4 +1071,130 @@ fn sample_rollup(dev: &DeviceId, bucket_ms: u64) -> gpuviewer_history::SampleRol
         throttle_power_n: 0,
         throttle_hw_n: 0,
     }
+}
+
+// ---- break-it regressions (hostile CLI arguments) ----
+
+/// A value-taking flag followed by another flag used to swallow it as the value:
+/// `gpuviewer --db --json` recorded the REAL GPUs into a history database literally named
+/// "--json" in the working directory (then crashed opening a terminal), and
+/// `--on-event --json` set the hook command to "--json" while silently dropping the
+/// stream. An empty `--db ""` recorded into SQLite's anonymous temp database and dropped
+/// `.lock`/`.lock.holder` into the cwd. All refused now — before anything is written.
+#[test]
+fn value_flags_refuse_a_missing_flag_shaped_or_empty_value() {
+    let dir = scratch_dir("flagvalue");
+    let cwd = dir.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["--db", "--json", "--once", "--mock"], "--db needs a path"),
+        (
+            &["--db", "", "--json", "--once", "--mock"],
+            "--db needs a path",
+        ),
+        (
+            &["--on-event", "--json", "--once", "--mock"],
+            "--on-event needs a command",
+        ),
+        (&["--interval", "--json"], "--interval needs a value"),
+        (&["--color", "--json"], "--color needs"),
+        (&["report", "--db", "--json"], "--db needs a path"),
+        (
+            &["report", "--since", "--json", "--mock"],
+            "--since needs a spec",
+        ),
+        (
+            &["export", "--until", "--mock", "x.gpvr"],
+            "--until needs a spec",
+        ),
+        (&["export", "--db", "", "x.gpvr"], "--db needs a path"),
+        (&["doctor", "--db", "--mock"], "--db needs a path"),
+    ];
+    for (args, needle) in cases {
+        let out = bin_hermetic(&dir)
+            .current_dir(&cwd)
+            .args(*args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("spawn gpuviewer");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?} must fail cleanly: {stderr}"
+        );
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+    let left: Vec<_> = std::fs::read_dir(&cwd)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "nothing may be written into the cwd: {left:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `report --since 1s --until 10d` printed "<now> .. <10 days ago>: no recorded history
+/// in this window" — a confident "nothing happened" for a window that was simply
+/// inverted. `export` already refuses it; `report` must too.
+#[test]
+fn report_refuses_an_inverted_or_empty_window() {
+    let dir = scratch_dir("reportwin");
+    let seed = bin_hermetic(&dir)
+        .args(["--json", "--once", "--mock"])
+        .output()
+        .expect("spawn gpuviewer");
+    assert!(seed.status.success());
+    for (since, until) in [("1s", "10d"), ("7d", "7d")] {
+        for json in [false, true] {
+            let mut cmd = bin_hermetic(&dir);
+            cmd.args(["report", "--mock", "--since", since, "--until", until]);
+            if json {
+                cmd.arg("--json");
+            }
+            let out = cmd.output().expect("spawn gpuviewer");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{since}..{until}: {stderr}");
+            assert!(stderr.contains("empty window"), "{stderr}");
+            assert!(out.stdout.is_empty(), "no report for an inverted window");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The TUI with no terminal to draw on (a cron job, a service, a pipe with no controlling
+/// tty) panicked inside ratatui ("failed to initialize terminal", exit 101). It must say
+/// what is wrong and point at the scriptable modes instead.
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_without_a_terminal_fails_with_a_clear_error() {
+    // `setsid` detaches from any controlling terminal the test runner has, so the child
+    // cannot open /dev/tty (and can never grab a developer's real terminal).
+    if Command::new("setsid").arg("--version").output().is_err() {
+        eprintln!("setsid not available — skipped");
+        return;
+    }
+    let dir = scratch_dir("notty");
+    let out = Command::new("setsid")
+        .arg("--wait")
+        .arg(env!("CARGO_BIN_EXE_gpuviewer"))
+        .args(["--mock", "--no-persist"])
+        .env("XDG_DATA_HOME", &dir)
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", &dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn gpuviewer");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(
+        stderr.contains("terminal") && stderr.contains("--json"),
+        "must name the problem and the scriptable alternative: {stderr}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }

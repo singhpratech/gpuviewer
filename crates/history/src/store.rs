@@ -301,6 +301,16 @@ pub enum StoreError {
         lock_path: PathBuf,
         error: std::io::Error,
     },
+    /// A filesystem step outside SQLite failed: creating the database's directory, or
+    /// moving a corrupt file aside. Kept apart from [`StoreError::NoDataDir`] — that one
+    /// blames the environment ("set $HOME"), a confidently wrong diagnosis for an
+    /// uncreatable `--db /nonexistent/dir/x.db` with every variable set.
+    Io {
+        /// What was being done, e.g. "create the directory".
+        what: &'static str,
+        path: PathBuf,
+        error: std::io::Error,
+    },
 }
 
 impl std::fmt::Display for StoreError {
@@ -361,6 +371,9 @@ impl std::fmt::Display for StoreError {
                 "cannot acquire the instance lock {}: {error}",
                 lock_path.display()
             ),
+            StoreError::Io { what, path, error } => {
+                write!(f, "cannot {what} {}: {error}", path.display())
+            }
         }
     }
 }
@@ -401,7 +414,11 @@ impl SqliteStore {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|_| StoreError::NoDataDir)?;
+                std::fs::create_dir_all(parent).map_err(|error| StoreError::Io {
+                    what: "create the directory",
+                    path: parent.to_path_buf(),
+                    error,
+                })?;
             }
         }
 
@@ -421,7 +438,22 @@ impl SqliteStore {
         // history loss the guard exists to prevent.
         Self::check_schema_not_newer(&path)?;
 
+        // Write-permission guard THIRD, for the same reason: SQLite opens an unwritable
+        // file read-only without complaint, the WAL pragma then fails, and the arm below
+        // would quarantine a HEALTHY file as corrupt and start an empty history in its
+        // place. Unwritable is not corrupt — refuse, file untouched.
         let existed = path.exists();
+        if existed {
+            if let Err(error) = OpenOptions::new().write(true).open(&path) {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    return Err(StoreError::Io {
+                        what: "record into",
+                        path,
+                        error,
+                    });
+                }
+            }
+        }
         let (mut store, was_reset) = match Self::try_open_init(&path) {
             Ok(store) if !existed => (store, false),
             Ok(store) if store.quick_check_ok() => (store, false),
@@ -489,6 +521,32 @@ impl SqliteStore {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        // A WAL database in a directory this reader cannot write (a read-only share, a
+        // mounted image, someone else's folder) fails its first read with "attempt to
+        // write a readonly database": WAL readers create the `-shm` index beside the
+        // file. Nothing can be WRITING there either, so fall back to SQLite's
+        // `immutable` open, which reads the file as-is without any index.
+        let conn = match conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)) {
+            Err(rusqlite::Error::SqliteFailure(f, _))
+                if matches!(
+                    f.code,
+                    rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen
+                ) =>
+            {
+                drop(conn);
+                let conn = Connection::open_with_flags(
+                    immutable_uri(&path),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                        | OpenFlags::SQLITE_OPEN_URI,
+                )?;
+                conn.pragma_update(None, "busy_timeout", 5000)?;
+                conn
+            }
+            // Anything else (junk bytes, a missing file) surfaces at the caller's first
+            // real query, exactly as before.
+            _ => conn,
+        };
         Ok(Self {
             conn,
             path,
@@ -661,7 +719,11 @@ impl SqliteStore {
             .unwrap_or(0);
         let mut corrupt = path.as_os_str().to_os_string();
         corrupt.push(format!(".corrupt-{secs}"));
-        std::fs::rename(path, &corrupt).map_err(|_| StoreError::NoDataDir)?;
+        std::fs::rename(path, &corrupt).map_err(|error| StoreError::Io {
+            what: "move the unreadable database aside:",
+            path: path.to_path_buf(),
+            error,
+        })?;
         for ext in ["-wal", "-shm"] {
             let mut side = path.as_os_str().to_os_string();
             side.push(ext);
@@ -1435,6 +1497,28 @@ fn lock_path_for(db_path: &Path) -> PathBuf {
     let mut p = db_path.as_os_str().to_os_string();
     p.push(".lock");
     PathBuf::from(p)
+}
+
+/// `file:` URI for `path` with `immutable=1` (see [`SqliteStore::open_readonly`]). Every
+/// byte outside the URI-safe set is percent-encoded, so spaces, `%`, `?` and `#` in a
+/// file name stay part of the path instead of becoming query or fragment syntax.
+fn immutable_uri(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    #[cfg(windows)]
+    let (prefix, s) = ("file:///", s.replace('\\', "/"));
+    #[cfg(not(windows))]
+    let prefix = "file:";
+    let mut uri = String::from(prefix);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 /// The environment variable a supervising process sets on the recorder it starts, so
