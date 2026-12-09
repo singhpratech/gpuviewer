@@ -22,6 +22,8 @@ mod proc_ledger;
 mod proc_view;
 mod signals;
 mod snapshot;
+#[cfg(test)]
+mod torture;
 mod ui;
 
 use std::path::{Path, PathBuf};

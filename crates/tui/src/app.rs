@@ -503,6 +503,20 @@ impl App {
         self.collector.paused.load(Ordering::Relaxed)
     }
 
+    /// The collector's shared state, for the torture tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn collector_shared(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<crate::collector::Shared>> {
+        std::sync::Arc::clone(&self.collector.shared)
+    }
+
+    /// The collector's pause flag, for the torture tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn collector_paused(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.collector.paused)
+    }
+
     /// The cached replay window when in replay mode. Rendering reads through here so a
     /// stale cache can never leak into the live view.
     pub fn replay_window(&self) -> Option<&ReplayWindow> {
@@ -1217,6 +1231,20 @@ impl App {
             .map(|id| store.processes_at(id, cursor_ms).unwrap_or_default())
             .collect();
         let events = store.events_between(from_ms, to_ms).unwrap_or_default();
+        // The story selection is an index into the window's events, and the window was
+        // just re-queried: carry it over by identity (the store's dedupe key), so a scrub
+        // never leaves it on a different event — or past the end of the new list. An
+        // event that left the window takes the selection with it.
+        let picked = self
+            .story_selected
+            .zip(self.replay.as_ref())
+            .and_then(|(i, w)| w.events.get(i))
+            .map(|e| (e.ts_ms, e.device.clone(), e.kind, e.title.clone()));
+        self.story_selected = picked.and_then(|(ts, dev, kind, title)| {
+            events.iter().position(|e| {
+                e.ts_ms == ts && e.device == dev && e.kind == kind && e.title == title
+            })
+        });
         self.replay = Some(ReplayWindow {
             from_ms,
             to_ms,
@@ -1928,6 +1956,74 @@ mod tests {
             BASE + 5_000,
             "only the fact is selectable"
         );
+        cleanup(&path);
+    }
+
+    /// Break-it regression (key mash, 16 devices): scrubbing re-queries the replay window,
+    /// but the story selection was a bare index into the OLD window's events — after a
+    /// scrub it highlighted (and Enter jumped to) a different event, or pointed past the
+    /// end of the new list. The selection must follow the same event, or clear once that
+    /// event leaves the window.
+    #[test]
+    fn replay_scrub_keeps_the_story_selection_on_the_same_event() {
+        let path = scratch_path();
+        let collector = test_collector(Some(path.clone()));
+        let dev = collector.shared.lock().unwrap().infos[0].id.clone();
+        {
+            let (store, _) = SqliteStore::open(&path).unwrap();
+            let mut rec = Recorder::new(store);
+            rec.store_mut()
+                .register_device(&dev, "Seeded GPU", Vendor::Unknown, Some(24 << 30))
+                .unwrap();
+            // 40 minutes of buckets, one event every minute.
+            for s in 0..(40 * 6) {
+                rec.observe(&dev, &full_sample(BASE + s * 10_000, 50.0), &[]);
+            }
+            let evs: Vec<Event> = (1..40)
+                .map(|m| {
+                    let mut e = throttle_event(BASE + m * 60_000 + 500, &dev);
+                    e.title = format!("event at minute {m}");
+                    e
+                })
+                .collect();
+            rec.record_events(&evs);
+            rec.flush();
+        }
+        let mut app = App::new(collector);
+        app.handle_key(KeyCode::Char('r'));
+        assert_eq!(app.mode, Mode::Replay);
+        // Select the newest event in the window (the last row).
+        app.handle_key(KeyCode::Char('G'));
+        for _ in 0..20 {
+            app.handle_key(KeyCode::Down);
+        }
+        let picked = {
+            let w = app.replay_window().unwrap();
+            w.events[app.story_selected.expect("a row is selected")].clone()
+        };
+        // Scrub back one step at a time: while the picked event is in the window, the
+        // selection stays on it; once it leaves, nothing is selected.
+        for step in 0..40 {
+            app.handle_key(KeyCode::Left);
+            let w = app.replay_window().unwrap();
+            match app.story_selected {
+                Some(i) => {
+                    let e = w
+                        .events
+                        .get(i)
+                        .unwrap_or_else(|| panic!("step {step}: row {i} of {}", w.events.len()));
+                    assert_eq!(
+                        (e.ts_ms, &e.title),
+                        (picked.ts_ms, &picked.title),
+                        "step {step}: the selection moved to a different event"
+                    );
+                }
+                None => assert!(
+                    !w.events.iter().any(|e| e.ts_ms == picked.ts_ms),
+                    "step {step}: the selection was dropped while its event is still listed"
+                ),
+            }
+        }
         cleanup(&path);
     }
 
