@@ -4675,11 +4675,12 @@ pub(crate) mod scale {
     /// cloned) — before, every boundary tick wrote them synchronously (0.6–4.4 s) and this
     /// harness failed on purpose. The ledger's first tick no longer inserts 256
     /// co-residents per process one by one (1.1 s → 0.19 s), and RSS is flat at ~530 MiB
-    /// (was ~630). Measured on a 20-core dev box that other jobs held at load average ~29:
-    /// engine ticks 0.10–0.36 s steady with recording on, the writer kept pace (nothing
-    /// shed), but a single scheduling spike (0.82 s engine + 0.22 s worst ledger) can
-    /// still cross the strict bound there — it is wall-clock, so judge it on an idle
-    /// machine (CI's runner) and never relax it to pass a busy one.
+    /// (was ~630). Measured on a 20-core dev box other jobs held at load average 13–29:
+    /// the full 900-tick run PASSES the strict bound with recording on (worst engine tick
+    /// 0.38 s + worst ledger fold 0.18 s; the writer kept pace, nothing shed). At the top
+    /// of that load one run saw a 0.82 s scheduling spike and failed — the bound is
+    /// wall-clock, so judge it on an idle machine (CI's runner) and never relax it to pass
+    /// a busy one.
     ///
     /// Ignored in DEBUG builds only (an unoptimized tick is ~10× slower and says nothing
     /// about the product). CI's Linux leg runs it in release:
