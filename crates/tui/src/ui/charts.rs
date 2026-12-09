@@ -78,7 +78,7 @@ pub(super) fn render_charts(
             trail_s: LIVE_SAMPLE_W_S,
             style: app.chart_style,
         },
-        hint: panel_hint(app.chart_panel, &format!("[ ]:{zoom}{}", window.note)),
+        hint: panel_hint(app.chart_panel, &format!("+/-:{zoom}{}", window.note)),
         live: true,
         // When the source's utilization is an engine headline (WDDM busiest engine),
         // the engine's name rides with the number — "Copy 97%" reads differently from
@@ -192,7 +192,7 @@ fn chart_layout(area: Rect) -> [Rect; 3] {
 }
 
 /// The right-aligned top-chart hint: which set is showing, its place in the `v` cycle,
-/// and the window (live: the `[ ]` zoom rung and any ring/rollup note).
+/// and the window (live: the `+`/`-` zoom rung and any ring/rollup note).
 fn panel_hint(panel: ChartPanel, window: &str) -> Line<'static> {
     Line::styled(
         format!(
@@ -1418,17 +1418,17 @@ mod tests {
         let collector = test_collector(None);
         let shared = Arc::clone(&collector.shared);
         let mut app = App::new(collector);
-        assert!(draw(&app, &shared).contains("[ ]:5m"), "5m is the default");
+        assert!(draw(&app, &shared).contains("+/-:5m"), "5m is the default");
         for _ in 0..3 {
-            app.handle_key(KeyCode::Char(']'));
+            app.handle_key(KeyCode::Char('+'));
         }
-        assert_eq!(app.chart_zoom, 0, "']' clamps at the narrowest rung");
-        assert!(draw(&app, &shared).contains("[ ]:1m"));
+        assert_eq!(app.chart_zoom, 0, "'+' clamps at the narrowest rung");
+        assert!(draw(&app, &shared).contains("+/-:1m"));
         for _ in 0..6 {
-            app.handle_key(KeyCode::Char('['));
+            app.handle_key(KeyCode::Char('-'));
         }
-        assert_eq!(app.chart_zoom, CHART_ZOOMS.len() - 1, "'[' clamps at 1h");
-        assert!(draw(&app, &shared).contains("[ ]:1h"));
+        assert_eq!(app.chart_zoom, CHART_ZOOMS.len() - 1, "'-' clamps at 1h");
+        assert!(draw(&app, &shared).contains("+/-:1h"));
     }
 
     /// The RAM ring holds 1800 samples — 30 minutes at 1s. With no store to read the
@@ -1441,19 +1441,19 @@ mod tests {
         let mut app = App::new(collector);
         fill_ring(&shared, 1800, |_, ts| util_sample(ts));
 
-        app.handle_key(KeyCode::Char('['));
+        app.handle_key(KeyCode::Char('-'));
         let screen = draw(&app, &shared);
-        assert!(screen.contains("[ ]:15m"));
+        assert!(screen.contains("+/-:15m"));
         assert!(
             !screen.contains("ring holds"),
             "15m fits the ring:\n{screen}"
         );
 
-        app.handle_key(KeyCode::Char('['));
+        app.handle_key(KeyCode::Char('-'));
         assert!(app.live_backfill().is_none(), "no db path = no backfill");
         let screen = draw(&app, &shared);
         assert!(
-            screen.contains("[ ]:1h (ring holds 30m)"),
+            screen.contains("+/-:1h (ring holds 30m)"),
             "an hour the ring cannot hold must be labeled:\n{screen}"
         );
         let sh = shared.lock().unwrap();
@@ -1473,8 +1473,8 @@ mod tests {
         let shared = Arc::clone(&collector.shared);
         let mut app = App::new(collector);
         fill_ring(&shared, 120, |_, ts| util_sample(ts));
-        app.handle_key(KeyCode::Char('['));
-        app.handle_key(KeyCode::Char('['));
+        app.handle_key(KeyCode::Char('-'));
+        app.handle_key(KeyCode::Char('-'));
         let screen = draw(&app, &shared);
         assert!(!screen.contains("ring holds"), "{screen}");
         let sh = shared.lock().unwrap();
@@ -1504,8 +1504,8 @@ mod tests {
         let mut app = App::new(collector);
         fill_ring(&shared, 1800, |_, ts| util_sample(ts));
 
-        app.handle_key(KeyCode::Char('['));
-        app.handle_key(KeyCode::Char('['));
+        app.handle_key(KeyCode::Char('-'));
+        app.handle_key(KeyCode::Char('-'));
         assert!(
             app.live_backfill().is_some(),
             "the zoom key queries the rollups"

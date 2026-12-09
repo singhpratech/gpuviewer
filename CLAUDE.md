@@ -358,15 +358,19 @@ dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented
 
 ## Key map (0.3 — keep `ui/help.rs` SECTIONS, `docs/guide.md`, and this in sync)
 
-Live: `q`/`Esc` quit · Tab/←→/`a``d` GPU · `0`-`9` GPU by tab index (chips count from 0,
-so NOT 1-9) · `o` overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close —
-Esc never quits there) · `i` info panel (Esc closes it before quitting) · `p` pause ·
-↑↓/`w``s` story · Enter replay at event · `r` replay · `t` timeline · `c` chart style ·
-`v` chart panel set · `[`/`]` live zoom 1m/5m/15m/1h · `f` story filter · `?` help.
-Processes (live+replay, never timeline): `j`/`k` select · `S` sort · `/` filter input ·
+Live: `q`/`Esc` quit · ←→/`a``d`/`[``]` GPU · `0`-`9` GPU by tab index (chips count from 0,
+so NOT 1-9) · **focus model**: Tab/⇧Tab toggles `App::focus` between the process list
+(default) and the story feed (title "▸", cyan border); ↑↓ and Enter act on the focused pane
+(procs: select / detail popup; story: select / replay at event), `j``k` are ALWAYS processes
+and `w``s` ALWAYS story; a click/wheel on a pane focuses it, `e` focuses the story · `o`
+overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close — Esc never quits
+there) · `i` info panel (Esc closes it before quitting) · `p` pause · `r` replay · `t`
+timeline · `c` chart style · `v` chart panel set · `+`/`-` live zoom 1m/5m/15m/1h · `f` story
+filter · `?` help. Processes (live+replay, never timeline): `S` sort · `/` filter input ·
 `Space` detail popup (Enter = replay at first sighting) · `x` exited section · `u` all GPUs;
-Esc with an active filter clears it before quitting/leaving replay. Replay adds `A`/`D`/`g`/`G`,
-`0`-`9`, `i`, `v`; timeline `+`/`-`, `0`-`9`. **Overlay precedence** (top of
+Esc with an active filter clears it before quitting/leaving replay. Replay: ←→ scrub, adds
+`A`/`D`/`g`/`G`, Tab focus, `[``]`/`0`-`9` GPU, `i`, `v`; timeline `+`/`-`, Tab/`[``]`/`0`-`9`
+GPU (no panes to focus). **Overlay precedence** (top of
 `App::handle_key`): help > process popup > filter input > mode handlers; `?` opens help from
 anywhere except inside the filter input (literal '?'); the overview disables the process keys
 (it owns j/k). Mouse: tab click, wheel over story/process list, click/wheel on timeline

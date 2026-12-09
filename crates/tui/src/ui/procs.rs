@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use super::{fmt_clock, fmt_span};
-use crate::app::{App, ReplayWindow};
+use crate::app::{App, Focus, ReplayWindow};
 use crate::collector::Shared;
 use crate::proc_view::{live_detail, ProcDetail, ProcRow, ProcRows, ProcView};
 
@@ -261,8 +261,8 @@ fn render_table(
 }
 
 /// " processes · mem↓ · all GPUs · /filter▏ "
-fn proc_title(v: &ProcView) -> String {
-    let mut t = format!(" processes · {}", v.sort.label(v.reverse));
+fn proc_title(v: &ProcView, mark: &str) -> String {
+    let mut t = format!(" {mark}processes · {}", v.sort.label(v.reverse));
     if v.tree {
         t.push_str(" · tree");
     }
@@ -281,8 +281,9 @@ fn proc_title(v: &ProcView) -> String {
 /// The process pane's block, with the `process_hint` (WSL2 driver limitation, privilege
 /// wall) surfaced right where the user is looking for the missing rows. The hint applies
 /// in replay too: the recording only ever held what the collector could see.
-fn proc_block(info: &StaticInfo, v: &ProcView) -> Block<'static> {
-    let mut block = Block::default().borders(Borders::ALL).title(proc_title(v));
+fn proc_block(info: &StaticInfo, app: &App) -> Block<'static> {
+    let mut block = super::pane_block(app, Focus::Procs)
+        .title(proc_title(&app.procs, super::focus_mark(app, Focus::Procs)));
     if let Some(hint) = &info.process_hint {
         block = block.title_bottom(Line::styled(
             format!(" {hint} "),
@@ -300,7 +301,7 @@ pub(super) fn render_processes(
     info: &StaticInfo,
 ) {
     let rows = app.procs.live_rows(shared, app.selected);
-    let mut block = proc_block(info, &app.procs);
+    let mut block = proc_block(info, app);
     if shared.stopped.is_some() {
         // The list is the last one collected, not the present process set — say so where
         // the user is looking, like the charts' STALE tag.
@@ -438,7 +439,7 @@ pub(super) fn render_processes_replay(
     info: &StaticInfo,
 ) {
     let rows = app.procs.replay_rows(w, app.selected);
-    let block = proc_block(info, &app.procs);
+    let block = proc_block(info, app);
     render_live_and_exited(f, area, app, block, &rows, true);
 }
 

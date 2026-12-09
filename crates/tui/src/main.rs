@@ -234,7 +234,8 @@ fn help_text() -> String {
     kernel-log status, and the history database, each absent metric with its reason.\n    \
     Records nothing; paste it into bug reports. --json prints one JSON object instead\n\n\
     view — replay a .gpvr file read-only: no backends, no recording, no live mode.\n    \
-    q quits; arrows or a/d scrub (A/D pages, g/G ends); enter jumps to the selected event\n\n\
+    q quits; ←→ or a/d scrub (A/D pages, g/G ends); Tab hands ↑↓ to the story, where\n    \
+    enter jumps to the selected event\n\n\
     GENERAL:\n  \
       --version, -V   print version and exit\n  \
       --help, -h      show this help",

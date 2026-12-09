@@ -94,7 +94,7 @@ and its history behind it.
   "Gen4 x8 of Gen4 x16" (width shown, never judged), power limit now vs at startup,
   clocks, P-state, memory-controller busy, ECC, edge/junction/memory temps, voltage, fan
   % and rpm. Every unreadable field is "—".
-- **Chart panels.** `v` cycles util·VRAM → power·temp → clocks·fan → engines; `[`/`]`
+- **Chart panels.** `v` cycles util·VRAM → power·temp → clocks·fan → engines; `+`/`-`
   zoom the live window from 1m to 1h, backfilled from the 10s rollups once it reaches
   past the in-memory ring (and labeled as such). A throttle strip under the chart marks
   throttled time in red, readable-and-quiet time as a dim dot, and unobservable time as
@@ -315,17 +315,20 @@ instead of quitting.
 | Live | |
 |---|---|
 | `q` / `Esc` | quit (`Esc` first closes the info panel / clears a process filter) |
-| `←` `→` / `a` `d` / `Tab` / `Shift-Tab` | switch device |
+| `←` `→` / `a` `d` / `[` `]` | switch device |
+| `Tab` / `Shift-Tab` | move focus between the process list and the story feed (the focused pane's title carries `▸`) |
+| `↑` `↓` | move the selection in the focused pane — the process list by default, like nvtop/htop and the GUI |
 | `0`–`9` | jump to GPU N (the number on its tab) |
 | `o` | multi-GPU overview (`↑` `↓` / `j` `k` select, `Enter` opens, `o` / `Esc` close) |
 | `i` | device info panel |
 | `p` | pause/resume collection |
-| `↑` `↓` / `w` `s` then `Enter` | jump to a story-feed event |
+| `w` `s` (any focus), or `↑` `↓` with the story focused | select a story-feed event |
+| `Enter` | story focused: replay at the selected event; processes focused: the process detail |
 | `e` | event detail: kind, fact vs likely inference, and the raw evidence (`Enter` replays from it) |
 | `r` | replay at the newest recorded moment |
 | `t` | timeline overview |
 | `v` | chart panels: util·VRAM · power·temp · clocks·fan · engines |
-| `[` / `]` | live chart window wider / narrower (1m · 5m · 15m · 1h) |
+| `+` / `-` | live chart window narrower / wider (1m · 5m · 15m · 1h) |
 | `c` | chart style: braille ↔ solid |
 | `f` | story filter: all · warnings+ · facts only |
 | `?` | help overlay |
@@ -333,7 +336,7 @@ instead of quitting.
 
 | Processes (live and replay) | |
 |---|---|
-| `j` / `k` | select a process row |
+| `↑` `↓` (processes focused) / `j` `k` (any focus) | select a process row |
 | `S` | sort: mem · util · cpu · pid · name · runtime |
 | `R` | reverse the sort direction (unknown values stay last) |
 | `T` | process tree by parent pid (live) |
@@ -351,9 +354,10 @@ instead of quitting.
 | `PgUp` / `PgDn` / `A` / `D` | scrub 5m |
 | `Home` / `g` | oldest recorded moment |
 | `End` / `G` | newest recorded moment |
-| `↑` `↓` / `w` `s` then `Enter` | jump to the selected event |
+| `Tab` / `Shift-Tab` | focus the process list ⇄ the story feed |
+| `↑` `↓` (focused pane) / `w` `s` (story) then `Enter` | jump to the selected event (`Enter` on a process opens its detail) |
 | `e` | event detail with raw evidence (`Enter` seeks to it) |
-| `0`–`9` / `i` / `v` | jump to GPU · info panel · chart panels |
+| `[` `]` / `0`–`9` / `i` / `v` | switch GPU · jump to GPU · info panel · chart panels |
 | `t` / `c` / `f` | timeline · chart style · story filter |
 
 | Timeline | |
@@ -363,7 +367,7 @@ instead of quitting.
 | `←` `→` / `a` `d` | move the time cursor (footer shows the nearest event) |
 | `PgUp` / `PgDn` / `A` / `D` | jump 10 columns |
 | `Home` / `End` / `g` / `G` | window edges |
-| `Tab` / `Shift-Tab` / `0`–`9` | switch device |
+| `Tab` / `Shift-Tab` / `[` `]` / `0`–`9` | switch device (the timeline has no panes to focus) |
 | `Enter` | **drill into replay at the cursor** |
 | click / wheel | move the time cursor |
 

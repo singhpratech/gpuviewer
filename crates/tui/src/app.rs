@@ -310,6 +310,26 @@ pub enum KeyOutcome {
     Continue,
 }
 
+/// Which list the arrow keys and Enter act on in live and replay — Tab cycles it. The
+/// process list is the default (↑↓ move the process selection, like nvtop/htop and the
+/// GUI); `w`/`s` always move the story and `j`/`k` always the processes, whatever has
+/// focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    #[default]
+    Procs,
+    Story,
+}
+
+impl Focus {
+    pub fn toggled(self) -> Self {
+        match self {
+            Focus::Procs => Focus::Story,
+            Focus::Story => Focus::Procs,
+        }
+    }
+}
+
 /// The process `K` armed: what will be signalled if the next key confirms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignalConfirm {
@@ -321,6 +341,8 @@ pub struct SignalConfirm {
 pub struct App {
     pub selected: usize,
     pub mode: Mode,
+    /// The pane ↑↓/Enter act on (live and replay); Tab cycles it.
+    pub focus: Focus,
     /// Replay cursor in unix millis; meaningful only in `Mode::Replay`.
     pub cursor_ms: u64,
     /// The selected story-feed row, shared by both modes: in Live it indexes the
@@ -343,7 +365,7 @@ pub struct App {
     pub chart_style: ChartStyle,
     /// Which chart set the charts area shows; 'v' cycles it (live and replay).
     pub chart_panel: ChartPanel,
-    /// Current rung on [`CHART_ZOOMS`] — the LIVE chart window; '[' / ']' step it.
+    /// Current rung on [`CHART_ZOOMS`] — the LIVE chart window; '+' / '-' step it.
     /// Replay keeps its fixed ±5 min window around the cursor.
     pub chart_zoom: usize,
     /// Which events the story feed lists; 'f' cycles it. In Live, `story_selected`
@@ -485,6 +507,7 @@ impl App {
         Self {
             selected: 0,
             mode: Mode::Live,
+            focus: Focus::Procs,
             cursor_ms: 0,
             story_selected: None,
             story_anchor: None,
@@ -892,6 +915,20 @@ impl App {
         }
     }
 
+    /// '[' / ']' (every mode), and ←→ in live: the previous / next GPU, wrapping.
+    fn step_gpu(&mut self, delta: isize) {
+        let n = self.collector.shared.lock().unwrap().infos.len().max(1);
+        self.selected = (self.selected + n).saturating_add_signed(delta) % n;
+    }
+
+    /// ↑↓ in live and replay: move the selection of the FOCUSED pane (Tab cycles focus).
+    fn move_focused(&mut self, delta: i64) {
+        match self.focus {
+            Focus::Procs => self.move_proc_selection(delta as isize),
+            Focus::Story => self.move_story_selection(delta),
+        }
+    }
+
     /// Keys while the event popup is open: Enter jumps (live → replay at the event,
     /// replay → seek to it), Esc/`e`/`q` close it, everything else is swallowed.
     fn handle_key_event_popup(&mut self, code: KeyCode) -> KeyOutcome {
@@ -913,6 +950,8 @@ impl App {
     /// `e`: open the detail popup on the selected story event — selecting the newest
     /// visible one first when nothing is selected. No event, no popup.
     fn open_event_popup(&mut self) {
+        // The event popup is about the story feed: the arrows follow it there.
+        self.focus = Focus::Story;
         if self.story_selected.is_none() {
             self.move_story_selection(1);
         }
@@ -1000,15 +1039,25 @@ impl App {
             (Hit::Tab(i), 0) => self.selected = i,
             (Hit::TimelineAt(ts), 0) => self.timeline_cursor_ms = ts,
             (Hit::TimelineAt(_), d) => self.timeline_step(d),
-            (Hit::Story(_), d) if d != 0 => self.move_story_selection(d),
-            (Hit::Procs(_), d) if d != 0 => self.process_scroll(d),
+            // The wheel or a click on a pane also FOCUSES it, so the arrows then act
+            // on the list the pointer just used.
+            (Hit::Story(_), d) if d != 0 => {
+                self.focus = Focus::Story;
+                self.move_story_selection(d)
+            }
+            (Hit::Procs(_), d) if d != 0 => {
+                self.focus = Focus::Procs;
+                self.process_scroll(d)
+            }
             // A click selects the row under the pointer — the same state the keys drive.
             (Hit::Story(Some(i)), 0) => {
+                self.focus = Focus::Story;
                 self.story_selected = Some(i);
                 self.story_anchor = None;
                 self.live_story_follow();
             }
             (Hit::Procs(Some(i)), 0) => {
+                self.focus = Focus::Procs;
                 let rows = self.proc_rows();
                 self.procs.selected = rows.get(i).map(|r| r.key);
             }
@@ -1031,23 +1080,23 @@ impl App {
                 return out;
             }
         }
-        let n = self.collector.shared.lock().unwrap().infos.len().max(1);
         match code {
             // An open info panel is closed by Esc first — Esc never quits past a panel.
             KeyCode::Esc if self.info_open => self.info_open = false,
             KeyCode::Char('q') | KeyCode::Esc => return KeyOutcome::Quit,
-            KeyCode::Tab | KeyCode::Right | KeyCode::Char('d') => {
-                self.selected = (self.selected + 1) % n
-            }
-            KeyCode::Left | KeyCode::BackTab | KeyCode::Char('a') => {
-                self.selected = (self.selected + n - 1) % n
-            }
+            KeyCode::Right | KeyCode::Char('d' | ']') => self.step_gpu(1),
+            KeyCode::Left | KeyCode::Char('a' | '[') => self.step_gpu(-1),
+            KeyCode::Tab | KeyCode::BackTab => self.focus = self.focus.toggled(),
             KeyCode::Char('p') => {
                 let p = &self.collector.paused;
                 p.store(!p.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-            KeyCode::Up | KeyCode::Char('w') => self.move_story_selection(-1),
-            KeyCode::Down | KeyCode::Char('s') => self.move_story_selection(1),
+            KeyCode::Up => self.move_focused(-1),
+            KeyCode::Down => self.move_focused(1),
+            KeyCode::Char('w') => self.move_story_selection(-1),
+            KeyCode::Char('s') => self.move_story_selection(1),
+            // Enter acts on the focused pane: the process detail, or replay at the event.
+            KeyCode::Enter if self.focus == Focus::Procs => self.open_proc_popup(),
             KeyCode::Enter => {
                 // Enter on a selected event scrolls back to it. The feed displays
                 // newest-first, so the visual index maps back from the end of the log.
@@ -1075,14 +1124,15 @@ impl App {
             KeyCode::Char('i') => self.info_open = !self.info_open,
             KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
             KeyCode::Char('v') => self.chart_panel = self.chart_panel.next(),
-            KeyCode::Char('[') => self.chart_rezoom(1),
-            KeyCode::Char(']') => self.chart_rezoom(-1),
+            // '=' is unshifted '+' on common layouts; accept both (as the timeline does).
+            KeyCode::Char('+' | '=') => self.chart_rezoom(-1),
+            KeyCode::Char('-') => self.chart_rezoom(1),
             _ => {}
         }
         KeyOutcome::Continue
     }
 
-    /// Step the live chart window by `delta` rungs ('[' wider, ']' narrower), clamped at
+    /// Step the live chart window by `delta` rungs ('-' wider, '+' narrower), clamped at
     /// both ends, and re-query the rollup backfill at once for the new span.
     fn chart_rezoom(&mut self, delta: isize) {
         self.chart_zoom = self
@@ -1147,7 +1197,6 @@ impl App {
     }
 
     fn handle_key_replay(&mut self, code: KeyCode) -> KeyOutcome {
-        let n = self.collector.shared.lock().unwrap().infos.len().max(1);
         match code {
             // q always quits; Esc must NOT — in replay it returns to the live view.
             KeyCode::Char('q') => return KeyOutcome::Quit,
@@ -1173,10 +1222,14 @@ impl App {
                     self.seek(latest);
                 }
             }
-            KeyCode::Tab => self.selected = (self.selected + 1) % n,
-            KeyCode::BackTab => self.selected = (self.selected + n - 1) % n,
-            KeyCode::Up | KeyCode::Char('w') => self.move_story_selection(-1),
-            KeyCode::Down | KeyCode::Char('s') => self.move_story_selection(1),
+            KeyCode::Char(']') => self.step_gpu(1),
+            KeyCode::Char('[') => self.step_gpu(-1),
+            KeyCode::Tab | KeyCode::BackTab => self.focus = self.focus.toggled(),
+            KeyCode::Up => self.move_focused(-1),
+            KeyCode::Down => self.move_focused(1),
+            KeyCode::Char('w') => self.move_story_selection(-1),
+            KeyCode::Char('s') => self.move_story_selection(1),
+            KeyCode::Enter if self.focus == Focus::Procs => self.open_proc_popup(),
             KeyCode::Enter => {
                 // Re-anchor the cursor to the selected event, then keep the selection
                 // pointing at that same event inside the re-centered window.
@@ -1207,7 +1260,6 @@ impl App {
     /// Timeline keys: the zoom ladder on '+'/'-', a column cursor on the arrows, Enter to
     /// drill down into replay at the cursor — overview → drill → replay → live.
     fn handle_key_timeline(&mut self, code: KeyCode) -> KeyOutcome {
-        let n = self.collector.shared.lock().unwrap().infos.len().max(1);
         match code {
             // q always quits; Esc/'t' climb back down the altitude ladder — to the pinned
             // replay in the file viewer (there is no live view behind a recording), to
@@ -1239,8 +1291,9 @@ impl App {
                     self.timeline_cursor_ms = w.to_ms;
                 }
             }
-            KeyCode::Tab => self.selected = (self.selected + 1) % n,
-            KeyCode::BackTab => self.selected = (self.selected + n - 1) % n,
+            // No panes to focus here: Tab keeps meaning "next GPU", beside '[' / ']'.
+            KeyCode::Tab | KeyCode::Char(']') => self.step_gpu(1),
+            KeyCode::BackTab | KeyCode::Char('[') => self.step_gpu(-1),
             KeyCode::Enter => self.enter_replay(Some(self.timeline_cursor_ms)),
             KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
             _ => {}
@@ -1702,7 +1755,7 @@ impl App {
     fn open_signal_confirm(&mut self) {
         let rows = self.proc_rows();
         let Some(row) = rows.position(self.procs.selected).and_then(|i| rows.get(i)) else {
-            self.notice = Some("select a process first (j/k)".into());
+            self.notice = Some("select a process first (↑↓ or j/k)".into());
             return;
         };
         if row.exit.is_some() {
@@ -2155,7 +2208,7 @@ mod tests {
     }
 
     /// Left/Right scrub ±10s and PgUp/PgDn ±5min, all clamped to the recorded range;
-    /// Home jumps to the earliest bucket; Tab still switches devices.
+    /// Home jumps to the earliest bucket; '[' / ']' switch devices.
     #[test]
     fn replay_scrub_clamps_to_recorded_range() {
         let (mut app, path) = seeded_app();
@@ -2178,8 +2231,16 @@ mod tests {
         app.handle_key(KeyCode::Home);
         assert_eq!(app.cursor_ms, BASE, "Home jumps to the earliest bucket");
 
+        app.handle_key(KeyCode::Char(']'));
+        assert_eq!(app.selected, 1, "']' switches devices in replay");
+        app.handle_key(KeyCode::Char('['));
+        assert_eq!(app.selected, 0, "'[' switches back");
         app.handle_key(KeyCode::Tab);
-        assert_eq!(app.selected, 1, "tab still switches devices in replay");
+        assert_eq!(
+            app.selected, 0,
+            "Tab moves focus, never the device, in replay"
+        );
+        assert_eq!(app.focus, super::Focus::Story);
         cleanup(&path);
     }
 
@@ -2188,6 +2249,7 @@ mod tests {
     #[test]
     fn replay_enter_anchors_cursor_to_selected_event() {
         let (mut app, path) = seeded_app();
+        app.handle_key(KeyCode::Tab); // the arrows act on the story feed now
         app.handle_key(KeyCode::Char('r'));
 
         app.handle_key(KeyCode::Down); // first press selects the oldest window event
@@ -2215,6 +2277,7 @@ mod tests {
     #[test]
     fn live_enter_on_selected_event_enters_replay() {
         let (mut app, path) = seeded_app();
+        app.handle_key(KeyCode::Tab); // the arrows act on the story feed now
         {
             let mut sh = app.collector.shared.lock().unwrap();
             let dev = sh.infos[0].id.clone();
@@ -2243,6 +2306,7 @@ mod tests {
     #[test]
     fn live_story_selection_follows_its_event_as_new_events_arrive() {
         let (mut app, path) = seeded_app();
+        app.handle_key(KeyCode::Tab); // the arrows act on the story feed now
         let dev = app.collector.shared.lock().unwrap().infos[0].id.clone();
         app.collector
             .shared
@@ -2319,6 +2383,7 @@ mod tests {
     #[test]
     fn live_story_selection_clears_when_its_event_is_evicted() {
         let (mut app, path) = seeded_app();
+        app.handle_key(KeyCode::Tab); // the arrows act on the story feed now
         let dev = app.collector.shared.lock().unwrap().infos[0].id.clone();
         app.collector.shared.lock().unwrap().history = gpuviewer_history::HistoryStore::new(16, 2);
         app.collector
@@ -2346,6 +2411,7 @@ mod tests {
     #[test]
     fn live_story_filter_hides_inferences_and_enter_follows_the_filtered_row() {
         let (mut app, path) = seeded_app();
+        app.handle_key(KeyCode::Tab); // the arrows act on the story feed now
         {
             let mut sh = app.collector.shared.lock().unwrap();
             let dev = sh.infos[0].id.clone();
@@ -2382,6 +2448,7 @@ mod tests {
     #[test]
     fn replay_story_filter_skips_hidden_rows() {
         let (mut app, path) = seeded_app();
+        app.handle_key(KeyCode::Tab); // the arrows act on the story feed now
         app.enter_replay(Some(BASE + 10_000));
         app.handle_key(KeyCode::Char('f'));
         app.handle_key(KeyCode::Char('f')); // facts only: the BASE+15s inference is hidden
@@ -2428,6 +2495,7 @@ mod tests {
             rec.flush();
         }
         let mut app = App::new(collector);
+        app.focus = super::Focus::Story;
         app.handle_key(KeyCode::Char('r'));
         assert_eq!(app.mode, Mode::Replay);
         // Select the newest event in the window (the last row).
@@ -3476,6 +3544,99 @@ mod tests {
         assert_eq!(app.handle_key(KeyCode::Char('y')), KeyOutcome::Continue);
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
         assert!(app.notice.as_deref().unwrap().contains("sent SIGTERM"));
+    }
+
+    /// The 0.3 focus model: ↑↓ move the PROCESS selection by default (nvtop/htop and the
+    /// GUI agree); Tab hands the arrows to the story feed and back; `j`/`k` and `w`/`s`
+    /// keep their panes whatever has focus; Enter acts on the focused pane; devices move
+    /// on ←→ and `[`/`]`, the live chart zoom on `+`/`-`.
+    #[test]
+    fn arrows_follow_focus_and_brackets_switch_gpus() {
+        let (mut app, path) = seeded_app();
+        set_procs(
+            &app,
+            0,
+            vec![
+                gpu_proc(111, "alpha", 4, 10.0),
+                gpu_proc(222, "bravo", 2, 20.0),
+            ],
+        );
+        {
+            let mut sh = app.collector.shared.lock().unwrap();
+            let dev = sh.infos[0].id.clone();
+            sh.history.push_events([
+                throttle_event(BASE + 5_000, &dev),
+                throttle_event(BASE + 6_000, &dev),
+            ]);
+        }
+        assert_eq!(
+            app.focus,
+            super::Focus::Procs,
+            "processes have focus at start"
+        );
+        app.handle_key(KeyCode::Down);
+        assert_eq!(selected_pid(&app), Some(111), "↓ selects the first process");
+        assert_eq!(app.story_selected, None, "…and leaves the story alone");
+        app.handle_key(KeyCode::Down);
+        assert_eq!(selected_pid(&app), Some(222));
+        app.handle_key(KeyCode::Up);
+        assert_eq!(selected_pid(&app), Some(111));
+
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, super::Focus::Story);
+        app.handle_key(KeyCode::Down);
+        assert_eq!(app.story_selected, Some(0), "↓ now moves the story");
+        assert_eq!(selected_pid(&app), Some(111), "…and not the processes");
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(selected_pid(&app), Some(222), "j is always the processes");
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, super::Focus::Procs);
+        app.handle_key(KeyCode::Char('s'));
+        assert_eq!(app.story_selected, Some(1), "s is always the story");
+        app.handle_key(KeyCode::BackTab);
+        assert_eq!(app.focus, super::Focus::Story, "Shift-Tab cycles too");
+
+        // Enter on the focused process opens its detail; on the story it replays.
+        app.handle_key(KeyCode::Tab);
+        app.handle_key(KeyCode::Enter);
+        assert!(
+            app.procs.popup.is_some(),
+            "Enter on a process opens the detail"
+        );
+        app.handle_key(KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Live);
+
+        // Devices: ']' / '[' and ←→; Tab never moves the device any more.
+        assert_eq!(app.selected, 0);
+        app.handle_key(KeyCode::Char(']'));
+        assert_eq!(app.selected, 1);
+        app.handle_key(KeyCode::Char('['));
+        app.handle_key(KeyCode::Char('['));
+        let n = app.collector.shared.lock().unwrap().infos.len();
+        assert_eq!(app.selected, n - 1, "'[' wraps to the last device");
+        app.handle_key(KeyCode::Right);
+        assert_eq!(app.selected, 0, "→ wraps forward");
+
+        // Live chart zoom moved to '+' / '-'.
+        let z = app.chart_zoom;
+        app.handle_key(KeyCode::Char('-'));
+        assert_eq!(app.chart_zoom, (z + 1).min(super::CHART_ZOOMS.len() - 1));
+        app.handle_key(KeyCode::Char('+'));
+        assert_eq!(app.chart_zoom, z);
+        cleanup(&path);
+    }
+
+    /// The focused pane is marked where the user looks: a "▸" in its title.
+    #[test]
+    fn the_focused_pane_is_marked() {
+        let mut app = App::new(test_collector(None));
+        let screen = draw_sized(&app, 140, 40);
+        assert!(screen.contains("▸ processes"), "{screen}");
+        assert!(!screen.contains("▸ story"), "{screen}");
+        app.handle_key(KeyCode::Tab);
+        let screen = draw_sized(&app, 140, 40);
+        assert!(!screen.contains("▸ processes"), "{screen}");
+        assert!(screen.contains("▸ story"), "{screen}");
     }
 
     /// An empty live feed explains itself instead of drawing a blank box.

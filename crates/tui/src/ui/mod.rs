@@ -33,7 +33,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::App;
+use crate::app::{App, Focus};
 use crate::collector::Shared;
 use charts::{render_charts, render_charts_replay};
 use footer::render_footer;
@@ -44,6 +44,30 @@ use timeline::render_timeline;
 pub(crate) use timeline::timeline_strip_cols;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// "▸ " in the title of the pane the arrows act on (live and replay), "" elsewhere.
+fn focus_mark(app: &App, pane: Focus) -> &'static str {
+    if app.focus == pane {
+        "▸ "
+    } else {
+        ""
+    }
+}
+
+/// A bordered pane whose border is cyan + bold while it has focus (the title's "▸"
+/// carries the same meaning without color).
+fn pane_block(app: &App, pane: Focus) -> ratatui::widgets::Block<'static> {
+    let block = ratatui::widgets::Block::default().borders(ratatui::widgets::Borders::ALL);
+    if app.focus == pane {
+        block.border_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        block
+    }
+}
 
 fn vendor_color(v: Vendor) -> Color {
     match v {

@@ -29,19 +29,21 @@ pub(crate) const SECTIONS: &[Section] = &[
         title: "Live",
         rows: &[
             ("q / Esc", "quit (Esc closes panels first)"),
-            ("Tab ←→ a/d", "switch GPU"),
+            ("←→ a/d [ ]", "switch GPU"),
             ("0-9", "jump to GPU N (the tab chip)"),
+            ("Tab ⇧Tab", "focus processes ⇄ story (▸)"),
+            ("↑↓", "move in the focused pane"),
             ("o", "multi-GPU overview"),
             ("i", "device info panel"),
             ("p", "pause / resume collection"),
-            ("↑↓ w/s", "select a story event"),
-            ("Enter", "replay at the selected event"),
+            ("w / s", "select a story event (any focus)"),
+            ("Enter", "story: replay there; procs: detail"),
             ("e", "event detail + raw evidence"),
             ("r", "replay at the newest recording"),
             ("t", "timeline overview"),
             ("c", "chart style (braille / solid)"),
             ("v", "cycle chart panels"),
-            ("[ / ]", "chart window wider / narrower"),
+            ("+ / -", "chart window narrower / wider"),
             ("f", "story filter: all/warnings+/facts"),
         ],
     },
@@ -61,8 +63,9 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("←→ a/d", "scrub 10s"),
             ("PgUp/PgDn A/D", "scrub 5m"),
             ("Home/End g/G", "oldest / newest recorded"),
-            ("Tab ⇧Tab 0-9", "switch GPU"),
-            ("↑↓ w/s", "select event; Enter jumps to it"),
+            ("[ ] 0-9", "switch GPU"),
+            ("Tab ⇧Tab", "focus processes ⇄ story (▸)"),
+            ("↑↓ w/s", "focused pane / story; Enter acts"),
             ("e", "event detail + raw evidence"),
             ("t", "timeline overview"),
             ("i / v", "info panel / chart panels"),
@@ -79,14 +82,14 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("PgUp/PgDn A/D", "cursor ten columns"),
             ("Home/End g/G", "window edges"),
             ("Enter", "drill into replay at the cursor"),
-            ("Tab ⇧Tab 0-9", "switch GPU"),
+            ("Tab ⇧Tab [ ] 0-9", "switch GPU (no panes to focus)"),
             ("q", "quit"),
         ],
     },
     Section {
         title: "Processes (live & replay)",
         rows: &[
-            ("j / k", "select a process row"),
+            ("↑↓ j/k", "select a process row (↑↓: focused)"),
             ("S", "sort: mem/util/cpu/pid/name/runtime"),
             ("R", "reverse the sort (unknown stays last)"),
             ("T", "process tree by parent pid (live)"),
@@ -233,7 +236,7 @@ mod tests {
         let has = |want: &str| keys.iter().any(|k| k.split([' ', '/']).any(|p| p == want));
         for want in [
             "0-9", "o", "i", "v", "[", "]", "j", "k", "S", "Space", "x", "u", "?", "c", "f", "t",
-            "r", "p", "+", "-", "e", "R", "T", "K",
+            "r", "p", "+", "-", "e", "R", "T", "K", "Tab", "↑↓",
         ] {
             assert!(has(want), "help is missing {want:?}: {keys:?}");
         }
