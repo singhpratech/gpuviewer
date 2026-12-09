@@ -214,3 +214,30 @@ mod tests {
         );
     }
 }
+
+/// Break-it: randomized kernel-log records. Never panic; a parsed record always has a
+/// non-empty PCI address and carries no part of a continuation line.
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+    use crate::fuzz::Rng;
+
+    #[test]
+    fn xid_parser_never_panics_on_garbage_or_mutations() {
+        let mut rng = Rng::new(0x71D);
+        let real = "4,1234,5678901,-;NVRM: Xid (PCI:0000:01:00): 79, pid=4521, name=python, \
+                    GPU has fallen off the bus.\n SUBSYSTEM=pci\n DEVICE=+pci:0000:01:00.0";
+        for _ in 0..30_000 {
+            let line = if rng.chance(3) {
+                rng.text(80)
+            } else {
+                rng.mutate(real)
+            };
+            if let Some(x) = parse_xid(&line) {
+                assert!(!x.pci.is_empty(), "{line:?}");
+                assert!(!x.raw.contains('\n'), "{line:?}");
+            }
+            let _ = xid_matches_device(&rng.text(12), &rng.text(16));
+        }
+    }
+}

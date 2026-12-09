@@ -44,9 +44,10 @@ const CPU_PCT_MAX: f32 = 6400.0;
 pub fn parse_cgroup(content: &str) -> Option<String> {
     for line in content.lines() {
         // v1 lines are `hierarchy-id:controllers:path`; v2 is `0::path`. In both, the path is
-        // everything after the last colon — splitting on ':' and taking the remainder is safe
-        // because a cgroup path cannot itself contain a colon.
-        let path = line.rsplit(':').next().unwrap_or(line);
+        // everything after the SECOND colon. (Not "after the last colon": a cgroup directory
+        // name may itself contain ':' — `mkdir 'job:42'` is legal in cgroupfs — and cutting
+        // there lost a container id that sits earlier in the path.)
+        let path = line.splitn(3, ':').nth(2).unwrap_or(line);
 
         for seg in path.split('/') {
             if let Some(label) = recognize_segment(seg) {
@@ -180,8 +181,16 @@ fn looks_secret(name: &str) -> bool {
 /// command line (kernel threads, zombies).
 pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw);
+    // Every argv element is split into whitespace-separated words. A process that
+    // rewrites its title (setproctitle: gunicorn, celery, Ray workers, postgres) leaves
+    // its WHOLE command line in argv[0] as one space-separated string — taken as one
+    // opaque "program name", it skipped redaction entirely (`--api-key=…` leaked into the
+    // recording and exports) and its "basename" was cut at the last '/' of some later
+    // argument. Words are joined with single spaces below anyway, so splitting changes
+    // nothing for an ordinary argv except collapsing tabs/newlines that would break a row.
     let mut args: Vec<String> = text
         .split('\0')
+        .flat_map(|a| a.split(|c: char| c.is_whitespace() || c.is_control()))
         .filter(|a| !a.is_empty())
         .map(str::to_string)
         .collect();
@@ -192,7 +201,9 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
         args[0] = base.to_string();
     }
     let mut redact_next = false;
-    for a in args.iter_mut().skip(1) {
+    // The program word is checked too: a secret-shaped `KEY=value` is redacted wherever
+    // it sits (a real program is never named `token=…`).
+    for a in args.iter_mut() {
         if redact_next {
             *a = "***".into();
             redact_next = false;
@@ -923,5 +934,143 @@ mod tests {
             "cap plus the ellipsis"
         );
         assert!(out.ends_with('…'));
+    }
+}
+
+/// Break-it: fixed-seed randomized inputs over every `/proc` parser. Invariants: never
+/// panic; a well-formed stat line parses to exactly what was encoded whatever `comm`
+/// holds (spaces, parentheses, newlines, unicode); garbage is `None`, never a number.
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+    use crate::fuzz::Rng;
+
+    /// A `/proc/<pid>/stat` line with the given comm and fields 14/15/22 set.
+    fn stat_line(comm: &str, utime: u64, stime: u64, start: u64) -> String {
+        // Fields 3..=52: state, then 49 numeric fields (field N at tail index N-3).
+        let mut tail: Vec<String> = vec!["S".into()];
+        for n in 4..=52u64 {
+            tail.push(
+                match n {
+                    14 => utime,
+                    15 => stime,
+                    22 => start,
+                    _ => n * 7,
+                }
+                .to_string(),
+            );
+        }
+        format!("4242 ({comm}) {}", tail.join(" "))
+    }
+
+    fn evil_comm(rng: &mut Rng) -> String {
+        const PARTS: &[&str] = &[
+            "python",
+            " ",
+            "(",
+            ")",
+            ") S 1 2 3 (",
+            "\n",
+            "日本",
+            "🙂",
+            "a b",
+            "))",
+            "((",
+            "1 2 3 4 5 6 7 8 9 10 11 12 13",
+            "\t",
+            "-",
+        ];
+        (0..rng.below(8)).map(|_| *rng.pick(PARTS)).collect()
+    }
+
+    #[test]
+    fn stat_parsers_survive_any_comm() {
+        let mut rng = Rng::new(0x5747);
+        for _ in 0..20_000 {
+            let comm = evil_comm(&mut rng);
+            let (u, s, st) = (rng.u64_edge(), rng.u64_edge(), rng.u64_edge());
+            let line = stat_line(&comm, u, s, st);
+            assert_eq!(parse_stat_ticks(&line), u.checked_add(s), "{line:?}");
+            assert_eq!(parse_stat_starttime(&line), Some(st), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn proc_parsers_never_panic_on_garbage() {
+        let mut rng = Rng::new(0xBAD5);
+        let real_stat = stat_line("python3", 120, 30, 9000);
+        for _ in 0..20_000 {
+            let t = if rng.chance(2) {
+                rng.text(80)
+            } else {
+                rng.mutate(&real_stat)
+            };
+            let _ = parse_stat_ticks(&t);
+            let _ = parse_stat_starttime(&t);
+            let _ = parse_status_uid(&t);
+            let _ = parse_passwd(&t);
+            let _ = parse_btime(&t);
+            let _ = parse_cgroup(&t);
+            let _ = start_ms_from(rng.u64_edge(), rng.u64_edge(), rng.u64_edge());
+        }
+    }
+
+    #[test]
+    fn cmdline_parser_bounds_redacts_and_never_panics() {
+        let mut rng = Rng::new(0xC0DE);
+        for i in 0..5_000 {
+            // NULs, invalid UTF-8, huge argv: all must be survivable.
+            let mut raw = rng.bytes(if i % 50 == 0 { 200_000 } else { 300 });
+            let secret = format!("S3CR3T{i:06}");
+            if rng.chance(2) {
+                raw.extend_from_slice(b"\0--hf-token=");
+                raw.extend_from_slice(secret.as_bytes());
+                raw.push(0);
+            }
+            match parse_cmdline(&raw) {
+                None => assert!(
+                    String::from_utf8_lossy(&raw)
+                        .chars()
+                        .all(|c| c.is_whitespace() || c.is_control()),
+                    "{raw:?}"
+                ),
+                Some(out) => {
+                    assert!(out.chars().count() <= CMDLINE_MAX_CHARS + 1);
+                    assert!(!out.contains(&secret), "secret leaked: {out:?}");
+                    assert!(!out.contains('\0'));
+                }
+            }
+        }
+    }
+
+    /// setproctitle-style command lines (the whole line rewritten into argv[0], space-
+    /// separated — gunicorn, celery, Ray) used to bypass redaction entirely, and their
+    /// "basename" was cut at the last '/' of a later argument.
+    #[test]
+    fn setproctitle_cmdline_is_redacted_and_basenamed() {
+        let raw = b"/usr/bin/python3 serve.py --model /models/llama --api-key=sk-live-123 \
+                    --password hunter2\0\0\0";
+        let out = parse_cmdline(raw).unwrap();
+        assert_eq!(
+            out,
+            "python3 serve.py --model /models/llama --api-key=*** --password ***"
+        );
+        // argv0 alone carrying a secret-shaped KEY=value is redacted too.
+        assert_eq!(
+            parse_cmdline(b"\0--hf-token=abc\0").as_deref(),
+            Some("--hf-token=***")
+        );
+    }
+
+    /// A cgroup path segment may legally contain ':' (`mkdir 'a:b'` works in cgroupfs).
+    /// Taking "everything after the LAST colon" as the path cut such a line short and
+    /// lost a container id that sits before the colon.
+    #[test]
+    fn cgroup_path_with_a_colon_keeps_the_container() {
+        let id = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d";
+        let v2 = format!("0::/system.slice/docker-{id}.scope/job:42\n");
+        assert_eq!(parse_cgroup(&v2).as_deref(), Some("docker:1a2b3c4d5e6f"));
+        let v1 = format!("12:pids:/docker-{id}.scope/x:y\n");
+        assert_eq!(parse_cgroup(&v1).as_deref(), Some("docker:1a2b3c4d5e6f"));
     }
 }

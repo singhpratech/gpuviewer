@@ -440,8 +440,8 @@ not a `default-members` entry (so bare `cargo run -- …` still means `gpuviewer
 builds don't compile it) — a bare `cargo test` silently skips the tray's and GUI's tests (the
 GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
-lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 39,
-intel_fixtures 52, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
+lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 40,
+intel_fixtures 53, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
 every leg checks the tray's test count ≥ 47 and the GUI's ≥ 57 (the Windows counts;
 Linux/macOS enumerate 52 and 58) — **raise** the floors when adding tests; never lower them
 without a recorded reason. The manual-only `macos-probe` job lives in

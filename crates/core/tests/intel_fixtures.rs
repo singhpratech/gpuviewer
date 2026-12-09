@@ -1501,3 +1501,22 @@ fn two_devices_keep_each_others_cpu_baselines() {
 
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// Break-it: an energy counter that LEAPS (firmware reset to a garbage value) between two
+/// sightings derived ΔµJ/Δms past u32::MAX mW, and `as u32` truncated it into a plausible
+/// wattage. A power that cannot fit the model is refused (`None`), never wrapped.
+#[test]
+fn i915_energy_leap_is_refused_not_wrapped() {
+    let scratch = std::env::temp_dir().join(format!("gpuviewer-i915-leap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    copy_tree(&fixture("intel-i915-kernel6.8"), &scratch);
+    let energy = scratch.join("sys/class/drm/card1/device/hwmon/hwmon5/energy1_input");
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().power_mw, None);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // ~u64::MAX/2 µJ over a few ms: far past u32::MAX mW.
+    std::fs::write(&energy, format!("{}\n", u64::MAX / 2)).unwrap();
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().power_mw, None);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
