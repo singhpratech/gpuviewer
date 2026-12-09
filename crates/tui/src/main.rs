@@ -454,6 +454,9 @@ fn parse_view_args(it: impl Iterator<Item = String>) -> Result<PathBuf> {
 }
 
 fn main() -> Result<()> {
+    // Before anything writes a file: a write past RLIMIT_FSIZE must fail with EFBIG (and
+    // be narrated as recording_degraded), never kill the process with SIGXFSZ.
+    signals::survive_file_size_limit();
     // Subcommands dispatch before the flag parser so their own options (which overlap names
     // like --db/--mock) are parsed in the right context.
     let mut raw = std::env::args().skip(1).peekable();
@@ -515,11 +518,14 @@ fn main() -> Result<()> {
     // Set when the preflight below loses the instance lock: this session records nothing,
     // but its replay/timeline still read the holder's file (read-only, lock-free).
     let mut replay_db_path = None;
+    // Set when the preflight itself quarantined a corrupt --db: the engine's reopen finds
+    // the fresh file healthy, so the reset must be handed over or it is never narrated.
+    let mut preflight_reset = false;
     if persist {
         if let Some(db) = &args.db {
             match SqliteStore::open_recording(db, session_source) {
                 // Stamped/verified; drop the handle — the engine reopens it for the session.
-                Ok(_) => {}
+                Ok((_, was_reset)) => preflight_reset = was_reset,
                 // The mismatch is the one error that MUST stop the run: recording would
                 // corrupt the file. Anything else (permissions, disk full) keeps the
                 // engine's existing best-effort behavior — it retries the open itself and
@@ -564,6 +570,7 @@ fn main() -> Result<()> {
         interval: args.interval,
         on_event: args.on_event.clone(),
         replay_db_path,
+        preflight_reset,
     };
     let engine = Engine::new(config);
 
@@ -917,19 +924,44 @@ fn parse_spec(spec: &str, now_ms: u64) -> Option<u64> {
     if h > 23 || m > 59 {
         return None;
     }
-    use chrono::{Local, TimeZone, Timelike};
-    let now = Local.timestamp_millis_opt(now_ms as i64).single()?;
-    let today = now
-        .with_hour(h)?
-        .with_minute(m)?
-        .with_second(0)?
-        .with_nanosecond(0)?;
-    let chosen = if today.timestamp_millis() as u64 > now_ms {
-        today - chrono::Duration::days(1)
-    } else {
-        today
+    clock_spec_in(&chrono::Local, h, m, now_ms)
+}
+
+/// `HH:MM` → unix ms in zone `tz` (the clock seam: production passes `Local`, tests a zone
+/// with DST transitions). Resolved on the CALENDAR, never by ±24 h arithmetic, and total
+/// over DST:
+/// - the fall-back hour (the clock read HH:MM twice) → the EARLIER instant, so a window
+///   starting there covers both passes rather than silently dropping the first;
+/// - the spring-forward gap (HH:MM never happened that day) → the instant the gap ends,
+///   the first moment the clock read past HH:MM.
+///
+/// The previous `with_hour`/`- Duration::days(1)` form refused both DST cases as
+/// "cannot parse", and its "yesterday" was 24 h back — an hour off the asked-for clock
+/// time whenever a transition fell in between.
+fn clock_spec_in<Tz: chrono::TimeZone>(tz: &Tz, h: u32, m: u32, now_ms: u64) -> Option<u64> {
+    use chrono::LocalResult;
+    let now = tz
+        .timestamp_millis_opt(i64::try_from(now_ms).ok()?)
+        .single()?;
+    let at = |date: chrono::NaiveDate| -> Option<i64> {
+        let naive = date.and_hms_opt(h, m, 0)?;
+        match tz.from_local_datetime(&naive) {
+            LocalResult::Single(t) => Some(t.timestamp_millis()),
+            LocalResult::Ambiguous(earlier, _) => Some(earlier.timestamp_millis()),
+            // Real gaps are at most a few hours; step to the first minute that exists.
+            LocalResult::None => (1..=24 * 60).find_map(|k| {
+                tz.from_local_datetime(&(naive + chrono::Duration::minutes(k)))
+                    .earliest()
+                    .map(|t| t.timestamp_millis())
+            }),
+        }
     };
-    Some(chosen.timestamp_millis().max(0) as u64)
+    let today = now.date_naive();
+    let mut chosen = at(today)?;
+    if chosen > now_ms as i64 {
+        chosen = at(today.pred_opt()?)?;
+    }
+    Some(chosen.max(0) as u64)
 }
 
 fn run_report(args: ReportArgs) -> Result<()> {
@@ -1321,6 +1353,8 @@ fn run_demo(args: DemoArgs) -> Result<()> {
         interval,
         on_event: None,
         replay_db_path: None,
+        // The demo file was just deleted and reseeded: nothing was reset behind the user.
+        preflight_reset: false,
     });
     let collector = Collector::start(engine, interval, true);
     let mut app = app::App::new(collector);
@@ -1595,6 +1629,114 @@ mod tests {
         assert_eq!(parse_spec("99:99", now), None); // out-of-range clock
         assert_eq!(parse_spec("25:00", now), None);
         assert_eq!(parse_spec("h", now), None); // no number
+                                                // u64 edges: no overflow, no panic.
+        assert_eq!(parse_spec("12:00", u64::MAX), None);
+        assert_eq!(parse_spec("99999999999999999999d", now), None);
+        assert_eq!(parse_spec("1d", 5), Some(0));
+    }
+
+    /// A Europe/Berlin-shaped zone for 2026 (CET +1, CEST +2 from 2026-03-29 01:00 UTC to
+    /// 2026-10-25 01:00 UTC): spring-forward 02:00→03:00 local, fall-back 03:00→02:00.
+    /// chrono-tz is not a dependency; this is the minimal `TimeZone` the clock seam needs.
+    #[derive(Clone, Copy, Debug)]
+    struct Berlin2026;
+
+    impl Berlin2026 {
+        const SPRING_UTC: i64 = 1_774_746_000; // 2026-03-29T01:00:00Z
+        const FALL_UTC: i64 = 1_792_890_000; // 2026-10-25T01:00:00Z
+        fn off(h: i32) -> chrono::FixedOffset {
+            chrono::FixedOffset::east_opt(h * 3600).unwrap()
+        }
+        fn at_utc(secs: i64) -> chrono::FixedOffset {
+            if (Self::SPRING_UTC..Self::FALL_UTC).contains(&secs) {
+                Self::off(2)
+            } else {
+                Self::off(1)
+            }
+        }
+    }
+
+    impl chrono::TimeZone for Berlin2026 {
+        type Offset = chrono::FixedOffset;
+        fn from_offset(_: &chrono::FixedOffset) -> Self {
+            Berlin2026
+        }
+        fn offset_from_local_date(
+            &self,
+            local: &chrono::NaiveDate,
+        ) -> chrono::LocalResult<chrono::FixedOffset> {
+            self.offset_from_local_datetime(&local.and_hms_opt(12, 0, 0).unwrap())
+        }
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::LocalResult<chrono::FixedOffset> {
+            let l = local.and_utc().timestamp();
+            // Each candidate offset is valid iff it is the offset in force at the UTC
+            // instant it maps to.
+            let ok: Vec<_> = [1, 2]
+                .into_iter()
+                .map(Self::off)
+                .filter(|o| Self::at_utc(l - o.local_minus_utc() as i64) == *o)
+                .collect();
+            match ok.as_slice() {
+                [] => chrono::LocalResult::None,
+                [one] => chrono::LocalResult::Single(*one),
+                // Earlier instant = the larger offset (summer time, first pass).
+                [a, b] => chrono::LocalResult::Ambiguous(*b, *a),
+                _ => unreachable!(),
+            }
+        }
+        fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> chrono::FixedOffset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).unwrap())
+        }
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> chrono::FixedOffset {
+            Self::at_utc(utc.and_utc().timestamp())
+        }
+    }
+
+    /// Unix ms of a Berlin2026 local wall time that exists unambiguously.
+    fn berlin(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> u64 {
+        use chrono::TimeZone;
+        Berlin2026
+            .with_ymd_and_hms(y, mo, d, h, mi, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64
+    }
+
+    /// Break-it (time): `HH:MM` on the DST weekends. The old resolver refused the
+    /// fall-back hour and the spring-forward gap as "cannot parse", and its "yesterday"
+    /// was 24 h back — an hour off the asked-for clock time across a transition.
+    #[test]
+    fn clock_spec_is_total_and_calendar_correct_across_dst() {
+        let tz = Berlin2026;
+        // Spring-forward day, 10:00 CEST: "23:00" is still ahead today → yesterday 23:00
+        // CET (22:00Z), NOT today's 23:00 CEST − 24 h (21:00Z = 22:00 CET, an hour off).
+        let now = berlin(2026, 3, 29, 10, 0);
+        assert_eq!(
+            clock_spec_in(&tz, 23, 0, now),
+            Some(berlin(2026, 3, 28, 23, 0))
+        );
+        // Spring-forward day, 12:00: 02:30 never happened → the instant the gap ended
+        // (03:00 CEST = 01:00Z), never a refusal.
+        let now = berlin(2026, 3, 29, 12, 0);
+        assert_eq!(
+            clock_spec_in(&tz, 2, 30, now),
+            Some(Berlin2026::SPRING_UTC as u64 * 1000)
+        );
+        // Fall-back day, 12:00: 02:30 happened twice → the earlier pass (00:30Z).
+        let now = berlin(2026, 10, 25, 12, 0);
+        assert_eq!(
+            clock_spec_in(&tz, 2, 30, now),
+            Some((Berlin2026::FALL_UTC as u64 - 1800) * 1000)
+        );
+        // Day after fall-back, 01:00: "09:00" → yesterday 09:00 CET (08:00Z).
+        let now = berlin(2026, 10, 26, 1, 0);
+        assert_eq!(
+            clock_spec_in(&tz, 9, 0, now),
+            Some(berlin(2026, 10, 25, 9, 0))
+        );
     }
 
     // ---- report formatting against an inline-seeded store ----

@@ -113,7 +113,8 @@ jobs:
               exit 1
             fi
           }
-          # Floors = enumerated counts on 2026-12-08 (+1 each: the two-device per-pid cache test).
-          check_floor amd_fixtures 39
-          check_floor intel_fixtures 52
+          # Floors = enumerated counts on 2026-12-08 (+1 each: the two-device per-pid cache test;
+          # +1 each again: the garbage-sysfs / energy-leap break-it tests).
+          check_floor amd_fixtures 40
+          check_floor intel_fixtures 53
           check_floor nvml_stub_loader 3

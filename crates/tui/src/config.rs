@@ -413,4 +413,74 @@ mod tests {
         );
         assert_eq!(config_dir_from(env(&[("HOME", "")])), None);
     }
+
+    /// Break-it: fixed-seed mutations of a valid config.toml (and raw garbage). Never
+    /// panic; a parsed interval is never below the 100 ms floor; a malformed file is all
+    /// defaults with exactly one warning.
+    #[test]
+    fn config_parser_survives_mutated_and_garbage_files() {
+        let base = "# gpuviewer\ninterval_ms = 500\nchart_style = \"braille\"\n\
+                    story_filter = \"facts\" # inline\nmouse = true\ncolor = \"never\"\n\
+                    no_backoff = false\n";
+        let tokens = [
+            "=",
+            "\"",
+            "#",
+            "\n",
+            " ",
+            "18446744073709551616",
+            "-1",
+            "0x10",
+            "日本",
+            "\0",
+            "'",
+            "[table]",
+            "\\",
+            "true",
+            "interval_ms",
+            "\r",
+        ];
+        let mut x: u64 = 0xC0F1;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for i in 0..20_000 {
+            let mut t: Vec<char> = base.chars().collect();
+            if i % 5 == 0 {
+                t.clear();
+            }
+            for _ in 0..=(next() % 6) {
+                let at = if t.is_empty() {
+                    0
+                } else {
+                    (next() as usize) % t.len()
+                };
+                match next() % 3 {
+                    0 if !t.is_empty() => {
+                        t.remove(at);
+                    }
+                    1 => t.truncate(at),
+                    _ => {
+                        for (k, c) in tokens[(next() as usize) % tokens.len()].chars().enumerate() {
+                            t.insert(at + k, c);
+                        }
+                    }
+                }
+            }
+            let text: String = t.into_iter().collect();
+            let (cfg, warnings) = parse(&text);
+            if let Some(ms) = cfg.interval_ms {
+                assert!(ms >= 100, "{text:?}");
+            }
+            if warnings
+                .iter()
+                .any(|w| w.contains("ignoring the whole file"))
+            {
+                assert_eq!(warnings.len(), 1, "{text:?}");
+            }
+        }
+    }
 }

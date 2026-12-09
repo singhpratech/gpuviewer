@@ -1019,6 +1019,185 @@ fn sigterm_ends_a_json_session_with_the_stop_mark() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Kinds of every event line in an NDJSON stream, in order.
+fn event_kinds(stream: &str) -> Vec<String> {
+    stream
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "event")
+        .map(|v| v["kind"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// A corrupt `--db` used to be quarantined by main.rs's PREFLIGHT open, whose reset flag
+/// was dropped; the engine's own reopen then found a fresh healthy file and narrated
+/// nothing — history silently started over. The reset must be narrated exactly as it is
+/// for the default path, and the old file kept aside.
+#[test]
+fn corrupt_explicit_db_is_narrated_as_a_history_reset() {
+    let dir = scratch_dir("preflight-reset");
+    let db = dir.join("junk.db");
+    std::fs::write(&db, vec![0xA5u8; 8192]).unwrap();
+    let out = bin_hermetic(&dir)
+        .args(["--json", "--once", "--mock", "--db"])
+        .arg(&db)
+        .output()
+        .expect("spawn");
+    assert!(out.status.success(), "{out:?}");
+    let stream = String::from_utf8_lossy(&out.stdout);
+    let kinds = event_kinds(&stream);
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "history_reset").count(),
+        1,
+        "the reset is narrated once: {kinds:?}"
+    );
+    let kept_aside = std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("junk.db.corrupt-"))
+    });
+    assert!(
+        kept_aside,
+        "the corrupt file is renamed aside, never deleted"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 100 termination signals in about a second — what a supervisor that forwards SIGTERM
+/// inside a cgroup systemd also signals produces. The second signal used to `_exit(1)`
+/// on the spot: no stop mark, no tail flush, and the next session narrated a crash. The
+/// burst is one shutdown request: exit 0, the stop mark the last line, exactly once.
+#[cfg(unix)]
+#[test]
+fn signal_storm_ends_with_exactly_one_stop_mark() {
+    use std::io::{BufRead, BufReader, Read};
+    let dir = scratch_dir("storm");
+    let mut child = bin_hermetic(&dir)
+        .args(["--json", "--mock", "--interval", "100"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    let pid = child.id().to_string();
+    let sigs = ["-TERM", "-INT", "-HUP"];
+    let start = std::time::Instant::now();
+    for i in 0..100 {
+        // Fails harmlessly once the process is gone.
+        let _ = Command::new("kill")
+            .args([sigs[i % 3], &pid])
+            .stderr(std::process::Stdio::null())
+            .status();
+        if start.elapsed() > std::time::Duration::from_millis(1_500) {
+            break;
+        }
+    }
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest).unwrap();
+    let code = child.wait().expect("wait");
+    assert!(
+        code.success(),
+        "a signal burst is a clean shutdown, got {code:?}"
+    );
+    let stream = format!("{first}{rest}");
+    let kinds = event_kinds(&stream);
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "recording_stopped").count(),
+        1,
+        "exactly one stop mark: {kinds:?}"
+    );
+    let last: serde_json::Value =
+        serde_json::from_str(stream.lines().last().unwrap()).expect("JSON");
+    assert_eq!(last["kind"], "recording_stopped");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Disk-full via RLIMIT_FSIZE: the first write past the limit used to raise SIGXFSZ and
+/// kill the collector with a core dump. It must keep running, narrate ONE
+/// `recording_degraded` (no-op ticks must not announce a false "resumed"), and stop with
+/// a mark that admits the tail could not be written.
+#[cfg(target_os = "linux")]
+#[test]
+fn file_size_limit_degrades_the_recording_never_kills_it() {
+    use std::io::{BufRead, BufReader, Read};
+    let dir = scratch_dir("fsize");
+    let db = dir.join("small.db");
+    // bash's ulimit -f counts 1024-byte blocks: ~100 KiB lets the open succeed (≈60 KiB)
+    // and the first rollup flushes push the WAL past it within seconds.
+    let script = format!(
+        "ulimit -f 100 && exec '{}' --json --mock --interval 100 --db '{}'",
+        env!("CARGO_BIN_EXE_gpuviewer"),
+        db.display()
+    );
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", &script])
+        .env("XDG_DATA_HOME", &dir)
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", &dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().expect("spawn bash");
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut stream = String::new();
+    let mut line = String::new();
+    while std::time::Instant::now() < deadline {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break; // the process died
+        }
+        stream.push_str(&line);
+        if line.contains("\"kind\":\"recording_degraded\"") {
+            break;
+        }
+    }
+    // Keep running a little past the failure (the no-op ticks that used to flap).
+    for _ in 0..30 {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        stream.push_str(&line);
+    }
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest).unwrap();
+    stream.push_str(&rest);
+    let code = child.wait().expect("wait");
+    assert!(
+        code.success(),
+        "the collector must survive a file-size limit, got {code:?}"
+    );
+    let degraded: Vec<serde_json::Value> = stream
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["kind"] == "recording_degraded")
+        .collect();
+    // A later "resumed" edge is legitimate when a small write genuinely lands (a WAL
+    // reset frees room under the limit); what must not happen is the per-tick flapping
+    // that no-op writes caused (~every 0.4 s, 8+ edges in this 3 s window).
+    assert!(
+        (1..=3).contains(&degraded.len()),
+        "a degraded edge, without per-tick false-recovery flapping: {degraded:?}"
+    );
+    assert_eq!(degraded[0]["severity"], "critical");
+    let last: serde_json::Value =
+        serde_json::from_str(stream.lines().last().unwrap()).expect("JSON");
+    assert_eq!(last["kind"], "recording_stopped");
+    // Whether the final tail flush landed under the cap depends on WAL timing; the mark
+    // must state one or the other (the wording itself is pinned in collector tests).
+    let ev = last["evidence"].as_str().unwrap();
+    assert!(
+        ev.contains("could not be written") || ev.contains("tail was flushed"),
+        "the stop mark states the tail's fate: {ev}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ---- fixtures ----
 
 fn throttle_event(dev: &DeviceId, ts_ms: u64, title: &str) -> Event {

@@ -1282,3 +1282,41 @@ fn two_devices_keep_each_others_cpu_baselines() {
 
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// Break-it: garbage in the plain-text sysfs nodes. `gpu_busy_percent` was parsed as a
+/// bare f32 — "nan", "-5", "250" and "inf" all reached the model as a utilization — and
+/// hwmon µW → mW went through `as u32`, so a counter past u32::MAX mW truncated into a
+/// plausible wattage. Every garbage value must read as unavailable (`None`).
+#[test]
+fn garbage_sysfs_values_read_as_unavailable_never_as_numbers() {
+    let scratch =
+        std::env::temp_dir().join(format!("gpuviewer-amd-garbage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    copy_tree(&fixture("amd-rx7900xtx-kernel6.8"), &scratch);
+    let dev_dir = scratch.join("sys/class/drm/card1/device");
+    let hwmon = dev_dir.join("hwmon/hwmon3");
+    let mut b = AmdBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+
+    for bad in ["nan", "NaN", "-5", "250", "inf", "-inf", "1e9", "", "abc"] {
+        std::fs::write(dev_dir.join("gpu_busy_percent"), format!("{bad}\n")).unwrap();
+        std::fs::write(dev_dir.join("mem_busy_percent"), format!("{bad}\n")).unwrap();
+        let s = b.refresh_dynamic(&dev).unwrap();
+        assert_eq!(s.util_pct, None, "gpu_busy_percent {bad:?}");
+        assert_eq!(s.mem_bw_util_pct, None, "mem_busy_percent {bad:?}");
+    }
+    // In-range values still pass straight through (0 is a real, idle reading).
+    std::fs::write(dev_dir.join("gpu_busy_percent"), "0\n").unwrap();
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().util_pct, Some(0.0));
+    std::fs::write(dev_dir.join("gpu_busy_percent"), "100\n").unwrap();
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().util_pct, Some(100.0));
+
+    // 2^32 W in µW: as u32 this wrapped to a small "plausible" number of mW.
+    let huge = (u64::from(u32::MAX) + 1) * 1000 * 1000;
+    std::fs::write(hwmon.join("power1_average"), format!("{huge}\n")).unwrap();
+    std::fs::write(hwmon.join("power1_cap"), format!("{huge}\n")).unwrap();
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().power_mw, None);
+    assert_eq!(b.static_info(&dev).unwrap().power_limit_mw, None);
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}

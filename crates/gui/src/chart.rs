@@ -365,6 +365,9 @@ pub struct TimeChart<Message> {
 
 impl<Message> TimeChart<Message> {
     pub fn new(t0: u64, t1: u64, pal: Pal, units: Units) -> Self {
+        // A stamp at the u64 edge (a clock set absurdly far ahead) made `t0 + 1` overflow;
+        // keep the span non-empty without wrapping.
+        let t0 = t0.min(u64::MAX - 1);
         Self {
             t0,
             t1: t1.max(t0 + 1),
@@ -590,7 +593,7 @@ impl<Message> TimeChart<Message> {
         // Time labels.
         if self.axis {
             let n = ((plot.width / 120.0) as usize).clamp(2, 6);
-            let span = self.t1 - self.t0;
+            let span = self.t1.saturating_sub(self.t0);
             let label = |t: u64| {
                 if span > 36 * 3_600_000 {
                     fmt::date_hm(t)
@@ -825,6 +828,15 @@ mod tests {
 
     fn pts(v: &[(u64, Option<f64>)]) -> Vec<Pt> {
         v.iter().map(|&(t, v)| Pt::new(t, v)).collect()
+    }
+
+    /// Break-it (time): a window starting at the u64 edge overflowed `t0 + 1`.
+    #[test]
+    fn a_window_at_the_u64_edge_never_overflows() {
+        let c = TimeChart::<()>::new(u64::MAX, u64::MAX, Pal::DARK, Units::default());
+        assert!(c.t1 > c.t0);
+        let c = TimeChart::<()>::new(0, 0, Pal::DARK, Units::default());
+        assert_eq!((c.t0, c.t1), (0, 1));
     }
 
     #[test]

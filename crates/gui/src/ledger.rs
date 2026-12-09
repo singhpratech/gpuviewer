@@ -213,18 +213,26 @@ impl Ledger {
                     util: p.util_pct,
                 });
             }
+            // Older than the window — or AHEAD of this frame (a wall clock stepped back):
+            // `saturating_sub` read a future point as 0 ms old, so one frame from a
+            // corrected forward jump pinned the series and it grew without bound.
             while rec
                 .series
                 .front()
-                .is_some_and(|f| ts.saturating_sub(f.ts_ms) > SERIES_WINDOW_MS)
+                .is_some_and(|f| f.ts_ms > ts || ts - f.ts_ms > SERIES_WINDOW_MS)
             {
                 rec.series.pop_front();
             }
-            for &other in pids.iter().filter(|&&o| o != p.pid) {
-                if rec.energy.others.len() < OTHERS_CAP {
-                    rec.energy.others.insert(other);
-                } else if !rec.energy.others.contains(&other) {
-                    rec.energy.others_saturated = true;
+            // Co-residents: nothing more to learn once saturated, and stop at the first
+            // unseen pid past the cap — the full pid × pid scan was O(N²) per frame.
+            if !rec.energy.others_saturated {
+                for &other in pids.iter().filter(|&&o| o != p.pid) {
+                    if rec.energy.others.len() < OTHERS_CAP {
+                        rec.energy.others.insert(other);
+                    } else if !rec.energy.others.contains(&other) {
+                        rec.energy.others_saturated = true;
+                        break;
+                    }
                 }
             }
         }
@@ -331,6 +339,43 @@ mod tests {
         assert_eq!(one.energy.mj, Some(100_000.0));
         assert_eq!(one.energy.unobserved_ms, 61_000);
         assert_eq!(one.energy.others.len(), 1, "shared with pid 2");
+    }
+
+    /// Break-it (time): one frame a year ahead, then the corrected clock — the series must
+    /// stay bounded by its window, not pinned behind the future point.
+    #[test]
+    fn a_corrected_forward_clock_jump_never_pins_the_series() {
+        let d = DeviceId("gpu0".into());
+        let mut l = Ledger::default();
+        let t0 = 1_780_000_000_000;
+        l.observe(&d, &s(t0, None), &[p(1, Some(1))]);
+        l.observe(&d, &s(t0 + 365 * 86_400_000, None), &[p(1, Some(1))]);
+        let frames = 3 * SERIES_WINDOW_MS / 1000;
+        for i in 0..frames {
+            l.observe(&d, &s(t0 + 1000 + i * 1000, None), &[p(1, Some(1))]);
+        }
+        let n = l.running(&d).next().unwrap().series.len() as u64;
+        assert!(n <= SERIES_WINDOW_MS / 1000 + 1, "pinned: {n} points");
+    }
+
+    /// Break-it (scale): the co-resident scan must not be every pid × every pid.
+    #[test]
+    fn co_resident_tracking_is_not_quadratic() {
+        let d = DeviceId("gpu0".into());
+        let mut l = Ledger::default();
+        let procs: Vec<ProcessSample> = (0..5_000).map(|pid| p(pid, Some(1))).collect();
+        let started = std::time::Instant::now();
+        for i in 0..5 {
+            l.observe(&d, &s(1_000 + i * 1000, Some(100_000)), &procs);
+        }
+        let took = started.elapsed();
+        let r = l.running(&d).find(|r| r.sample.pid == 4_999).unwrap();
+        assert_eq!(r.energy.others.len(), OTHERS_CAP);
+        assert!(r.energy.others_saturated);
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "5 frames × 5,000 processes took {took:?}"
+        );
     }
 
     #[test]

@@ -524,6 +524,11 @@ pub struct EngineConfig {
     /// timeline something to read, read-only and lock-free, so a TUI opened next to a
     /// background recorder (`gpuviewer-tray`, a `--json` service) can still rewind.
     pub replay_db_path: Option<PathBuf>,
+    /// The caller's own recording open of `db_path` (main.rs's explicit-`--db` preflight)
+    /// already found the file corrupt and quarantined it. The engine's reopen then sees a
+    /// fresh, healthy file and would report no reset — silently starting history over.
+    /// Set, it narrates the `history_reset` fact exactly as an engine-side reset does.
+    pub preflight_reset: bool,
 }
 
 impl Default for EngineConfig {
@@ -535,6 +540,7 @@ impl Default for EngineConfig {
             interval: Duration::from_millis(1000),
             on_event: None,
             replay_db_path: None,
+            preflight_reset: false,
         }
     }
 }
@@ -700,7 +706,7 @@ impl Engine {
                             info.mem_total_bytes,
                         );
                     }
-                    if was_reset {
+                    if was_reset || config.preflight_reset {
                         // Fold a one-shot HistoryReset into the first tick: the gap from a
                         // quarantined-and-recreated file must not masquerade as device idleness.
                         let path_note = db_path
@@ -1294,7 +1300,12 @@ impl Engine {
     pub fn finish(&mut self) -> Option<Event> {
         let stop = if self.recorder.is_some() && !self.finished {
             self.finished = true;
-            let ev = self.stop_event();
+            // Flush BEFORE composing the mark: its evidence states whether the tail
+            // actually reached the store. Composed first, it claimed "the partial rollup
+            // tail was flushed" even on a full disk where that very flush then failed.
+            self.flush();
+            let tail_written = self.recorder.as_ref().is_some_and(|r| !r.is_degraded());
+            let ev = self.stop_event(tail_written);
             if let Some(rec) = &mut self.recorder {
                 rec.record_events(std::slice::from_ref(&ev));
             }
@@ -1313,7 +1324,7 @@ impl Engine {
     /// edge, twin of `recording_started`. Info/FACT for the same reasons; the evidence
     /// spells out what the mark means for the timeline: time past it is "gpuviewer not
     /// running", never "the GPU sat idle".
-    fn stop_event(&self) -> Event {
+    fn stop_event(&self, tail_written: bool) -> Event {
         let now = now_ms();
         let dur = Duration::from_millis(now.saturating_sub(self.session_start_ms));
         let frames_word = if self.frames_folded == 1 {
@@ -1329,12 +1340,19 @@ impl Engine {
             confidence: Confidence::Fact,
             title: format!("recording stopped — clean shutdown after {}", fmt_dur(dur)),
             evidence: format!(
-                "session started {}; {} {frames_word} folded over {}; the partial rollup \
-                 tail was flushed; time between this mark and the next recording_started \
-                 is gpuviewer not running, not the GPU sitting idle",
+                "session started {}; {} {frames_word} folded over {}; {}; time between \
+                 this mark and the next recording_started is gpuviewer not running, not \
+                 the GPU sitting idle",
                 fmt_stamp(self.session_start_ms),
                 self.frames_folded,
                 fmt_dur(dur),
+                if tail_written {
+                    "the partial rollup tail was flushed"
+                } else {
+                    "history writes were FAILING at shutdown (see recording_degraded) — \
+                     the partial rollup tail could not be written and the end of this \
+                     session is missing from replay"
+                },
             ),
         }
     }
@@ -1536,11 +1554,14 @@ fn env_token<T: Serialize>(v: T) -> String {
 
 /// Format a duration as a compact human string for narration ("1.2s", "8s", "3m 20s").
 fn fmt_dur(d: Duration) -> String {
-    let ms = d.as_millis() as u64;
+    // Saturating throughout: `--interval 18446744073709551615` reached here on the first
+    // tick and `ms + 500` overflowed — the collector panicked at startup (debug) or
+    // narrated a wrapped "0s" (release).
+    let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     if ms < 10_000 {
         format!("{:.1}s", ms as f64 / 1000.0)
     } else {
-        let s = (ms + 500) / 1000;
+        let s = ms.saturating_add(500) / 1000;
         if s >= 60 {
             format!("{}m {}s", s / 60, s % 60)
         } else {
@@ -2542,6 +2563,19 @@ mod tests {
             "throttle_start",
             "the hook must see the event kind as the wire token in GPV_EVENT_KIND"
         );
+    }
+
+    /// Break-it: `--interval 18446744073709551615` (or a config.toml `interval_ms` that
+    /// large) panicked the collector at startup — the first narration formatted the
+    /// interval and `ms + 500` overflowed. Durations at every edge must format.
+    #[test]
+    fn fmt_dur_survives_the_u64_edge() {
+        assert_eq!(fmt_dur(Duration::from_millis(1_234)), "1.2s");
+        assert_eq!(fmt_dur(Duration::from_millis(200_000)), "3m 20s");
+        let huge = fmt_dur(Duration::from_millis(u64::MAX));
+        assert!(huge.ends_with('s') && huge.contains('m'), "{huge}");
+        let _ = fmt_dur(Duration::MAX);
+        let _ = fmt_dur(stall_threshold(Duration::from_millis(u64::MAX)));
     }
 
     // ---- panic firewall (tick_guarded) ----
@@ -3573,6 +3607,49 @@ mod tests {
         assert!(third.devices[0].sample.is_some());
     }
 
+    // ---- the stop mark on a failing disk ----
+
+    /// The stop mark used to be composed BEFORE the tail flush and always claimed "the
+    /// partial rollup tail was flushed" — on a full disk that very flush then failed. It
+    /// is now composed after the flush and states what actually happened.
+    #[test]
+    fn stop_mark_admits_a_tail_that_could_not_be_written() {
+        let path = scratch_db();
+        let mut engine = flaky_engine_persisting(&path);
+        let TickOutcome::Frame(_) = engine.tick_guarded() else {
+            panic!("scripted to never fail");
+        };
+        engine
+            .recorder
+            .as_ref()
+            .unwrap()
+            .store()
+            .set_query_only(true)
+            .unwrap();
+        let stop = engine
+            .finish()
+            .expect("a recording session ends with a mark");
+        assert!(
+            stop.evidence.contains("could not be written")
+                && !stop.evidence.contains("tail was flushed"),
+            "{}",
+            stop.evidence
+        );
+
+        // Control: a healthy disk still says the tail was flushed.
+        let path2 = scratch_db();
+        let mut healthy = flaky_engine_persisting(&path2);
+        let TickOutcome::Frame(_) = healthy.tick_guarded() else {
+            panic!("scripted to never fail");
+        };
+        let stop = healthy.finish().unwrap();
+        assert!(
+            stop.evidence.contains("tail was flushed"),
+            "{}",
+            stop.evidence
+        );
+    }
+
     // ---- history reset (corrupt-db quarantine narration) ----
 
     /// The recorder narrating its own amnesia: a corrupt history file is quarantined at
@@ -4220,5 +4297,227 @@ mod tests {
             "{}",
             ev[0].evidence
         );
+    }
+}
+
+/// Break-it scale harness: 16 simulated GPUs × 5,000 processes each, with 1% of the
+/// processes churning every tick, driven through the real `Engine` (event derivation +
+/// SQLite recording) and the process ledger the TUI's collector thread folds. The clock is
+/// synthetic (1 s per tick, ticks taken back-to-back) so the ledger's 10-minute windows
+/// reach steady state in seconds of wall time.
+#[cfg(test)]
+pub(crate) mod scale {
+    use super::*;
+    use gpuviewer_core::{BackendError, ProcessKind, ThrottleReasons, Vendor};
+
+    pub const DEVICES: usize = 16;
+    pub const PROCS: u32 = 5_000;
+    /// Processes replaced per device per tick.
+    pub const CHURN: u32 = 50;
+    const T0: u64 = 1_780_000_000_000;
+
+    pub struct ScaleBackend {
+        pub tick: u64,
+        /// Per device: the base pid of its current population window.
+        base: Vec<u32>,
+    }
+
+    impl ScaleBackend {
+        pub fn new() -> Self {
+            Self {
+                tick: 0,
+                base: vec![0; DEVICES],
+            }
+        }
+        fn idx(dev: &DeviceId) -> usize {
+            dev.0.trim_start_matches("scale:").parse().unwrap_or(0)
+        }
+    }
+
+    impl GpuBackend for ScaleBackend {
+        fn name(&self) -> &'static str {
+            "scale"
+        }
+        fn devices(&mut self) -> Vec<DeviceId> {
+            (0..DEVICES)
+                .map(|i| DeviceId(format!("scale:{i}")))
+                .collect()
+        }
+        fn static_info(&mut self, dev: &DeviceId) -> Result<StaticInfo, BackendError> {
+            Ok(StaticInfo {
+                id: dev.clone(),
+                vendor: Vendor::Unknown,
+                name: format!("Scale GPU {}", Self::idx(dev)),
+                backend: "scale".into(),
+                mem_total_bytes: Some(80 << 30),
+                power_limit_mw: Some(700_000),
+                max_sm_clock_mhz: Some(2_000),
+                temp_slowdown_c: Some(90.0),
+                driver_version: None,
+                process_hint: None,
+                source_caveat: None,
+                pcie_max_gen: Some(5),
+                pcie_max_width: Some(16),
+            })
+        }
+        fn refresh_dynamic(&mut self, dev: &DeviceId) -> Result<DynamicSample, BackendError> {
+            let i = Self::idx(dev);
+            if i == 0 {
+                self.tick += 1;
+            }
+            Ok(DynamicSample {
+                ts_ms: T0 + self.tick * 1_000,
+                util_pct: Some(60.0 + (self.tick % 30) as f32),
+                mem_used_bytes: Some(40 << 30),
+                power_mw: Some(400_000 + (self.tick % 7) as u32 * 1_000),
+                energy_mj: Some(self.tick * 400_000),
+                temp_c: Some(70.0),
+                sm_clock_mhz: Some(1_800),
+                throttle: Some(ThrottleReasons::default()),
+                power_limit_mw: Some(700_000),
+                pcie_gen: Some(5),
+                pcie_width: Some(16),
+                ..Default::default()
+            })
+        }
+        fn refresh_processes(
+            &mut self,
+            dev: &DeviceId,
+        ) -> Result<Vec<ProcessSample>, BackendError> {
+            let i = Self::idx(dev);
+            self.base[i] += CHURN;
+            let base = self.base[i];
+            let ts = T0 + self.tick * 1_000;
+            Ok((base..base + PROCS)
+                .map(|n| ProcessSample {
+                    pid: (i as u32) * 10_000_000 + n,
+                    name: format!("worker-{n}"),
+                    kind: ProcessKind::Compute,
+                    mem_bytes: Some(8 << 20),
+                    util_pct: Some((n % 100) as f32),
+                    cpu_pct: Some(12.5),
+                    container: Some("docker:1a2b3c4d5e6f".into()),
+                    cmdline: Some(format!(
+                        "python -m torch.distributed.run --nproc 8 train.py --rank {n} \
+                         --config configs/large.yaml"
+                    )),
+                    user: Some("alice".into()),
+                    start_ms: Some(ts - 5_000),
+                })
+                .collect())
+        }
+    }
+
+    /// Resident set size of this process, bytes (Linux; `None` elsewhere).
+    pub fn rss_bytes() -> Option<u64> {
+        let s = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = s.lines().find(|l| l.starts_with("VmRSS:"))?;
+        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kb * 1024)
+    }
+
+    /// The measured run. `GPV_SCALE_TICKS` (default 900 = 15 synthetic minutes, past
+    /// every 10-minute window), `GPV_SCALE_DB` (record to this path; default: a scratch
+    /// file) and `GPV_SCALE_NO_PERSIST` (live-only) tune it. Prints per-phase timings and
+    /// RSS; asserts the bounds.
+    ///
+    /// Status (2026-12-08, release build): RSS flat at ~620 MiB past the windows; ledger
+    /// fold ~40–80 ms/tick (was 5.8 s — the O(N²) co-resident scan); live-only engine
+    /// ticks 50–100 ms. With recording ON the interval assertion still FAILS: every 10 s
+    /// boundary tick writes 80,000 process rows synchronously (~0.6–0.75 s, rising with
+    /// table size; 1.2 s worst on tmpfs, 4.4 s on disk). Moving store writes off the
+    /// collection thread is the open fix — kept failing on purpose, not relaxed.
+    ///
+    /// `cargo test --release -p gpuviewer-tui --bin gpuviewer -- --ignored scale_ --nocapture`
+    #[test]
+    #[ignore = "measurement run: minutes of CPU, run by hand in --release"]
+    fn scale_16_gpus_x_5000_processes() {
+        let ticks: u64 = std::env::var("GPV_SCALE_TICKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(900);
+        let db = std::env::var("GPV_SCALE_DB")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::temp_dir().join(format!("gpuviewer-scale-{}.db", std::process::id()))
+            });
+        let persist = std::env::var_os("GPV_SCALE_NO_PERSIST").is_none();
+        let mut engine = Engine::with_backends(
+            vec![Box::new(ScaleBackend::new())],
+            EngineConfig {
+                persist,
+                db_path: Some(db.clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(engine.recorder.is_some(), persist);
+        let mut worst_at = 0;
+        let mut ledger = crate::proc_ledger::ProcLedger::new(DEVICES);
+        let rss0 = rss_bytes().unwrap_or(0);
+        let (mut worst_tick, mut worst_fold) = (Duration::ZERO, Duration::ZERO);
+        let mut rss_at_window = 0;
+        let started = Instant::now();
+        for t in 1..=ticks {
+            let t0 = Instant::now();
+            let frame = engine.tick();
+            let tick_dur = t0.elapsed();
+            let t1 = Instant::now();
+            for (i, fd) in frame.devices.iter().enumerate() {
+                if let (Some(s), Some(p)) = (&fd.sample, &fd.processes) {
+                    ledger.observe(i, s, p);
+                }
+            }
+            let fold_dur = t1.elapsed();
+            if tick_dur > worst_tick {
+                worst_at = t;
+            }
+            worst_tick = worst_tick.max(tick_dur);
+            if tick_dur > Duration::from_secs(1) {
+                eprintln!("tick {t:>5}: SLOW engine {tick_dur:.1?}");
+            }
+            worst_fold = worst_fold.max(fold_dur);
+            if t % 60 == 0 || t == 1 {
+                eprintln!(
+                    "tick {t:>5}: engine {:>8.1?}  ledger {:>8.1?}  rss {:>6} MiB",
+                    tick_dur,
+                    fold_dur,
+                    rss_bytes().unwrap_or(0) >> 20
+                );
+            }
+            if t == 660 {
+                rss_at_window = rss_bytes().unwrap_or(0);
+            }
+        }
+        drop(engine);
+        let rss1 = rss_bytes().unwrap_or(0);
+        eprintln!(
+            "{ticks} ticks in {:.1?}; worst engine tick {worst_tick:.1?} (#{worst_at}), worst ledger fold \
+             {worst_fold:.1?}; rss {} → {} MiB (at 11 min: {} MiB); exited kept {}",
+            started.elapsed(),
+            rss0 >> 20,
+            rss1 >> 20,
+            rss_at_window >> 20,
+            ledger.exited().count(),
+        );
+        for ext in ["", "-wal", "-shm", ".lock"] {
+            let mut p = db.as_os_str().to_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+        // The interval is 1 s: one tick's whole work (collection + ledger) must fit in it.
+        assert!(
+            worst_tick + worst_fold < Duration::from_secs(1),
+            "a tick overran the 1 s interval: engine {worst_tick:?} + ledger {worst_fold:?}"
+        );
+        if ticks >= 900 && rss_at_window > 0 {
+            // Past every window the footprint must be flat: growth over the last four
+            // synthetic minutes stays within 10%.
+            assert!(
+                rss1 < rss_at_window + rss_at_window / 10,
+                "RSS kept growing past the windows: {} → {} MiB",
+                rss_at_window >> 20,
+                rss1 >> 20
+            );
+        }
     }
 }

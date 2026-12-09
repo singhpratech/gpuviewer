@@ -258,4 +258,63 @@ mod tests {
         assert!(parse_report("").is_err());
         assert!(parse_report(r#"{"type":"frame"}"#).is_err());
     }
+
+    /// Break-it: mutated/garbage stdout lines through the router and into the live model
+    /// (stamps at the u64 edges, wrong types, truncation). Never panics.
+    #[test]
+    fn hostile_lines_never_panic_the_router_or_the_live_model() {
+        let base = FRAME.replace('\n', "");
+        let tokens = [
+            "null",
+            "-1",
+            "0",
+            "18446744073709551615",
+            "1e400",
+            "\"日本🙂\"",
+            "{}",
+            "[]",
+            "true",
+            "\"",
+            ",",
+            "}",
+            ":",
+        ];
+        let mut x: u64 = 0x91E;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut m = crate::live::LiveModel::default();
+        for _ in 0..20_000 {
+            let mut t: Vec<char> = base.chars().collect();
+            for _ in 0..=(next() % 4) {
+                let at = (next() as usize) % t.len().max(1);
+                match next() % 4 {
+                    0 if !t.is_empty() => {
+                        t.remove(at);
+                    }
+                    1 => t.truncate(at),
+                    _ => {
+                        for (k, c) in tokens[(next() as usize) % tokens.len()].chars().enumerate() {
+                            t.insert(at.min(t.len()) + k, c);
+                        }
+                    }
+                }
+            }
+            let line: String = t.into_iter().collect();
+            match parse_line(&line) {
+                Line::Frame(f) => m.fold_frame(*f),
+                Line::Event(e) => m.fold_event(*e),
+                Line::Ignored => {}
+            }
+            let now = next();
+            let _ = m.stale_for(now, 1000);
+            let _ = m.cadence_ms();
+            for d in &m.devices {
+                let _ = d.vram_slope_per_min(60_000);
+            }
+        }
+    }
 }

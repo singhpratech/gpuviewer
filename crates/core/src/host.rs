@@ -293,3 +293,36 @@ mod tests {
         assert_eq!((s.mem_used_bytes, s.mem_total_bytes), (None, None));
     }
 }
+
+/// Break-it: randomized `/proc/stat` and `/proc/meminfo` inputs. Never panic; host CPU%
+/// is `None` or a finite 0..=100 for ANY pair of readings (counter resets, wraps, edges).
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+    use crate::fuzz::{assert_pct, Rng};
+
+    #[test]
+    fn host_parsers_never_panic_and_cpu_pct_stays_in_range() {
+        let mut rng = Rng::new(0x4057);
+        let real = "cpu  4705 356 584 3699 23 23 0 0 0 0\ncpu0 1 2 3 4\nbtime 1700000000\n";
+        let mem = "MemTotal:       32768000 kB\nMemFree: 1 kB\nMemAvailable:   16000000 kB\n";
+        for _ in 0..20_000 {
+            let t = match rng.below(3) {
+                0 => rng.text(60),
+                1 => rng.mutate(real),
+                _ => rng.mutate(mem),
+            };
+            let _ = parse_proc_stat_cpu(&t);
+            let _ = parse_meminfo(&t);
+            let a = CpuTimes {
+                busy: rng.u64_edge(),
+                total: rng.u64_edge(),
+            };
+            let b = CpuTimes {
+                busy: rng.u64_edge(),
+                total: rng.u64_edge(),
+            };
+            assert_pct(cpu_pct_between(a, b), &(a, b));
+        }
+    }
+}

@@ -114,6 +114,15 @@ impl HistoryStore {
 /// is a few `DELETE`s; doing it hourly keeps the database bounded without churning every tick.
 const PRUNE_EVERY_FLUSHES: u64 = 360;
 
+/// A frame whose wall timestamp lands more than this far BEFORE the bucket being
+/// accumulated means the wall clock was stepped back (NTP correcting a fast RTC, a manual
+/// `date -s`). The open buckets are closed and the frame starts fresh ones at its own
+/// time. Folding it in instead stamped everything observed after the step with the
+/// pre-step (future) bucket time — a 2h correction folded 2h of samples into ONE 10s row
+/// while the real two hours rendered as a hole. Steps smaller than one 10s bucket keep
+/// folding: that misattribution is inside the rollup's own resolution.
+const CLOCK_STEP_BACK_TOLERANCE_MS: u64 = Tier::TenSec.width_ms();
+
 /// Running aggregate of one metric over the raw frames in a bucket. Only frames where the
 /// metric was present contribute; an all-absent metric stays `None` and is written as SQL
 /// `NULL` (never `0`, which would read as a real measurement on the replay chart).
@@ -308,10 +317,11 @@ struct DevRecord {
 pub struct Recorder {
     store: SqliteStore,
     devices: HashMap<DeviceId, DevRecord>,
-    /// Completed-bucket flushes since the last prune, and the newest ts seen (the basis for
-    /// the next prune's retention cutoff).
+    /// Completed-bucket flushes since the last prune.
     flushes_since_prune: u64,
-    newest_ts_ms: u64,
+    /// The first frame's wall ts and the monotonic instant it was folded — the bound on
+    /// how far "now" may have advanced for a retention cutoff (see [`Recorder::prune_now`]).
+    clock_anchor: Option<(u64, std::time::Instant)>,
     /// Write failures since the last time the caller drained a transition, and the first
     /// error of the current failing streak. The Recorder still refuses to propagate the
     /// error (a full disk must not kill the live view), but it no longer forgets it —
@@ -339,7 +349,7 @@ impl Recorder {
             store,
             devices: HashMap::new(),
             flushes_since_prune: 0,
-            newest_ts_ms: 0,
+            clock_anchor: None,
             failing: false,
             fails_in_streak: 0,
             streak_error: None,
@@ -398,7 +408,8 @@ impl Recorder {
     /// the one currently accumulating, the completed bucket is flushed first, then the new
     /// frame starts the next bucket. The 10s process bucket flushes on the same 10s boundary.
     pub fn observe(&mut self, dev: &DeviceId, s: &DynamicSample, procs: &[ProcessSample]) {
-        self.newest_ts_ms = self.newest_ts_ms.max(s.ts_ms);
+        self.clock_anchor
+            .get_or_insert_with(|| (s.ts_ms, std::time::Instant::now()));
         let b10 = s.ts_ms - s.ts_ms % Tier::TenSec.width_ms();
         let b1m = s.ts_ms - s.ts_ms % Tier::OneMin.width_ms();
 
@@ -408,8 +419,16 @@ impl Recorder {
         let mut crossed_10s = false;
         {
             let rec = self.devices.entry(dev.clone()).or_default();
+            // Wall clock stepped back past the open bucket: close every open bucket and
+            // restart at this frame's own time (see CLOCK_STEP_BACK_TOLERANCE_MS). The
+            // store MERGES a re-opened bucket's rows, so samples already written for those
+            // earlier buckets are kept, not overwritten.
+            let stepped_back = rec
+                .s10
+                .bucket_ms
+                .is_some_and(|b| s.ts_ms.saturating_add(CLOCK_STEP_BACK_TOLERANCE_MS) < b);
 
-            if rec.s10.bucket_ms.is_some_and(|b| b10 > b) {
+            if rec.s10.bucket_ms.is_some_and(|b| b10 > b || stepped_back) {
                 if let Some(r) = rec.s10.to_rollup(dev) {
                     sample_flushes.push((Tier::TenSec, r));
                 }
@@ -420,7 +439,7 @@ impl Recorder {
             }
             rec.s10.fold(s);
 
-            if rec.s1m.bucket_ms.is_some_and(|b| b1m > b) {
+            if rec.s1m.bucket_ms.is_some_and(|b| b1m > b || stepped_back) {
                 if let Some(r) = rec.s1m.to_rollup(dev) {
                     sample_flushes.push((Tier::OneMin, r));
                 }
@@ -431,7 +450,7 @@ impl Recorder {
             rec.s1m.fold(s);
 
             // Process bucket aligns with the 10s tier.
-            if rec.p10.bucket_ms.is_some_and(|b| b10 > b) {
+            if rec.p10.bucket_ms.is_some_and(|b| b10 > b || stepped_back) {
                 let bucket = rec.p10.bucket_ms.unwrap();
                 let rows: Vec<ProcessRollup> = rec
                     .p10
@@ -465,7 +484,8 @@ impl Recorder {
             let r = self.store.insert_sample_rollups(tier, &[rollup]);
             self.note_write(r);
         }
-        if let Some(rows) = proc_flush {
+        // A bucket with no processes writes nothing — and nothing is not a success.
+        if let Some(rows) = proc_flush.filter(|rows| !rows.is_empty()) {
             let r = self.store.insert_process_rollups(&rows);
             self.note_write(r);
         }
@@ -474,14 +494,43 @@ impl Recorder {
             self.flushes_since_prune += 1;
             if self.flushes_since_prune >= PRUNE_EVERY_FLUSHES {
                 self.flushes_since_prune = 0;
-                let r = self.store.prune(self.newest_ts_ms);
+                let r = self.store.prune(self.prune_now(s.ts_ms));
                 self.note_write(r);
             }
         }
     }
 
+    /// The "now" a retention prune cuts against: this frame's wall ts, but never further
+    /// than the monotonic clock has advanced since the first frame.
+    ///
+    /// WHY: retention deletes history, so the clock it trusts must not be one bad
+    /// reading. The cutoff used to be the NEWEST ts ever seen — sticky — so one frame
+    /// from a clock running fast (an RTC a year ahead at boot, before NTP corrected it)
+    /// made every later hourly prune delete everything older than "a year from now − 48h":
+    /// the whole 10s tier, the whole 1m tier and every event, including all PRIOR
+    /// sessions' history. Taking the current frame's ts fixes the stuck-in-the-future
+    /// case; bounding it by monotonic progress keeps a transient forward step from
+    /// pruning in the window before it is corrected. The bound only ever makes a prune
+    /// keep MORE (monotonic time also stops across suspend), never delete more.
+    fn prune_now(&self, frame_ts_ms: u64) -> u64 {
+        match self.clock_anchor {
+            Some((first_ts, at)) => {
+                let advanced = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                frame_ts_ms.min(first_ts.saturating_add(advanced))
+            }
+            None => frame_ts_ms,
+        }
+    }
+
     /// Append derived events to the store. Pass-through to [`SqliteStore::insert_events`].
     pub fn record_events(&mut self, events: &[Event]) {
+        // Nothing to write is not a write. The collector calls this every tick, usually
+        // with no events; counting that no-op as a SUCCESS declared "recording resumed —
+        // history writes are succeeding again" one tick after every failed rollup flush
+        // on a full disk, a false fact that then flapped degraded/resumed all session.
+        if events.is_empty() {
+            return;
+        }
         let r = self.store.insert_events(events);
         self.note_write(r);
     }
@@ -522,12 +571,19 @@ impl Recorder {
             .filter(|(t, _)| *t == Tier::OneMin)
             .map(|(_, r)| r.clone())
             .collect();
-        let r = self.store.insert_sample_rollups(Tier::TenSec, &tens);
-        self.note_write(r);
-        let r = self.store.insert_sample_rollups(Tier::OneMin, &mins);
-        self.note_write(r);
-        let r = self.store.insert_process_rollups(&procs);
-        self.note_write(r);
+        // Empty batches are skipped, not counted as successful writes (see record_events).
+        if !tens.is_empty() {
+            let r = self.store.insert_sample_rollups(Tier::TenSec, &tens);
+            self.note_write(r);
+        }
+        if !mins.is_empty() {
+            let r = self.store.insert_sample_rollups(Tier::OneMin, &mins);
+            self.note_write(r);
+        }
+        if !procs.is_empty() {
+            let r = self.store.insert_process_rollups(&procs);
+            self.note_write(r);
+        }
     }
 }
 
@@ -2074,6 +2130,273 @@ mod tests {
                 .latest_event_ms(Some(EventKind::VramPressure))
                 .unwrap(),
             None
+        );
+    }
+
+    // ===================================================================================
+    // Break-it regressions: restarts inside a bucket, wall-clock steps, sticky-future
+    // prune cutoffs, and environment errors mistaken for corruption.
+    // ===================================================================================
+
+    /// Two sessions sharing one 1m (and 10s) bucket across a restart: the second write
+    /// used to REPLACE the first, so `--json --once` run three times in a minute left a
+    /// row claiming n=1. Both sessions' samples must survive, merged exactly.
+    #[test]
+    fn restart_inside_a_bucket_merges_both_sessions_rows() {
+        let scratch = Scratch::new();
+        let d = dev("merge");
+        let thr = ThrottleReasons {
+            thermal: true,
+            ..Default::default()
+        };
+        {
+            let (store, _) = SqliteStore::open(&scratch.path).unwrap();
+            let mut rec = Recorder::new(store);
+            rec.observe(&d, &full_sample(61_000, 10.0, 1 << 30, Some(thr)), &[]);
+            rec.observe(&d, &full_sample(62_000, 30.0, 3 << 30, Some(thr)), &[]);
+            rec.flush();
+        }
+        {
+            let (store, _) = SqliteStore::open(&scratch.path).unwrap();
+            let mut rec = Recorder::new(store);
+            let mut s = full_sample(63_000, 80.0, 2 << 30, Some(Default::default()));
+            s.power_mw = None; // never observed in session two: must not dilute session one
+            rec.observe(&d, &s, &[]);
+            rec.flush();
+        }
+        let (store, _) = SqliteStore::open(&scratch.path).unwrap();
+        for tier in [Tier::TenSec, Tier::OneMin] {
+            let rows = store.samples_between(&d, 0, 200_000, tier).unwrap();
+            assert_eq!(rows.len(), 1, "{tier:?}: one merged row, never two");
+            let r = &rows[0];
+            assert_eq!(r.n, 3, "{tier:?}: every session's samples are counted");
+            assert_eq!(r.util_min, Some(10.0));
+            assert_eq!(r.util_max, Some(80.0));
+            assert_eq!(r.util_avg, Some(40.0), "(10+30+80)/3, n-weighted");
+            assert_eq!(r.mem_max, Some(3 << 30));
+            assert_eq!(r.mem_avg, Some(2 << 30));
+            assert_eq!(
+                r.power_avg_mw,
+                Some(100_000),
+                "a NULL side contributes nothing"
+            );
+            assert_eq!(r.throttle_thermal_n, 2);
+            assert_eq!(r.throttle_n, 2);
+            assert_eq!(r.throttle_observed_n, 3);
+        }
+    }
+
+    /// NTP stepping a fast clock back 2h: everything observed after the step used to fold
+    /// into the pre-step (future) bucket — two hours of samples in one 10s row — while
+    /// the real two hours stayed a hole. After the step, rows land at their own time.
+    #[test]
+    fn wall_clock_step_back_rebuckets_at_the_new_time() {
+        let scratch = Scratch::new();
+        let (store, _) = SqliteStore::open(&scratch.path).unwrap();
+        let mut rec = Recorder::new(store);
+        let d = dev("stepback");
+        let ahead = 10_000_000; // the fast clock
+        let real = ahead - 2 * 3_600_000; // after the 2h correction
+        rec.observe(&d, &full_sample(ahead + 1_000, 50.0, 1 << 30, None), &[]);
+        for i in 0..25 {
+            rec.observe(&d, &full_sample(real + i * 1_000, 20.0, 1 << 30, None), &[]);
+        }
+        rec.flush();
+        let pre = rec
+            .store()
+            .samples_between(&d, ahead, ahead + 10_000, Tier::TenSec)
+            .unwrap();
+        assert_eq!(pre.len(), 1);
+        assert_eq!(
+            pre[0].n, 1,
+            "only the pre-step frame belongs to the pre-step bucket"
+        );
+        let post = rec
+            .store()
+            .samples_between(&d, real, real + 30_000, Tier::TenSec)
+            .unwrap();
+        assert_eq!(
+            post.iter().map(|r| r.n).sum::<u32>(),
+            25,
+            "post-step frames are recorded at their own (corrected) time"
+        );
+        assert!(post.len() >= 3, "25s of frames span three 10s buckets");
+    }
+
+    /// One frame from a clock a year fast used to pin the prune cutoff a year ahead for
+    /// the rest of the session (sticky max): the next hourly prune deleted every 10s row,
+    /// 1m row and event older than "next year − retention" — all prior history.
+    #[test]
+    fn prune_never_trusts_a_sticky_future_clock() {
+        let scratch = Scratch::new();
+        let (mut store, _) = SqliteStore::open(&scratch.path).unwrap();
+        let d = dev("future");
+        let now = 1_800_000_000_000u64;
+        let day_old = now - 86_400_000;
+        let mk = |bucket_ms: u64| SampleRollup {
+            device_id: d.clone(),
+            bucket_ms,
+            n: 1,
+            util_min: Some(1.0),
+            util_avg: Some(1.0),
+            util_max: Some(1.0),
+            mem_avg: None,
+            mem_max: None,
+            power_avg_mw: None,
+            power_max_mw: None,
+            temp_avg_c: None,
+            temp_max_c: None,
+            fan_max_pct: None,
+            sm_clock_min: None,
+            sm_clock_avg: None,
+            sm_clock_max: None,
+            throttle_n: 0,
+            throttle_thermal_n: 0,
+            throttle_power_n: 0,
+            throttle_hw_n: 0,
+            throttle_observed_n: 0,
+        };
+        store
+            .insert_sample_rollups(Tier::TenSec, &[mk(day_old)])
+            .unwrap();
+        store
+            .insert_sample_rollups(Tier::OneMin, &[mk(day_old)])
+            .unwrap();
+        store
+            .insert_events(&[event_at(&d, day_old, EventKind::ThrottleStart, "old")])
+            .unwrap();
+
+        let mut rec = Recorder::new(store);
+        let year = 365 * 86_400_000u64;
+        rec.observe(&d, &full_sample(now + year, 5.0, 1, None), &[]);
+        // Corrected; then enough 10s crossings to trigger the hourly auto-prune.
+        for i in 0..=(PRUNE_EVERY_FLUSHES + 2) {
+            rec.observe(&d, &full_sample(now + i * 10_000, 5.0, 1, None), &[]);
+        }
+        let s = rec.store();
+        assert_eq!(
+            s.samples_between(&d, day_old, day_old, Tier::TenSec)
+                .unwrap()
+                .len(),
+            1,
+            "a 1-day-old 10s row is inside the 48h retention"
+        );
+        assert_eq!(
+            s.samples_between(&d, day_old, day_old, Tier::OneMin)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(s.events_between(day_old, day_old).unwrap().len(), 1);
+    }
+
+    /// A read-only history file is an ENVIRONMENT problem, not corruption: it used to be
+    /// renamed to `*.corrupt-*` and replaced by an empty database (then narrated as "the
+    /// history file was corrupt"). It must be refused, byte-for-byte untouched.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_db_file_is_refused_never_quarantined() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new();
+        {
+            let (mut store, _) = SqliteStore::open(&scratch.path).unwrap();
+            store
+                .insert_events(&[event_at(&dev("ro"), 1, EventKind::ThrottleStart, "kept")])
+                .unwrap();
+        }
+        let set_mode = |m: u32| {
+            std::fs::set_permissions(&scratch.path, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        set_mode(0o444);
+        // Root ignores file modes: the scenario cannot be staged there.
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&scratch.path)
+            .is_ok()
+        {
+            set_mode(0o644);
+            return;
+        }
+        let before = std::fs::read(&scratch.path).unwrap();
+        let res = SqliteStore::open(&scratch.path);
+        set_mode(0o644);
+        assert!(res.is_err(), "a read-only file cannot be recorded into");
+        assert_eq!(
+            std::fs::read(&scratch.path).unwrap(),
+            before,
+            "file untouched"
+        );
+        let dir = scratch.path.parent().unwrap();
+        let stem = scratch.path.file_name().unwrap().to_str().unwrap();
+        let quarantined = std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&format!("{stem}.corrupt-")))
+        });
+        assert!(!quarantined, "a read-only file must never be quarantined");
+    }
+
+    /// A tick with nothing to write is not a successful write. The collector records the
+    /// (usually empty) event list every tick; counting that no-op as success narrated
+    /// "recording resumed — history writes are succeeding again" one tick after every
+    /// failed flush on a full disk — false — and the pair then flapped all session.
+    #[test]
+    fn empty_writes_never_announce_a_recovery() {
+        let scratch = Scratch::new();
+        let (store, _) = SqliteStore::open(&scratch.path).unwrap();
+        let mut rec = Recorder::new(store);
+        let d = dev("full-disk");
+        rec.store().set_query_only(true).unwrap();
+        rec.observe(&d, &full_sample(1_000, 5.0, 1, None), &[]);
+        rec.observe(&d, &full_sample(11_000, 5.0, 1, None), &[]); // flush fails
+        assert!(matches!(
+            rec.take_write_transition(),
+            Some(WriteTransition::Degraded { .. })
+        ));
+        for i in 0..5 {
+            rec.record_events(&[]);
+            rec.observe(&d, &full_sample(12_000 + i * 1_000, 5.0, 1, None), &[]);
+        }
+        rec.flush(); // only the 10s/1m sample rows exist to write; they fail too
+        assert_eq!(
+            rec.take_write_transition(),
+            None,
+            "no write succeeded, so nothing may claim recording resumed"
+        );
+        assert!(rec.is_degraded());
+        // A REAL write succeeding is the recovery edge.
+        rec.store().set_query_only(false).unwrap();
+        rec.record_events(&[event_at(&d, 30_000, EventKind::ThrottleStart, "real")]);
+        assert!(matches!(
+            rec.take_write_transition(),
+            Some(WriteTransition::Recovered { .. })
+        ));
+    }
+
+    /// The other half of the classification: real damage (a truncated file) still
+    /// quarantines and reports the reset.
+    #[test]
+    fn truncated_db_is_still_quarantined() {
+        let scratch = Scratch::new();
+        {
+            let (mut store, _) = SqliteStore::open(&scratch.path).unwrap();
+            let d = dev("trunc");
+            let evs: Vec<Event> = (0..400)
+                .map(|i| event_at(&d, i, EventKind::ThrottleStart, &format!("e{i}")))
+                .collect();
+            store.insert_events(&evs).unwrap();
+        }
+        let len = std::fs::metadata(&scratch.path).unwrap().len();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&scratch.path)
+            .unwrap();
+        f.set_len(len / 2).unwrap();
+        drop(f);
+        let (_, was_reset) = SqliteStore::open(&scratch.path).unwrap();
+        assert!(
+            was_reset,
+            "a truncated database is corrupt and must be reset"
         );
     }
 }
