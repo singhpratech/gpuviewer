@@ -55,6 +55,13 @@ impl DeviceHistory {
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }
+
+    /// The ring's fixed capacity in samples. A full ring (`len() == capacity()`) has
+    /// started evicting, so its oldest sample marks how far back the RAM window reaches —
+    /// anything older must come from the rollups, or be shown as not held.
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
 }
 
 /// All devices' rings + the event log.
@@ -565,6 +572,7 @@ mod tests {
             h.push(sample(i));
         }
         assert_eq!(h.len(), 3);
+        assert_eq!(h.capacity(), 3, "a full ring reports len == capacity");
         assert_eq!(h.latest().unwrap().ts_ms, 9);
         assert_eq!(h.iter().next().unwrap().ts_ms, 7);
     }

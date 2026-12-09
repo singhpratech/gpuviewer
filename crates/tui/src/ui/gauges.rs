@@ -36,6 +36,12 @@ pub(super) fn bucket_throttling(throttle_n: u32, throttle_observed_n: u32) -> Op
     }
 }
 
+/// The P-state suffix for the fan · clock label (" · P2"), or nothing where the source
+/// reports none — same omission rule as the PCIe link: absent is not "P0".
+fn pstate_label(pstate: Option<u8>) -> String {
+    pstate.map(|p| format!(" · P{p}")).unwrap_or_default()
+}
+
 /// The gauge row's inputs, shared by live (latest sample) and replay (bucket at cursor).
 /// Every field is `Option`: an absent metric renders "—", never a fake zero.
 pub(super) struct GaugeValues {
@@ -52,6 +58,9 @@ pub(super) struct GaugeValues {
     pub(super) sm_clock_mhz: Option<u32>,
     /// Current PCIe link (generation, width) — live only; the rollups do not carry it.
     pub(super) pcie: Option<(u32, u32)>,
+    /// Driver performance state (P0 = maximum performance) — live only, like the link;
+    /// omitted from the label where the source has no P-state notion.
+    pub(super) pstate: Option<u8>,
 }
 
 /// Gauge row: power · temp · fan/clock.
@@ -138,6 +147,7 @@ pub(super) fn render_gauges(f: &mut Frame, area: Rect, v: &GaugeValues) {
         .pcie
         .map(|(g, w)| format!(" · Gen{g} x{w}"))
         .unwrap_or_default();
+    let pstate = pstate_label(v.pstate);
     f.render_widget(
         Gauge::default()
             .block(
@@ -147,7 +157,7 @@ pub(super) fn render_gauges(f: &mut Frame, area: Rect, v: &GaugeValues) {
             )
             .ratio(fan_ratio)
             .gauge_style(Style::default().fg(Color::Blue))
-            .label(format!("{fan} · {clk}{link}")),
+            .label(format!("{fan} · {clk}{pstate}{link}")),
         fc_a,
     );
 }
@@ -182,6 +192,15 @@ mod tests {
             "a v2 row that recorded throttling stays a fact after migration, even though \
              it never recorded an observed count"
         );
+    }
+
+    /// The P-state shows only when reported, and verbatim: P0 is a real reading (maximum
+    /// performance), so an unreported state must be omitted, never defaulted to "P0".
+    #[test]
+    fn pstate_label_is_omitted_when_unknown() {
+        assert_eq!(super::pstate_label(Some(2)), " · P2");
+        assert_eq!(super::pstate_label(Some(0)), " · P0");
+        assert_eq!(super::pstate_label(None), "");
     }
 
     /// A gauge's fill is a claim about proportion. With no reported slowdown threshold
