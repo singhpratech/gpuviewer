@@ -22,6 +22,8 @@ macro_rules! log {
 
 mod app;
 mod autostart;
+mod broadcast;
+mod endpoint;
 mod icon;
 mod instance;
 #[cfg(any(windows, target_os = "macos"))]

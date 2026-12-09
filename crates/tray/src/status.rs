@@ -12,6 +12,8 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+use crate::broadcast::Kind;
+
 /// The collector's adaptive-backoff cap: an idle child may stretch its cadence to this
 /// without saying so on the stream, so the staleness rule never assumes a faster one.
 pub const BACKOFF_CAP_MS: u64 = 10_000;
@@ -189,17 +191,25 @@ impl Status {
 
     /// Fold one stdout line. Unparseable lines, other contract versions, and unknown
     /// `"type"`s are ignored (NDJSON v1 rule (c)).
-    pub fn apply_line(&mut self, line: &str) {
+    /// Fold one stdout line; the returned kind tells the broadcast hub whether (and
+    /// how) to forward it — the line is parsed once, here.
+    pub fn apply_line(&mut self, line: &str) -> Kind {
         let Ok(msg) = serde_json::from_str::<Value>(line) else {
-            return;
+            return Kind::NotV1;
         };
         if msg.get("v").and_then(Value::as_u64) != Some(1) {
-            return;
+            return Kind::NotV1;
         }
         match msg.get("type").and_then(Value::as_str) {
-            Some("frame") => self.apply_frame(&msg),
-            Some("event") => self.apply_event(&msg),
-            _ => {}
+            Some("frame") => {
+                self.apply_frame(&msg);
+                Kind::Frame
+            }
+            Some("event") => {
+                self.apply_event(&msg);
+                Kind::Other
+            }
+            _ => Kind::Other,
         }
     }
 

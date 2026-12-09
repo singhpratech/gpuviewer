@@ -29,9 +29,10 @@ pub fn help_text() -> String {
     format!(
         "gpuviewer-gui {} — the GPU task manager that remembers\n\n\
          Live dashboard, timeline, replay, process records and reports over gpuviewer's\n\
-         recording. Live data comes from a `gpuviewer --json` child; recording is the\n\
-         tray's job (gpuviewer-tray is started if it is not running), so closing this\n\
-         window never stops the flight recorder.\n\n\
+         recording. Recording is the tray's job (gpuviewer-tray is started if it is not\n\
+         running), so closing this window never stops the flight recorder; live data is\n\
+         the tray's own stream when it serves the same source, else a `gpuviewer --json`\n\
+         child of this window.\n\n\
          USAGE: gpuviewer-gui [--mock] [--db <path>] [--no-tray] [--interval <ms>]\n\
          \x20                    [--gpuviewer <path>]\n\n\
          \x20 --mock              simulated GPUs (history-mock.db)\n\

@@ -1834,9 +1834,11 @@ dependencies = [
  "gpuviewer-history",
  "iced",
  "iced_test",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

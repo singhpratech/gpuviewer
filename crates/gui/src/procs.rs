@@ -1,8 +1,8 @@
-//! The processes the GUI runs: the live `gpuviewer --json` child (as an iced
-//! subscription stream), the detached recording tray, and short-lived subcommands
+//! The processes the GUI runs: the live feed (as an iced subscription stream — the
+//! tray's re-broadcast when it serves the same source, else a `gpuviewer --json` child;
+//! see `livesource.rs`), the detached recording tray, and short-lived subcommands
 //! (`report --json`, `export`, `gpuviewer-tray --autostart`).
 
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use iced::futures::channel::{mpsc, oneshot};
 use iced::futures::Stream;
 
-use crate::wire::{self, Line};
+use crate::livesource::{LiveSource, TrayWant};
+use crate::wire::Line;
 
 /// What the live child should be. Changing it (interval, recording owner) restarts the
 /// subscription, i.e. the child.
@@ -21,10 +22,15 @@ pub struct ChildSpec {
     /// Bumped to restart a child that died: the subscription is keyed by this whole
     /// spec, so a new generation is a new child.
     pub generation: u32,
+    /// Use gpuviewer-tray's stream instead of a child when it serves this source
+    /// (`None` = always run the child: `--no-tray`, this window records).
+    pub tray: Option<TrayWant>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Feed {
+    /// Where the frames that follow come from (sent before each `Started`).
+    Source(LiveSource),
     Started {
         pid: u32,
     },
@@ -39,101 +45,16 @@ pub enum Feed {
 
 /// The live feed. Dropping the stream (window closed, spec changed) closes the child's
 /// stdout — its tested clean-shutdown path (EPIPE → tail persisted, stop mark written) —
-/// and only kills it if it has not exited 5 seconds later.
+/// and only kills it if it has not exited 5 seconds later; a tray subscription is just
+/// closed.
 pub fn child_stream(spec: &ChildSpec) -> impl Stream<Item = Feed> + use<> {
     let (tx, rx) = mpsc::unbounded();
     let spec = spec.clone();
     std::thread::Builder::new()
-        .name("gpuviewer-child".into())
-        .spawn(move || run_child(spec, tx))
+        .name("gpuviewer-live".into())
+        .spawn(move || crate::livesource::run(spec, tx))
         .ok();
     rx
-}
-
-fn run_child(spec: ChildSpec, tx: mpsc::UnboundedSender<Feed>) {
-    let Some(bin) = spec.bin else {
-        let _ = tx.unbounded_send(Feed::Failed(
-            "the gpuviewer binary was not found next to gpuviewer-gui or on PATH — \
-             install it, or pass --gpuviewer <path>"
-                .into(),
-        ));
-        return;
-    };
-    let mut child = match command(&bin)
-        .args(&spec.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = tx.unbounded_send(Feed::Failed(format!("{}: {e}", bin.display())));
-            return;
-        }
-    };
-    let _ = tx.unbounded_send(Feed::Started { pid: child.id() });
-    let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    if let Some(err) = child.stderr.take() {
-        let tx = tx.clone();
-        let tail = tail.clone();
-        std::thread::spawn(move || {
-            // Bytes, decoded lossily: `lines()` ends on the first non-UTF-8 line, closing
-            // the pipe under the child.
-            for line in BufReader::new(err).split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&line)
-                    .trim_end_matches('\r')
-                    .to_string();
-                if let Ok(mut t) = tail.lock() {
-                    t.push(line.clone());
-                    if t.len() > 6 {
-                        t.remove(0);
-                    }
-                }
-                if tx.unbounded_send(Feed::Note(line)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    let mut consumer_gone = false;
-    if let Some(out) = child.stdout.take() {
-        // Bytes, decoded lossily: `lines()` yields an error for a non-UTF-8 line, which
-        // ended this loop and got the child killed — one junk line killed the live view.
-        for line in BufReader::new(out).split(b'\n') {
-            let Ok(line) = line else { break };
-            let parsed = wire::parse_line(&String::from_utf8_lossy(&line));
-            if matches!(parsed, Line::Ignored) {
-                continue;
-            }
-            if tx.unbounded_send(Feed::Line(parsed)).is_err() {
-                consumer_gone = true;
-                break;
-            }
-        }
-        // The reader (and with it our end of the pipe) is dropped here: the child's next
-        // write fails with EPIPE and it shuts down cleanly.
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                break child.wait().ok();
-            }
-        }
-    };
-    if !consumer_gone {
-        let last = tail.lock().map(|t| t.join(" | ")).unwrap_or_default();
-        let how = status.map_or_else(|| "was killed".to_string(), |s| format!("exited ({s})"));
-        let _ = tx.unbounded_send(Feed::Exited(if last.is_empty() {
-            format!("gpuviewer {how}")
-        } else {
-            format!("gpuviewer {how}: {last}")
-        }));
-    }
 }
 
 /// A slow, periodic nudge so staleness ("STALE · last frame 12 s ago") and the
@@ -175,7 +96,7 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// A `Command` for one of our binaries. On Windows the release GUI is a windows-subsystem
 /// app, and spawning the console-subsystem `gpuviewer.exe` from it would flash a console
 /// window per child (every report, export and collector restart): CREATE_NO_WINDOW.
-fn command(bin: &Path) -> Command {
+pub(crate) fn command(bin: &Path) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(bin);
     #[cfg(windows)]
@@ -307,6 +228,7 @@ mod tests {
             bin: None,
             args: vec![],
             generation: 0,
+            tray: None,
         };
         let first = iced::futures::executor::block_on(child_stream(&spec).next());
         assert!(matches!(first, Some(Feed::Failed(m)) if m.contains("not found")));
@@ -315,6 +237,7 @@ mod tests {
             bin: Some(PathBuf::from("/definitely/not/here/gpuviewer")),
             args: vec![],
             generation: 0,
+            tray: None,
         };
         let first = iced::futures::executor::block_on(child_stream(&bad).next());
         assert!(matches!(first, Some(Feed::Failed(_))));
@@ -354,9 +277,14 @@ mod tests {
             bin: Some(script),
             args: vec![],
             generation: 0,
+            tray: None,
         };
         let all: Vec<Feed> = iced::futures::executor::block_on(child_stream(&spec).collect());
-        assert!(matches!(all[0], Feed::Started { .. }));
+        assert!(matches!(
+            all[0],
+            Feed::Source(crate::livesource::LiveSource::Own { .. })
+        ));
+        assert!(matches!(all[1], Feed::Started { .. }));
         let lines: Vec<_> = all
             .iter()
             .filter_map(|f| match f {
@@ -407,6 +335,7 @@ mod tests {
             bin: Some(script),
             args: vec![],
             generation: 0,
+            tray: None,
         };
         let t = Instant::now();
         let all: Vec<Feed> = iced::futures::executor::block_on(child_stream(&spec).collect());
