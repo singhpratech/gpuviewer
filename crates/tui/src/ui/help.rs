@@ -21,15 +21,16 @@ pub(crate) struct Section {
     pub rows: &'static [(&'static str, &'static str)],
 }
 
-/// The whole key map. Mirrors the SHARED KEYMAP of the 0.3 plan, including keys owned by
-/// the overview/processes/charts work.
+/// The whole key map — exactly the keys the handlers in `app.rs` implement (a planned
+/// key that never landed must not be advertised here; `help_lists_every_bound_key`
+/// pins the list).
 pub(crate) const SECTIONS: &[Section] = &[
     Section {
         title: "Live",
         rows: &[
-            ("q / Esc", "quit"),
+            ("q / Esc", "quit (Esc closes panels first)"),
             ("Tab ←→ a/d", "switch GPU"),
-            ("1-9", "jump to GPU N"),
+            ("0-9", "jump to GPU N (the tab chip)"),
             ("o", "multi-GPU overview"),
             ("i", "device info panel"),
             ("p", "pause / resume collection"),
@@ -39,8 +40,17 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("t", "timeline overview"),
             ("c", "chart style (braille / solid)"),
             ("v", "cycle chart panels"),
-            ("[ / ]", "chart window zoom out / in"),
+            ("[ / ]", "chart window wider / narrower"),
             ("f", "story filter: all/warnings+/facts"),
+        ],
+    },
+    Section {
+        title: "Overview (o)",
+        rows: &[
+            ("↑↓ w/s j/k", "select a GPU"),
+            ("Enter", "open it on the dashboard"),
+            ("o / Esc", "close (never quits)"),
+            ("0-9", "jump to GPU N"),
         ],
     },
     Section {
@@ -50,9 +60,10 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("←→ a/d", "scrub 10s"),
             ("PgUp/PgDn A/D", "scrub 5m"),
             ("Home/End g/G", "oldest / newest recorded"),
-            ("Tab ⇧Tab", "switch GPU"),
+            ("Tab ⇧Tab 0-9", "switch GPU"),
             ("↑↓ w/s", "select event; Enter jumps to it"),
             ("t", "timeline overview"),
+            ("i / v", "info panel / chart panels"),
             ("c / f", "chart style / story filter"),
             ("q", "quit"),
         ],
@@ -66,18 +77,19 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("PgUp/PgDn A/D", "cursor ten columns"),
             ("Home/End g/G", "window edges"),
             ("Enter", "drill into replay at the cursor"),
-            ("Tab ⇧Tab", "switch GPU"),
+            ("Tab ⇧Tab 0-9", "switch GPU"),
             ("q", "quit"),
         ],
     },
     Section {
-        title: "Processes",
+        title: "Processes (live & replay)",
         rows: &[
             ("j / k", "select a process row"),
-            ("S", "cycle sort key"),
-            ("/", "filter processes (Esc clears)"),
+            ("S", "sort: mem/util/cpu/pid/name/runtime"),
+            ("/", "filter; Enter keeps, Esc clears"),
             ("Space", "process detail (Esc closes)"),
-            ("x", "show / hide recently exited"),
+            ("Enter (detail)", "replay from when it was first seen"),
+            ("x", "recently exited (live)"),
             ("u", "all-GPUs combined list"),
         ],
     },
@@ -197,5 +209,32 @@ pub(crate) fn render_help(f: &mut Frame, app: &App) {
     };
     for (lines, a) in cols.into_iter().zip(col_areas) {
         f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), a);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SECTIONS;
+
+    /// The overlay advertises exactly the 0.3 keys that landed: every bound key is
+    /// listed, and the planned-but-replaced "1-9" (GPU chips count from 0) is not.
+    #[test]
+    fn help_lists_every_bound_key() {
+        let keys: Vec<&str> = SECTIONS
+            .iter()
+            .flat_map(|s| s.rows.iter().map(|(k, _)| *k))
+            .collect();
+        let has = |want: &str| keys.iter().any(|k| k.split([' ', '/']).any(|p| p == want));
+        for want in [
+            "0-9", "o", "i", "v", "[", "]", "j", "k", "S", "Space", "x", "u", "?", "c", "f", "t",
+            "r", "p", "+", "-",
+        ] {
+            assert!(has(want), "help is missing {want:?}: {keys:?}");
+        }
+        assert!(keys.iter().any(|k| k.starts_with('/')), "the filter key");
+        assert!(
+            !keys.iter().any(|k| k.contains("1-9")),
+            "digits are 0-9, not 1-9"
+        );
     }
 }

@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "gpuviewer-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "core-foundation",
  "dlopen2",
@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "gpuviewer-history"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "gpuviewer-core",
  "rusqlite",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "gpuviewer-tray"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "ksni",
  "libc",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "gpuviewer-tui"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",

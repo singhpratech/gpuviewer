@@ -216,3 +216,62 @@ Tip: smoke tests on real GPUs record to the default `history.db`. Use
   running. Run: `cargo run --release -- --db /tmp/smoke.db` unprivileged.
   Pass: process table shows the "your processes only" hint; the list is not presented as
   complete.
+
+## 0.3 metrics and the task manager
+
+- [ ] **NVIDIA new metrics** — Precondition: an NVIDIA dGPU with fans (desktop board) and
+  the dev RTX 4090 Laptop. Run: `gpuviewer --json --once | head -1`, `gpuviewer --once`.
+  Pass: `pstate` matches `nvidia-smi --query-gpu=pstate` (P8 idle / P0–P2 under load, never
+  defaulted to P0); `mem_bw_util_pct` tracks `utilization.memory`; `fan_rpm` reads on the
+  desktop board and is null on the laptop (verified null 2026-12-08); `temp_mem_c` reads on
+  HBM/GDDR6X parts that expose it, null elsewhere; `energy_mj` rises monotonically. Record
+  the counter's rate against `power_mw` (the 4090 Laptop counter ran ~31 W vs ~7 W power at
+  idle on 2026-12-08) — the process popup integrates power, counter only where power is null.
+- [ ] **AMD new metrics** — Precondition: an RDNA dGPU and an APU. Pass: junction and memory
+  temps by hwmon label match `sensors`; voltage only where `in0_label` is `vddgfx`; fan rpm;
+  `mem_busy_percent` tracks `amd-smi`. None of these were seen on real AMD hardware before
+  0.3 shipped — fixtures only.
+- [ ] **Intel per-engine split** — Precondition: A770/i915 and B580/xe, run as root (or
+  CAP_SYS_PTRACE). Run a video encode and a render load. Pass: `engines` lists
+  render/copy/video/video-enhance/compute with plausible splits vs `intel_gpu_top`, and the
+  busiest engine becomes `util_pct`/`util_engine`; unprivileged, `engines` and `util_pct`
+  are null with the "your processes only" hint (verified on an iGPU 2026-12-08). xe `temp3`
+  VRAM temp only when its label says so.
+- [ ] **Process user/start time** — Pass: `user` matches `ps -o user=`, `start_ms` matches
+  `ps -o lstart=`; an LDAP-only user reads `—`, never a uid passed off as a name.
+- [ ] **Host line** — Pass: CPU % within a few points of `top` (first frame null), RAM used
+  = MemTotal − MemAvailable.
+- [ ] **Task manager on a real multi-process box** — Run a training job and a second
+  short-lived GPU process. Pass: `j`/`k` selection stays on the same process across re-sorts;
+  the short one moves to "recently exited" with plausible "seen for" and peak VRAM; `Space` →
+  "device energy while it ran" is in the right ballpark of power × time and says "(shared
+  with 1 other process)"; `Enter` in the popup lands replay at its first sighting.
+- [ ] **Overview / info / charts on ≥2 GPUs** — Pass: `o` cards match each tab; `0`-`9`
+  select by tab chip; `i` shows the PCIe link as "GenX xN of GenY xM"; `v` cycles all four
+  panel sets with "n/a on this device" for unread sensors; `[` to 1h backfills from
+  "10s rollups" once the session is older than the 30-minute ring.
+- [ ] **Terminal ergonomics** — Pass: mouse tab-click and wheel work in a real terminal
+  (kitty/gnome-terminal/Windows Terminal/iTerm2); a second SIGTERM releases mouse capture;
+  a 60×16 window shows the compact layout and 50×12 the "terminal too small" notice;
+  `NO_COLOR=1` leaves no color while LOST/THROTTLING stay bold.
+
+## Tray (`gpuviewer-tray`)
+
+- [ ] **Linux SNI hosts** — Precondition: KDE Plasma, Cinnamon, and GNOME with the
+  AppIndicator extension. Pass: the icon appears; its color follows idle/busy/throttling;
+  the tooltip lists one line per GPU ("—" for unread values, "+N more" when long); left-click
+  opens the TUI in `$TERMINAL`/x-terminal-emulator and that TUI replays (no "replay needs
+  persistence" hint).
+- [ ] **Close keeps recording, Quit stops it** — Run the tray, open the TUI from it, close
+  the terminal window. Pass: recording continues (`report --since 5m` shows rows after the
+  close); menu Quit exits 0, leaves no `gpuviewer` child, and the db ends in a clean
+  `recording_stopped`.
+- [ ] **Pause/Resume, single instance, lock retry** — Pass: Pause respawns with
+  `--no-persist` and the menu says Resume; a second tray exits with "already running"; with a
+  hand-started `gpuviewer` holding the db the tooltip says so and the tray takes over within
+  ~60 s of it quitting.
+- [ ] **Windows** (never run before 0.3) — Pass: notification-area icon, wt.exe (or a new
+  console) opens the TUI, Quit's stdout-close stop lands within ~20 s even at idle cadence,
+  the tooltip is ≤127 chars with "+N more", "Start at login" writes/removes the HKCU Run value.
+- [ ] **macOS** (never run before 0.3) — Pass: menu-bar icon, `open -a Terminal` launches the
+  TUI, the LaunchAgent starts the tray at the next login.

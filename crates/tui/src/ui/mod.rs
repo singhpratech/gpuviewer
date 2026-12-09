@@ -402,6 +402,76 @@ mod tests {
         })
     }
 
+    /// Every 0.3 surface — the four chart panel sets, the info panel, the overview, the
+    /// process detail popup and the help overlay, alone and stacked — renders without a
+    /// panic from the minimum size up through the compact and full layouts, and the
+    /// too-small notice wins below the minimum. Merge guard: these were built in
+    /// parallel, each against its own layout.
+    #[test]
+    fn every_surface_renders_at_every_size() {
+        use crate::app::ChartPanel;
+        use ratatui::crossterm::event::KeyCode;
+        let collector = Collector::start(mock_engine(), Duration::from_secs(3600), false);
+        let shared = Arc::clone(&collector.shared);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while shared.lock().unwrap().latest.iter().all(Option::is_none) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first tick never landed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut app = App::new(collector);
+        let sizes = [
+            (60, 16),
+            (72, 20),
+            (80, 24),
+            (90, 40),
+            (99, 29),
+            (100, 30),
+            (144, 32),
+            (220, 60),
+        ];
+        let draw = |app: &App, w: u16, h: u16| {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let sh = shared.lock().unwrap();
+            t.draw(|f| super::render(f, app, &sh)).unwrap();
+            t.backend().to_string()
+        };
+        for _ in ChartPanel::ALL {
+            for info in [false, true] {
+                for popup in [false, true] {
+                    if info != app.info_open {
+                        app.handle_key(KeyCode::Char('i'));
+                    }
+                    if popup {
+                        app.handle_key(KeyCode::Char(' '));
+                    }
+                    for (w, h) in sizes {
+                        let screen = draw(&app, w, h);
+                        assert!(!screen.trim().is_empty(), "blank at {w}x{h}");
+                        app.handle_key(KeyCode::Char('?'));
+                        let _ = draw(&app, w, h);
+                        app.handle_key(KeyCode::Esc);
+                    }
+                    if popup {
+                        app.handle_key(KeyCode::Esc);
+                    }
+                    assert!(app.procs.popup.is_none());
+                }
+            }
+            app.handle_key(KeyCode::Char('v'));
+        }
+        app.handle_key(KeyCode::Char('o'));
+        assert!(app.overview_active());
+        for (w, h) in sizes {
+            let _ = draw(&app, w, h);
+        }
+        // Below the minimum: only the notice, whatever is open.
+        let small = draw(&app, 50, 12);
+        assert!(small.contains("terminal too small"), "{small}");
+    }
+
     /// The processes pane must surface `StaticInfo::process_hint` (the WSL2 / privilege
     /// wall explanation) when present, and render unchanged when it is `None` — the mock
     /// sets `None`, so only this test exercises the `Some` branch.

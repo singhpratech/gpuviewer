@@ -63,32 +63,33 @@ impl PowerPoint {
 /// Device energy over one frame-to-frame interval.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IntervalEnergy {
-    /// Millijoules the DEVICE drew over the interval.
+    /// Millijoules the DEVICE drew over the interval, from its power readings.
     Measured(f64),
+    /// Millijoules from the device's cumulative energy counter — used only where power
+    /// was unread at an end, and labeled, because the two can disagree (an RTX 4090
+    /// Laptop's NVML counter ran at ~31 W while its power reading said ~7 W).
+    Counter(f64),
     /// Power was not observable at both ends (or the interval was too long to bridge).
     Unobserved,
 }
 
-/// Device energy between two frames: the cumulative energy counter's delta when both
-/// frames carry it (and it did not reset), else the trapezoid of the two power readings.
-/// Anything else — a missing reading at either end, a zero or over-long interval — is
-/// [`IntervalEnergy::Unobserved`], never zero.
+/// Device energy between two frames: the trapezoid of the two power readings — the
+/// same source the power chart draws and replay's 10s averages integrate, so live,
+/// replay and the chart agree — else the cumulative energy counter's delta when both
+/// frames carry it (and it did not reset). Anything else — a missing reading at either
+/// end, a zero or over-long interval — is [`IntervalEnergy::Unobserved`], never zero.
 pub fn interval_energy(prev: &PowerPoint, cur: &PowerPoint) -> IntervalEnergy {
     let dt = cur.ts_ms.saturating_sub(prev.ts_ms);
     if dt == 0 || dt > ENERGY_MAX_INTERVAL_MS {
         return IntervalEnergy::Unobserved;
     }
-    if let (Some(a), Some(b)) = (prev.energy_mj, cur.energy_mj) {
-        // A counter that went backwards was reset (driver reload): fall back to power.
-        if b >= a {
-            return IntervalEnergy::Measured((b - a) as f64);
-        }
-    }
-    match (prev.power_mw, cur.power_mw) {
+    if let (Some(a), Some(b)) = (prev.power_mw, cur.power_mw) {
         // mW × ms = µJ; /1000 → mJ.
-        (Some(a), Some(b)) => {
-            IntervalEnergy::Measured((a as f64 + b as f64) / 2.0 * dt as f64 / 1000.0)
-        }
+        return IntervalEnergy::Measured((a as f64 + b as f64) / 2.0 * dt as f64 / 1000.0);
+    }
+    match (prev.energy_mj, cur.energy_mj) {
+        // A counter that went backwards was reset (driver reload): unobserved.
+        (Some(a), Some(b)) if b >= a => IntervalEnergy::Counter((b - a) as f64),
         _ => IntervalEnergy::Unobserved,
     }
 }
@@ -105,12 +106,18 @@ pub struct EnergyTally {
     pub others: BTreeSet<u32>,
     /// More than [`OTHERS_CAP`] distinct co-residents: the count is a floor.
     pub others_saturated: bool,
+    /// Some intervals came from the energy counter (power was unread there).
+    pub from_counter: bool,
 }
 
 impl EnergyTally {
     pub fn add(&mut self, e: IntervalEnergy, dt_ms: u64) {
         match e {
             IntervalEnergy::Measured(mj) => self.mj = Some(self.mj.unwrap_or(0.0) + mj),
+            IntervalEnergy::Counter(mj) => {
+                self.mj = Some(self.mj.unwrap_or(0.0) + mj);
+                self.from_counter = true;
+            }
             IntervalEnergy::Unobserved => self.unobserved_ms += dt_ms,
         }
     }
@@ -334,21 +341,24 @@ mod tests {
             interval_energy(&pp(0, Some(100_000), None), &pp(1_000, Some(300_000), None)),
             IntervalEnergy::Measured(200_000.0)
         );
-        // The counter wins when both ends carry it.
+        // Power wins when both ends carry it — the chart's source — even with a
+        // counter present (the two can disagree on real hardware).
         assert_eq!(
             interval_energy(
                 &pp(0, Some(100_000), Some(5_000)),
                 &pp(1_000, Some(300_000), Some(155_000))
             ),
-            IntervalEnergy::Measured(150_000.0)
+            IntervalEnergy::Measured(200_000.0)
         );
-        // A reset counter falls back to power.
+        // Power unread: the counter fills in, tagged as such.
         assert_eq!(
-            interval_energy(
-                &pp(0, Some(100_000), Some(9_000_000)),
-                &pp(1_000, Some(100_000), Some(10))
-            ),
-            IntervalEnergy::Measured(100_000.0)
+            interval_energy(&pp(0, None, Some(5_000)), &pp(1_000, None, Some(155_000))),
+            IntervalEnergy::Counter(150_000.0)
+        );
+        // A reset counter with no power is unobserved, never a negative or zero.
+        assert_eq!(
+            interval_energy(&pp(0, None, Some(9_000_000)), &pp(1_000, None, Some(10))),
+            IntervalEnergy::Unobserved
         );
         // Power missing at either end: unobserved, never zero.
         assert_eq!(

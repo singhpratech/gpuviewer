@@ -125,26 +125,66 @@ fn device_block(out: &mut String, i: usize, info: &StaticInfo, fd: Option<&Frame
         );
         return;
     };
-    let _ = writeln!(out, "  util      {} (duty-cycle)", pct(s.util_pct));
-    let _ = writeln!(out, "  memory    {}", mem_text(s, info));
+    let busiest = s
+        .util_engine
+        .as_deref()
+        .map(|e| format!(", busiest engine: {e}"))
+        .unwrap_or_default();
+    let _ = writeln!(out, "  util      {} (duty-cycle{busiest})", pct(s.util_pct));
+    if let Some(engines) = s.engines.as_deref().filter(|e| !e.is_empty()) {
+        let list: Vec<String> = engines
+            .iter()
+            .map(|e| format!("{} {:.0}%", e.name, e.pct))
+            .collect();
+        let _ = writeln!(out, "  engines   {}", list.join(" · "));
+    }
+    let mem_busy = s
+        .mem_bw_util_pct
+        .map(|b| format!(" · controller busy {b:.0}% (duty-cycle)"))
+        .unwrap_or_default();
+    let _ = writeln!(out, "  memory    {}{mem_busy}", mem_text(s, info));
     if let Some(c) = &info.source_caveat {
         let _ = writeln!(out, "            ({c})");
     }
-    let _ = writeln!(
-        out,
-        "  temp      {}",
-        opt(s.temp_c, |t| format!("{t:.0}°C"))
-    );
+    // Junction / memory temps exist on some boards only: listed when read, and the
+    // headline edge temp still prints "—" when it is the one missing.
+    let mut temp = opt(s.temp_c, |t| format!("{t:.0}°C"));
+    if let Some(j) = s.temp_junction_c {
+        let _ = write!(temp, " · junction {j:.0}°C");
+    }
+    if let Some(m) = s.temp_mem_c {
+        let _ = write!(temp, " · mem {m:.0}°C");
+    }
+    let _ = writeln!(out, "  temp      {temp}");
     let _ = writeln!(out, "  power     {}", power_text(s, info));
     let _ = writeln!(
         out,
-        "  clocks    sm {} · mem {}",
+        "  clocks    sm {} · mem {}{}{}",
         opt(s.sm_clock_mhz, |c| format!("{c} MHz")),
-        opt(s.mem_clock_mhz, |c| format!("{c} MHz"))
+        opt(s.mem_clock_mhz, |c| format!("{c} MHz")),
+        // Never defaulted to P0: an unreported P-state is simply not printed.
+        s.pstate.map(|p| format!(" · P{p}")).unwrap_or_default(),
+        s.voltage_mv
+            .map(|v| format!(" · {v} mV"))
+            .unwrap_or_default()
     );
-    let _ = writeln!(out, "  fan       {}", pct(s.fan_pct));
+    let rpm = s.fan_rpm.map(|r| format!(" · {r} rpm")).unwrap_or_default();
+    let _ = writeln!(out, "  fan       {}{rpm}", pct(s.fan_pct));
+    if let Some(g) = s.pcie_gen {
+        // Width is shown, never judged (a laptop's x8 under load is not a fault).
+        let max = match (info.pcie_max_gen, info.pcie_max_width) {
+            (Some(mg), Some(mw)) => format!(" of Gen{mg} x{mw}"),
+            (Some(mg), None) => format!(" of Gen{mg}"),
+            _ => String::new(),
+        };
+        let w = s.pcie_width.map(|w| format!(" x{w}")).unwrap_or_default();
+        let _ = writeln!(out, "  pcie      Gen{g}{w}{max}");
+    }
+    if let Some(e) = s.ecc_uncorrected {
+        let _ = writeln!(out, "  ecc       {e} uncorrected (volatile)");
+    }
     let _ = writeln!(out, "  {}", throttle_text(s));
-    procs_block(out, info, fd.and_then(|d| d.processes.as_deref()));
+    procs_block(out, info, fd.and_then(|d| d.processes.as_deref()), s.ts_ms);
 }
 
 fn mem_text(s: &DynamicSample, info: &StaticInfo) -> String {
@@ -179,7 +219,25 @@ fn throttle_text(s: &DynamicSample) -> String {
     }
 }
 
-fn procs_block(out: &mut String, info: &StaticInfo, procs: Option<&[ProcessSample]>) {
+/// "3h12m" since the kernel's recorded process start; "—" when the start is unknown.
+fn runtime(start_ms: Option<u64>, now_ms: u64) -> String {
+    let Some(start) = start_ms.filter(|&s| s <= now_ms) else {
+        return DASH.to_string();
+    };
+    let s = (now_ms - start) / 1000;
+    let (d, h, m) = (s / 86_400, s % 86_400 / 3_600, s % 3_600 / 60);
+    if d > 0 {
+        format!("{d}d{h}h")
+    } else if h > 0 {
+        format!("{h}h{m:02}m")
+    } else if m > 0 {
+        format!("{m}m{:02}s", s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn procs_block(out: &mut String, info: &StaticInfo, procs: Option<&[ProcessSample]>, now_ms: u64) {
     let Some(procs) = procs else {
         let _ = writeln!(
             out,
@@ -195,8 +253,8 @@ fn procs_block(out: &mut String, info: &StaticInfo, procs: Option<&[ProcessSampl
     let _ = writeln!(out, "  processes ({}){}", procs.len(), hint_suffix(info));
     let _ = writeln!(
         out,
-        "    {:>7}  {:<10} {:<4} {:>10} {:>5} {:>6}  name",
-        "pid", "user", "type", "mem", "util", "cpu"
+        "    {:>7}  {:<10} {:<4} {:>10} {:>5} {:>6} {:>7}  name",
+        "pid", "user", "type", "mem", "util", "cpu", "runtime"
     );
     for p in procs {
         let name = match (&p.cmdline, &p.container) {
@@ -207,13 +265,14 @@ fn procs_block(out: &mut String, info: &StaticInfo, procs: Option<&[ProcessSampl
         };
         let _ = writeln!(
             out,
-            "    {:>7}  {:<10} {:<4} {:>10} {:>5} {:>6}  {name}",
+            "    {:>7}  {:<10} {:<4} {:>10} {:>5} {:>6} {:>7}  {name}",
             p.pid,
             p.user.as_deref().unwrap_or(DASH),
             p.kind.label(),
             opt(p.mem_bytes, fmt_bytes),
             pct(p.util_pct),
             pct(p.cpu_pct),
+            runtime(p.start_ms, now_ms),
         );
     }
 }
@@ -378,5 +437,74 @@ mod tests {
             text.contains("host      cpu 23% · ram 8.0 GiB / 32.0 GiB"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn new_metrics_print_when_read_and_vanish_when_not() {
+        let s = DynamicSample {
+            ts_ms: 3_600_000 + 12 * 60_000,
+            util_pct: Some(40.0),
+            util_engine: Some("render".into()),
+            engines: Some(vec![
+                gpuviewer_core::EngineUtil {
+                    name: "render".into(),
+                    pct: 40.0,
+                },
+                gpuviewer_core::EngineUtil {
+                    name: "video".into(),
+                    pct: 3.0,
+                },
+            ]),
+            mem_bw_util_pct: Some(22.0),
+            temp_c: Some(60.0),
+            temp_junction_c: Some(71.0),
+            pstate: Some(2),
+            fan_pct: Some(40.0),
+            fan_rpm: Some(1800),
+            pcie_gen: Some(4),
+            pcie_width: Some(8),
+            ..Default::default()
+        };
+        let mut i = info();
+        i.pcie_max_gen = Some(4);
+        i.pcie_max_width = Some(16);
+        let p = ProcessSample {
+            pid: 7,
+            name: "x".into(),
+            start_ms: Some(0),
+            ..Default::default()
+        };
+        let text = format_snapshot(
+            &[i],
+            &[device(Some(s), Some(vec![p]))],
+            None,
+            0,
+            false,
+            false,
+        );
+        for needle in [
+            "busiest engine: render",
+            "engines   render 40% · video 3%",
+            "controller busy 22%",
+            "60°C · junction 71°C",
+            "· P2",
+            "40% · 1800 rpm",
+            "pcie      Gen4 x8 of Gen4 x16",
+            "1h12m",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?}:\n{text}");
+        }
+        // Unread extras are simply absent — never a fabricated P0 or 0 rpm.
+        let text = format_snapshot(
+            &[info()],
+            &[device(Some(DynamicSample::default()), Some(vec![]))],
+            None,
+            0,
+            false,
+            false,
+        );
+        for absent in ["P0", "rpm", "junction", "engines ", "pcie", "ecc"] {
+            assert!(!text.contains(absent), "{absent:?} printed:\n{text}");
+        }
     }
 }

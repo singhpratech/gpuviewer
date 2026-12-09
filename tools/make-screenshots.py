@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the README screenshots (docs/assets/replay.svg, timeline.svg) from the real TUI.
+"""Render the README screenshots (docs/assets/{replay,timeline,process,overview}.svg) from the real TUI.
 
 Stdlib only. Two steps, both reproducible:
 
@@ -69,6 +69,10 @@ TITLES = {
     "replay": "gpuviewer demo — scroll-back replay at the throttle onset",
     "timeline": "gpuviewer demo — timeline (t) at 1h: an hour per screen, every stall and "
     "throttle on the event lane; unrecorded time stays blank",
+    "process": "gpuviewer demo — process detail (Space) in replay: the recorded run, peaks, "
+    "and device energy while it ran",
+    "overview": "gpuviewer --mock — multi-GPU overview (o): one card per GPU, the why badge, "
+    "host CPU and RAM",
 }
 
 

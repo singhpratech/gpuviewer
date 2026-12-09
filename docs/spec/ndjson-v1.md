@@ -50,7 +50,11 @@ asserts the output against this contract.
   energy counter. No driver measures a single process's energy; a per-process figure built
   from it is only ever "device energy while it ran" — the integral of the whole device's
   power over that process's lifetime, which other processes sharing the device also drew.
-  Consumers must not present it as the process's own consumption.
+  Consumers must not present it as the process's own consumption. The counter is
+  reported faithfully but need not agree with integrating `power_mw` (an RTX 4090
+  Laptop's NVML counter rose at ~31 W while `power_mw` read ~7 W at idle); gpuviewer's
+  own "device energy while it ran" integrates `power_mw` — the same source as the power
+  chart — and uses counter deltas only where power is `null`, saying so.
 - **Events are two-tier.** `"confidence": "fact"` events assert observed state transitions
   plainly. `"confidence": "likely"` events are inferences, always hedged with "likely" in
   the title, and always carry the raw numbers behind the claim in `evidence`.

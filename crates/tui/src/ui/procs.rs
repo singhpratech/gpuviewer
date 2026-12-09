@@ -443,6 +443,9 @@ pub(super) fn energy_text(d: &ProcDetail) -> String {
         s.push_str(&format!(" (shared with {}{plus} other {noun})", d.others));
     }
     if d.energy.mj.is_some() {
+        if d.energy.from_counter {
+            s.push_str(" (energy counter used where power was unread)");
+        }
         if d.energy.unobserved_ms > 0 {
             s.push_str(&format!(
                 " (power unobserved for {} of it)",

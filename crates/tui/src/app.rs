@@ -2639,7 +2639,7 @@ mod tests {
     /// 8h demo recording, renders the replay view (at the last throttle onset) and the
     /// timeline overview through the real `ui::render` into a 144×32 buffer, and writes
     /// every cell (symbol, fg, bg, modifiers) as JSON. `tools/make-screenshots.py` turns
-    /// those into `docs/assets/{replay,timeline}.svg`. Run:
+    /// those into `docs/assets/{replay,timeline,process,overview}.svg`. Run:
     /// `GPV_SHOTS_DIR=/tmp/shots cargo test -p gpuviewer-tui --bin gpuviewer -- --ignored screenshot_dump`
     #[test]
     #[ignore = "screenshot generator, run on demand"]
@@ -2660,8 +2660,8 @@ mod tests {
         let collector = test_collector(Some(path.clone()));
         let mut app = App::new(collector);
 
-        let dump = |app: &App, name: &str| {
-            let mut terminal = Terminal::new(TestBackend::new(144, 32)).unwrap();
+        let dump_sized = |app: &App, name: &str, h: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(144, h)).unwrap();
             {
                 let sh = app.collector.shared.lock().unwrap();
                 terminal.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
@@ -2687,6 +2687,7 @@ mod tests {
             )
             .unwrap();
         };
+        let dump = |app: &App, name: &str| dump_sized(app, name, 32);
 
         app.enter_replay(anchor);
         // Select the onset row so the feed shows the selection highlight, as a user
@@ -2707,6 +2708,33 @@ mod tests {
             app.timeline_cursor_ms = a;
         }
         dump(&app, "timeline");
+
+        // The process detail popup over the same replay moment: the demo's top process at
+        // the onset, with its recorded run, peaks, and device energy while it ran.
+        app.enter_replay(anchor);
+        app.story_selected = sel;
+        app.handle_key(KeyCode::Char(' '));
+        dump(&app, "process");
+        app.handle_key(KeyCode::Esc);
+
+        // The multi-GPU overview is live-only: a separate mock session (not recorded)
+        // ticking fast enough to fill every card and the host line.
+        let engine = crate::collector::Engine::new(crate::collector::EngineConfig {
+            force_mock: true,
+            persist: false,
+            ..Default::default()
+        });
+        let live = crate::collector::Collector::start(
+            engine,
+            std::time::Duration::from_millis(250),
+            false,
+        );
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let mut live_app = App::new(live);
+        live_app.handle_key(KeyCode::Char('o'));
+        // Three 2-row cards + host line + frame, at the minimum dashboard height: a short
+        // image, not a mostly-blank one.
+        dump_sized(&live_app, "overview", crate::ui::MIN_H);
         cleanup(&path);
     }
 

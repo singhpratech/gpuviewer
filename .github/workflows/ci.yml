@@ -45,14 +45,15 @@ jobs:
 
       # clippy runs on EVERY leg: -D warnings on ubuntu alone would never compile the
       # cfg(windows)/cfg(macos) code paths at all.
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
       # All tests run against the mock backend — no GPU needed (the GPU-less runners
       # exercise the absence-is-normal paths for free).
-      - run: cargo test
+      - run: cargo test --workspace
 
-      # gpuviewer-tray (crates/tray) is a workspace member, so the clippy and test steps
-      # above already build, lint, and test it on every leg — each leg compiles its own
+      # gpuviewer-tray (crates/tray) is a workspace member (not a default member — see the
+      # root Cargo.toml), so the `--workspace` clippy and test steps above build, lint, and
+      # test it on every leg — each leg compiles its own
       # tray frontend (Linux: ksni over D-Bus, pure Rust, no apt packages; Windows/macOS:
       # tray-icon + tao). Its pure tests (tooltip honesty, terminal order, autostart
       # files, NDJSON folding) run everywhere; the supervisor tests are unix-only and the

@@ -553,6 +553,50 @@
   </div>
 </section>
 
+<section class="band" id="task-manager">
+  <div class="wrap">
+    <p class="chan cy">New in 0.3</p>
+    <h2>A GPU task manager that remembers.</h2>
+    <p class="band-lede">
+      Everything you expect from nvtop, nvitop or Task Manager for the live view — plus what
+      none of them do: processes that exited stay visible, every row has a lifetime record,
+      and any row rewinds the recording to when it appeared.
+    </p>
+
+    <div class="altitudes">
+      <div class="alt">
+        <span class="key">j k S / x u</span>
+        <h3>Processes</h3>
+        <p class="q">“What was on the GPU before it went quiet?”</p>
+        <p class="d">Sort, filter, select a row that stays on its process across re-sorts.
+        Recently exited processes keep their row — gone-by time, how long they were seen, peak
+        VRAM — and <code>u</code> lists every GPU's processes at once.</p>
+      </div>
+      <div class="alt">
+        <span class="key">Space</span>
+        <h3>Lifetime record</h3>
+        <p class="q">“How long has this run been here, and what did it cost?”</p>
+        <p class="d">Full command line, user, container, runtime, peaks and sparklines, and the
+        device energy while it ran. <code>Enter</code> jumps replay to its first sighting.</p>
+      </div>
+      <div class="alt">
+        <span class="key">o i v</span>
+        <h3>Overview &amp; why</h3>
+        <p class="q">“Which GPU needs me, and why?”</p>
+        <p class="d">One card per GPU, a device info panel, four chart panel sets with a
+        throttle strip — and a badge on the selected GPU that says why: <em>THERMAL
+        THROTTLE</em>, <em>POWER CAP</em>, or <em>VRAM pressure (likely)</em>.</p>
+      </div>
+    </div>
+    <p class="note">
+      Close the terminal and keep recording: <code>gpuviewer-tray</code> holds the recording
+      in your system tray until you choose Quit from its menu, and opens the TUI on click.
+      Press <code>?</code> in the TUI for every key; the mouse, small terminals, a
+      <code>config.toml</code> and <code>NO_COLOR</code> are all supported.
+    </p>
+  </div>
+</section>
+
 <section class="band plate" id="honesty">
   <div class="wrap">
     <p class="chan on">The honesty contract</p>
@@ -597,6 +641,18 @@
           recorder, not left for you to guess at. <code>systemctl stop</code> and a dropped SSH
           session end the recording cleanly instead of reading as a crash.</p>
         </div>
+        <div class="rule-item hot">
+          <h4>Per-process energy is never claimed</h4>
+          <p>No driver meters one process's energy. The process detail shows <em>device energy
+          while it ran</em> — the whole GPU's power over that process's lifetime — and says when
+          other processes shared the device, or when power went unobserved.</p>
+        </div>
+        <div class="rule-item">
+          <h4>Memory is what was seen, not a guess</h4>
+          <p>An exited process shows how long it was <em>seen</em> and when it was gone by — not
+          an exit time nobody measured. A process already running when gpuviewer started is
+          flagged, so nothing implies data from before it was watching.</p>
+        </div>
         <div class="rule-item">
           <h4>Shared files carry no secrets by default</h4>
           <p>Process command lines tell three <code>python</code> jobs apart, with token- and
@@ -628,7 +684,7 @@
             <td class="v">Linux</td>
             <td class="v">NVIDIA · AMD · Intel</td>
             <td class="v">NVML · sysfs / gpu_metrics · fdinfo (i915 + xe) · kernel log (Xid)</td>
-            <td class="v">Yes — pid, VRAM, util, CPU%, container, command line</td>
+            <td class="v">Yes — pid, user, runtime, VRAM, util, CPU%, container, command line</td>
           </tr>
           <tr>
             <td class="v">Windows</td>
@@ -695,7 +751,9 @@ gpuviewer/main/install.ps1 | iex</pre>
 <span class="p">$</span> gpuviewer export --since 01:00 --until 03:00 out.gpvr  <span class="c"># just the incident</span>
 <span class="p">$</span> gpuviewer view out.gpvr               <span class="c"># replay it anywhere — no GPU needed</span>
 <span class="p">$</span> gpuviewer --json                      <span class="c"># NDJSON stream for scripting</span>
-<span class="p">$</span> gpuviewer doctor                      <span class="c"># what it can see on this box — for bug reports</span></pre>
+<span class="p">$</span> gpuviewer doctor                      <span class="c"># what it can see on this box — for bug reports</span>
+<span class="p">$</span> gpuviewer --once                      <span class="c"># plain-text snapshot, nvidia-smi style</span>
+<span class="p">$</span> gpuviewer-tray                        <span class="c"># keep recording from the tray after you close it</span></pre>
     </div>
   </div>
 </section>

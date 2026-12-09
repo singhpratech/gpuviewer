@@ -26,12 +26,12 @@ it extends 04-synthesis with the same re-litigate-only-with-new-evidence status.
 ## Commands
 
 ```sh
-cargo build                 # build all crates
-cargo test                  # all tests run against the mock backend — no GPU needed
+cargo build                 # build core/history/tui (the default members — not the tray)
+cargo test --workspace      # all tests (tray included) run against the mock backend — no GPU needed
 cargo test -p gpuviewer-core --lib          # single-crate tests
 cargo test -p gpuviewer-core --test intel_fixtures          # one integration-test target
 cargo test -p gpuviewer-tui --test ndjson_contract <name>   # one test by name filter
-cargo fmt --check && cargo clippy --all-targets -- -D warnings   # what CI gates on
+cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings   # what CI gates on
 cargo run --release -- --mock               # TUI with simulated GPUs
 cargo run --release -- --json --once --mock # one NDJSON frame + events to stdout (CI/scripting)
 cargo run --release -- --json --mock --interval 100   # fast-forward sim, NDJSON stream
@@ -41,18 +41,33 @@ cargo run --release -- report --since 12h   # plain-text digest of recorded hist
 cargo run --release -- export --since 12h out.gpvr    # shareable incident slice
 cargo run --release -- view out.gpvr        # replay a .gpvr read-only, no GPU required
 cargo run --release -- doctor               # what this build sees here (backends, metrics, xid, db)
+cargo run --release -- --once               # human plain-text snapshot (two ticks, records nothing)
+cargo run --release -- config               # config.toml path + each key's effective value/source
+cargo run --release -p gpuviewer-tray -- --mock   # tray icon supervising `gpuviewer --json`
 ```
 
 Flags: `--json`, `--once`, `--mock`, `--interval <ms>` (default 1000, clamped to min 100 with
 a stderr warning), `--db <path>`, `--no-persist` (disable recording — replay and `report` need
 it), `--no-backoff` (disable the adaptive idle cadence), `--on-event 'CMD'` (per event, with
-`GPV_EVENT_*` env vars, capped 60 spawns/min; `sh -c` on Unix, `cmd /C` on Windows), `-V`/`-h`.
+`GPV_EVENT_*` env vars, capped 60 spawns/min; `sh -c` on Unix, `cmd /C` on Windows),
+`--no-mouse`, `--color auto|always|never` (auto honors a non-empty `NO_COLOR`; an explicit
+flag/config beats it), `-V`/`-h`. `--once` WITHOUT `--json` is the human snapshot
+(`snapshot.rs`): two ticks ≤1s apart, `persist: false` — it never records (no session marks
+from a `watch` loop, no fight for the recording lock).
 `report` takes `--since`/`--until`/`--db`/`--mock`/`--json` (one `"type":"report"` object);
 `export` takes `--since`/`--until`/`--db`/`--mock`/`--keep-cmdline` plus one output path (an
 inverted window is refused); `doctor` takes `--db`/`--mock` and never opens the db for
 writing. Time specs:
 `30s`/`45m`/`12h`/`7d` or `HH:MM` (today, else yesterday); default window 24h. **Subcommands
 must be the first argument** (`gpuviewer --mock report` fails with "unknown flag: report").
+
+`config.toml` (`config.rs`, hand-parsed flat `key = value` — no toml crate, so no MSRV/lock
+risk): keys `interval_ms`, `chart_style`, `story_filter`, `mouse`, `color`, `no_backoff`;
+precedence CLI flag > config > `NO_COLOR` env > default. Path is env-var-only like the data
+dir (empty var = unset): Linux `$XDG_CONFIG_HOME/gpuviewer/` else `~/.config/gpuviewer/`;
+macOS `~/Library/Application Support/gpuviewer/`; Windows `%APPDATA%\gpuviewer\` else
+`%USERPROFILE%\AppData\Roaming\gpuviewer\`. A config file can NEVER stop startup:
+unknown key / bad value / unparseable file = stderr warning, defaults kept.
 
 History-db default resolves per-OS through ONE resolver
 (`gpuviewer_history::store::default_data_dir`, env-var-only by design — the `dirs`/`directories`
@@ -62,8 +77,11 @@ byte-identical to shipped v1 — users' `history.db` must not move); macOS
 `~/Library/Application Support/gpuviewer` (XDG deliberately ignored); Windows
 `%LOCALAPPDATA%\gpuviewer` else `%USERPROFILE%\AppData\Local\gpuviewer`.
 
-Binary is `gpuviewer` (crate `gpuviewer-tui`). With no real backend available the mock is
-the automatic fallback, so the TUI always renders. Recording is always-on by default;
+Binary is `gpuviewer` (crate `gpuviewer-tui`); the tray is `gpuviewer-tray` (crate
+`crates/tray`, `publish = false`, not yet in release.yml's 9-asset verify). With no real
+backend available the mock is the automatic fallback, so the TUI always renders. The mock
+simulates **three** devices (NVIDIA, AMD, and an Intel Arc A770 at `mock:0000:05:00.0` that
+carries the per-engine split); the demo db therefore holds 3 devices. Recording is always-on by default;
 `--mock` records to a separate `history-mock.db` and `demo` to `history-demo.db`, so
 simulations never pollute real history.
 
@@ -93,7 +111,10 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
 ## Workspace layout
 
 - `crates/core` — model (`model.rs`), `GpuBackend` trait + registry (`backend.rs`), event
-  derivation (`events.rs`), mock simulation (`mock.rs`), shared Linux `/proc` metadata
+  derivation (`events.rs`), mock simulation (`mock.rs`), host CPU/RAM (`host.rs` —
+  `HostSampler` takes a root dir; Linux `/proc/stat` CPU% (None on the first sample) and
+  MemTotal−MemAvailable; other OSes None — note a `--mock` session still reads the REAL
+  host), shared Linux `/proc` metadata
   (`proc_meta.rs` — `CpuTracker` cumulative-ticks→rate, `parse_cgroup`/`container_of`
   docker/k8s/podman/lxc labels (never a fabricated id), and `cmdline_of`; used by all three
   Linux backends), the NVIDIA Xid kernel-log reader (`kmsg.rs` — pure `parse_xid` on every OS,
@@ -122,6 +143,14 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   exist ONLY via ADD COLUMN migrations (not in `SCHEMA_SQL`), so `cmdline` is last in
   `PROC_COLS` and read paths go through `proc_select_cols` (NULL for a pre-v4 file opened
   read-only — old recordings and `.gpvr`s must still replay).
+- `crates/tray` — `gpuviewer-tray`. Supervises `gpuviewer --json` as a CHILD and folds
+  its NDJSON (the v1 contract is its only interface: no path dep on core/history, so it
+  cross-checks without a C toolchain). Quit = SIGTERM (unix) / closing the child's stdout
+  (Windows) — the child's tested clean-shutdown paths, stop mark included. SIGHUP is
+  swallowed (it must outlive its terminal); single instance via a lock; lock-loser retry
+  every 60s; Pause = respawn with `--no-persist`; autostart = XDG .desktop / LaunchAgent /
+  HKCU Run. Linux frontend `ksni` (pure-Rust D-Bus SNI, no GTK); Windows/macOS
+  `tray-icon` + `tao` (cfg-gated off Linux), all exact-pinned; no WebKit anywhere.
 - `crates/tui` — `collector.rs` (Engine = tick loop shared by TUI thread and `--json` mode,
   adaptive backoff, collector self-honesty events incl. device-lost/returned and recording
   start/stop session marks), `app.rs` (**three** modes: live, scroll-back replay with
@@ -133,7 +162,36 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   lane; STALE/LOST staleness affordances; `f` story filter — Live indexes the FILTERED feed,
   Replay keeps a real window index and skips hidden rows), `main.rs` (CLI:
   `report`/`demo`/`export`/`view`/`doctor` subcommands, NDJSON emission), `doctor.rs`,
-  `signals.rs`.
+  `signals.rs` (also writes the mouse-off/alt-screen-leave sequence on the second-signal
+  immediate exit), `config.rs`, `snapshot.rs` (human `--once`), `proc_ledger.rs` (the
+  session's per-process memory — series, first/last seen, peak VRAM, `before_session`,
+  device energy while attached, recently-exited list capped at 50 — fed by the collector
+  beside `Shared::processes`), `proc_view.rs` (process pane state: identity-keyed
+  selection, sort, filter, exited/all-GPUs toggles, popup, row building). `ui/` modules:
+  `mod.rs` (render entry, `dashboard_layout` size policy, `hit_test` for the mouse, the
+  `strip_color` no-color pass over the finished frame), `tabs` (overflow: shorten → scroll
+  with ‹N/N› markers; `tab_at` hit-tests the SAME plan), `charts` (panel sets, live zoom +
+  rollup backfill, throttle strip, `GAP_BRIDGE_S`), `gauges`, `procs` (table + detail popup),
+  `story`, `timeline`, `footer`, `overview` ('o' cards + `why_badge`), `info` ('i' panel),
+  `help` ('?' overlay; `SECTIONS` must list exactly the bound keys — pinned by a test).
+  A TUI that loses the recording lock still replays the holder's db read-only
+  (`EngineConfig::replay_db_path`) — that is how a TUI opened beside the tray replays.
+
+## Key map (0.3 — keep `ui/help.rs` SECTIONS, README, and this in sync)
+
+Live: `q`/`Esc` quit · Tab/←→/`a``d` GPU · `0`-`9` GPU by tab index (chips count from 0,
+so NOT 1-9) · `o` overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close —
+Esc never quits there) · `i` info panel (Esc closes it before quitting) · `p` pause ·
+↑↓/`w``s` story · Enter replay at event · `r` replay · `t` timeline · `c` chart style ·
+`v` chart panel set · `[`/`]` live zoom 1m/5m/15m/1h · `f` story filter · `?` help.
+Processes (live+replay, never timeline): `j`/`k` select · `S` sort · `/` filter input ·
+`Space` detail popup (Enter = replay at first sighting) · `x` exited section · `u` all GPUs;
+Esc with an active filter clears it before quitting/leaving replay. Replay adds `A`/`D`/`g`/`G`,
+`0`-`9`, `i`, `v`; timeline `+`/`-`, `0`-`9`. **Overlay precedence** (top of
+`App::handle_key`): help > process popup > filter input > mode handlers; `?` opens help from
+anywhere except inside the filter input (literal '?'); the overview disables the process keys
+(it owns j/k). Mouse: tab click, wheel over story/process list, click/wheel on timeline
+strips; the help overlay and process popup are modal to it.
 
 ## Roadmap sequencing (do not reorder casually)
 
@@ -148,8 +206,10 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 
 ## Architecture decisions (settled — re-litigate only with new evidence)
 
-- **Workspace of three crates**: `gpuviewer-core` (collection), `gpuviewer-history`
-  (rings + SQLite), frontend (`gpuviewer-tui`, ratatui 0.30). GUI later is **iced**
+- **Workspace of three crates + the tray**: `gpuviewer-core` (collection),
+  `gpuviewer-history` (rings + SQLite), frontend (`gpuviewer-tui`, ratatui 0.30), and
+  `gpuviewer-tray` — a separate process that talks to `gpuviewer --json` over NDJSON, never a
+  library link (keeps GUI deps out of the TUI and the collector in one place). GUI later is **iced**
   (Sniffnet's playbook); **Tauri was rejected** (WebKitGTK blank-window bug on proprietary
   NVIDIA — tauri#9394 — hits exactly our users), Slint rejected (no chart widget),
   Electron rejected.
@@ -194,7 +254,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   load-bearing: throttle → spillover → process → hang → idle_gap → vram, then the
   device-only power-limit/ecc/pcie checks. `throttle: None` means **unobservable**, never "not throttling" — an open throttle
   episode is dropped silently on None, with no fabricated `ThrottleEnd`.
-- **Backoff policy** (tested constants — change together with `ui.rs`): idle = <5% util, with a
+- **Backoff policy** (tested constants — change together with `ui/footer.rs`): idle = <5% util, with a
   util-less fallback for Intel (encoder/decoder ≥5%, an asserted throttle bit, ≥4 MiB VRAM
   delta, or >25 MHz clock jitter); 60 consecutive all-idle ticks stretch cadence to 5×
   interval capped at 10s, and any activity snaps back instantly; **a failed probe is not idle**
@@ -202,10 +262,24 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   the sleep the collector actually takes (`Engine::set_cadence`) — judging a backed-off 5s
   sleep against the 1s interval narrated a false stall every low-power tick; 3 consecutive
   tick panics = Critical event + collection stops. Charts never bridge gaps >15s
-  (`ui.rs GAP_BRIDGE_S`, derived from the 10s backoff cap — unrecorded time must render as a
+  (`ui/charts.rs GAP_BRIDGE_S`, derived from the 10s backoff cap — unrecorded time must render as a
   hole, never as zero).
 
 ## Domain rules that look like bugs but aren't
+
+- **Per-process energy is not measurable.** The popup shows only "device energy while it
+  ran": DEVICE power integrated over the intervals the process was attached
+  (`proc_ledger::interval_energy`), with "(shared with N other processes)", "(power
+  unobserved for … of it)", "—" when unreadable, and in replay "~… (from 10s power
+  averages)". Source is deliberately **power_mw first** (same as the chart and replay), the
+  cumulative `energy_mj` counter only where power is unread (labeled) — on the dev RTX 4090
+  Laptop the NVML counter ran at ~31 W while power read ~7 W at idle.
+- Exited processes show "seen for" (first→last observation) and "gone by" (first frame
+  missing), never an exit time or a lifetime; `before_session` flags processes already
+  attached at the first observation. Replay process rows omit user/runtime (never recorded —
+  a schema change would be needed).
+- Intel `engines` / busiest-engine `util_pct` are None unless EVERY client's fdinfo is
+  readable and no client came or went in the interval — a partial sum would understate.
 
 - `NVML_ERROR_NOT_SUPPORTED` is a **normal per-metric outcome** — render "unavailable",
   never fail. Same for absent sysfs files, missing hwmon (Intel iGPU has none), MIG-enabled
@@ -254,19 +328,25 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   (hardcoded 20-kind event list; `recording_stopped` must be the final line of a `--once` run).
   `ndjson-v1.schema.json` has **no automated consumer** — stream changes must update spec,
   schema, and suite together by hand; the suite only enforces the first and third.
-- CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — 11 tests running the real
+- CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — 14 tests running the real
   built binary hermetically (`XDG_DATA_HOME`/`HOME`/`LOCALAPPDATA`/`USERPROFILE` all redirected
   to a scratch dir): `demo --seed-only` without a tty, export window math + overwrite refusal,
   `view` junk-file rejection, EPIPE clean exit, the mock/real DB contamination guard in both
   directions, the single-recorder instance lock (incl. a bounded post-kill retry for Windows
   `LockFileEx` release delay), `--help` coverage, `export --until`/`--keep-cmdline`,
   `report --json`, `doctor` (writes no db), and (unix) SIGTERM ending a `--json` session with
-  the stop mark as its last line. Keep new CLI surfaces covered there.
+  the stop mark as its last line; plus `--help` coverage of the 0.3 flags, human
+  `--once --mock`, `config` with a hermetic config dir, and a malformed config never
+  crashing. Keep new CLI surfaces covered there.
+- The tray (`crates/tray`, 39 tests on Linux/macOS, 36 on Windows): tooltip honesty,
+  terminal order, autostart files, single-instance lock, NDJSON folding, icon pixels, and
+  (unix) the supervisor against a fake gpuviewer script.
 - NVML loader plumbing tested against a stub `.so` exporting a subset of NVML symbols:
   `crates/core/tests/nvml_stub_loader.rs` (Linux-only **and** gated on the default `nvidia`
   feature — a `--no-default-features` run silently drops it to zero tests) compiles
   `tests/nvml_stub/stub.rs` with bare `rustc` at test time and asserts `lib_path` init plus
-  both degradation modes (`NOT_SUPPORTED` return and missing symbol → `None`, never failure).
+  both degradation modes (`NOT_SUPPORTED` return and missing symbol → `None`, never failure),
+  and (via `NvidiaBackend::init_from_lib_path`) runs the real `refresh_dynamic` against it.
 - Apple IOReport parsing runs cross-OS against `crates/core/tests/fixtures/ioreport/` in the
   `channel|...` line format shared with `examples/macos_probe.rs` (the manual `macos-probe` CI
   job; probe output commits verbatim as fixtures).
@@ -277,11 +357,14 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 
 `.github/workflows/ci.yml` runs one test job over a 3-OS matrix — ubuntu-latest,
 windows-latest, macos-15 (pinned: `macos-latest` re-points to macos-26 from 2026-06-15).
-`cargo fmt --check` runs on ubuntu only; `cargo clippy --all-targets -- -D warnings` runs on
-**every** leg — ubuntu alone would never compile the cfg(windows)/cfg(macos) paths; `cargo test`
-on every leg (mock backend, no GPU). The Linux leg enforces a lying-green guard: fixture-suite
-test counts must stay ≥ committed floors (amd_fixtures 34, intel_fixtures 43, nvml_stub_loader
-2, enumerated via `cargo test --test <t> -- --list`) — **raise** the floor when adding fixture
+`cargo fmt --check` runs on ubuntu only; `cargo clippy --workspace --all-targets -- -D warnings` runs on
+**every** leg — ubuntu alone would never compile the cfg(windows)/cfg(macos) paths; `cargo test --workspace`
+on every leg (mock backend, no GPU). `--workspace` is load-bearing: the tray is a member but
+not a `default-members` entry (so bare `cargo run -- …` still means `gpuviewer` and release
+builds don't compile it) — a bare `cargo test` silently skips its 39 tests. The Linux leg enforces a lying-green guard: fixture-suite
+test counts must stay ≥ committed floors (amd_fixtures 38, intel_fixtures 51, nvml_stub_loader
+3, enumerated via `cargo test --test <t> -- --list`), and every leg checks the tray's test
+count ≥ 36 (the Windows count; Linux/macOS enumerate 39) — **raise** the floor when adding fixture
 tests; never lower it without a recorded reason. The manual-only `macos-probe` job lives in
 its **own** workflow, `.github/workflows/macos-probe.yml` (workflow_dispatch) — it was moved
 out of ci.yml because a conditional job reports as a SKIPPED check on every push. It dumps
@@ -306,7 +389,7 @@ paths resolve against CWD); `tools/make-appimage.sh` (appimagetool SHA-pinned at
 AppImage bundles neither glibc (Linux builds on ubuntu-22.04 to hold the glibc 2.35 floor) nor
 `libnvidia-ml.so.1`; the target is **gnu, never musl** — musl cannot dlopen libnvidia-ml.
 Icons: `python3 tools/make-icons.py` (stdlib-only, but requires a locally installed headless
-Chrome/Chromium). README/site screenshots (`docs/assets/{replay,timeline}.svg`) are rendered from the real
+Chrome/Chromium). README/site screenshots (`docs/assets/{replay,timeline,process,overview}.svg`) are rendered from the real
 `ui::render` over the seeded demo, never drawn by hand: `GPV_SHOTS_DIR=/tmp/shots cargo test -p
 gpuviewer-tui --bin gpuviewer -- --ignored screenshot_dump`, then `python3
 tools/make-screenshots.py /tmp/shots docs/assets` (stdlib-only; block glyphs become rects).
