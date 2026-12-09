@@ -18,7 +18,8 @@
         "v",
         "type",
         "ts_ms",
-        "devices"
+        "devices",
+        "host"
       ],
       "properties": {
         "v": {
@@ -37,6 +38,17 @@
           "items": {
             "$ref": "#/$defs/device"
           }
+        },
+        "host": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/host"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whole-host CPU/RAM this tick (additive). null when the host could not be read at all \u2014 an object is only emitted when at least one metric was observed."
         }
       }
     },
@@ -109,7 +121,15 @@
         "power_limit_mw",
         "pcie_gen",
         "pcie_width",
-        "ecc_uncorrected"
+        "ecc_uncorrected",
+        "mem_bw_util_pct",
+        "energy_mj",
+        "pstate",
+        "fan_rpm",
+        "temp_junction_c",
+        "temp_mem_c",
+        "voltage_mv",
+        "engines"
       ],
       "properties": {
         "ts_ms": {
@@ -226,6 +246,74 @@
           ],
           "minimum": 0,
           "description": "Uncorrectable ECC memory errors since the driver loaded (volatile counter). null on parts without ECC or with it disabled \u2014 never 0 for 'no ECC'."
+        },
+        "mem_bw_util_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Memory-controller busy percent (NVML utilization.memory): the fraction of the sample period device memory was being read or written. A duty-cycle, NOT bandwidth saturation. null where unexposed."
+        },
+        "energy_mj": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Cumulative DEVICE energy counter, millijoules since the driver loaded (NVML total energy consumption); resets with the driver, so only deltas within one session mean anything. Per-process energy is not measurable \u2014 never attribute this to a process. null where unexposed."
+        },
+        "pstate": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 15,
+          "description": "Performance state P0..P15 (0 = maximum performance). null where the source has no P-state notion."
+        },
+        "fan_rpm": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Fan tachometer speed, RPM (distinct from fan_pct, the commanded duty). null where unexposed and on fanless parts."
+        },
+        "temp_junction_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Junction (hotspot) temperature, degrees C. null where unexposed."
+        },
+        "temp_mem_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Memory (VRAM/HBM) temperature, degrees C. null where unexposed."
+        },
+        "voltage_mv": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Core voltage, millivolts. null where unexposed."
+        },
+        "engines": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/engineUtil"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-engine busy percent for sources that expose engines separately. null when the source has no per-engine view \u2014 never [] standing in for unknown."
         }
       }
     },
@@ -257,6 +345,23 @@
         }
       }
     },
+    "engineUtil": {
+      "type": "object",
+      "required": [
+        "name",
+        "pct"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Engine name as the source reports it (e.g. render, video, 3D, Copy). Open set \u2014 never an enum, never normalized across vendors."
+        },
+        "pct": {
+          "type": "number",
+          "description": "This engine's busy percent (duty-cycle). Nominally 0-100; engine-derived sources can exceed 100 (see the sample util_pct description) \u2014 no maximum is enforced."
+        }
+      }
+    },
     "process": {
       "type": "object",
       "required": [
@@ -267,7 +372,9 @@
         "util_pct",
         "cpu_pct",
         "container",
-        "cmdline"
+        "cmdline",
+        "user",
+        "start_ms"
       ],
       "properties": {
         "pid": {
@@ -319,6 +426,62 @@
             "null"
           ],
           "description": "Command line with argv0 reduced to its basename and secret-looking argument values redacted as ***, capped at 240 chars. null when unreadable or unsupported on this OS."
+        },
+        "user": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Owning user's name. null when unreadable or unresolvable \u2014 never a guessed name."
+        },
+        "start_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Process start time, unix epoch ms, from the OS's own record of the process \u2014 not when gpuviewer first saw it. null when unreadable."
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "required": [
+        "ts_ms",
+        "cpu_pct",
+        "mem_used_bytes",
+        "mem_total_bytes"
+      ],
+      "properties": {
+        "ts_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The frame's timestamp (one timestamp per collection frame)."
+        },
+        "cpu_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Whole-host CPU busy percent across ALL cores, 0-100 (unlike process cpu_pct, which is percent of ONE core). null until two readings exist to difference, and where unreadable."
+        },
+        "mem_used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Host RAM in use (total minus available), bytes. null where unreadable."
+        },
+        "mem_total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Host RAM total, bytes. null where unreadable."
         }
       }
     },

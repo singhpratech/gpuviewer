@@ -1149,6 +1149,14 @@ mod tests {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         }
     }
 
@@ -1169,6 +1177,8 @@ mod tests {
             cpu_pct,
             container: None,
             cmdline: None,
+            user: None,
+            start_ms: None,
         }
     }
 

@@ -1178,6 +1178,14 @@ impl GpuBackend for AmdBackend {
             // amdgpu exposes RAS ECC counts only on datacenter parts, through a separate
             // ras/ tree whose semantics are not decoded here yet — absent, never zero.
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         };
         sample.throttle = self.decode_throttle(dev, metrics_blob.as_deref());
         Ok(sample)
@@ -1255,6 +1263,8 @@ impl GpuBackend for AmdBackend {
                 cpu_pct: None,
                 container: None,
                 cmdline: None,
+                user: None,
+                start_ms: None,
             });
         }
         // Drop watermarks for pids that vanished from this device (exited processes).

@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use gpuviewer_core::{
     all_backends, normalize_pci_id, now_ms, Confidence, DeviceId, DynamicSample, Event,
-    EventEngine, EventKind, GpuBackend, ProcessSample, Severity, StaticInfo,
+    EventEngine, EventKind, GpuBackend, HostSample, HostSampler, ProcessSample, Severity,
+    StaticInfo,
 };
 use gpuviewer_history::{DataSource, HistoryStore, Recorder, SqliteStore, WriteTransition};
 use serde::Serialize;
@@ -37,6 +38,24 @@ pub struct Frame {
     pub ts_ms: u64,
     pub devices: Vec<FrameDevice>,
     pub events: Vec<Event>,
+    /// Whole-host CPU/RAM for this tick, stamped with the frame's `ts_ms`. `None` when
+    /// the host reading observed nothing at all ([`observed_host`]) — an object of nulls
+    /// is not emitted as if it were a reading.
+    pub host: Option<HostSample>,
+}
+
+/// A host reading as the frame carries it: stamped with the frame's timestamp (one
+/// timestamp per collection frame), and `None` when every metric is absent — "could not
+/// read the host" travels as one `null`, never as an object that looks like a reading.
+pub fn observed_host(mut sample: HostSample, frame_ts_ms: u64) -> Option<HostSample> {
+    if sample.cpu_pct.is_none()
+        && sample.mem_used_bytes.is_none()
+        && sample.mem_total_bytes.is_none()
+    {
+        return None;
+    }
+    sample.ts_ms = frame_ts_ms;
+    Some(sample)
 }
 
 // `normalize_pci_id` (cross-backend dedupe key) moved to `gpuviewer-core::model` per
@@ -548,6 +567,8 @@ pub struct Engine {
     /// Latched once [`Engine::finish`] wrote the stop mark, so the explicit shutdown paths
     /// and `Drop` (which both call it) can never record the session's end twice.
     finished: bool,
+    /// Whole-host CPU/RAM sampler, read once per tick (never recorded to SQLite).
+    host: HostSampler,
 }
 
 impl Engine {
@@ -762,6 +783,7 @@ impl Engine {
             session_start_ms,
             frames_folded: 0,
             finished: false,
+            host: HostSampler::new(),
         }
     }
 
@@ -985,10 +1007,13 @@ impl Engine {
         self.last_tick_end_wall_ms = Some(now_ms());
         self.frames_folded += 1;
 
+        let ts_ms = now_ms();
+        let host = observed_host(self.host.sample(), ts_ms);
         Frame {
-            ts_ms: now_ms(),
+            ts_ms,
             devices: frame_devices,
             events,
+            host,
         }
     }
 
@@ -1697,6 +1722,11 @@ pub struct Shared {
     /// deliberately NOT [`Shared::stopped`] — the other devices are still collecting, so
     /// the footer must not claim collection stopped.
     pub lost: Vec<Option<u64>>,
+    /// The latest tick's host (CPU/RAM) reading, replaced every frame: `None` when that
+    /// tick could not read the host (or before the first tick, and always in
+    /// [`Collector::stationary`] sessions — a recording carries no host data). Not kept
+    /// across a failed read, so a frozen host value can never pass for current.
+    pub host: Option<HostSample>,
 }
 
 pub struct Collector {
@@ -1745,6 +1775,7 @@ impl Collector {
             tick_seq: 0,
             stopped: None,
             lost: vec![None; n],
+            host: None,
         }));
         let paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1810,6 +1841,7 @@ impl Collector {
                                     }
                                 }
                             }
+                            sh.host = frame.host;
                             sh.history.push_events(frame.events);
                             // Publish the tick AFTER its data is folded in, so a reader
                             // seeing the new seq always sees the new frame too.
@@ -1924,6 +1956,7 @@ impl Collector {
                 tick_seq: 0,
                 stopped: None,
                 lost: vec![None; n],
+                host: None,
             })),
             paused: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
@@ -1973,6 +2006,14 @@ mod tests {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         }
     }
 
@@ -1986,6 +2027,8 @@ mod tests {
             cpu_pct: None,
             container: None,
             cmdline: None,
+            user: None,
+            start_ms: None,
         }
     }
 
@@ -2011,7 +2054,69 @@ mod tests {
                 })
                 .collect(),
             events: Vec::new(),
+            host: None,
         }
+    }
+
+    /// A host reading that observed nothing travels as ONE `None`, never as an object of
+    /// nulls dressed as a reading; any observed metric keeps it, stamped with the frame's
+    /// own timestamp (one timestamp per collection frame).
+    #[test]
+    fn observed_host_collapses_empty_readings_and_stamps_the_frame_ts() {
+        assert_eq!(observed_host(HostSample::default(), 5_000), None);
+        let partial = HostSample {
+            ts_ms: 1,
+            mem_total_bytes: Some(64 << 30),
+            ..Default::default()
+        };
+        let got = observed_host(partial, 5_000).expect("one observed metric is a reading");
+        assert_eq!(got.ts_ms, 5_000, "stamped with the frame's timestamp");
+        assert_eq!(got.mem_total_bytes, Some(64 << 30));
+        assert_eq!(got.cpu_pct, None, "absent stays absent — never zero");
+    }
+
+    /// Every tick samples the host once; whatever the platform can read, the frame's host
+    /// slot is either `None` or a reading stamped with the frame's timestamp — and the
+    /// collector thread publishes it into `Shared::host`.
+    #[test]
+    fn tick_carries_the_host_reading_into_frame_and_shared() {
+        let mut engine = Engine::new(EngineConfig {
+            force_mock: true,
+            ..Default::default()
+        });
+        let frame = engine.tick();
+        if let Some(h) = &frame.host {
+            assert_eq!(h.ts_ms, frame.ts_ms);
+            assert!(
+                h.cpu_pct.is_some() || h.mem_used_bytes.is_some() || h.mem_total_bytes.is_some(),
+                "an all-None host reading must travel as None: {h:?}"
+            );
+        }
+
+        // The collector publishes the frame's host into Shared (stationary sessions never
+        // tick, so their slot stays None — a recording carries no host data).
+        let stationary = Collector::stationary(Vec::new(), None);
+        assert_eq!(stationary.shared.lock().unwrap().host, None);
+        let mut live = Collector::start(
+            Engine::new(EngineConfig {
+                force_mock: true,
+                ..Default::default()
+            }),
+            Duration::from_secs(3600),
+            false,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while live.shared.lock().unwrap().tick_seq == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let sh = live.shared.lock().unwrap();
+            assert!(sh.tick_seq > 0, "the first tick must land");
+            if let Some(h) = &sh.host {
+                assert!(h.ts_ms > 0);
+            }
+        }
+        live.shutdown();
     }
 
     /// The dev machine's Intel iGPU, as the audit describes it: util NEVER reported, no

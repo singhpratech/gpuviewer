@@ -13,6 +13,7 @@
 //! - [`kmsg`]: NVIDIA Xid errors from the Linux kernel log, quoted verbatim.
 //! - [`proc_meta`]: per-process CPU%, container identity, and command lines with
 //!   secret-looking arguments redacted at capture.
+//! - [`host::HostSampler`]: whole-host CPU/RAM, sampled once per tick beside the GPUs.
 //! - [`mock::MockBackend`]: scripted simulation for CI/demos; the contract for real backends.
 //!
 //! Every metric is `Option<T>`: `None` means "this source cannot report it" — never zero.
@@ -27,6 +28,7 @@ pub mod amd;
 pub mod apple;
 pub mod backend;
 pub mod events;
+pub mod host;
 #[cfg(target_os = "linux")]
 pub mod intel;
 pub mod kmsg;
@@ -45,9 +47,10 @@ pub mod wddm;
 
 pub use backend::{all_backends, probe_backends, BackendError, GpuBackend, SkippedBackend};
 pub use events::{Confidence, Event, EventEngine, EventKind, Severity};
+pub use host::HostSampler;
 pub use model::{
-    fmt_bytes, normalize_pci_id, now_ms, DeviceId, DynamicSample, ProcessKind, ProcessSample,
-    StaticInfo, ThrottleReasons, Vendor,
+    fmt_bytes, normalize_pci_id, now_ms, DeviceId, DynamicSample, EngineUtil, HostSample,
+    ProcessKind, ProcessSample, StaticInfo, ThrottleReasons, Vendor,
 };
 #[cfg(target_os = "linux")]
 pub use proc_meta::{container_of, parse_cgroup, CpuTracker};
@@ -120,6 +123,8 @@ mod tests {
             cpu_pct: None,
             container: None,
             cmdline: None,
+            user: None,
+            start_ms: None,
         }];
         let sample = DynamicSample {
             ts_ms: 1000,
@@ -138,6 +143,14 @@ mod tests {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         };
         let events = engine.observe(&dev, &sample, Some(&procs), Some(1 << 30), None);
         assert!(
@@ -169,6 +182,14 @@ mod tests {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         };
         let procs = vec![ProcessSample {
             pid: 4521,
@@ -179,6 +200,8 @@ mod tests {
             cpu_pct: None,
             container: None,
             cmdline: None,
+            user: None,
+            start_ms: None,
         }];
         let dev = DeviceId("test".into());
 
@@ -239,6 +262,14 @@ mod tests {
                 pcie_gen: None,
                 pcie_width: None,
                 ecc_uncorrected: None,
+                mem_bw_util_pct: None,
+                energy_mj: None,
+                pstate: None,
+                fan_rpm: None,
+                temp_junction_c: None,
+                temp_mem_c: None,
+                voltage_mv: None,
+                engines: None,
             }
         }
         let run = |end_clock: u32| -> Event {
@@ -316,6 +347,14 @@ mod tests {
                 pcie_gen: None,
                 pcie_width: None,
                 ecc_uncorrected: None,
+                mem_bw_util_pct: None,
+                energy_mj: None,
+                pstate: None,
+                fan_rpm: None,
+                temp_junction_c: None,
+                temp_mem_c: None,
+                voltage_mv: None,
+                engines: None,
             }
         }
         let thermal = Some(ThrottleReasons {
@@ -392,6 +431,14 @@ mod tests {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         };
         let mut engine = EventEngine::new();
         let dev = DeviceId("test".into());
@@ -446,6 +493,14 @@ mod tests {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         };
         let proc_named = |pid: u32, name: &str, mem: Option<u64>| ProcessSample {
             pid,
@@ -456,6 +511,8 @@ mod tests {
             cpu_pct: None,
             container: None,
             cmdline: None,
+            user: None,
+            start_ms: None,
         };
 
         // Climb from 86% toward 95% at ~600 MiB/min; the pressure event fires once the
@@ -516,6 +573,14 @@ mod tests {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         }
     }
 
@@ -529,6 +594,8 @@ mod tests {
             cpu_pct: None,
             container: None,
             cmdline: None,
+            user: None,
+            start_ms: None,
         }
     }
 
@@ -704,6 +771,14 @@ mod tests {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         }
     }
 
@@ -724,6 +799,8 @@ mod tests {
             cpu_pct,
             container: None,
             cmdline: None,
+            user: None,
+            start_ms: None,
         }
     }
 

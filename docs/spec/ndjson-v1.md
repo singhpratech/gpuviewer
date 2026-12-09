@@ -46,6 +46,11 @@ asserts the output against this contract.
 - **`throttle: null` is a blind spot, not quiet.** Sources that cannot observe throttle
   state emit `null`; an all-false `throttle` object is an observed "no throttle reason
   active". Alerting logic must not collapse the two.
+- **Energy is per device, never per process.** `energy_mj` is the device's cumulative
+  energy counter. No driver measures a single process's energy; a per-process figure built
+  from it is only ever "device energy while it ran" — the integral of the whole device's
+  power over that process's lifetime, which other processes sharing the device also drew.
+  Consumers must not present it as the process's own consumption.
 - **Events are two-tier.** `"confidence": "fact"` events assert observed state transitions
   plainly. `"confidence": "likely"` events are inferences, always hedged with "likely" in
   the title, and always carry the raw numbers behind the claim in `evidence`.
@@ -64,11 +69,16 @@ One per collection tick. Example (wrapped for readability — the stream never w
              "throttle":{"thermal":false,"power_cap":false,"hw_slowdown":false,
                          "sync_boost":false,"other":false},
              "power_limit_mw":450000,"pcie_gen":4,"pcie_width":16,
-             "ecc_uncorrected":null},
+             "ecc_uncorrected":null,"mem_bw_util_pct":41.0,"energy_mj":912345678,
+             "pstate":0,"fan_rpm":null,"temp_junction_c":null,"temp_mem_c":null,
+             "voltage_mv":null,"engines":null},
    "processes":[{"pid":4521,"name":"python","kind":"compute","mem_bytes":20620229113,
                  "util_pct":96.0,"cpu_pct":null,"container":null,
-                 "cmdline":"python train.py --config big.yaml --hf-token=***"}]}
-]}
+                 "cmdline":"python train.py --config big.yaml --hf-token=***",
+                 "user":"alice","start_ms":1779999000000}]}
+ ],
+ "host":{"ts_ms":1780000000000,"cpu_pct":23.5,"mem_used_bytes":27917287424,
+         "mem_total_bytes":67108864000}}
 ```
 
 ### Top-level fields
@@ -79,6 +89,7 @@ One per collection tick. Example (wrapped for readability — the stream never w
 | `type`    | string    | no       | `"frame"`. |
 | `ts_ms`   | integer   | no       | Unix epoch milliseconds. One timestamp per collection frame — all devices in this line were sampled in the same tick. |
 | `devices` | array of device objects | no | One entry per registered device, in stable order. May be empty if no device answered. |
+| `host`    | object    | yes      | Whole-host CPU/RAM for this tick (below) — the CPU side a GPU stall is read against. The key is always present; `null` when the host could not be read at all (an object is only emitted when at least one of its metrics was observed). Additive. |
 
 ### Device object
 
@@ -109,6 +120,14 @@ One per collection tick. Example (wrapped for readability — the stream never w
 | `pcie_gen`       | integer   | yes      | Current PCIe link generation. Links drop speed at idle by design, so a low value on an idle GPU is normal. Only NVML reports it; AMD/Intel sysfs link files describe the card's internal switch, not the slot, so they stay `null`. Additive. |
 | `pcie_width`     | integer   | yes      | Current PCIe link width, lanes. Reported, never judged (laptop boards wired x8 report a maximum of x16). Additive. |
 | `ecc_uncorrected`| integer   | yes      | Uncorrectable ECC memory errors since the driver loaded (NVML volatile counter). `null` on parts without ECC or with ECC disabled — most consumer boards — and **never `0` for "no ECC"**. Additive. |
+| `mem_bw_util_pct`| number    | yes      | Memory-controller busy percent (NVML `utilization.memory`): the fraction of the sample period device memory was being read or written. A **duty-cycle like `util_pct`, not bandwidth saturation**. Additive. |
+| `energy_mj`      | integer   | yes      | Cumulative **device** energy counter, millijoules since the driver loaded (NVML total energy consumption). Resets with the driver, so only deltas between samples of one session mean anything. Never a per-process quantity (see honesty notes). Additive. |
+| `pstate`         | integer   | yes      | Performance state, `0`–`15` (P0 = maximum performance, P15 = minimum), as the driver reports it. `null` where the source has no P-state notion. Additive. |
+| `fan_rpm`        | integer   | yes      | Fan tachometer speed, RPM. Distinct from `fan_pct` (the commanded duty): a source may report either, both, or neither. `null` on fanless parts and where unexposed. Additive. |
+| `temp_junction_c`| number    | yes      | Junction (hotspot) temperature, °C — the hottest on-die sensor; `temp_c` stays the primary reading. Additive. |
+| `temp_mem_c`     | number    | yes      | Memory (VRAM/HBM) temperature, °C. `null` where unexposed (most consumer NVIDIA boards). Additive. |
+| `voltage_mv`     | integer   | yes      | Core voltage, millivolts. Additive. |
+| `engines`        | array of engine objects | yes | Per-engine busy percent for sources that expose engines separately (Intel render/video/compute/copy, WDDM engine types). Each element is `{"name": string, "pct": number}` — `name` as the source reports it (an open set, never normalized across vendors), `pct` a duty-cycle that, like other engine-derived percents, can exceed 100. `null` when the source has no per-engine view — **never `[]` standing in for "unknown"**. Additive. |
 | `throttle`       | object    | yes      | Decoded throttle reasons. When present, an object of five booleans, all always present: `thermal`, `power_cap`, `hw_slowdown`, `sync_boost`, `other` (unknown future driver bits land in `other`, never dropped). **`null` means the source cannot observe throttling at all** (Windows cross-vendor WDDM counters, macOS, a failed NVML query) — treat it as "unknown", never as "not throttling": an all-false object is an *observation* of quiet, `null` is a blind spot. |
 
 ### Process object
@@ -123,6 +142,17 @@ One per collection tick. Example (wrapped for readability — the stream never w
 | `cpu_pct`   | number    | yes      | Process CPU usage as % of one core (`100.0` = one full core; can exceed 100 on multithreaded processes). `null` when unknown. |
 | `container` | string    | yes      | Container identity when the process runs in one, e.g. `"docker:1a2b3c4d5e6f"`. `null` for host processes or when unknown. |
 | `cmdline`   | string    | yes      | Command line, e.g. `"python train.py --config big.yaml"`: argv0 reduced to its basename, values of secret-looking arguments (`--*token*`, `--password`, `*_API_KEY=`, URL userinfo) replaced with `***`, capped at 240 characters. `null` when unreadable (another user's process, a kernel thread) and on Windows/macOS today. Additive. |
+| `user`      | string    | yes      | Owning user's name, resolved from the process's uid. `null` when unreadable or unresolvable — never a guessed name. Additive. |
+| `start_ms`  | integer   | yes      | Process start time, epoch ms, from the OS's own record of the process (e.g. `/proc/<pid>/stat`) — **not** when gpuviewer first saw it, so a process older than the session is never implied to have started with it. `null` when unreadable. Additive. |
+
+### Host object
+
+| field             | JSON type | nullable | semantics |
+|-------------------|-----------|----------|-----------|
+| `ts_ms`           | integer   | no       | The frame's `ts_ms` (one timestamp per collection frame). |
+| `cpu_pct`         | number    | yes      | Whole-host CPU busy percent across **all** cores, 0–100 (100 = every core busy) — unlike the process `cpu_pct`, which is percent of **one** core. `null` until two readings exist to difference, and where unreadable. |
+| `mem_used_bytes`  | integer   | yes      | Host RAM in use (total minus available), bytes. |
+| `mem_total_bytes` | integer   | yes      | Host RAM total, bytes. |
 
 ## Event line
 

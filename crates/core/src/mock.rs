@@ -270,6 +270,14 @@ impl TrainSim {
             pcie_width: Some(16),
             // GeForce has no ECC: absent, never zero.
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         }
     }
 
@@ -287,6 +295,8 @@ impl TrainSim {
                 cpu_pct: Some(if idle { 320.0 } else { 180.0 }),
                 container: None,
                 cmdline: Some("python train.py --config configs/llama-7b.yaml".into()),
+                user: None,
+                start_ms: None,
             },
             ProcessSample {
                 pid: 1203,
@@ -297,6 +307,8 @@ impl TrainSim {
                 cpu_pct: Some(6.0),
                 container: None,
                 cmdline: None,
+                user: None,
+                start_ms: None,
             },
         ]
     }
@@ -343,6 +355,14 @@ impl DesktopSim {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         }
     }
 
@@ -356,6 +376,8 @@ impl DesktopSim {
             cpu_pct: Some(12.0),
             container: None,
             cmdline: None,
+            user: None,
+            start_ms: None,
         }];
         if self.ollama_present {
             v.push(ProcessSample {
@@ -369,6 +391,8 @@ impl DesktopSim {
                 cpu_pct: Some(140.0),
                 container: Some("docker:3f2a9c1b4d5e".into()),
                 cmdline: Some("ollama serve".into()),
+                user: None,
+                start_ms: None,
             });
         }
         v

@@ -570,6 +570,14 @@ impl GpuBackend for NvidiaBackend {
                 nvml_wrapper::enum_wrappers::device::MemoryError::Uncorrected,
                 nvml_wrapper::enum_wrappers::device::EccCounter::Volatile,
             )),
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         })
     }
 
@@ -636,6 +644,8 @@ impl GpuBackend for NvidiaBackend {
                         cpu_pct: None,
                         container: None,
                         cmdline: None,
+                        user: None,
+                        start_ms: None,
                     });
             }
         }
@@ -724,6 +734,8 @@ impl GpuBackend for NvidiaBackend {
                             // Windows has no /proc; reading another process's PEB is
                             // out of scope (§3.5).
                             cmdline: None,
+                            user: None,
+                            start_ms: None,
                         },
                     );
                 }

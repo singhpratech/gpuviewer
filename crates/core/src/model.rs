@@ -112,8 +112,23 @@ impl ThrottleReasons {
     }
 }
 
+/// One engine's busy share, for sources that expose per-engine utilization (Intel
+/// render/video/compute/copy, AMD gfx/compute/dma, WDDM 3D/Copy/VideoDecode). Like the
+/// headline `util_pct`, `pct` is a duty-cycle (time the engine had work), not capacity.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EngineUtil {
+    /// The engine's name as the source reports it ("render", "video", "3D", "Copy"…) —
+    /// never normalized across vendors: different engines are different things.
+    pub name: String,
+    /// Busy percentage of this one engine, 0..100.
+    pub pct: f32,
+}
+
 /// One per-tick sample of a device (nvtop's `refresh_dynamic_info` split).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// `Default` is all-`None` (and `ts_ms` 0) — "observed nothing", never "observed zero";
+/// it exists so construction sites can spell only what they actually read.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DynamicSample {
     /// Unix millis; one timestamp per collection frame (charts jitter otherwise).
     pub ts_ms: u64,
@@ -163,14 +178,55 @@ pub struct DynamicSample {
     /// never `0`: "no ECC to count" is not "zero errors".
     #[serde(default)]
     pub ecc_uncorrected: Option<u64>,
+    /// Memory-controller busy %, 0..100 (NVML `utilization.memory`): the fraction of the
+    /// sample period device memory was being read or written. A duty-cycle like
+    /// `util_pct`, not bandwidth saturation. `None` where unexposed. `serde(default)` for
+    /// older recordings and streams.
+    #[serde(default)]
+    pub mem_bw_util_pct: Option<f32>,
+    /// Cumulative device energy counter, millijoules since the driver loaded (NVML
+    /// `nvmlDeviceGetTotalEnergyConsumption`). Only deltas between two samples of the SAME
+    /// session mean anything — the counter resets with the driver. This is DEVICE energy:
+    /// per-process energy is not measurable, and any per-process figure built from it
+    /// must be labeled "device energy while it ran". `None` where unexposed.
+    #[serde(default)]
+    pub energy_mj: Option<u64>,
+    /// Performance state, 0..=15 (P0 = maximum performance, P15 = minimum), as the
+    /// driver reports it. `None` where the source has no P-state notion.
+    #[serde(default)]
+    pub pstate: Option<u8>,
+    /// Fan speed in RPM, where a tachometer reading is exposed (AMD/Intel hwmon
+    /// `fan1_input`). Distinct from `fan_pct`, which is the commanded duty — a source may
+    /// report either, both, or neither. `None` where unexposed (and on fanless parts).
+    #[serde(default)]
+    pub fan_rpm: Option<u32>,
+    /// Junction (hotspot) temperature, °C — the hottest on-die sensor (AMD
+    /// `temp2_input` "junction"). `temp_c` stays the edge/core reading. `None` where
+    /// unexposed.
+    #[serde(default)]
+    pub temp_junction_c: Option<f32>,
+    /// Memory (VRAM/HBM) temperature, °C. `None` where unexposed — on most consumer
+    /// NVIDIA boards NVML does not report it.
+    #[serde(default)]
+    pub temp_mem_c: Option<f32>,
+    /// Core voltage, millivolts (AMD hwmon `in0_input`). `None` where unexposed.
+    #[serde(default)]
+    pub voltage_mv: Option<u32>,
+    /// Per-engine busy %, for sources that expose engines separately (see
+    /// [`EngineUtil`]). `None` when the source has no per-engine view — never an empty
+    /// list standing in for "unknown". `serde(default)` for older recordings and streams.
+    #[serde(default)]
+    pub engines: Option<Vec<EngineUtil>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `Default` is `Unknown` — the only kind that asserts nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProcessKind {
     Compute,
     Graphics,
     Both,
+    #[default]
     Unknown,
 }
 
@@ -197,7 +253,10 @@ impl ProcessKind {
 }
 
 /// Per-process attribution (nvtop's `refresh_running_processes` split).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// `Default` is pid 0 / empty name / `Unknown` kind / every metric `None`, for
+/// construction sites (mostly tests) that spell only what they set.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProcessSample {
     pub pid: u32,
     pub name: String,
@@ -219,6 +278,36 @@ pub struct ProcessSample {
     /// for older recordings.
     #[serde(default)]
     pub cmdline: Option<String>,
+    /// Owning user's name (resolved from the process's uid). `None` when unreadable or
+    /// unresolvable — never a guessed name. `serde(default)` for older recordings.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Process start time, wall-clock unix ms (from the OS's own record of the process,
+    /// e.g. `/proc/<pid>/stat` starttime + boot time) — NOT when gpuviewer first saw it,
+    /// so a process older than the session is never implied to have started with it.
+    /// `None` when unreadable. `serde(default)` for older recordings.
+    #[serde(default)]
+    pub start_ms: Option<u64>,
+}
+
+/// One per-tick sample of the HOST (not a GPU): whole-machine CPU and RAM, so a GPU
+/// stall can be read against what the CPU side was doing. Every metric `Option`, like the
+/// device samples: `None` means "could not read it here", never zero.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostSample {
+    /// Unix millis — the collection frame's timestamp.
+    pub ts_ms: u64,
+    /// Whole-host CPU busy %, 0..100 across ALL cores (100 = every core busy) — unlike
+    /// [`ProcessSample::cpu_pct`], which is % of ONE core. `None` until two readings
+    /// exist to difference, and where unreadable.
+    #[serde(default)]
+    pub cpu_pct: Option<f32>,
+    /// Host RAM in use, bytes (total minus available). `None` where unreadable.
+    #[serde(default)]
+    pub mem_used_bytes: Option<u64>,
+    /// Host RAM total, bytes. `None` where unreadable.
+    #[serde(default)]
+    pub mem_total_bytes: Option<u64>,
 }
 
 /// Normalize a PCI address (`domain:bus:dev.func`) for cross-backend dedupe: NVML reports
@@ -325,5 +414,39 @@ mod tests {
         // And neither state reads as "throttling".
         assert!(!unobservable.is_some_and(|t| t.any()));
         assert!(!observed_quiet.is_some_and(|t| t.any()));
+    }
+
+    #[test]
+    fn defaults_assert_nothing() {
+        // The derived defaults exist so later code can write `..Default::default()`; they
+        // must claim nothing: every metric absent, the process kind unknown.
+        let s = DynamicSample::default();
+        assert_eq!(s.util_pct, None);
+        assert_eq!(
+            s.throttle, None,
+            "default must be unobservable, not 'quiet'"
+        );
+        assert_eq!(s.mem_bw_util_pct, None);
+        assert_eq!(s.energy_mj, None);
+        assert_eq!(s.pstate, None);
+        assert_eq!(s.fan_rpm, None);
+        assert_eq!(s.temp_junction_c, None);
+        assert_eq!(s.temp_mem_c, None);
+        assert_eq!(s.voltage_mv, None);
+        assert_eq!(
+            s.engines, None,
+            "unknown engines are None, not an empty list"
+        );
+        let p = ProcessSample::default();
+        assert_eq!(p.kind, ProcessKind::Unknown);
+        assert_eq!(
+            (p.mem_bytes, p.user.as_deref(), p.start_ms),
+            (None, None, None)
+        );
+        let h = HostSample::default();
+        assert_eq!(
+            (h.cpu_pct, h.mem_used_bytes, h.mem_total_bytes),
+            (None, None, None)
+        );
     }
 }

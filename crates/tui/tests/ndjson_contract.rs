@@ -104,6 +104,38 @@ fn assert_frame_device(dev: &Value) {
             "{key} must be a non-negative integer or null: {v}"
         );
     }
+    // The v0.3 additive sample fields: always present, null where unexposed (the mock
+    // exposes none of them today, but the shape rules hold for any value).
+    for key in ["energy_mj", "pstate", "fan_rpm", "voltage_mv"] {
+        assert!(
+            sample.contains_key(key),
+            "sample field {key:?} must be present (null is fine): {sample:?}"
+        );
+        let v = &sample[key];
+        assert!(
+            v.is_null() || v.is_u64(),
+            "{key} must be a non-negative integer or null: {v}"
+        );
+    }
+    if let Some(p) = sample["pstate"].as_u64() {
+        assert!(p <= 15, "pstate is P0..P15: {p}");
+    }
+    for key in ["mem_bw_util_pct", "temp_junction_c", "temp_mem_c"] {
+        assert!(
+            sample.contains_key(key),
+            "sample field {key:?} must be present (null is fine): {sample:?}"
+        );
+        let v = &sample[key];
+        assert!(
+            v.is_null() || v.is_number(),
+            "{key} must be a number or null: {v}"
+        );
+    }
+    assert!(
+        sample.contains_key("engines"),
+        "engines key must be present (null is fine): {sample:?}"
+    );
+    assert_engines(&sample["engines"]);
     // GeForce has no ECC: the mock NVIDIA board must say "absent", never 0.
     if dev["name"].as_str().is_some_and(|n| n.contains("4090")) {
         assert!(
@@ -147,13 +179,202 @@ fn assert_frame_device(dev: &Value) {
         );
         // Additive v1 fields: the keys must be present (null when unknown), or old
         // consumers checking `"cpu_pct" in proc` would see the field flicker.
-        for key in ["mem_bytes", "util_pct", "cpu_pct", "container", "cmdline"] {
+        for key in [
+            "mem_bytes",
+            "util_pct",
+            "cpu_pct",
+            "container",
+            "cmdline",
+            "user",
+            "start_ms",
+        ] {
             assert!(
                 p.get(key).is_some(),
                 "process field {key:?} must be present (null is fine): {p}"
             );
         }
+        assert!(
+            p["user"].is_null() || p["user"].is_string(),
+            "user must be a string or null: {p}"
+        );
+        assert!(
+            p["start_ms"].is_null() || p["start_ms"].is_u64(),
+            "start_ms must be a non-negative integer or null: {p}"
+        );
     }
+}
+
+/// `engines` is null (no per-engine view — never `[]` standing in for unknown) or an
+/// array of `{"name": string, "pct": number}`.
+fn assert_engines(v: &Value) {
+    if v.is_null() {
+        return;
+    }
+    let arr = v
+        .as_array()
+        .unwrap_or_else(|| panic!("engines must be an array or null: {v}"));
+    for e in arr {
+        assert!(e["name"].is_string(), "engine name must be a string: {e}");
+        assert!(e["pct"].is_number(), "engine pct must be a number: {e}");
+    }
+}
+
+/// The frame's `host` key is always present: `null` (host unreadable) or the host
+/// object with all four keys, its metrics nullable and its `ts_ms` the frame's own.
+fn assert_frame_host(frame: &Value) {
+    let obj = frame
+        .as_object()
+        .unwrap_or_else(|| panic!("frame must be an object: {frame}"));
+    assert!(
+        obj.contains_key("host"),
+        "frame must carry the host key (null is fine): {frame}"
+    );
+    let host = &frame["host"];
+    if host.is_null() {
+        return;
+    }
+    let h = host
+        .as_object()
+        .unwrap_or_else(|| panic!("host must be an object or null: {host}"));
+    assert_eq!(
+        h.get("ts_ms"),
+        frame.get("ts_ms"),
+        "host ts_ms is the frame's timestamp: {frame}"
+    );
+    for key in ["mem_used_bytes", "mem_total_bytes"] {
+        assert!(h.contains_key(key), "host.{key} must be present: {host}");
+        assert!(
+            h[key].is_null() || h[key].is_u64(),
+            "host.{key} must be a non-negative integer or null: {host}"
+        );
+    }
+    assert!(
+        h.contains_key("cpu_pct"),
+        "host.cpu_pct must be present: {host}"
+    );
+    if let Some(c) = h["cpu_pct"].as_f64() {
+        assert!((0.0..=100.0).contains(&c), "host cpu_pct is 0..100: {c}");
+    } else {
+        assert!(
+            h["cpu_pct"].is_null(),
+            "host cpu_pct must be a number or null"
+        );
+    }
+    assert!(
+        h["cpu_pct"].is_number()
+            || h["mem_used_bytes"].is_number()
+            || h["mem_total_bytes"].is_number(),
+        "a host object that observed nothing must be null instead: {host}"
+    );
+}
+
+/// The v0.3 additive fields at the serde level, where every shape can be produced (the
+/// mock fills none of them): absent metrics serialize as JSON null (never 0, never `[]`
+/// for unknown engines), present ones in the spec'd types, and lines recorded before the
+/// fields existed still deserialize with every new field `None`.
+#[test]
+fn v03_additive_fields_serialize_per_spec_and_old_lines_still_parse() {
+    use gpuviewer_core::{DynamicSample, EngineUtil, HostSample, ProcessSample};
+
+    let blind = DynamicSample {
+        ts_ms: 1,
+        ..Default::default()
+    };
+    let v = serde_json::to_value(&blind).unwrap();
+    for key in [
+        "mem_bw_util_pct",
+        "energy_mj",
+        "pstate",
+        "fan_rpm",
+        "temp_junction_c",
+        "temp_mem_c",
+        "voltage_mv",
+        "engines",
+    ] {
+        assert!(
+            v.get(key).is_some_and(Value::is_null),
+            "absent {key} must serialize as null: {v}"
+        );
+    }
+
+    let full = DynamicSample {
+        ts_ms: 1,
+        mem_bw_util_pct: Some(41.0),
+        energy_mj: Some(912_345_678),
+        pstate: Some(2),
+        fan_rpm: Some(1450),
+        temp_junction_c: Some(88.0),
+        temp_mem_c: Some(76.0),
+        voltage_mv: Some(1050),
+        engines: Some(vec![
+            EngineUtil {
+                name: "render".into(),
+                pct: 63.0,
+            },
+            EngineUtil {
+                name: "video".into(),
+                pct: 0.0,
+            },
+        ]),
+        ..Default::default()
+    };
+    let v = serde_json::to_value(&full).unwrap();
+    assert_eq!(v["energy_mj"], 912_345_678u64);
+    assert_eq!(v["pstate"], 2);
+    assert_eq!(v["fan_rpm"], 1450);
+    assert_eq!(v["voltage_mv"], 1050);
+    assert!(v["mem_bw_util_pct"].is_number() && v["temp_junction_c"].is_number());
+    assert_eq!(v["engines"][0]["name"], "render");
+    assert_engines(&v["engines"]);
+    let back: DynamicSample = serde_json::from_value(v).unwrap();
+    assert_eq!(back, full, "round-trips losslessly");
+
+    let p = ProcessSample {
+        pid: 9,
+        name: "python".into(),
+        user: Some("alice".into()),
+        start_ms: Some(1_779_999_000_000),
+        ..Default::default()
+    };
+    let v = serde_json::to_value(&p).unwrap();
+    assert_eq!(v["user"], "alice");
+    assert_eq!(v["start_ms"], 1_779_999_000_000u64);
+    assert_eq!(v["kind"], "unknown", "the default kind asserts nothing");
+    let v = serde_json::to_value(ProcessSample::default()).unwrap();
+    assert!(v["user"].is_null() && v["start_ms"].is_null());
+
+    let h = HostSample {
+        ts_ms: 7,
+        cpu_pct: Some(23.5),
+        mem_used_bytes: None,
+        mem_total_bytes: Some(64 << 30),
+    };
+    let v = serde_json::to_value(&h).unwrap();
+    assert!(
+        v["mem_used_bytes"].is_null(),
+        "absent host metric is null: {v}"
+    );
+    assert_frame_host(&serde_json::json!({"ts_ms": 7, "host": v}));
+    assert_frame_host(&serde_json::json!({"ts_ms": 7, "host": null}));
+
+    // Pre-0.3 lines (none of the new keys) still deserialize, every new field None.
+    let old_sample = r#"{"ts_ms":1,"util_pct":5.0,"mem_used_bytes":null,"power_mw":null,
+        "temp_c":null,"fan_pct":null,"sm_clock_mhz":null,"mem_clock_mhz":null,
+        "encoder_pct":null,"decoder_pct":null,"throttle":null,"power_limit_mw":null,
+        "pcie_gen":null,"pcie_width":null,"ecc_uncorrected":null}"#;
+    let s: DynamicSample = serde_json::from_str(old_sample).expect("pre-0.3 sample parses");
+    assert_eq!(
+        s,
+        DynamicSample {
+            ts_ms: 1,
+            util_pct: Some(5.0),
+            ..Default::default()
+        }
+    );
+    let old_proc = r#"{"pid":1,"name":"x","kind":"compute","mem_bytes":null,
+        "util_pct":null,"cpu_pct":null,"container":null,"cmdline":null}"#;
+    let p: ProcessSample = serde_json::from_str(old_proc).expect("pre-0.3 process parses");
+    assert_eq!((p.user, p.start_ms), (None, None));
 }
 
 fn assert_event_line(v: &Value) {
@@ -230,6 +451,14 @@ fn unobservable_throttle_serializes_as_null_and_roundtrips() {
         pcie_gen: None,
         pcie_width: None,
         ecc_uncorrected: None,
+        mem_bw_util_pct: None,
+        energy_mj: None,
+        pstate: None,
+        fan_rpm: None,
+        temp_junction_c: None,
+        temp_mem_c: None,
+        voltage_mv: None,
+        engines: None,
     };
     let v = serde_json::to_value(&sample).expect("sample serializes");
     assert!(
@@ -300,6 +529,7 @@ fn json_once_emits_one_conformant_frame_then_only_events() {
     for dev in devices {
         assert_frame_device(dev);
     }
+    assert_frame_host(frame);
 
     // Everything after the frame is this tick's events (often zero device-derived ones
     // on a single tick: the first observation suppresses the attach-flood by design).

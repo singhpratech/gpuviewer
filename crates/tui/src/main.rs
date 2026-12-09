@@ -511,6 +511,9 @@ struct FrameLine<'a> {
     kind: &'static str,
     ts_ms: u64,
     devices: &'a [FrameDevice],
+    /// Whole-host CPU/RAM this tick (additive): always present as a key, `null` when the
+    /// host could not be read. Never part of the device array — the host is not a GPU.
+    host: Option<&'a gpuviewer_core::HostSample>,
 }
 
 /// One line per event, emitted immediately after the frame line of the tick that produced
@@ -567,6 +570,7 @@ fn run_json(mut engine: Engine, interval: Duration, once: bool) -> Result<()> {
             kind: "frame",
             ts_ms: frame.ts_ms,
             devices: &frame.devices,
+            host: frame.host.as_ref(),
         })?];
         for event in &frame.events {
             lines.push(serde_json::to_string(&EventLine {
@@ -1369,6 +1373,14 @@ mod tests {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
+            mem_bw_util_pct: None,
+            energy_mj: None,
+            pstate: None,
+            fan_rpm: None,
+            temp_junction_c: None,
+            temp_mem_c: None,
+            voltage_mv: None,
+            engines: None,
         }
     }
 
