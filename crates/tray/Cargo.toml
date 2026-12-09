@@ -1,0 +1,52 @@
+[package]
+name = "gpuviewer-tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "gpuviewer background tray: keeps the flight recorder running after the terminal closes"
+# Packaging (deb/rpm/AppImage/zip, crates.io) is a later decision — release.yml's 9-asset
+# verify does not know this binary yet, and must not until that decision is made.
+publish = false
+
+[[bin]]
+name = "gpuviewer-tray"
+path = "src/main.rs"
+
+# DESIGN: the tray supervises `gpuviewer --json` as a CHILD PROCESS and reads its NDJSON
+# stream (docs/spec/ndjson-v1.md) instead of linking the collector. The engine stays in
+# the TUI crate byte-for-byte; the recorder, its instance lock, the stop mark, and the
+# SIGTERM / closed-stdout clean-shutdown paths are the ones `gpuviewer --json` already
+# ships and tests. The NDJSON v1 compatibility promise is the interface — no workspace
+# path dependency on core/history, so this crate cross-checks without a target C
+# toolchain (libsqlite3-sys never enters its graph).
+[dependencies]
+serde_json.workspace = true
+
+# DECISION (2026-12-08): no WebKit anywhere. Tauri was rejected for the GUI over the
+# WebKitGTK blank-window bug on proprietary NVIDIA (tauri#9394); neither crate below
+# touches WebKit. Linux uses ksni — a pure-Rust D-Bus StatusNotifierItem over zbus: no
+# GTK, no libappindicator, no apt packages in CI. Windows/macOS use tauri-apps'
+# tray-icon (Win32 Shell_NotifyIcon / AppKit NSStatusItem) driven by tao's event loop,
+# which its docs require (Windows: a message loop on the tray's thread; macOS: the main
+# thread's NSApplication loop). tray-icon/tao are cfg-gated off Linux, where they would
+# pull GTK. Versions are exact-pinned to releases published at least two weeks before
+# adoption; none enables objc2's banned `exception` feature (see crates/core/Cargo.toml).
+[target.'cfg(unix)'.dependencies]
+# SIGTERM to the child (its clean-shutdown path) and our own termination signals.
+libc = "0.2"
+signal-hook = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "=0.3.7", default-features = false, features = ["async-io", "blocking"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = { version = "=0.26.1", default-features = false }
+tao = { version = "=0.37.3", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# "Start at login" = an HKCU\...\Run value. OS system library, not a vendor SDK.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
