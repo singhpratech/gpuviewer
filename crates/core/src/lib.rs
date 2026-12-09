@@ -18,6 +18,10 @@
 //!
 //! Every metric is `Option<T>`: `None` means "this source cannot report it" — never zero.
 
+// Every unsafe block states why it is sound (`// SAFETY:`), enforced here.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod absence;
 #[cfg(target_os = "linux")]
 pub mod amd;
 // macOS Apple Silicon backend (design §4). OS-facing tiers are macOS-only, but the module
@@ -45,7 +49,10 @@ pub mod proc_meta;
 #[cfg(feature = "wddm")]
 pub mod wddm;
 
-pub use backend::{all_backends, probe_backends, BackendError, GpuBackend, SkippedBackend};
+pub use backend::{
+    all_backends, discover_devices, probe_backends, BackendError, Discovered, DiscoverySkip,
+    GpuBackend, SkippedBackend,
+};
 pub use events::{Confidence, Event, EventEngine, EventKind, Severity};
 pub use host::HostSampler;
 pub use model::{
@@ -299,6 +306,10 @@ mod tests {
             cmdline: None,
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         }];
         let sample = DynamicSample {
             ts_ms: 1000,
@@ -376,6 +387,10 @@ mod tests {
             cmdline: None,
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         }];
         let dev = DeviceId("test".into());
 
@@ -687,6 +702,10 @@ mod tests {
             cmdline: None,
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         };
 
         // Climb from 86% toward 95% at ~600 MiB/min; the pressure event fires once the
@@ -770,6 +789,10 @@ mod tests {
             cmdline: None,
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         }
     }
 
@@ -848,6 +871,71 @@ mod tests {
         // Continued activity must not replay the gap.
         let after = drive(&mut engine, &dev, 46_000..=60_000, 93.0, &procs);
         assert!(after.iter().all(|e| e.kind != EventKind::IdleGap));
+    }
+
+    /// A graphics-only holder (the compositor) idles whenever the screen is still; it must
+    /// never be narrated as a "dataloader or checkpoint stall". Regression for a grader
+    /// finding: the mock's gnome-shell profile anchored the IdleGap.
+    #[test]
+    fn idle_gap_never_blames_a_graphics_only_holder() {
+        let mut engine = EventEngine::new();
+        let dev = DeviceId("test".into());
+        engine.register_device(dev.clone(), "GPU0".into());
+        let shell = ProcessSample {
+            pid: 1800,
+            name: "gnome-shell".into(),
+            kind: ProcessKind::Graphics,
+            mem_bytes: Some(1 << 30),
+            ..python_proc()
+        };
+        let procs = vec![shell.clone()];
+        let mut all = drive(&mut engine, &dev, 0..=30_000, 92.0, &procs);
+        all.extend(drive(&mut engine, &dev, 31_000..=44_000, 2.0, &procs));
+        all.extend(drive(&mut engine, &dev, 45_000..=50_000, 93.0, &procs));
+        assert!(
+            all.iter().all(|e| e.kind != EventKind::IdleGap),
+            "a compositor must not anchor a stall narration: {all:?}"
+        );
+
+        // With a real compute holder alongside, the gap narrates — and names python,
+        // not the larger-or-equal compositor.
+        let mut engine = EventEngine::new();
+        engine.register_device(dev.clone(), "GPU0".into());
+        let both = vec![shell, python_proc()];
+        let mut all = drive(&mut engine, &dev, 0..=30_000, 92.0, &both);
+        all.extend(drive(&mut engine, &dev, 31_000..=44_000, 2.0, &both));
+        all.extend(drive(&mut engine, &dev, 45_000..=45_000, 93.0, &both));
+        let gap = all
+            .iter()
+            .find(|e| e.kind == EventKind::IdleGap)
+            .expect("compute holder still narrates");
+        assert!(gap.title.contains("python") && !gap.title.contains("gnome-shell"));
+    }
+
+    /// The same rule for HangSuspected: an idle desktop's compositor holding ≥1 GiB for
+    /// ten minutes is a still screen, not a hung job.
+    #[test]
+    fn hang_never_blames_a_graphics_only_holder() {
+        let mut engine = EventEngine::new();
+        let dev = DeviceId("test".into());
+        engine.register_device(dev.clone(), "GPU0".into());
+        let shell = ProcessSample {
+            pid: 1800,
+            name: "gnome-shell".into(),
+            kind: ProcessKind::Graphics,
+            mem_bytes: Some(2 << 30),
+            ..python_proc()
+        };
+        let all = drive(&mut engine, &dev, 0..=900_000, 0.0, &[shell]);
+        assert!(
+            all.iter().all(|e| e.kind != EventKind::HangSuspected),
+            "a compositor must not be called hung: {all:?}"
+        );
+        // Control: the same trace with a compute holder does narrate.
+        let mut engine = EventEngine::new();
+        engine.register_device(dev.clone(), "GPU0".into());
+        let all = drive(&mut engine, &dev, 0..=900_000, 0.0, &[python_proc()]);
+        assert!(all.iter().any(|e| e.kind == EventKind::HangSuspected));
     }
 
     /// A 5s trough is a normal scheduling hiccup, not a stall — below the floor, silent.
@@ -975,6 +1063,10 @@ mod tests {
             cmdline: None,
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         }
     }
 

@@ -310,6 +310,14 @@ pub enum KeyOutcome {
     Continue,
 }
 
+/// The process `K` armed: what will be signalled if the next key confirms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignalConfirm {
+    pub pid: u32,
+    pub name: String,
+    pub start_ms: Option<u64>,
+}
+
 pub struct App {
     pub selected: usize,
     pub mode: Mode,
@@ -382,6 +390,13 @@ pub struct App {
     /// The `?` help overlay is open: it consumes every key first (highest overlay
     /// precedence) and Esc closes it instead of quitting.
     pub help_open: bool,
+    /// `e`: the event detail popup over the selected story row (a copy of the event, so
+    /// ring eviction or a replay re-query never changes what the open popup shows).
+    pub event_popup: Option<Event>,
+    /// `K`: the confirm step before signalling the selected live process.
+    pub signal_confirm: Option<SignalConfirm>,
+    /// A one-shot footer notice (the signal's outcome); cleared by the next key.
+    pub notice: Option<String>,
     /// Lines scrolled off the top of the help overlay.
     pub help_scroll: u16,
     /// Paint colors (`false` under `NO_COLOR` / `--color never`: the renderer moves the
@@ -492,6 +507,9 @@ impl App {
             backfill_tried_ms: None,
             store: None,
             help_open: false,
+            event_popup: None,
+            signal_confirm: None,
+            notice: None,
             help_scroll: 0,
             color: true,
             mouse: true,
@@ -810,6 +828,26 @@ impl App {
             self.help_scroll = 0;
             return KeyOutcome::Continue;
         }
+        self.notice = None;
+        // The signal confirm step consumes the very next key: only `y`/`K` act.
+        if let Some(c) = self.signal_confirm.take() {
+            let sig = match code {
+                KeyCode::Char('y') => Some(crate::proc_signal::Sig::Term),
+                KeyCode::Char('K') => Some(crate::proc_signal::Sig::Kill),
+                _ => None,
+            };
+            self.notice = Some(match sig {
+                Some(sig) => {
+                    crate::proc_signal::send(c.pid, c.start_ms, sig).notice(sig, c.pid, &c.name)
+                }
+                None => "cancelled — nothing sent".into(),
+            });
+            return KeyOutcome::Continue;
+        }
+        // The event detail popup is modal like the process one.
+        if self.event_popup.is_some() {
+            return self.handle_key_event_popup(code);
+        }
         // Process-pane overlays (detail popup, filter input) consume keys before any
         // mode handler, so Esc closes them instead of quitting.
         if let Some(out) = self.handle_proc_key(code) {
@@ -853,6 +891,48 @@ impl App {
         if let Some(d) = c.to_digit(10).map(|d| d as usize).filter(|d| *d < n) {
             self.selected = d;
         }
+    }
+
+    /// Keys while the event popup is open: Enter jumps (live → replay at the event,
+    /// replay → seek to it), Esc/`e`/`q` close it, everything else is swallowed.
+    fn handle_key_event_popup(&mut self, code: KeyCode) -> KeyOutcome {
+        match code {
+            KeyCode::Esc | KeyCode::Char('e' | 'q') => self.event_popup = None,
+            KeyCode::Enter => {
+                if let Some(ts) = self.event_popup.take().map(|e| e.ts_ms) {
+                    match self.mode {
+                        Mode::Replay => self.seek(ts),
+                        _ => self.enter_replay(Some(ts)),
+                    }
+                }
+            }
+            _ => {}
+        }
+        KeyOutcome::Continue
+    }
+
+    /// `e`: open the detail popup on the selected story event — selecting the newest
+    /// visible one first when nothing is selected. No event, no popup.
+    fn open_event_popup(&mut self) {
+        if self.story_selected.is_none() {
+            self.move_story_selection(1);
+        }
+        let Some(i) = self.story_selected else { return };
+        self.event_popup = match self.mode {
+            Mode::Live => {
+                let filter = self.story_filter;
+                let sh = self.collector.shared.lock().unwrap();
+                sh.history
+                    .events()
+                    .iter()
+                    .rev()
+                    .filter(|e| filter.admits(e))
+                    .nth(i)
+                    .cloned()
+            }
+            Mode::Replay => self.replay.as_ref().and_then(|w| w.events.get(i).cloned()),
+            Mode::Timeline => None,
+        };
     }
 
     /// Keys while the help overlay is open: close on `?`/Esc/`q` (q closes the overlay
@@ -908,7 +988,8 @@ impl App {
             return;
         }
         // The process detail popup is modal too: nothing underneath reacts to the mouse.
-        if self.procs.popup.is_some() && self.mode != Mode::Timeline {
+        if (self.procs.popup.is_some() && self.mode != Mode::Timeline) || self.event_popup.is_some()
+        {
             return;
         }
         let hit = {
@@ -920,8 +1001,18 @@ impl App {
             (Hit::Tab(i), 0) => self.selected = i,
             (Hit::TimelineAt(ts), 0) => self.timeline_cursor_ms = ts,
             (Hit::TimelineAt(_), d) => self.timeline_step(d),
-            (Hit::Story, d) if d != 0 => self.move_story_selection(d),
-            (Hit::Procs, d) if d != 0 => self.process_scroll(d),
+            (Hit::Story(_), d) if d != 0 => self.move_story_selection(d),
+            (Hit::Procs(_), d) if d != 0 => self.process_scroll(d),
+            // A click selects the row under the pointer — the same state the keys drive.
+            (Hit::Story(Some(i)), 0) => {
+                self.story_selected = Some(i);
+                self.story_anchor = None;
+                self.live_story_follow();
+            }
+            (Hit::Procs(Some(i)), 0) => {
+                let rows = self.proc_rows();
+                self.procs.selected = rows.get(i).map(|r| r.key);
+            }
             _ => {}
         }
     }
@@ -977,6 +1068,7 @@ impl App {
                 }
             }
             KeyCode::Char('r') => self.enter_replay(None),
+            KeyCode::Char('e') => self.open_event_popup(),
             KeyCode::Char('t') => self.enter_timeline(),
             KeyCode::Char('c') => self.chart_style = self.chart_style.toggled(),
             KeyCode::Char('f') => self.cycle_story_filter(),
@@ -1102,6 +1194,7 @@ impl App {
                 }
             }
             KeyCode::Char('t') => self.enter_timeline(),
+            KeyCode::Char('e') => self.open_event_popup(),
             KeyCode::Char('c') => self.chart_style = self.chart_style.toggled(),
             KeyCode::Char('f') => self.cycle_story_filter(),
             KeyCode::Char('i') => self.info_open = !self.info_open,
@@ -1252,7 +1345,9 @@ impl App {
         let mut from_ms = to_ms.saturating_sub(zoom.span_ms);
         let mut clamped = false;
         if let Some((earliest, _)) = self.recorded_range() {
-            if earliest > from_ms {
+            // `earliest <= to_ms`: a recording that starts after "now" (the clock
+            // stepped back) must not drag the window start past its end.
+            if earliest > from_ms && earliest <= to_ms {
                 from_ms = earliest;
                 clamped = true;
             }
@@ -1274,7 +1369,8 @@ impl App {
             })
             .collect();
         let events = store.events_between(from_ms, to_ms).unwrap_or_default();
-        self.timeline_cursor_ms = cursor.unwrap_or(to_ms).clamp(from_ms, to_ms);
+        self.timeline_cursor_ms =
+            gpuviewer_history::clamp_ms(cursor.unwrap_or(to_ms), from_ms, to_ms);
         self.timeline_built_seq = seq;
         self.timeline = Some(TimelineWindow {
             from_ms,
@@ -1331,7 +1427,7 @@ impl App {
         } else {
             self.timeline_cursor_ms.saturating_add(delta)
         };
-        self.timeline_cursor_ms = target.clamp(w.from_ms, w.to_ms);
+        self.timeline_cursor_ms = gpuviewer_history::clamp_ms(target, w.from_ms, w.to_ms);
     }
 
     /// Move the cursor and re-query the cached window (cursor ± 5 min). The queries are
@@ -1392,7 +1488,7 @@ impl App {
             self.cursor_ms.saturating_add(delta_ms as u64)
         };
         let clamped = match self.recorded_range() {
-            Some((earliest, latest)) => target.clamp(earliest, latest),
+            Some((earliest, latest)) => gpuviewer_history::clamp_ms(target, earliest, latest),
             None => target,
         };
         self.seek(clamped);
@@ -1588,6 +1684,9 @@ impl App {
             KeyCode::Char('j') => self.move_proc_selection(1),
             KeyCode::Char('k') => self.move_proc_selection(-1),
             KeyCode::Char('S') => self.procs.sort = self.procs.sort.next(),
+            KeyCode::Char('R') => self.procs.reverse = !self.procs.reverse,
+            KeyCode::Char('K') if self.mode == Mode::Live => self.open_signal_confirm(),
+            KeyCode::Char('T') if self.mode != Mode::Replay => self.procs.tree = !self.procs.tree,
             KeyCode::Char('/') => self.procs.filter_editing = true,
             KeyCode::Char(' ') => self.open_proc_popup(),
             KeyCode::Char('x') => self.procs.show_exited = !self.procs.show_exited,
@@ -1596,6 +1695,26 @@ impl App {
             _ => return None,
         }
         Some(KeyOutcome::Continue)
+    }
+
+    /// `K`: arm the confirm step for the selected LIVE row (exited rows and replay have
+    /// nothing left to signal). The row's identity — pid and start time — is captured
+    /// now, so the confirm acts on the process the user saw, or refuses.
+    fn open_signal_confirm(&mut self) {
+        let rows = self.proc_rows();
+        let Some(row) = rows.position(self.procs.selected).and_then(|i| rows.get(i)) else {
+            self.notice = Some("select a process first (j/k)".into());
+            return;
+        };
+        if row.exit.is_some() {
+            self.notice = Some(format!("pid {} already exited", row.key.pid));
+            return;
+        }
+        self.signal_confirm = Some(SignalConfirm {
+            pid: row.key.pid,
+            name: row.name.clone(),
+            start_ms: row.start_ms,
+        });
     }
 
     /// The process rows exactly as the pane renders them (live or the replay bucket).
@@ -1854,6 +1973,10 @@ mod tests {
             cmdline: None,
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         }
     }
 
@@ -1932,6 +2055,45 @@ mod tests {
         }];
         let collector = crate::collector::Collector::stationary(infos, Some(path.clone()));
         App::viewer(collector, store, "incident.gpvr".into())
+    }
+
+    /// Regression: `gpuviewer view` on a `.gpvr` with ONE negative `bucket_ms` aborted
+    /// (the earliest bucket wrapped to ~1.8e19, past the latest, and the replay/timeline
+    /// clamp asserted min <= max). Hostile metric cells must also render as unknown, not
+    /// as a wrapped "17179869184.0 GiB" or "inf%".
+    #[test]
+    fn hostile_gpvr_views_without_panic_or_fabricated_numbers() {
+        let path = scratch_path();
+        let dev = DeviceId("0000:09:00.0".into());
+        seed_store(&path, &dev);
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch(
+                "UPDATE samples_10s SET bucket_ms = -5000 WHERE rowid = \
+                   (SELECT MIN(rowid) FROM samples_10s);
+                 UPDATE samples_1m SET bucket_ms = -60000 - rowid;
+                 UPDATE samples_10s SET mem_max = -1, mem_avg = -1, util_avg = 9e999, \
+                   util_max = 9e999, util_min = 9e999;
+                 UPDATE processes_10s SET mem_max = -1, util_avg = 9e999;",
+            )
+            .unwrap();
+        }
+        let mut app = viewer_over(&path, &dev);
+        let screen = draw(&app);
+        app.handle_key(KeyCode::Char('t'));
+        let timeline = draw(&app);
+        for k in ['+', '-', '-', '-'] {
+            app.handle_key(KeyCode::Char(k));
+            let _ = draw(&app);
+        }
+        app.handle_key(KeyCode::Left);
+        app.handle_key(KeyCode::Enter);
+        let replay = draw(&app);
+        for s in [&screen, &timeline, &replay] {
+            assert!(!s.contains("17179869184"), "wrapped memory rendered:\n{s}");
+            assert!(!s.contains("inf"), "non-finite util rendered:\n{s}");
+        }
+        cleanup(&path);
     }
 
     /// A viewer over the standard [`seed_store`] recording, plus the scratch path for
@@ -3237,6 +3399,154 @@ mod tests {
             terminal.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
         }
         terminal.backend().to_string()
+    }
+
+    /// `e` opens the event popup on the newest event with its raw evidence and the
+    /// inference label spelled out; Enter jumps into replay at it; Esc closes.
+    #[test]
+    fn event_popup_shows_evidence_and_jumps_to_replay() {
+        let (mut app, path) = seeded_app();
+        {
+            let mut sh = app.collector.shared.lock().unwrap();
+            let dev = sh.infos[0].id.clone();
+            sh.history.push_events([
+                throttle_event(BASE + 5_000, &dev),
+                likely_event(BASE + 7_000, &dev),
+            ]);
+        }
+        app.handle_key(KeyCode::Char('e'));
+        assert_eq!(
+            app.story_selected,
+            Some(0),
+            "e selects the newest row first"
+        );
+        let e = app.event_popup.clone().expect("popup opened");
+        assert_eq!(e.ts_ms, BASE + 7_000);
+        let screen = draw_sized(&app, 120, 40);
+        assert!(screen.contains("util 92% -> mean 2% over 14s"), "{screen}");
+        assert!(screen.contains("likely — an inference"), "{screen}");
+        // Modal: a story key does not move the selection underneath.
+        app.handle_key(KeyCode::Down);
+        assert_eq!(app.story_selected, Some(0));
+        app.handle_key(KeyCode::Esc);
+        assert!(app.event_popup.is_none());
+        assert_eq!(app.mode, Mode::Live, "Esc closes the popup, never quits");
+        app.handle_key(KeyCode::Down);
+        app.handle_key(KeyCode::Char('e'));
+        assert_eq!(
+            app.event_popup.as_ref().map(|e| e.ts_ms),
+            Some(BASE + 5_000)
+        );
+        let screen = draw_sized(&app, 120, 40);
+        assert!(screen.contains("fact — observed directly"), "{screen}");
+        app.handle_key(KeyCode::Enter);
+        assert!(app.event_popup.is_none());
+        assert_eq!(app.mode, Mode::Replay);
+        assert_eq!(app.cursor_ms, BASE + 5_000);
+        cleanup(&path);
+    }
+
+    /// `K` arms a confirm in the footer; any key but `y`/`K` cancels with nothing sent;
+    /// `y` sends SIGTERM to exactly the selected (own, same-identity) process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn k_confirms_before_ending_the_selected_process() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = gpuviewer_core::proc_meta::ProcIdentity::new().lookup(pid).1;
+        let mut app = App::new(test_collector(None));
+        let mut p = gpu_proc(pid, "sleep", 1, 5.0);
+        p.start_ms = start;
+        set_procs(&app, 0, vec![p]);
+        app.handle_key(KeyCode::Char('K'));
+        assert!(app.signal_confirm.is_none(), "nothing selected yet");
+        assert!(app.notice.is_some());
+        app.handle_key(KeyCode::Char('j'));
+        app.handle_key(KeyCode::Char('K'));
+        assert_eq!(app.signal_confirm.as_ref().map(|c| c.pid), Some(pid));
+        let screen = draw_sized(&app, 140, 40);
+        assert!(screen.contains("y SIGTERM"), "{screen}");
+        app.handle_key(KeyCode::Char('n'));
+        assert!(app.signal_confirm.is_none());
+        assert!(child.try_wait().unwrap().is_none(), "cancel sends nothing");
+        app.handle_key(KeyCode::Char('K'));
+        assert_eq!(app.handle_key(KeyCode::Char('y')), KeyOutcome::Continue);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert!(app.notice.as_deref().unwrap().contains("sent SIGTERM"));
+    }
+
+    /// An empty live feed explains itself instead of drawing a blank box.
+    #[test]
+    fn empty_story_feed_says_what_will_appear() {
+        let app = App::new(test_collector(None));
+        let screen = draw_sized(&app, 140, 40);
+        assert!(screen.contains("no events yet"), "{screen}");
+    }
+
+    /// A click on a process row selects exactly the row drawn under the pointer, and a
+    /// click on a story row selects that event — through the renderer's own layout.
+    #[test]
+    fn clicking_a_row_selects_the_row_drawn_there() {
+        use super::{MouseButton, MouseEventKind};
+        let mut app = App::new(test_collector(None));
+        set_procs(
+            &app,
+            0,
+            vec![
+                gpu_proc(111, "alpha", 4, 10.0),
+                gpu_proc(222, "bravo", 2, 20.0),
+                gpu_proc(333, "charlie", 1, 30.0),
+            ],
+        );
+        let area = ratatui::layout::Rect::new(0, 0, 140, 40);
+        app.last_area = area;
+        let screen = draw_sized(&app, 140, 40);
+        let lines: Vec<&str> = screen.lines().collect();
+        let mut clicked = 0;
+        for y in 0..area.height {
+            let hit = {
+                let sh = app.collector.shared.lock().unwrap();
+                crate::ui::hit_test(&app, &sh, area, 120, y)
+            };
+            if let crate::ui::Hit::Procs(Some(i)) = hit {
+                app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 120, y));
+                let pid = selected_pid(&app).expect("a click selects");
+                assert_eq!(app.proc_rows().position(app.procs.selected), Some(i));
+                assert!(
+                    lines[y as usize].contains(&pid.to_string()),
+                    "row {y} drawn as {:?} but selected pid {pid}",
+                    lines[y as usize]
+                );
+                clicked += 1;
+            }
+        }
+        assert_eq!(clicked, 3, "every drawn row is clickable, nothing else is");
+
+        let dev = app.collector.shared.lock().unwrap().infos[0].id.clone();
+        app.collector.shared.lock().unwrap().history.push_events([
+            throttle_event(BASE + 1_000, &dev),
+            throttle_event(BASE + 2_000, &dev),
+        ]);
+        let mut story_rows = Vec::new();
+        for y in 0..area.height {
+            for x in [2, 100] {
+                let hit = {
+                    let sh = app.collector.shared.lock().unwrap();
+                    crate::ui::hit_test(&app, &sh, area, x, y)
+                };
+                if let crate::ui::Hit::Story(Some(i)) = hit {
+                    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+                    assert_eq!(app.story_selected, Some(i));
+                    story_rows.push(i);
+                    break;
+                }
+            }
+        }
+        assert_eq!(story_rows, vec![0, 1], "both event rows, newest first");
     }
 
     /// j/k select by IDENTITY: a re-sort (memory changed) keeps the same process

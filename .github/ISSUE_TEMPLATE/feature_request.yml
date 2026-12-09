@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest something gpuviewer should record, narrate or show.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What were you trying to find out?
+      description: The question you had about your GPUs ("why did my run stall at 02:14?") matters more than the proposed UI.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would answer it?
+  - type: textarea
+    id: source
+    attributes:
+      label: Where would the data come from?
+      description: If you know the driver interface (an NVML call, a sysfs file, a PDH counter), name it — and whether it is a direct reading or an inference.
+  - type: markdown
+    attributes:
+      value: |
+        Out of scope by design: fan/clock control (LACT does this), a network exporter or
+        daemon, and macOS per-process GPU usage (the OS does not expose it).

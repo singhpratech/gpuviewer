@@ -112,6 +112,10 @@ fn hostile_procs(ts: u64, i: usize) -> Vec<ProcessSample> {
             cmdline: (k % 2 == 1).then(|| format!("python train.py --lr {}", "9".repeat(300))),
             user: (k % 3 == 1).then(|| "rööt".into()),
             start_ms: (k % 2 == 0).then_some(ts.saturating_sub(k as u64 * 1000)),
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         })
         .collect();
     // Toggle half of them by tick parity so the ledger records exits.

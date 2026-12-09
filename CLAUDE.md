@@ -70,8 +70,10 @@ flag/config beats it), `-V`/`-h`. `--once` WITHOUT `--json` is the human snapsho
 from a `watch` loop, no fight for the recording lock).
 `report` takes `--since`/`--until`/`--db`/`--mock`/`--json` (one `"type":"report"` object);
 `export` takes `--since`/`--until`/`--db`/`--mock`/`--keep-cmdline` plus one output path (an
-inverted window is refused); `doctor` takes `--db`/`--mock` and never opens the db for
-writing. Time specs:
+inverted window is refused); `doctor` takes `--db`/`--mock`/`--json` (one
+`"type":"doctor"` object) and never opens the db for writing; every absent metric it lists
+carries its per-source reason from `gpuviewer_core::absence` (shared with the TUI info panel
+and the GUI's "—" tooltips). Time specs:
 `30s`/`45m`/`12h`/`7d` or `HH:MM` (today, else yesterday); default window 24h. **Subcommands
 must be the first argument** (`gpuviewer --mock report` fails with "unknown flag: report").
 
@@ -133,8 +135,10 @@ unless `--keep-cmdline` — a `.gpvr` is made to be shared, so redaction is neve
 
 MSRV is **1.95**, pinned once at the workspace root (`[workspace.package] rust-version`) and
 inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundled) using
-`cfg_select!`, stable since 1.95. CI builds on stable only, so verify MSRV by hand
-(`cargo +1.95.0 check`) before dep bumps or new syntax.
+`cfg_select!`, stable since 1.95. The CI test matrix builds on stable; a separate `msrv` job
+runs `cargo +1.95.0 check --workspace --all-targets --locked` (still check locally before
+dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented_unsafe_blocks)]`
+(history and gui `forbid(unsafe_code)` outside tests) — every `unsafe` needs `// SAFETY:`.
 
 ## Workspace layout
 
@@ -157,6 +161,13 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   `legacy-functions`), `windows` 0.62 minor-pinned (windows), the objc2 family + `dlopen2` +
   `core-foundation` (macos; objc2's `exception` feature is **banned** — it compiles a C shim,
   see the Cargo.toml decision comment).
+- `crates/ipc` — the tray⇄GUI contract both sides compile from ONE source (it used to be
+  mirrored, pinned by text-comparing tests): `TAGLINE` (every `--help`'s first line),
+  `ALREADY_RUNNING_EXIT`, endpoint/lock/pid/launch-log naming, `state_dir`
+  (`$XDG_RUNTIME_DIR/gpuviewer` else `<tmp>/gpuviewer-<uid>`), `prepare_private_dir` (0700;
+  refuses a foreign-owned or non-directory path, tightens our own), `open_private_file`
+  (`Access::{Lock,Replace,Read}` — O_NOFOLLOW, 0600, owner check, truncate only after the
+  check), `euid`/`peer_uid` (unix), the Windows SID owner check, and the `Hello` handshake.
 - `crates/history` — `DeviceHistory` ring + `HistoryStore` (events log), plus the shipped
   SQLite tier: `SqliteStore` (`store.rs` — 10s/1m rollups, event log, WAL, retention, `.gpvr`
   export) and `Recorder` (folds frames into buckets; deliberately swallows store errors so a
@@ -186,7 +197,13 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   v2 dedupe index, v3 `throttle_observed_n`, v4 `processes_10s.cmdline` — the v3/v4 columns
   exist ONLY via ADD COLUMN migrations (not in `SCHEMA_SQL`), so `cmdline` is last in
   `PROC_COLS` and read paths go through `proc_select_cols` (NULL for a pre-v4 file opened
-  read-only — old recordings and `.gpvr`s must still replay).
+  read-only — old recordings and `.gpvr`s must still replay). Rows are decoded through
+  `decode.rs` (checked `ValueRef` reads with documented bounds: a bad key/timestamp skips
+  the row, a bad metric cell is `None`, never a wrapped or guessed number) — a `.gpvr` is
+  untrusted input; `tests/hostile_gpvr.rs` is the seeded mutation suite and
+  `tests/real_enospc.rs` (ignored; CI mounts a 4 MiB tmpfs) the real full-disk run.
+  Recording files are owner-only: the db (+`-wal`/`-shm`), locks and holder notes 0600 in
+  a data dir whose last component is created 0700.
 - `crates/tray` — `gpuviewer-tray`. Supervises `gpuviewer --json` as a CHILD and folds
   its NDJSON (the v1 contract is its only interface: no path dep on core/history, so it
   cross-checks without a C toolchain). Quit = SIGTERM (unix) / closing the child's stdout
@@ -278,7 +295,14 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   session's per-process memory — series, first/last seen, peak VRAM, `before_session`,
   device energy while attached, recently-exited list capped at 50 — fed by the collector
   beside `Shared::processes`), `proc_view.rs` (process pane state: identity-keyed
-  selection, sort, filter, exited/all-GPUs toggles, popup, row building). `ui/` modules:
+  selection, sort + `R` reverse (None still last), `T` ppid tree (`tree_order`, live only),
+  filter, exited/all-GPUs toggles, popup, row building), `proc_signal.rs` (`K` → confirm →
+  SIGTERM/SIGKILL, Linux only; refuses pid ≤1/self, a recycled pid (start time no longer
+  matches the row) and any process whose real uid ≠ our euid — even as root). The `e`
+  event popup (`App::event_popup`, a COPY of the event) shows kind, fact-vs-likely and raw
+  evidence; story and process rows are mouse-clickable through `hit_test`, which shares
+  `replay_story_rows`/`live_story_skip`/`split_exited`/`proc_row_at` with the renderer so a
+  click lands on the row drawn there. `ui/` modules:
   `mod.rs` (render entry, `dashboard_layout` size policy, `hit_test` for the mouse, the
   `strip_color` no-color pass over the finished frame), `tabs` (overflow: shorten → scroll
   with ‹N/N› markers; `tab_at` hit-tests the SAME plan), `charts` (panel sets, live zoom +
@@ -377,9 +401,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   collector dedupes devices first-backend-wins on `normalize_pci_id`, so NVML claims NVIDIA
   boards ahead of wddm. Synthetic ids (`mock:`/`wddm:`/`apple:`) never dedupe by design
   (double listing beats a wrong merge). Mock registers only as a fallback when zero real
-  backends init, or exclusively under `force_mock`. Contract tested in
-  `crates/core/tests/registry_dedupe.rs` — currently a *transcription* of the collector loop,
-  not the production fn (move the loop into core to fix).
+  backends init, or exclusively under `force_mock`. The loop is
+  `gpuviewer_core::discover_devices` (backend.rs), called by `Engine::with_backends` and
+  driven directly by `crates/core/tests/registry_dedupe.rs` — production code, not a copy.
 - **Never hard-link a vendor SDK.** NVIDIA via `nvml-wrapper` (must init with
   `Nvml::builder().lib_path("libnvidia-ml.so.1")` — the `.so` symlink only exists with CUDA
   toolkit installed). AMD Linux via direct sysfs/hwmon/`gpu_metrics`/fdinfo parsing — do NOT
@@ -401,7 +425,8 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   total climbing ≥16 MiB/min over a 180s window), IdleGap (util <10% for ≥10s after ≥30s of
   ≥50%, with a ≥256 MiB holder attached throughout; narrated at recovery), HangSuspected
   (device ≤2% + an idle ≥1 GiB holder unbroken for 600s), CpuSpillover (new ≥2 GiB holder, 90s
-  window, mean util <15% + mean CPU ≥150% of a core), PcieLinkDegraded (≥50% util unbroken
+  window, mean util <15% + mean CPU ≥150% of a core) — all three never count a
+  `ProcessKind::Graphics` holder (a compositor holding VRAM is not a stalled job), PcieLinkDegraded (≥50% util unbroken
   for 60s with the link GENERATION below NVML's max — width is shown, never judged: a laptop
   RTX 4090 measured x8 under load against a reported x16 max). The other eight kinds
   (`collector_stall`, `history_reset`, `device_lost`/`_returned`,
@@ -488,8 +513,11 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 - The NDJSON contract has a conformance suite (`crates/tui/tests/ndjson_contract.rs`) that runs
   the built binary and **hand-asserts** the wire format documented in `docs/spec/ndjson-v1.md`
   (hardcoded 20-kind event list; `recording_stopped` must be the final line of a `--once` run).
-  `ndjson-v1.schema.json` has **no automated consumer** — stream changes must update spec,
-  schema, and suite together by hand; the suite only enforces the first and third.
+  `ndjson-v1.schema.json` is validated against EVERY emitted line by the suite (and by
+  launch_artifacts for `report --json`) through a minimal in-repo validator
+  (`crates/tui/tests/common/schema.rs` — type/const/enum/required/properties/items/oneOf/
+  $ref/minimum/maximum; it PANICS on any other keyword, so the schema cannot quietly use an
+  unchecked one). Stream changes still update spec, schema and suite together.
 - CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — 22 tests running the real
   built binary hermetically (`XDG_DATA_HOME`/`HOME`/`LOCALAPPDATA`/`USERPROFILE` all redirected
   to a scratch dir): `demo --seed-only` without a tty, export window math + overwrite refusal,
@@ -507,7 +535,8 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   and (linux) a TUI whose pty hangs up exiting 0 with its stop mark. Keep new CLI surfaces
   covered there. `src/torture.rs` (cfg(test)) renders every surface at 1×1…220×70 with
   0/1/3/16 devices and mashes 100k seeded keys and mouse events against mode invariants.
-- The tray (`crates/tray`, 76 tests on Linux/macOS, 62 on Windows; the child's stdout/stderr
+- The tray (`crates/tray`, 76 tests on Linux/macOS, 62 on Windows (the endpoint naming
+  test moved to `crates/ipc`, the help-tagline and planted-symlink-lock tests joined); the child's stdout/stderr
   lines are capped at `MAX_LINE_BYTES` = 1 MiB — longer ones are discarded with a note and
   never forwarded to viewers): tooltip honesty,
   terminal order, autostart files + the AppImage `--tray` entry, single-instance lock,
@@ -516,7 +545,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   never stolen, end-to-end over a real socket), and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
   flake — any new test that execs a file it just wrote needs the same care).
-- The GUI (`crates/gui`, 101 tests on Linux, 98 on macOS, 86 on Windows — `--list` counts
+- The GUI (`crates/gui`, 103 tests on Linux; CI floor 86 = Windows — `--list` counts
   the ignored screenshot dump; `tests/no_display.rs` runs the real binary with no/an
   unreachable display): NDJSON folding, live source (hello match rules, foreign/loose
   endpoints refused, flavor-mismatch fallback, own-child→tray handover and back), ledger,
@@ -524,7 +553,10 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   settings/CLI, recording-pill holder wording, the window id vs the launcher entry, an
   iced_test snapshot of every screen, and `torture.rs` (every screen at 1×1/320×240/
   1440×980/3840×2160 with 0/1/16 hostile devices over seeded/missing/corrupt/foreign dbs;
-  the dead/unstartable-child banners). Every test simulator is built through
+  the dead/unstartable-child banners), the header unclipped at 320×240/640×480/4K
+  (`fully_visible` checks text bounds, not mere presence), keyboard shortcuts + the `?`
+  list (`app::SHORTCUTS`), and the honesty affordances ("—", "+N more", STALE,
+  "LOST · frozen"). Every test simulator is built through
   `snapshots::simulator`, which serializes renderer construction: locally (no
   `ICED_TEST_BACKEND`) iced_test uses wgpu, and two threads creating Vulkan instances at
   once SIGSEGV'd the test binary inside the Vulkan loader — never call
@@ -578,10 +610,16 @@ GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
 lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 40,
 intel_fixtures 53, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
-every leg checks the tray's test count ≥ 62 and the GUI's ≥ 86 (the Windows counts;
-Linux enumerates 76 and 101, macOS 76 and 98); the macOS leg also runs `apple_backend_real` as its own
+every leg checks the tray's test count ≥ 62, the GUI's ≥ 86 and the ipc crate's ≥ 3 (the
+Windows counts; Linux enumerates 76, 103 and 5); the Linux leg mounts a 4 MiB tmpfs and runs
+the ignored `real_enospc` test (a REAL full disk: Degraded → Recovered, file intact); the macOS leg also runs `apple_backend_real` as its own
 `--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them
-without a recorded reason. The manual-only `macos-probe` job lives in
+without a recorded reason. Two more jobs: `msrv` (`cargo +1.95.0 check --workspace
+--all-targets --locked`) and `package` (`cargo package --workspace --locked --no-verify` —
+every crate, ipc included, must package as committed; publish order core → history → ipc →
+tui/gui/tray). `release.yml` also takes `workflow_dispatch` with a `version` input: a DRY
+RUN that builds, packages and verifies every asset but creates no release, uploads and
+attests nothing. The manual-only `macos-probe` job lives in
 its **own** workflow, `.github/workflows/macos-probe.yml` (workflow_dispatch) — it was moved
 out of ci.yml because a conditional job reports as a SKIPPED check on every push. It dumps
 `ioreg` and runs `crates/core/examples/macos_probe.rs` for ground-truth fixture capture.
@@ -597,7 +635,7 @@ Release = push tag `v<ver>` (must equal the workspace version — the draft job 
 mismatch) → `.github/workflows/release.yml` builds a **draft** release (tar.gz/deb/rpm/AppImage/
 zip + per-target `SHA256SUMS` + build-provenance attestations); `verify-assets` downloads the
 draft and runs `tools/verify-release-assets.sh`: the 9 asset names (a stable contract —
-install scripts, the Homebrew tap's bump workflow and the `packaging/` AUR/winget drafts
+install scripts, the Homebrew tap's formula and the `packaging/` AUR/winget drafts
 resolve them) AND their contents. **Every asset carries all three binaries**
 (`gpuviewer`, `gpuviewer-tray`, `gpuviewer-gui`), built with explicit
 `-p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui` (a bare build skips the non-default
@@ -614,7 +652,9 @@ the image. The tray's autostart from an AppImage is `$APPIMAGE --tray …`, minu
 `--gpuviewer` that names the transient mount (`crates/tray/src/app.rs
 autostart_command_from`). Contract pinned by
 `crates/tui/tests/packaging.rs`. The Homebrew tap is a separate repo
-(`singhpratech/homebrew-tap`, daily `bump.yml`). cargo-dist was rejected.
+(`singhpratech/homebrew-tap`) whose formula is bumped BY HAND per release — it has only a
+`test.yml`, no bump workflow (checked 2026-12; never claim auto-bumping in docs).
+cargo-dist was rejected.
 
 Local repro: `cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p
 gpuviewer-gui`; `tools/package-archive.sh <target>`; `cargo deb -p gpuviewer-tui --no-build`

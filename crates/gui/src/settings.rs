@@ -25,7 +25,13 @@ pub struct Settings {
     pub rail_collapsed: bool,
     /// The "Processes & events" drawer under the main chart is open.
     pub drawer_open: bool,
+    /// Interface scale, percent of the OS's own scaling (100 = as the OS draws it). On
+    /// top of — never instead of — the display's DPI factor.
+    pub ui_scale_pct: u16,
 }
+
+/// The UI-scale choices the Settings screen offers (percent).
+pub const UI_SCALES: [u16; 5] = [80, 100, 125, 150, 200];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -36,6 +42,7 @@ impl Default for Settings {
             keep_tray: true,
             rail_collapsed: false,
             drawer_open: true,
+            ui_scale_pct: 100,
         }
     }
 }
@@ -122,6 +129,15 @@ impl Settings {
                 "keep_recording_in_tray" => s.keep_tray = v != "false",
                 "device_rail" => s.rail_collapsed = v == "collapsed",
                 "drawer" => s.drawer_open = v != "closed",
+                // Out-of-range or junk keeps 100%: a hand-edited file can never make the
+                // window unreadably tiny or huge.
+                "ui_scale" => {
+                    if let Ok(p) = v.trim_end_matches('%').parse::<u16>() {
+                        if (50..=300).contains(&p) {
+                            s.ui_scale_pct = p;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -137,7 +153,8 @@ impl Settings {
              interval_ms = {}\n\
              keep_recording_in_tray = {}\n\
              device_rail = {}\n\
-             drawer = {}\n",
+             drawer = {}\n\
+             ui_scale = {}\n",
             match self.theme {
                 ThemePref::Auto => "auto",
                 ThemePref::Dark => "dark",
@@ -159,6 +176,7 @@ impl Settings {
                 "expanded"
             },
             if self.drawer_open { "open" } else { "closed" },
+            self.ui_scale_pct,
         )
     }
 
@@ -194,8 +212,14 @@ mod tests {
             keep_tray: false,
             rail_collapsed: true,
             drawer_open: false,
+            ui_scale_pct: 150,
         };
         assert_eq!(Settings::parse(&s.render()), s);
+        // The scale is bounded: junk or extremes keep 100%.
+        for bad in ["ui_scale = 5", "ui_scale = 900", "ui_scale = big"] {
+            assert_eq!(Settings::parse(bad).ui_scale_pct, 100, "{bad}");
+        }
+        assert_eq!(Settings::parse("ui_scale = 125%").ui_scale_pct, 125);
         let junk = Settings::parse("what\ntheme = neon\ninterval_ms = soon\n= =\nfoo = 1");
         assert_eq!(junk, Settings::default());
         assert_eq!(

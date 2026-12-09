@@ -76,7 +76,10 @@ pub fn probe_backends(force_mock: bool) -> (Vec<Box<dyn GpuBackend>>, Vec<Skippe
     #[allow(unused_mut)]
     let mut skipped: Vec<SkippedBackend> = Vec::new();
     if force_mock {
-        return (vec![Box::new(crate::mock::MockBackend::new())], skipped);
+        return (
+            vec![Box::new(crate::mock::MockBackend::from_env())],
+            skipped,
+        );
     }
 
     let mut backends: Vec<Box<dyn GpuBackend>> = Vec::new();
@@ -117,7 +120,64 @@ pub fn probe_backends(force_mock: bool) -> (Vec<Box<dyn GpuBackend>>, Vec<Skippe
     }
 
     if backends.is_empty() {
-        backends.push(Box::new(crate::mock::MockBackend::new()));
+        backends.push(Box::new(crate::mock::MockBackend::from_env()));
     }
     (backends, skipped)
+}
+
+/// One device [`discover_devices`] kept: which backend (index into the slice passed in)
+/// serves it, its id, and its static facts.
+pub struct Discovered {
+    pub backend: usize,
+    pub id: DeviceId,
+    pub info: StaticInfo,
+}
+
+/// What [`discover_devices`] skipped, and why — the caller decides how to report it.
+pub enum DiscoverySkip {
+    /// An earlier backend already registered this physical device (same normalized PCI
+    /// address): `(backend name, id, the backend that claimed it first)`.
+    Duplicate(&'static str, DeviceId, &'static str),
+    /// `static_info` failed: `(backend name, id, error)`. Never fatal, never a claim.
+    NoInfo(&'static str, DeviceId, BackendError),
+}
+
+/// Device discovery with cross-backend dedupe — THE production loop (the collector calls
+/// it; `tests/registry_dedupe.rs` drives it directly). Backends are walked in registry
+/// order and the FIRST to register a physical device wins (nvidia → amd → intel → wddm →
+/// apple: the richest source is canonical). A PCI key is claimed only once `static_info`
+/// succeeds — a backend that cannot describe a board must not block a later one from
+/// registering it. Ids [`crate::normalize_pci_id`] refuses to key (synthetic
+/// `mock:`/`wddm:`/`apple:` shapes) are always kept: a double listing is visible and
+/// honest, a wrong merge is not.
+pub fn discover_devices(
+    backends: &mut [Box<dyn GpuBackend>],
+) -> (Vec<Discovered>, Vec<DiscoverySkip>) {
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    let mut seen_pci: std::collections::HashMap<String, &'static str> =
+        std::collections::HashMap::new();
+    for (bi, b) in backends.iter_mut().enumerate() {
+        for id in b.devices() {
+            let pci_key = crate::normalize_pci_id(&id.0);
+            if let Some(first) = pci_key.as_deref().and_then(|k| seen_pci.get(k)) {
+                skipped.push(DiscoverySkip::Duplicate(b.name(), id, first));
+                continue;
+            }
+            match b.static_info(&id) {
+                Ok(info) => {
+                    if let Some(key) = pci_key {
+                        seen_pci.insert(key, b.name());
+                    }
+                    kept.push(Discovered {
+                        backend: bi,
+                        id,
+                        info,
+                    });
+                }
+                Err(e) => skipped.push(DiscoverySkip::NoInfo(b.name(), id, e)),
+            }
+        }
+    }
+    (kept, skipped)
 }

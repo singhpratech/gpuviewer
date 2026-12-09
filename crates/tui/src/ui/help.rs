@@ -36,6 +36,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("p", "pause / resume collection"),
             ("↑↓ w/s", "select a story event"),
             ("Enter", "replay at the selected event"),
+            ("e", "event detail + raw evidence"),
             ("r", "replay at the newest recording"),
             ("t", "timeline overview"),
             ("c", "chart style (braille / solid)"),
@@ -62,6 +63,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("Home/End g/G", "oldest / newest recorded"),
             ("Tab ⇧Tab 0-9", "switch GPU"),
             ("↑↓ w/s", "select event; Enter jumps to it"),
+            ("e", "event detail + raw evidence"),
             ("t", "timeline overview"),
             ("i / v", "info panel / chart panels"),
             ("c / f", "chart style / story filter"),
@@ -86,6 +88,9 @@ pub(crate) const SECTIONS: &[Section] = &[
         rows: &[
             ("j / k", "select a process row"),
             ("S", "sort: mem/util/cpu/pid/name/runtime"),
+            ("R", "reverse the sort (unknown stays last)"),
+            ("T", "process tree by parent pid (live)"),
+            ("K", "end YOUR selected process (confirm)"),
             ("/", "filter; Enter keeps, Esc clears"),
             ("Space", "process detail (Esc closes)"),
             ("Enter (detail)", "replay from when it was first seen"),
@@ -99,6 +104,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("? / Esc", "close this help (↑↓ scroll)"),
             ("Ctrl-C", "quit from anywhere"),
             ("click a tab", "select that GPU"),
+            ("click a row", "select that event / process"),
             ("wheel", "scroll story / process list"),
             ("click strips", "move the timeline cursor"),
         ],
@@ -227,7 +233,7 @@ mod tests {
         let has = |want: &str| keys.iter().any(|k| k.split([' ', '/']).any(|p| p == want));
         for want in [
             "0-9", "o", "i", "v", "[", "]", "j", "k", "S", "Space", "x", "u", "?", "c", "f", "t",
-            "r", "p", "+", "-",
+            "r", "p", "+", "-", "e", "R", "T", "K",
         ] {
             assert!(has(want), "help is missing {want:?}: {keys:?}");
         }

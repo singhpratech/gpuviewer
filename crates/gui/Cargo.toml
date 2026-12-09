@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 gpuviewer-core.workspace = true
 gpuviewer-history.workspace = true
+gpuviewer-ipc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

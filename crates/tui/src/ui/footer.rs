@@ -121,8 +121,42 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
             )
         }
     };
+    if let Some(c) = &app.signal_confirm {
+        let line = Line::from(format!(
+            " end {} (pid {})?  y SIGTERM · K SIGKILL · any other key cancels",
+            c.name, c.pid
+        ))
+        .style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
+        f.render_widget(line, area);
+        return;
+    }
+    if let Some(n) = &app.notice {
+        let line = Line::from(format!(" {n}")).style(Style::default().fg(Color::Yellow));
+        f.render_widget(line, area);
+        return;
+    }
+    let text = format!("{text}{}", context_hint(app));
     let line = Line::from(text)
         .style(Style::default().fg(Color::DarkGray))
         .alignment(Alignment::Left);
     f.render_widget(line, area);
+}
+
+/// What the keys do for the thing that is selected right now — appended last, so a
+/// narrow terminal cuts these before any state label.
+pub(super) fn context_hint(app: &App) -> &'static str {
+    if app.mode == Mode::Timeline {
+        return "";
+    }
+    if app.story_selected.is_some() {
+        " · e event detail"
+    } else if app.procs.selected.is_some() {
+        " · space detail · j/k move · S/R sort · / filter"
+    } else {
+        " · j/k select a process · ↑↓ select an event"
+    }
 }

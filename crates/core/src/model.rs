@@ -294,6 +294,24 @@ pub struct ProcessSample {
     /// `None` when unreadable. `serde(default)` for older recordings.
     #[serde(default)]
     pub start_ms: Option<u64>,
+    /// Parent process id (`/proc/<pid>/stat` field 4) — the process-tree view's edge.
+    /// `None` when unreadable (another user's process under `hidepid`, Windows/macOS
+    /// today). `serde(default)` for older streams.
+    #[serde(default)]
+    pub ppid: Option<u32>,
+    /// HOST (CPU-side) resident memory of the process, bytes (`/proc/<pid>/statm`
+    /// resident pages × page size) — nvtop's HOST MEM. Never GPU memory, never summed
+    /// into it. `None` when unreadable.
+    #[serde(default)]
+    pub host_mem_bytes: Option<u64>,
+    /// This process's share of the video ENCODER, percent (NVML per-process utilization
+    /// samples, Linux). Weak semantics under concurrency, like `util_pct`. `None` where no
+    /// source attributes the encoder per process (every backend but NVIDIA on Linux).
+    #[serde(default)]
+    pub enc_pct: Option<f32>,
+    /// Video DECODER share, percent — same source and caveats as `enc_pct`.
+    #[serde(default)]
+    pub dec_pct: Option<f32>,
 }
 
 /// One per-tick sample of the HOST (not a GPU): whole-machine CPU and RAM, so a GPU

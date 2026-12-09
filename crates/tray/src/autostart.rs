@@ -10,23 +10,29 @@
 //! Path and content builders are pure so tests cover them on every OS.
 
 // Every OS's builders compile everywhere so all of them are tested on every CI leg; each
-// build only calls its own.
-#![allow(dead_code)]
+// build only calls its own — so each item names exactly the OSes that do NOT call it
+// (no module-wide dead_code allow: a genuinely dead item still warns everywhere).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub const DESKTOP_FILE: &str = "gpuviewer-tray.desktop";
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 pub const LAUNCH_AGENT_LABEL: &str = "io.github.singhpratech.gpuviewer-tray";
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 pub const RUN_VALUE: &str = "gpuviewer-tray";
 
+#[cfg_attr(any(windows), allow(dead_code))]
 fn non_empty(v: Option<OsString>) -> Option<PathBuf> {
     v.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
 /// `$XDG_CONFIG_HOME/autostart/gpuviewer-tray.desktop`, else `$HOME/.config/autostart/…`
 /// (an empty variable counts as unset, as in the history-db resolver).
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub fn linux_desktop_path(
     xdg_config_home: Option<OsString>,
     home: Option<OsString>,
@@ -35,6 +41,7 @@ pub fn linux_desktop_path(
     Some(base.join("autostart").join(DESKTOP_FILE))
 }
 
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 pub fn macos_plist_path(home: Option<OsString>) -> Option<PathBuf> {
     Some(
         non_empty(home)?
@@ -47,6 +54,7 @@ pub fn macos_plist_path(home: Option<OsString>) -> Option<PathBuf> {
 /// key"): double-quote when needed, backslash-escape `"` `` ` `` `$` `\` inside, and
 /// double every `%` (field codes). The `.desktop` reader then unescapes `\\` once more,
 /// hence the doubled backslashes.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub fn desktop_exec_quote(arg: &str) -> String {
     let arg = arg.replace('%', "%%");
     let reserved = |c: char| {
@@ -94,6 +102,7 @@ pub fn desktop_exec_quote(arg: &str) -> String {
     out
 }
 
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub fn desktop_entry(exe: &Path, args: &[OsString]) -> String {
     let mut exec = desktop_exec_quote(&exe.to_string_lossy());
     for a in args {
@@ -113,6 +122,7 @@ pub fn desktop_entry(exe: &Path, args: &[OsString]) -> String {
     )
 }
 
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -120,6 +130,7 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 pub fn launch_agent_plist(exe: &Path, args: &[OsString]) -> String {
     let mut program = format!(
         "\t\t<string>{}</string>\n",
@@ -157,6 +168,7 @@ pub fn launch_agent_plist(exe: &Path, args: &[OsString]) -> String {
 /// Quote one argument by the MSVC command-line rules `CommandLineToArgvW` parses: quote
 /// when it has whitespace or `"`, backslash-escape quotes, and double the backslashes
 /// that precede a quote (including the closing one).
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 pub fn windows_quote(arg: &str) -> String {
     if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
         return arg.to_string();
@@ -185,6 +197,7 @@ pub fn windows_quote(arg: &str) -> String {
 
 /// The `Run` value: the executable (always quoted — `C:\Program Files\…` has spaces)
 /// followed by its arguments.
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 pub fn windows_run_value(exe: &Path, args: &[OsString]) -> String {
     let exe = exe.to_string_lossy();
     let mut v = format!("\"{exe}\"");
@@ -197,6 +210,7 @@ pub fn windows_run_value(exe: &Path, args: &[OsString]) -> String {
 
 /// Write `content` to `path` (creating parents), replacing whatever was there:
 /// enabling twice leaves exactly one, current entry.
+#[cfg_attr(any(windows), allow(dead_code))]
 pub fn write_file(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -207,6 +221,7 @@ pub fn write_file(path: &Path, content: &str) -> std::io::Result<()> {
 }
 
 /// Remove `path`; already absent is success.
+#[cfg_attr(any(windows), allow(dead_code))]
 pub fn remove_file(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -217,6 +232,7 @@ pub fn remove_file(path: &Path) -> std::io::Result<()> {
 /// A desktop entry counts as enabled unless the session's own settings switched it off
 /// (`Hidden=true` / `X-GNOME-Autostart-enabled=false`, written by e.g. GNOME's Startup
 /// Applications) — the menu check mark must reflect what will actually happen at login.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub fn desktop_file_enabled(path: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;

@@ -5,14 +5,15 @@
 //! which programs are available, so the order is tested without spawning anything.
 
 // Every OS's plan builder compiles everywhere so all of them are tested on every CI leg;
-// each build only calls its own.
-#![allow(dead_code)]
+// each build only calls its own — so each item names exactly the OSes that do NOT call it
+// (no module-wide dead_code allow: a genuinely dead item still warns everywhere).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The Linux fallback chain after `$TERMINAL`, in order.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub const LINUX_TERMINALS: [&str; 6] = [
     "x-terminal-emulator",
     "gnome-terminal",
@@ -32,6 +33,7 @@ pub struct LaunchPlan {
 }
 
 /// How a terminal takes the command it should run, by the program's file name.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn exec_prefix(program: &str) -> &'static [&'static str] {
     let base = Path::new(program)
         .file_name()
@@ -52,6 +54,7 @@ fn exec_prefix(program: &str) -> &'static [&'static str] {
 /// Pick the Linux terminal: `$TERMINAL` (may carry its own flags, e.g. "kitty -1"), then
 /// [`LINUX_TERMINALS`] in order; the first one `available` accepts wins. Returns the
 /// program and the arguments that precede the command to run.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub fn pick_linux_terminal(
     env_terminal: Option<&str>,
     available: impl Fn(&str) -> bool,
@@ -73,6 +76,7 @@ pub fn pick_linux_terminal(
 }
 
 /// The Linux plan: `<terminal> <prefix…> <gpuviewer> <args…>`.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub fn linux_plan(
     env_terminal: Option<&str>,
     available: impl Fn(&str) -> bool,
@@ -91,12 +95,14 @@ pub fn linux_plan(
 }
 
 /// POSIX single-quote a word for `/bin/sh`.
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// The `.command` script macOS Terminal runs when gpuviewer needs arguments (`open -a
 /// Terminal <binary>` cannot pass any).
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 pub fn macos_command_script(gpuviewer: &Path, args: &[OsString]) -> String {
     let mut line = format!("exec {}", sh_quote(&gpuviewer.to_string_lossy()));
     for a in args {
@@ -107,6 +113,7 @@ pub fn macos_command_script(gpuviewer: &Path, args: &[OsString]) -> String {
 }
 
 /// The macOS plan: `open -a Terminal <binary-or-script>`.
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 pub fn macos_plan(target: &Path) -> LaunchPlan {
     LaunchPlan {
         program: "open".into(),
@@ -123,6 +130,7 @@ pub fn macos_plan(target: &Path) -> LaunchPlan {
 /// a fresh console window. The fallback is what `cmd /c start` does, minus cmd.exe
 /// re-parsing the command line — a `--db` path containing `&` or `^` would otherwise be
 /// interpreted by cmd as a command separator or escape.
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 pub fn windows_plan(wt: Option<PathBuf>, gpuviewer: &Path, args: &[OsString]) -> LaunchPlan {
     match wt {
         Some(wt) => {

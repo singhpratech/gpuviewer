@@ -122,6 +122,33 @@ jobs:
             exit 1
           fi
 
+      # gpuviewer-ipc carries the tray↔GUI endpoint contract (naming, private dirs and
+      # files, peer checks) that used to be mirrored in both crates. Floor = the Windows
+      # count on 2026-12-09 (3: two naming/handshake tests + the SID test; unix adds the
+      # three private-dir/file and peer-uid tests).
+      - name: IPC test-count floor
+        shell: bash
+        run: |
+          set -euo pipefail
+          n="$(cargo test -p gpuviewer-ipc -- --list | grep -c ': test$' || true)"
+          echo "gpuviewer-ipc enumerates $n tests (floor: 3)"
+          if [ "$n" -lt 3 ]; then
+            echo "::error::gpuviewer-ipc enumerates $n tests, below the floor of 3"
+            exit 1
+          fi
+
+      # A REAL full disk (not a mocked error): the recorder writes into a 4 MiB tmpfs
+      # until the kernel returns ENOSPC, must narrate Degraded → Recovered without a
+      # panic, and leave a file that passes quick_check (crates/history/tests/real_enospc.rs).
+      - if: runner.os == 'Linux'
+        name: Full-disk recording (real ENOSPC on tmpfs)
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/gpv-full
+          sudo mount -t tmpfs -o size=4m tmpfs /mnt/gpv-full
+          sudo chown "$(id -u):$(id -g)" /mnt/gpv-full
+          GPV_ENOSPC_DIR=/mnt/gpv-full cargo test -p gpuviewer-history --test real_enospc -- --ignored
+
       # Lying-green guard (research 07 §P1-13): the fixture-driven suites only prove
       # anything if cargo actually enumerates their tests — an accidental cfg gate or a
       # silently-missing fixture tree can shrink a suite toward zero and still exit
@@ -146,3 +173,31 @@ jobs:
           check_floor amd_fixtures 40
           check_floor intel_fixtures 53
           check_floor nvml_stub_loader 3
+
+  # The MSRV is a promise (rust-version = 1.95 in the workspace manifest, forced by
+  # libsqlite3-sys's cfg_select!). The matrix above builds on stable only, so without this
+  # job a newer-than-MSRV API would ship unnoticed. `check` (not test): the promise is
+  # "it builds", and the lockfile must resolve as committed.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo check --workspace --all-targets --locked
+
+  # Every crate must package for crates.io as committed: a missing `include`d file, a path
+  # dependency without a version, or a README the manifest cannot find fails here instead
+  # of at publish time. Packaging verifies each crate in dependency order against the
+  # workspace's own path crates (no registry access needed for those).
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo package --workspace --locked --no-verify

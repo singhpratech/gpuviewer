@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpuviewer_core::{now_ms, Confidence, DeviceId, Event, EventKind, Severity, Vendor};
+
+#[path = "common/schema.rs"]
+mod schema;
 use gpuviewer_history::{DataSource, SqliteStore, StoreError, Tier};
 
 fn bin() -> Command {
@@ -568,6 +571,16 @@ fn help_documents_the_launch_artifacts() {
     let out = bin().arg("--help").output().expect("failed to spawn");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
+    // One identity across every binary: the first line carries the shared tagline
+    // (gpuviewer-gui and gpuviewer-tray pin the same constant in their own tests).
+    assert!(
+        stdout
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(gpuviewer_ipc::TAGLINE),
+        "{stdout}"
+    );
     for needle in [
         "demo",
         "export",
@@ -918,6 +931,9 @@ fn report_json_is_one_object_with_devices_and_events() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 1, "one line, one object");
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    if let Err(errs) = schema::Schema::load().validate(&v) {
+        panic!("report --json violates the schema: {errs:#?}\n{v}");
+    }
     assert_eq!(v["v"], 1);
     assert_eq!(v["type"], "report");
     let d = &v["devices"][0];
@@ -973,6 +989,47 @@ fn doctor_reports_backends_devices_and_history_without_recording() {
     assert!(
         !any_db,
         "doctor must never create or write a history database"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `doctor --json` is one JSON object with every device's absent metrics paired with a
+/// reason — the attachable form of a hardware report. It records nothing either.
+#[test]
+fn doctor_json_is_one_object_with_reasons() {
+    let dir = scratch_dir("doctor-json");
+    let out = bin_hermetic(&dir)
+        .args(["doctor", "--mock", "--json"])
+        .output()
+        .expect("spawn");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
+    assert_eq!(v["type"], "doctor");
+    assert_eq!(v["mock"], true);
+    let devs = v["devices"].as_array().expect("devices");
+    assert_eq!(devs.len(), 3);
+    for d in devs {
+        let un = d["metrics"]["unavailable"]
+            .as_array()
+            .expect("unavailable list");
+        assert!(!un.is_empty(), "the mock leaves some metrics out: {d}");
+        for m in un {
+            assert!(
+                m["metric"].is_string() && m["why"].as_str().is_some_and(|w| !w.is_empty()),
+                "every absence has a reason: {m}"
+            );
+        }
+    }
+    let any_db = walk(&dir)
+        .iter()
+        .any(|p| p.extension().is_some_and(|e| e == "db"));
+    assert!(
+        !any_db,
+        "doctor --json must never create a history database"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1505,4 +1562,83 @@ fn tui_exits_cleanly_when_its_terminal_closes() {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+/// Read `--json` frame lines from a running child until `want` frames arrived; returns
+/// `(ts_ms, cadence_ms)` per frame. Kills the child afterwards.
+fn json_frames(mut child: std::process::Child, want: usize) -> Vec<(u64, u64)> {
+    use std::io::{BufRead, BufReader};
+    let out = child.stdout.take().unwrap();
+    let mut frames = Vec::new();
+    for line in BufReader::new(out).lines() {
+        let Ok(line) = line else { break };
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if v["type"] == "frame" {
+            frames.push((
+                v["ts_ms"].as_u64().unwrap(),
+                v["cadence_ms"]
+                    .as_u64()
+                    .expect("every frame announces its cadence"),
+            ));
+            if frames.len() >= want {
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    frames
+}
+
+/// The `--json` stream (what the GUI and the tray run) honors the adaptive backoff: on an
+/// all-idle machine the cadence stretches to 5× interval after 60 idle ticks, the frame
+/// stamps stay the real sample times (the gaps really are ~5× wider), and every frame
+/// announces the sleep it is about to take so a consumer never mistakes it for a stall.
+#[test]
+fn json_stream_backs_off_on_an_idle_machine_and_says_so() {
+    let dir = scratch_dir("json-backoff");
+    let child = bin_hermetic(&dir)
+        .args(["--json", "--mock", "--no-persist", "--interval", "100"])
+        .env("GPV_MOCK_SCENARIO", "idle")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let frames = json_frames(child, 66);
+    assert_eq!(frames.len(), 66, "stream ended early");
+    assert!(
+        frames[..50].iter().all(|&(_, c)| c == 100),
+        "full rate before the idle streak completes: {frames:?}"
+    );
+    assert!(
+        frames[61..].iter().all(|&(_, c)| c == 500),
+        "5x interval once 60 idle ticks have passed: {frames:?}"
+    );
+    // Honest stamps: the backed-off gaps are real wall-clock gaps.
+    for w in frames[62..].windows(2) {
+        let gap = w[1].0 - w[0].0;
+        assert!(gap >= 450, "backed-off frames ~500 ms apart, got {gap} ms");
+    }
+
+    // `--no-backoff` keeps the configured interval no matter how idle.
+    let child = bin_hermetic(&dir)
+        .args([
+            "--json",
+            "--mock",
+            "--no-persist",
+            "--interval",
+            "100",
+            "--no-backoff",
+        ])
+        .env("GPV_MOCK_SCENARIO", "idle")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let frames = json_frames(child, 66);
+    assert!(
+        frames.iter().all(|&(_, c)| c == 100),
+        "--no-backoff must hold the interval: {frames:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }

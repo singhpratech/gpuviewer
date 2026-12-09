@@ -1,0 +1,293 @@
+//! The local contract between `gpuviewer-tray` and `gpuviewer-gui` — ONE copy.
+//!
+//! Before this crate the two programs each carried their own copy of the endpoint
+//! naming, the instance-lock path rule, the peer-uid check and the Windows SID helpers
+//! (including their `unsafe`), pinned together only by tests that compared source text.
+//! Everything both sides must agree on lives here now:
+//!
+//! - **naming** — the socket/pipe names, the per-user private state directory, the tray's
+//!   instance lock, its pid note and the window's launch log ([`state_dir`],
+//!   [`tray_lock_path`], [`pid_path`], [`launch_log_path`]);
+//! - **privacy** — the state directory is created 0700 and must be a real directory owned
+//!   by this user ([`prepare_private_dir`]; a squatter's directory or a symlink is
+//!   refused); files in it are opened `O_NOFOLLOW`, created 0600 and refused when owned by
+//!   anyone else ([`open_private_file`]);
+//! - **identity** — the effective uid and a socket peer's uid (Unix), the current user's
+//!   SID string and a handle's owner check (Windows);
+//! - **the handshake** — the tray's `hello` line, built and parsed by the same type
+//!   ([`Hello`]).
+//!
+//! Never the network: a Unix domain socket or a named pipe, per user.
+
+// Every unsafe block states why it is sound (`// SAFETY:`), enforced here.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{euid, peer_uid};
+
+#[cfg(windows)]
+pub mod win;
+
+/// The one-sentence identity every gpuviewer program leads its `--help` with (a test in
+/// each binary pins it): what it is AND the differentiator — it keeps the history and
+/// narrates the cause, with evidence.
+pub const TAGLINE: &str = "the GPU task manager that remembers what happened and tells you why";
+
+/// The tray's exit status for "another gpuviewer-tray already holds the instance lock".
+/// Distinct from every other failure (1 = could not run, 2 = bad arguments): the window
+/// launches the tray and must tell "one is already recording" from "it failed to start".
+pub const ALREADY_RUNNING_EXIT: u8 = 3;
+
+/// The live-stream socket's file name inside the state directory (Unix).
+pub fn socket_name(mock: bool) -> &'static str {
+    if mock {
+        "live-mock.sock"
+    } else {
+        "live.sock"
+    }
+}
+
+/// The per-user private state directory: `$XDG_RUNTIME_DIR/gpuviewer` when the runtime
+/// dir is set and non-empty (Linux), else `<temp>/gpuviewer-<uid>` — the uid (never
+/// `$USER`, which any process can set) keeps users apart on a shared `/tmp`, and
+/// [`prepare_private_dir`] refuses one someone else created first.
+pub fn state_dir_for(
+    runtime_dir: Option<std::ffi::OsString>,
+    temp_dir: &Path,
+    uid: u32,
+) -> PathBuf {
+    match runtime_dir.filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d).join("gpuviewer"),
+        None => temp_dir.join(format!("gpuviewer-{uid}")),
+    }
+}
+
+/// This user's state directory (see [`state_dir_for`]). On Windows the temp directory is
+/// already per-user (`%LOCALAPPDATA%\Temp`), so it is `<temp>\gpuviewer`.
+pub fn state_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "linux")]
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        #[cfg(not(target_os = "linux"))]
+        let runtime = None;
+        state_dir_for(runtime, &std::env::temp_dir(), euid())
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("gpuviewer")
+    }
+}
+
+/// Every state directory a tray may have resolved, most specific first: a tray started
+/// from another environment (autostart vs a terminal) may have seen a different
+/// `$XDG_RUNTIME_DIR`.
+pub fn state_dir_candidates() -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        let fallback = state_dir_for(None, &std::env::temp_dir(), euid());
+        let primary = state_dir();
+        if primary == fallback {
+            vec![primary]
+        } else {
+            vec![primary, fallback]
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        vec![state_dir()]
+    }
+}
+
+/// Windows: the live-stream pipe name for a user SID string (`S-1-5-21-…`).
+pub fn pipe_name(sid: &str, mock: bool) -> String {
+    let mode = if mock { "-mock" } else { "" };
+    format!(r"\\.\pipe\gpuviewer-live-{sid}{mode}")
+}
+
+/// The tray's single-instance lock inside a state directory.
+pub fn tray_lock_path(state_dir: &Path, mock: bool) -> PathBuf {
+    state_dir.join(if mock { "tray-mock.lock" } else { "tray.lock" })
+}
+
+/// [`tray_lock_path`] in this user's [`state_dir`].
+pub fn default_tray_lock_path(mock: bool) -> PathBuf {
+    tray_lock_path(&state_dir(), mock)
+}
+
+/// The pid note beside the lock (a separate file: on Windows the held lock covers the
+/// lock file's whole range, so others could not read it there).
+pub fn pid_path(lock: &Path) -> PathBuf {
+    lock.with_extension("pid")
+}
+
+/// Where a tray the window launches writes its stderr: why it exited, if it did.
+pub fn launch_log_path(lock: &Path) -> PathBuf {
+    lock.with_extension("log")
+}
+
+/// Create the state directory private to this user, or accept an existing one only if it
+/// is a real directory (not a symlink) owned by us; group/other bits on our own directory
+/// are stripped. Windows: plain creation (the per-user temp dir already carries an
+/// owner-only ACL).
+pub fn prepare_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix::prepare_private_dir(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Is `dir` a directory owned by this user with no group/other access? The viewer-side
+/// check before trusting anything inside it.
+pub fn is_private_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        unix::is_private_dir(dir, euid())
+    }
+    #[cfg(not(unix))]
+    {
+        dir.is_dir()
+    }
+}
+
+/// How [`open_private_file`] opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Read and write, created if absent, never truncated (a lock file).
+    Lock,
+    /// Write, created or truncated (a pid note, a log).
+    Replace,
+    /// Read only; never created.
+    Read,
+}
+
+/// Open a file in the private state directory safely: the directory is prepared
+/// ([`prepare_private_dir`]); the file is opened without following a final symlink
+/// (`O_NOFOLLOW`), created 0600, and refused if it exists owned by another user. A
+/// squatter can therefore neither redirect our writes nor make us read its file.
+pub fn open_private_file(path: &Path, access: Access) -> io::Result<File> {
+    if access != Access::Read {
+        if let Some(dir) = path.parent() {
+            prepare_private_dir(dir)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        unix::open_private_file(path, access)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut o = std::fs::OpenOptions::new();
+        match access {
+            Access::Lock => o.read(true).write(true).create(true).truncate(false),
+            Access::Replace => o.write(true).create(true).truncate(true),
+            Access::Read => o.read(true),
+        };
+        o.open(path)
+    }
+}
+
+/// The tray's handshake: the first line every subscriber receives. The tray builds it with
+/// [`Hello::line`], the window parses it with [`Hello::parse`] — the same type on both
+/// ends, so the two can never drift.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Hello {
+    pub v: u64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub mock: bool,
+    #[serde(default)]
+    pub db: Option<PathBuf>,
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+}
+
+/// The `source` a genuine tray announces.
+pub const HELLO_SOURCE: &str = "gpuviewer-tray";
+
+impl Hello {
+    pub fn new(pid: u32, mock: bool, db: Option<&Path>, interval_ms: Option<u64>) -> Self {
+        Self {
+            v: 1,
+            kind: "hello".into(),
+            source: HELLO_SOURCE.into(),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            pid: Some(pid),
+            mock,
+            db: db.map(Path::to_path_buf),
+            interval_ms,
+        }
+    }
+
+    /// The handshake as one `\n`-terminated JSON line.
+    pub fn line(&self) -> Vec<u8> {
+        let mut line = serde_json::to_vec(self).unwrap_or_default();
+        line.push(b'\n');
+        line
+    }
+
+    /// Parse a handshake line; `None` unless it is a v1 `hello`.
+    pub fn parse(line: &[u8]) -> Option<Self> {
+        let h: Hello = serde_json::from_slice(line).ok()?;
+        (h.v == 1 && h.kind == "hello").then_some(h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn naming_is_stable() {
+        assert_eq!(socket_name(false), "live.sock");
+        assert_eq!(socket_name(true), "live-mock.sock");
+        assert_eq!(
+            state_dir_for(Some("/run/user/1000".into()), Path::new("/tmp"), 1000),
+            PathBuf::from("/run/user/1000/gpuviewer")
+        );
+        assert_eq!(
+            state_dir_for(Some("".into()), Path::new("/tmp"), 1000),
+            PathBuf::from("/tmp/gpuviewer-1000")
+        );
+        assert_eq!(
+            pipe_name("S-1-5-21-1-2-3-1001", true),
+            r"\\.\pipe\gpuviewer-live-S-1-5-21-1-2-3-1001-mock"
+        );
+        let d = Path::new("/run/user/1000/gpuviewer");
+        let lock = tray_lock_path(d, false);
+        assert_eq!(lock, d.join("tray.lock"));
+        assert_eq!(tray_lock_path(d, true), d.join("tray-mock.lock"));
+        assert_eq!(pid_path(&lock), d.join("tray.pid"));
+        assert_eq!(launch_log_path(&lock), d.join("tray.log"));
+    }
+
+    #[test]
+    fn hello_roundtrips_and_rejects_others() {
+        let h = Hello::new(42, true, Some(Path::new("/x/h.db")), Some(500));
+        let line = h.line();
+        assert_eq!(*line.last().unwrap(), b'\n');
+        assert_eq!(Hello::parse(&line), Some(h));
+        assert_eq!(Hello::parse(br#"{"v":2,"type":"hello"}"#), None);
+        assert_eq!(Hello::parse(br#"{"v":1,"type":"frame"}"#), None);
+        assert_eq!(Hello::parse(b"garbage"), None);
+    }
+}

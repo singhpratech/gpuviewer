@@ -341,5 +341,6 @@ desktop can show.
   menu finds "gpuviewer" and it opens the window app without a console window; the zip's
   README-windows.txt pin-to-Start steps work by hand.
 - [ ] **macOS tar.gz / Homebrew** — Pass: `brew install singhpratech/tap/gpuviewer` (after
-  the tap's bump workflow picks up the release) installs all three and `brew test` passes;
+  bumping the tap's formula BY HAND to the new version and its SHA256SUMS — the tap has
+  no bump workflow) installs all three and `brew test` passes;
   a browser-downloaded archive runs after `xattr -dr com.apple.quarantine .`.

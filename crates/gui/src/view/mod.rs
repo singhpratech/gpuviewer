@@ -30,7 +30,9 @@ pub fn view(app: &App) -> El<'_> {
         Screen::Report => report::view(app),
         Screen::Settings => settings::view(app),
     };
-    let page = column![header(app), body];
+    // The header adapts to the window width (two rows below HEADER_WIDE_W).
+    // In layout units: the interface scale shrinks the room the header gets.
+    let page = column![header(app, app.win_w / app.ui_scale()), body];
     let mut layers = stack![container(page)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -62,18 +64,48 @@ pub fn view(app: &App) -> El<'_> {
             .align_y(iced::alignment::Vertical::Bottom),
         );
     }
+    if app.shortcuts_open {
+        layers = layers.push(shortcuts_overlay(app));
+    }
     layers.into()
 }
 
-fn nav_btn<'a>(app: &'a App, label: &'static str, s: Screen) -> El<'a> {
+fn nav_btn<'a>(app: &'a App, label: &'static str, key: &'static str, s: Screen) -> El<'a> {
     let pal = app.pal();
     let on = app.screen == s
         || (s == Screen::Live && app.screen == Screen::Overview)
         || (s == Screen::Live && app.screen == Screen::Record && app.prev_screen == Screen::Live);
-    button(text_of(label, on, pal))
+    let b = button(text_of(label, on, pal))
         .padding([6, 12])
         .style(pal.seg(on))
-        .on_press(Message::Nav(s))
+        .on_press(Message::Nav(s));
+    tip(
+        b,
+        format!("{label} — press {key} · ? lists every shortcut"),
+        pal,
+    )
+}
+
+/// The `?` overlay: every shortcut, from the same table the handlers bind.
+fn shortcuts_overlay(app: &App) -> El<'_> {
+    let pal = app.pal();
+    let mut rows = column![semi("Keyboard shortcuts", 15.0, pal.text)].spacing(8);
+    for (k, what) in crate::app::SHORTCUTS {
+        rows = rows.push(
+            row![
+                container(mono_b(*k, 12.0, pal.text)).width(Length::Fixed(190.0)),
+                t(*what, 13.0, pal.muted),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
+    }
+    rows = rows.push(t("Esc or ? closes this", 12.0, pal.muted));
+    container(container(rows).padding(20).style(pal.tooltip()))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
         .into()
 }
 
@@ -85,29 +117,40 @@ fn text_of<'a>(label: &'static str, on: bool, pal: Pal) -> El<'a> {
     }
 }
 
-/// The top bar: brand, screens, host CPU/RAM, honesty pills, recording status.
-pub fn header(app: &App) -> El<'_> {
+/// Below this window width the header stacks into two rows (brand + screens + gear, then
+/// the honesty pills, host and recording status, wrapping as needed) — nothing is
+/// clipped off the right edge on a small window.
+pub const HEADER_WIDE_W: f32 = 1100.0;
+/// Below this the brand word is dropped (the logo stays) so the four screens fit at 320 px.
+const HEADER_BRAND_W: f32 = 480.0;
+
+/// The top bar: brand, screens, host CPU/RAM, honesty pills, recording status. `width` is
+/// the window's, so the layout adapts (see [`HEADER_WIDE_W`]).
+pub fn header(app: &App, width: f32) -> El<'_> {
     let pal = app.pal();
     let units = app.settings.units;
-    let mut left = row![
-        icon(Icon::Logo, 22.0, pal),
-        semi("gpuviewer", 16.0, pal.text),
-        container(
-            row![
-                nav_btn(app, "Live", Screen::Live),
-                nav_btn(app, "Timeline", Screen::Timeline),
-                nav_btn(app, "Replay", Screen::Replay),
-                nav_btn(app, "Report", Screen::Report),
-            ]
-            .spacing(2)
-        )
-        .padding(2)
-        .style(pal.sunken()),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center);
+    let narrow = width < HEADER_WIDE_W;
+    let mut brand = row![icon(Icon::Logo, 22.0, pal)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if width >= HEADER_BRAND_W {
+        brand = brand.push(semi("gpuviewer", 16.0, pal.text));
+    }
+    let nav = container(
+        row![
+            nav_btn(app, "Live", "1", Screen::Live),
+            nav_btn(app, "Timeline", "2", Screen::Timeline),
+            nav_btn(app, "Replay", "3", Screen::Replay),
+            nav_btn(app, "Report", "4", Screen::Report),
+        ]
+        .spacing(2),
+    )
+    .padding(2)
+    .style(pal.sunken());
+    // The honesty pills, in order; laid out after the screens (wide) or on the second row.
+    let mut pills: Vec<El<'_>> = Vec::new();
     if app.model.is_simulated() {
-        left = left.push(tip(
+        pills.push(tip(
             pill(mono_b("Simulated data", 11.0, pal.purple), Pal::alpha(pal.purple, 0.14), pal.purple, None),
             "Running against the mock backend (--mock or no GPU found). Recorded to the separate mock database."
                 .into(),
@@ -120,7 +163,7 @@ pub fn header(app: &App) -> El<'_> {
         .as_ref()
         .filter(|_| app.screen != Screen::Replay)
     {
-        left = left.push(tip(
+        pills.push(tip(
             pill(
                 mono_b(src.label(), 11.0, pal.muted),
                 pal.raised,
@@ -132,7 +175,7 @@ pub fn header(app: &App) -> El<'_> {
         ));
     }
     if app.screen == Screen::Replay {
-        left = left.push(pill(
+        pills.push(pill(
             mono_b("REPLAY", 11.0, pal.amber),
             Pal::alpha(pal.amber, 0.14),
             pal.amber,
@@ -142,7 +185,7 @@ pub fn header(app: &App) -> El<'_> {
     let now = app.now();
     if app.screen != Screen::Replay {
         if let Some(stale) = app.model.stale_for(now, app.interval_ms()) {
-            left = left.push(tip(
+            pills.push(tip(
                 pill(mono_b(format!("STALE {}", fmt::dur(stale)), 11.0, pal.red_text), Pal::alpha(pal.red, 0.14), pal.red_text, None),
                 "No frame from the collector for longer than its stall threshold (max(3×cadence, 5s)). \
                  Numbers on screen are the last ones received."
@@ -207,15 +250,32 @@ pub fn header(app: &App) -> El<'_> {
         .padding(6)
         .style(pal.ghost())
         .on_press(Message::Nav(Screen::Settings));
-    container(
+    let inner: El<'_> = if narrow {
+        let top = row![brand, nav, Space::new().width(Length::Fill), gear]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        let mut second = iced::widget::Row::with_children(pills)
+            .spacing(8)
+            .align_y(Alignment::Center);
+        second = second.push(host_el).push(rec);
+        column![top, second.wrap().vertical_spacing(6)]
+            .spacing(6)
+            .into()
+    } else {
+        let mut left = row![brand, nav].spacing(12).align_y(Alignment::Center);
+        for p in pills {
+            left = left.push(p);
+        }
         row![left, Space::new().width(Length::Fill), host_el, rec, gear]
             .spacing(16)
-            .align_y(Alignment::Center),
-    )
-    .padding([10, 20])
-    .width(Length::Fill)
-    .style(pal.header())
-    .into()
+            .align_y(Alignment::Center)
+            .into()
+    };
+    container(inner)
+        .padding(if narrow { [6, 8] } else { [10, 20] })
+        .width(Length::Fill)
+        .style(pal.header())
+        .into()
 }
 
 /// The replay strip: REPLAY + timestamp, step/seek, back to live.

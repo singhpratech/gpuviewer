@@ -173,6 +173,8 @@ pub enum Message {
     Heartbeat,
     SystemDark(bool),
     Nav(Screen),
+    /// The window was resized to this logical width.
+    Resized(f32),
     SelectDevice(usize),
     Range(Range),
     /// A legend chip: show/hide that series in the main chart.
@@ -209,6 +211,7 @@ pub enum Message {
     ReportSpan(&'static str),
     ReportLoaded(Result<Report, String>),
     SetTheme(ThemePref),
+    SetUiScale(u16),
     SetMemUnits(MemUnits),
     SetTempUnits(TempUnits),
     SetInterval(u64),
@@ -281,7 +284,14 @@ pub struct ReportState {
     pub span: &'static str,
     pub loading: bool,
     pub result: Option<Result<Report, String>>,
+    /// Wall time the shown result was built. A report is a snapshot: it is labeled "as of"
+    /// this time and rebuilt once it is [`REPORT_MAX_AGE_MS`] old while on screen, so it
+    /// cannot sit next to a live-updating timeline and silently disagree.
+    pub loaded_ms: u64,
 }
+
+/// A report on screen older than this is rebuilt on the next heartbeat.
+pub const REPORT_MAX_AGE_MS: u64 = 60_000;
 
 pub struct App {
     pub opts: Options,
@@ -317,6 +327,11 @@ pub struct App {
     pub report: ReportState,
     pub record: Option<RecordData>,
     pub toast: Option<(String, bool, u64)>,
+    /// `?`: the keyboard-shortcut overlay is open (Esc or `?` closes it).
+    pub shortcuts_open: bool,
+    /// The window's logical width (resize events), which the header's layout follows.
+    /// Starts at the opening size main.rs requests.
+    pub win_w: f32,
     /// Tests pin the wall clock.
     pub fixed_now: Option<u64>,
     last_db_poll: u64,
@@ -436,6 +451,8 @@ impl App {
             },
             record: None,
             toast: None,
+            shortcuts_open: false,
+            win_w: crate::WINDOW_SIZE.0,
             fixed_now: None,
             last_db_poll: 0,
             child_restart: ChildRestart::default(),
@@ -588,13 +605,23 @@ impl App {
         };
     }
 
+    /// The interface scale factor iced applies on top of the display's own.
+    pub fn ui_scale(&self) -> f32 {
+        f32::from(self.settings.ui_scale_pct) / 100.0
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             Subscription::run(procs::heartbeat_stream).map(|()| Message::Heartbeat),
+            // `listen` only sees keys no widget captured, so typing in the process filter
+            // never navigates. Ctrl+, (Cmd+, on macOS) opens Settings, as in most apps.
             keyboard::listen().filter_map(|e| match e {
-                keyboard::Event::KeyPressed { key, .. } => Some(Message::Key(key)),
+                keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                    Some(shortcut(key, modifiers))
+                }
                 _ => None,
             }),
+            iced::window::resize_events().map(|(_, size)| Message::Resized(size.width)),
             iced::system::theme_changes()
                 .map(|m| Message::SystemDark(m == iced::theme::Mode::Dark)),
         ];
@@ -624,12 +651,16 @@ impl App {
             }
             Message::Heartbeat => {
                 let now = self.now();
+                let mut task = Task::none();
                 if now.saturating_sub(self.last_db_poll) >= 10_000 {
                     self.last_db_poll = now;
                     self.probe_tray();
                     self.refresh_rec_status();
                     if self.screen == Screen::Live {
                         self.refresh_range(false);
+                    }
+                    if self.screen == Screen::Report && self.report_stale() {
+                        task = self.load_report();
                     }
                     // A running process's record keeps growing: rebuild it.
                     if self.screen == Screen::Record {
@@ -650,9 +681,11 @@ impl App {
                 {
                     self.toast = None;
                 }
+                return task;
             }
             Message::SystemDark(d) => self.system_dark = d,
             Message::Nav(s) => return self.nav(s),
+            Message::Resized(w) => self.win_w = w,
             Message::SelectDevice(i) => {
                 if self.screen == Screen::Replay {
                     self.replay.sel = i;
@@ -753,7 +786,8 @@ impl App {
             }
             Message::ReplayStep(d) => {
                 let (a, b) = self.replay.span.unwrap_or((0, u64::MAX));
-                self.replay.at = self.replay.at.saturating_add_signed(d).clamp(a, b);
+                self.replay.at =
+                    gpuviewer_history::clamp_ms(self.replay.at.saturating_add_signed(d), a, b);
                 self.load_replay();
             }
             Message::ReplayEvent(next) => {
@@ -804,9 +838,14 @@ impl App {
             Message::ReportLoaded(r) => {
                 self.report.loading = false;
                 self.report.result = Some(r);
+                self.report.loaded_ms = self.now();
             }
             Message::SetTheme(t) => {
                 self.settings.theme = t;
+                self.save_settings();
+            }
+            Message::SetUiScale(p) => {
+                self.settings.ui_scale_pct = p;
                 self.save_settings();
             }
             Message::SetMemUnits(u) => {
@@ -921,6 +960,28 @@ impl App {
     }
 
     fn on_key(&mut self, k: Key) -> Task<Message> {
+        // The shortcut overlay is modal: Esc or `?` closes it, nothing else acts under it.
+        if self.shortcuts_open {
+            if matches!(&k, Key::Named(Named::Escape))
+                || matches!(&k, Key::Character(c) if c.as_str() == "?")
+            {
+                self.shortcuts_open = false;
+            }
+            return Task::none();
+        }
+        if let Key::Character(c) = &k {
+            match c.as_str() {
+                "?" => self.shortcuts_open = true,
+                // The header's screens, left to right.
+                "1" => return self.nav(Screen::Live),
+                "2" => return self.nav(Screen::Timeline),
+                "3" => return self.nav(Screen::Replay),
+                "4" => return self.nav(Screen::Report),
+                "o" => return self.nav(Screen::Overview),
+                _ => {}
+            }
+            return Task::none();
+        }
         match k {
             Key::Named(Named::Escape) => match self.screen {
                 Screen::Record | Screen::Settings => self.screen = self.prev_screen,
@@ -994,7 +1055,7 @@ impl App {
                 }
             }
             Screen::Report => {
-                if self.report.result.is_none() && !self.report.loading {
+                if self.report_stale() {
                     return self.load_report();
                 }
             }
@@ -1086,7 +1147,7 @@ impl App {
         }
         r.span = db.span();
         if let Some((a, b)) = r.span {
-            r.at = r.at.clamp(a, b);
+            r.at = gpuviewer_history::clamp_ms(r.at, a, b);
         }
         r.sel = r.sel.min(r.devices.len().saturating_sub(1));
         let at = r.at;
@@ -1152,6 +1213,13 @@ impl App {
             })
             .collect();
         self.timeline.events = db.events(from, end);
+    }
+
+    /// No report yet, or the shown one is older than [`REPORT_MAX_AGE_MS`].
+    fn report_stale(&self) -> bool {
+        !self.report.loading
+            && (self.report.result.is_none()
+                || self.now().saturating_sub(self.report.loaded_ms) >= REPORT_MAX_AGE_MS)
     }
 
     fn load_report(&mut self) -> Task<Message> {
@@ -1247,6 +1315,30 @@ impl App {
             }),
             Message::Exported,
         )
+    }
+}
+
+/// Every keyboard shortcut, as the `?` overlay lists them — keys first. Kept beside the
+/// handlers ([`App::on_key`], [`shortcut`]) so the list cannot drift from what is bound.
+pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("1 · 2 · 3 · 4", "Live · Timeline · Replay · Report"),
+    ("o", "all-GPUs overview"),
+    ("Ctrl+,  (Cmd+, on macOS)", "Settings"),
+    ("↑ ↓", "select a process (Live)"),
+    ("Enter", "open the selected process's record"),
+    ("← →", "step 10 s (Replay)"),
+    ("Esc", "close / back / clear the filter"),
+    ("?", "this list"),
+];
+
+/// A key press → its message: Ctrl+, (Cmd+, on macOS) is Settings; everything else goes
+/// to [`App::on_key`].
+pub(crate) fn shortcut(key: Key, modifiers: keyboard::Modifiers) -> Message {
+    match &key {
+        Key::Character(c) if modifiers.command() && c.as_str() == "," => {
+            Message::Nav(Screen::Settings)
+        }
+        _ => Message::Key(key),
     }
 }
 

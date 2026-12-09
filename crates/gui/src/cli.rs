@@ -27,10 +27,10 @@ pub enum Parsed {
 
 pub fn help_text() -> String {
     format!(
-        "gpuviewer-gui {} — the GPU task manager that remembers\n\n\
+        "gpuviewer-gui {} — {}\n\n\
          Live dashboard, timeline, replay, process records and reports over gpuviewer's\n\
          recording. Recording is the tray's job (gpuviewer-tray is started if it is not\n\
-         running), so closing this window never stops the flight recorder; live data is\n\
+         running), so closing this window never stops the recording; live data is\n\
          the tray's own stream when it serves the same source, else a `gpuviewer --json`\n\
          child of this window.\n\n\
          USAGE: gpuviewer-gui [--mock] [--db <path>] [--no-tray] [--interval <ms>]\n\
@@ -44,7 +44,8 @@ pub fn help_text() -> String {
          \x20                     next to this executable, then PATH)\n\
          \x20 --version, -V       print version and exit\n\
          \x20 --help, -h          show this help",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        gpuviewer_ipc::TAGLINE,
     )
 }
 
@@ -246,6 +247,14 @@ pub fn downloads_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every gpuviewer binary leads with the same one-sentence identity.
+    #[test]
+    fn help_leads_with_the_shared_tagline() {
+        let first = help_text().lines().next().unwrap().to_string();
+        assert!(first.starts_with("gpuviewer-gui "), "{first}");
+        assert!(first.ends_with(gpuviewer_ipc::TAGLINE), "{first}");
+    }
 
     fn opts(a: &[&str]) -> Options {
         match parse(a.iter().map(|s| s.to_string())).unwrap() {

@@ -7,57 +7,31 @@
 //! not data, and keeping it out of the history-db resolver means this crate needs no
 //! path dependency on the history crate.
 
-use std::ffi::OsString;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Where the lock file lives: `$XDG_RUNTIME_DIR` when set (Linux; per-user, tmpfs), else
-/// the temp directory — per-user on macOS and Windows; on a shared `/tmp` the user name
-/// keeps two users' trays apart.
-pub fn lock_path(
-    mock: bool,
-    runtime_dir: Option<OsString>,
-    temp_dir: &Path,
-    user: Option<String>,
-) -> PathBuf {
-    let mode = if mock { "-mock" } else { "" };
-    match runtime_dir.filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d).join(format!("gpuviewer-tray{mode}.lock")),
-        None => {
-            let user = user.filter(|u| !u.is_empty() && !u.contains(['/', '\\']));
-            let suffix = user.map(|u| format!("-{u}")).unwrap_or_default();
-            temp_dir.join(format!("gpuviewer-tray{mode}{suffix}.lock"))
-        }
-    }
-}
+use gpuviewer_ipc::Access;
 
+/// Where the lock file lives: `tray[-mock].lock` in the per-user private state directory
+/// (`gpuviewer_ipc::state_dir` — `$XDG_RUNTIME_DIR/gpuviewer`, else
+/// `<temp>/gpuviewer-<uid>`, created 0700 and refused when another user owns it). Before
+/// 0.3.0 it sat directly in a shared `/tmp`, keyed by `$USER`, where another local user
+/// could pre-create it (a denial of service) and read the launch log.
 pub fn default_lock_path(mock: bool) -> PathBuf {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .ok();
-    #[cfg(target_os = "linux")]
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
-    #[cfg(not(target_os = "linux"))]
-    let runtime = None;
-    lock_path(mock, runtime, &std::env::temp_dir(), user)
+    gpuviewer_ipc::default_tray_lock_path(mock)
 }
 
-/// The exit status for "another tray already holds the lock". Distinct from every
-/// other failure (1 = could not run, 2 = bad arguments): gpuviewer-gui launches the tray
-/// and must tell "one is already recording" apart from "it failed to start".
-pub const ALREADY_RUNNING_EXIT: u8 = 3;
+pub use gpuviewer_ipc::pid_path;
+
+/// The exit status for "another tray already holds the lock" (the shared contract
+/// constant — gpuviewer-gui reads the same one).
+pub use gpuviewer_ipc::ALREADY_RUNNING_EXIT;
 
 /// Held for the process lifetime; dropping it releases the lock.
 #[derive(Debug)]
 pub struct InstanceLock {
     _file: File,
-}
-
-/// The pid note beside the lock (a separate file: on Windows the held lock covers the
-/// lock file's whole range, so others could not read it there). gpuviewer-gui reads it
-/// to offer quitting the tray; it trusts it only while the lock is held.
-pub fn pid_path(lock: &Path) -> PathBuf {
-    lock.with_extension("pid")
 }
 
 impl LockError {
@@ -92,16 +66,15 @@ impl std::fmt::Display for LockError {
 }
 
 pub fn acquire(path: &Path) -> Result<InstanceLock, LockError> {
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
+    // O_NOFOLLOW, 0600, refused if another user owns it (`gpuviewer_ipc`).
+    let file = gpuviewer_ipc::open_private_file(path, Access::Lock)
         .map_err(|e| LockError::Io(path.to_path_buf(), e))?;
     match file.try_lock() {
         Ok(()) => {
             // Best effort: without the note the GUI just cannot offer "quit the tray".
-            let _ = std::fs::write(pid_path(path), format!("{}\n", std::process::id()));
+            if let Ok(mut f) = gpuviewer_ipc::open_private_file(&pid_path(path), Access::Replace) {
+                let _ = writeln!(f, "{}", std::process::id());
+            }
             Ok(InstanceLock { _file: file })
         }
         Err(TryLockError::WouldBlock) => Err(LockError::Held(path.to_path_buf())),
@@ -114,32 +87,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lock_path_prefers_the_runtime_dir() {
-        let tmp = Path::new("/tmp");
-        assert_eq!(
-            lock_path(false, Some("/run/user/1000".into()), tmp, Some("u".into())),
-            PathBuf::from("/run/user/1000/gpuviewer-tray.lock")
-        );
-        assert_eq!(
-            lock_path(true, Some("".into()), tmp, Some("u".into())),
-            tmp.join("gpuviewer-tray-mock-u.lock"),
-            "empty runtime dir counts as unset; mock gets its own lock"
-        );
-        assert_eq!(
-            lock_path(false, None, tmp, Some("../evil".into())),
-            tmp.join("gpuviewer-tray.lock"),
-            "a user name with a path separator is not spliced into a path"
-        );
+    fn the_lock_lives_in_the_private_state_dir() {
+        let lock = default_lock_path(false);
+        assert_eq!(lock.parent().unwrap(), gpuviewer_ipc::state_dir());
+        assert_ne!(lock, default_lock_path(true), "mock gets its own lock");
+    }
+
+    /// Another user's squatted lock file (or a symlink planted in its place) is refused,
+    /// never followed or truncated.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_symlink_lock_is_refused() {
+        let dir = std::env::temp_dir().join(format!("gpv-tray-squat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let lock = dir.join("state").join("tray.lock");
+        gpuviewer_ipc::prepare_private_dir(lock.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&victim, &lock).unwrap();
+        assert!(matches!(acquire(&lock), Err(LockError::Io(..))));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The single-instance contract: a second acquire fails while the first is held, and
     /// succeeds once it is released.
     #[test]
     fn second_instance_is_refused_until_the_first_releases() {
-        let path = std::env::temp_dir().join(format!(
-            "gpuviewer-tray-test-{}-instance.lock",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("gpv-tray-inst-{}", std::process::id()));
+        let path = dir.join("tray.lock");
         let first = acquire(&path).unwrap();
         assert_eq!(
             std::fs::read_to_string(pid_path(&path)).unwrap().trim(),
@@ -165,7 +141,6 @@ mod tests {
         drop(first);
         let again = acquire(&path).unwrap();
         drop(again);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(pid_path(&path));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

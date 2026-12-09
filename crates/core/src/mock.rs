@@ -129,7 +129,15 @@ pub struct MockBackend {
     train: TrainSim,
     desktop: DesktopSim,
     intel: IntelSim,
+    /// The "idle desktop" scenario ([`MockBackend::idle`]): every device parked.
+    idle: bool,
 }
+
+/// Environment switch for the idle scenario under `--mock`: `GPV_MOCK_SCENARIO=idle`.
+/// A test and measurement hook — the adaptive-backoff contract test and
+/// `tools/bench-idle.sh` need an all-idle machine, which the story-telling default sim
+/// (busy by design) never is. Any other value, or unset, is the default sim.
+pub const MOCK_SCENARIO_ENV: &str = "GPV_MOCK_SCENARIO";
 
 impl MockBackend {
     pub fn new() -> Self {
@@ -170,6 +178,41 @@ impl MockBackend {
                 temp_c: 41.0,
                 engines: [0.0; 5],
             },
+            idle: false,
+        }
+    }
+
+    /// Every device parked: <2% util, steady VRAM and clocks, no compute holders — an idle
+    /// desktop. What the adaptive backoff exists for.
+    pub fn idle() -> Self {
+        Self {
+            idle: true,
+            ..Self::new()
+        }
+    }
+
+    /// [`MockBackend::new`], or [`MockBackend::idle`] when [`MOCK_SCENARIO_ENV`] says so.
+    pub fn from_env() -> Self {
+        match std::env::var(MOCK_SCENARIO_ENV).as_deref() {
+            Ok("idle") => Self::idle(),
+            _ => Self::new(),
+        }
+    }
+
+    fn parked(&self, ts_ms: u64, i: usize) -> DynamicSample {
+        DynamicSample {
+            ts_ms,
+            util_pct: Some(1.0),
+            mem_used_bytes: Some([600, 450, 300][i] << 20),
+            power_mw: Some([22_000, 14_000, 9_000][i]),
+            temp_c: Some([38.0, 41.0, 36.0][i]),
+            fan_pct: Some(0.0),
+            sm_clock_mhz: Some([210, 25, 300][i]),
+            mem_clock_mhz: Some([405, 96, 400][i]),
+            encoder_pct: Some(0.0),
+            decoder_pct: Some(0.0),
+            throttle: Some(ThrottleReasons::default()),
+            ..Default::default()
         }
     }
 }
@@ -273,6 +316,12 @@ impl GpuBackend for MockBackend {
 
     fn refresh_dynamic(&mut self, dev: &DeviceId) -> Result<DynamicSample, BackendError> {
         let ts = now_ms();
+        if self.idle {
+            return match self.ids.iter().position(|i| i == dev) {
+                Some(i) => Ok(self.parked(ts, i)),
+                None => Err(BackendError::DeviceNotFound(dev.clone())),
+            };
+        }
         if *dev == self.ids[0] {
             Ok(self.train.step(ts))
         } else if *dev == self.ids[1] {
@@ -285,6 +334,13 @@ impl GpuBackend for MockBackend {
     }
 
     fn refresh_processes(&mut self, dev: &DeviceId) -> Result<Vec<ProcessSample>, BackendError> {
+        if self.idle {
+            return if self.ids.contains(dev) {
+                Ok(Vec::new())
+            } else {
+                Err(BackendError::DeviceNotFound(dev.clone()))
+            };
+        }
         if *dev == self.ids[0] {
             Ok(self.train.processes())
         } else if *dev == self.ids[1] {
@@ -417,6 +473,10 @@ impl TrainSim {
                 user: Some("alice".into()),
                 // Launched before the session began — its start predates the first tick.
                 start_ms: Some(first.saturating_sub(PREEXISTING_MS)),
+                ppid: Some(4400),
+                host_mem_bytes: Some(14 * GIB + 200 * 1024 * 1024),
+                enc_pct: Some(0.0),
+                dec_pct: Some(0.0),
             },
             ProcessSample {
                 pid: 1203,
@@ -429,6 +489,10 @@ impl TrainSim {
                 cmdline: None,
                 user: Some("root".into()),
                 start_ms: Some(first.saturating_sub(3 * PREEXISTING_MS)),
+                ppid: Some(1150),
+                host_mem_bytes: Some(180 * 1024 * 1024),
+                enc_pct: Some(0.0),
+                dec_pct: Some(0.0),
             },
         ]
     }
@@ -505,6 +569,10 @@ impl DesktopSim {
             cmdline: None,
             user: Some("alice".into()),
             start_ms: Some(self.first_ts.unwrap_or(0).saturating_sub(PREEXISTING_MS)),
+            ppid: Some(950),
+            host_mem_bytes: Some(420 * 1024 * 1024),
+            enc_pct: None,
+            dec_pct: None,
         }];
         if self.ollama_present {
             v.push(ProcessSample {
@@ -520,6 +588,10 @@ impl DesktopSim {
                 cmdline: Some("ollama serve".into()),
                 user: Some("ollama".into()),
                 start_ms: Some(self.ollama_started_ms),
+                ppid: Some(1),
+                host_mem_bytes: Some(2 * GIB + 100 * 1024 * 1024),
+                enc_pct: None,
+                dec_pct: None,
             });
         }
         v
@@ -640,6 +712,10 @@ impl IntelSim {
             cmdline: Some("blender scenes/shot_040.blend".into()),
             user: Some("alice".into()),
             start_ms: Some(first.saturating_sub(PREEXISTING_MS / 2)),
+            ppid: Some(5200),
+            host_mem_bytes: Some(GIB + 800 * 1024 * 1024),
+            enc_pct: None,
+            dec_pct: None,
         }];
         if let Some((pid, started)) = self.ffmpeg {
             v.push(ProcessSample {
@@ -655,6 +731,10 @@ impl IntelSim {
                 ),
                 user: Some("media".into()),
                 start_ms: Some(started),
+                ppid: Some(6000),
+                host_mem_bytes: Some(240 * 1024 * 1024),
+                enc_pct: None,
+                dec_pct: None,
             });
         }
         v

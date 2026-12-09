@@ -148,9 +148,11 @@ pub fn launch_tray(bin: Option<PathBuf>, args: Vec<String>, log: Option<PathBuf>
     let Some(bin) = bin else {
         return TrayLaunch::NotFound;
     };
+    // In the private state dir, O_NOFOLLOW, 0600, owner-checked (`gpuviewer_ipc`): the
+    // log carries the tray's stderr, and a planted symlink must not redirect the write.
     let stderr = log
         .as_deref()
-        .and_then(|p| std::fs::File::create(p).ok())
+        .and_then(|p| gpuviewer_ipc::open_private_file(p, gpuviewer_ipc::Access::Replace).ok())
         .map_or_else(Stdio::null, Stdio::from);
     let mut cmd = command(&bin);
     cmd.args(&args)
@@ -181,7 +183,16 @@ pub fn launch_tray(bin: Option<PathBuf>, args: Vec<String>, log: Option<PathBuf>
             Ok(Some(s)) => {
                 let why = log
                     .as_deref()
-                    .and_then(|p| std::fs::read(p).ok())
+                    .and_then(|p| {
+                        use std::io::Read;
+                        let mut b = Vec::new();
+                        gpuviewer_ipc::open_private_file(p, gpuviewer_ipc::Access::Read)
+                            .ok()?
+                            .take(64 * 1024)
+                            .read_to_end(&mut b)
+                            .ok()?;
+                        Some(b)
+                    })
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .and_then(|t| {
                         t.lines()

@@ -9,6 +9,9 @@
     },
     {
       "$ref": "#/$defs/eventLine"
+    },
+    {
+      "$ref": "#/$defs/reportLine"
     }
   ],
   "$defs": {
@@ -19,7 +22,8 @@
         "type",
         "ts_ms",
         "devices",
-        "host"
+        "host",
+        "cadence_ms"
       ],
       "properties": {
         "v": {
@@ -49,6 +53,11 @@
             }
           ],
           "description": "Whole-host CPU/RAM this tick (additive). null when the host could not be read at all \u2014 an object is only emitted when at least one metric was observed."
+        },
+        "cadence_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Sleep before the next frame, ms: the interval, or up to 5x it (<= 10 s) under adaptive idle backoff. Judge staleness against max(3*cadence_ms, 5 s). Additive (0.3.0)."
         }
       }
     },
@@ -385,7 +394,11 @@
         "container",
         "cmdline",
         "user",
-        "start_ms"
+        "start_ms",
+        "ppid",
+        "host_mem_bytes",
+        "enc_pct",
+        "dec_pct"
       ],
       "properties": {
         "pid": {
@@ -452,6 +465,38 @@
           ],
           "minimum": 0,
           "description": "Process start time, unix epoch ms, from the OS's own record of the process \u2014 not when gpuviewer first saw it. null when unreadable."
+        },
+        "ppid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Parent pid (/proc/<pid>/stat). null when unreadable. Additive (0.3.0)."
+        },
+        "host_mem_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Host (CPU-side) resident memory, bytes. Never GPU memory. Additive (0.3.0)."
+        },
+        "enc_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Per-process video encoder share, percent (NVML, Linux). Additive (0.3.0)."
+        },
+        "dec_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Per-process video decoder share, percent (NVML, Linux). Additive (0.3.0)."
         }
       }
     },
@@ -648,6 +693,129 @@
           "type": [
             "string",
             "null"
+          ]
+        }
+      }
+    },
+    "reportLine": {
+      "type": "object",
+      "description": "The single object `gpuviewer report --json` prints. Not part of the --json stream.",
+      "required": [
+        "v",
+        "type",
+        "from_ms",
+        "to_ms",
+        "devices",
+        "events"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "type": {
+          "const": "report"
+        },
+        "from_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "to_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reportDevice"
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "ts_ms",
+              "device",
+              "kind",
+              "severity",
+              "confidence",
+              "title",
+              "evidence"
+            ]
+          }
+        }
+      }
+    },
+    "reportDevice": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "has_samples",
+        "util_avg_pct",
+        "util_max_pct",
+        "temp_max_c",
+        "mem_max_bytes",
+        "throttle_buckets",
+        "throttle_observed_buckets",
+        "bucket_s"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "has_samples": {
+          "type": "boolean"
+        },
+        "util_avg_pct": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "util_max_pct": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "temp_max_c": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mem_max_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "throttle_buckets": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Buckets with throttling observed. null when throttling was never observable in the window \u2014 never 0 for 'unknown'."
+        },
+        "throttle_observed_buckets": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bucket_s": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "enum": [
+            10,
+            60,
+            null
           ]
         }
       }

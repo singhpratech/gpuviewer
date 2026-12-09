@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::model::{fmt_bytes, DeviceId, DynamicSample, ProcessSample, ThrottleReasons};
+use crate::model::{
+    fmt_bytes, DeviceId, DynamicSample, ProcessKind, ProcessSample, ThrottleReasons,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,10 +581,15 @@ fn idle_gap_events(
         return;
     }
     // Gap opens. Capture who is attached with a real allocation right now; only they
-    // can anchor the "stayed attached" claim when the gap ends.
+    // can anchor the "stayed attached" claim when the gap ends. A GRAPHICS-only holder
+    // (the compositor, Xorg, a browser's GPU process) never anchors it: those hold VRAM
+    // for the whole session and idle whenever the screen is still, so a "dataloader or
+    // checkpoint stall" blamed on gnome-shell is confidently wrong. Compute, C+G and
+    // Unknown (fdinfo sources that cannot tell) still qualify.
     let holders: HashMap<u32, (String, u64)> = st
         .procs
         .values()
+        .filter(|p| p.kind != ProcessKind::Graphics)
         .filter_map(|p| {
             let mem = p.mem_bytes?;
             (mem >= IDLE_HOLDER_MIN_BYTES).then(|| (p.pid, (p.name.clone(), mem)))
@@ -627,6 +634,9 @@ fn hang_events(
     let candidate = st
         .procs
         .values()
+        // Graphics-only holders (compositor, display server) sit idle on a still screen
+        // by design — "likely hung" about gnome-shell would be confidently wrong.
+        .filter(|p| p.kind != ProcessKind::Graphics)
         .filter(|p| p.mem_bytes.unwrap_or(0) >= HANG_HOLDER_MIN_BYTES)
         .filter(|p| p.util_pct.map(|u| u <= HANG_PROC_UTIL_PCT).unwrap_or(true))
         .max_by_key(|p| p.mem_bytes.unwrap_or(0));
@@ -722,7 +732,11 @@ fn spillover_events(
             if st.procs.contains_key(pid) || st.spillovers.contains_key(pid) {
                 continue;
             }
-            if p.mem_bytes.unwrap_or(0) >= SPILLOVER_HOLDER_MIN_BYTES {
+            // A graphics-only client (a browser GPU process, a game) is not a compute
+            // job that "fell back to the CPU"; only compute-capable holders qualify.
+            if p.kind != ProcessKind::Graphics
+                && p.mem_bytes.unwrap_or(0) >= SPILLOVER_HOLDER_MIN_BYTES
+            {
                 st.spillovers.insert(
                     *pid,
                     Spillover {
@@ -1130,7 +1144,6 @@ mod tests {
     //! these mirror its synthetic 1 Hz trace style.
 
     use super::*;
-    use crate::model::ProcessKind;
 
     /// A 1 Hz sample whose util may be absent — exercises the coverage-floor paths.
     fn opt_sample(ts_ms: u64, util_pct: Option<f32>) -> DynamicSample {
@@ -1181,6 +1194,10 @@ mod tests {
             cmdline: None,
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         }
     }
 

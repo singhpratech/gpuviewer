@@ -17,41 +17,20 @@
 //!   created the name first makes us refuse to serve, never join its pipe) and
 //!   `PIPE_REJECT_REMOTE_CLIENTS`.
 //!
-//! The viewer side (`crates/gui/src/livesource.rs`) mirrors the naming and verifies
-//! ownership again from its end.
+//! The naming and the identity primitives live in `gpuviewer_ipc`, shared with the
+//! viewer side (`crates/gui/src/livesource.rs`), which verifies ownership again from its
+//! end.
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::broadcast::Hub;
 
-/// The socket's file name within its directory (Unix).
-#[cfg_attr(not(unix), allow(dead_code))]
-pub fn socket_name(mock: bool) -> &'static str {
-    if mock {
-        "live-mock.sock"
-    } else {
-        "live.sock"
-    }
-}
-
-/// The directory holding the socket: `$XDG_RUNTIME_DIR/gpuviewer` when the runtime dir
-/// is set and non-empty, else `<temp>/gpuviewer-<uid>` (the uid keeps users apart on a
-/// shared `/tmp`; ownership is verified, so a squatter's directory is refused).
-#[cfg_attr(not(unix), allow(dead_code))]
-pub fn socket_dir(runtime_dir: Option<std::ffi::OsString>, temp_dir: &Path, uid: u32) -> PathBuf {
-    match runtime_dir.filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d).join("gpuviewer"),
-        None => temp_dir.join(format!("gpuviewer-{uid}")),
-    }
-}
-
-/// Windows: the pipe name for a user SID string (`S-1-5-21-…`).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn pipe_name(sid: &str, mock: bool) -> String {
-    let mode = if mock { "-mock" } else { "" };
-    format!(r"\\.\pipe\gpuviewer-live-{sid}{mode}")
-}
+// Naming, the private directory, and the identity checks are the shared contract in
+// `gpuviewer_ipc` — the window (crates/gui/src/livesource.rs) uses the very same code.
+#[cfg(unix)]
+use gpuviewer_ipc::socket_name;
 
 /// A running endpoint. Dropping it (or [`Server::stop`]) stops accepting, closes the
 /// hub, and removes the socket file.
@@ -121,87 +100,20 @@ mod imp {
     use super::*;
     use crate::broadcast::Sink;
     use std::io::{self, Write as _};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
 
-    pub fn euid() -> u32 {
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        unsafe { libc::geteuid() }
-    }
-
-    /// The uid of the process on the other end of a connected Unix socket.
-    pub fn peer_uid(s: &UnixStream) -> io::Result<u32> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            // SAFETY: getsockopt writes at most `len` bytes into `cred`, a plain C struct.
-            let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-            let r = unsafe {
-                libc::getsockopt(
-                    s.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_PEERCRED,
-                    (&mut cred as *mut libc::ucred).cast(),
-                    &mut len,
-                )
-            };
-            if r != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(cred.uid)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            let (mut uid, mut gid) = (0, 0);
-            // SAFETY: plain FFI; both out-pointers are valid for the call.
-            if unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(uid)
-        }
-    }
+    pub use gpuviewer_ipc::{euid, peer_uid};
 
     pub fn default_path(mock: bool) -> PathBuf {
-        #[cfg(target_os = "linux")]
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
-        #[cfg(not(target_os = "linux"))]
-        let runtime = None;
-        socket_dir(runtime, &std::env::temp_dir(), euid()).join(socket_name(mock))
+        gpuviewer_ipc::state_dir().join(socket_name(mock))
     }
 
-    /// Create the socket directory 0700, or accept an existing one only if it is a real
-    /// directory (not a symlink) owned by us; group/other bits on our own directory are
-    /// stripped.
+    /// The socket directory: 0700, a real directory, owned by us (`gpuviewer_ipc`).
     pub fn prepare_dir(dir: &Path) -> io::Result<()> {
-        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        let md = std::fs::symlink_metadata(dir)?;
-        if !md.is_dir() {
-            return Err(io::Error::other(format!(
-                "{} exists and is not a directory",
-                dir.display()
-            )));
-        }
-        if md.uid() != euid() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} is owned by uid {}, not us — refusing to serve there",
-                    dir.display(),
-                    md.uid()
-                ),
-            ));
-        }
-        if md.mode() & 0o077 != 0 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
+        gpuviewer_ipc::prepare_private_dir(dir)
     }
 
     /// A socket file already at `path`: removed only when it is a socket we own that
@@ -318,13 +230,9 @@ mod imp {
         INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-        TOKEN_USER,
-    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{
         WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND,
     };
@@ -332,9 +240,7 @@ mod imp {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
-    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     fn wide(s: &str) -> Vec<u16> {
@@ -352,41 +258,8 @@ mod imp {
         }
     }
 
-    /// The current user's SID as a string (`S-1-5-21-…`).
-    pub fn user_sid_string() -> io::Result<String> {
-        // SAFETY: every out-pointer is valid for its call; the token handle is closed by
-        // `Owned`; the buffer is sized by the first GetTokenInformation call and kept
-        // alive (and u64-aligned) while the SID inside it is read.
-        unsafe {
-            let mut token: HANDLE = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let token = Owned(token);
-            let mut len = 0u32;
-            GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut len);
-            if len == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-            if GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut s: *mut u16 = std::ptr::null_mut();
-            if ConvertSidToStringSidW(user.User.Sid, &mut s) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut n = 0;
-            while *s.add(n) != 0 {
-                n += 1;
-            }
-            let out = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
-            LocalFree(s.cast());
-            Ok(out)
-        }
-    }
+    use gpuviewer_ipc::pipe_name;
+    use gpuviewer_ipc::win::user_sid_string;
 
     /// Owner = the user, DACL = protected, one ACE granting the user full access.
     struct Descriptor(PSECURITY_DESCRIPTOR);
@@ -614,37 +487,6 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// Mirrored verbatim in crates/gui/src/livesource.rs: the viewer must look exactly
-    /// where the tray serves.
-    #[test]
-    fn endpoint_naming_is_pinned() {
-        assert_eq!(socket_name(false), "live.sock");
-        assert_eq!(socket_name(true), "live-mock.sock");
-        assert_eq!(
-            socket_dir(Some("/run/user/1000".into()), Path::new("/tmp"), 1000),
-            PathBuf::from("/run/user/1000/gpuviewer")
-        );
-        assert_eq!(
-            socket_dir(Some("".into()), Path::new("/tmp"), 1000),
-            PathBuf::from("/tmp/gpuviewer-1000"),
-            "an empty runtime dir counts as unset"
-        );
-        assert_eq!(
-            socket_dir(None, Path::new("/var/folders/x/T"), 501),
-            PathBuf::from("/var/folders/x/T/gpuviewer-501")
-        );
-        assert_eq!(
-            pipe_name("S-1-5-21-1-2-3-1001", false),
-            r"\\.\pipe\gpuviewer-live-S-1-5-21-1-2-3-1001"
-        );
-        assert_eq!(
-            pipe_name("S-1-5-21-1-2-3-1001", true),
-            r"\\.\pipe\gpuviewer-live-S-1-5-21-1-2-3-1001-mock"
-        );
-    }
-
     #[cfg(unix)]
     mod unix {
         use super::super::*;
@@ -807,12 +649,6 @@ mod tests {
             assert!(n.is_ok(), "EOF, not a hang: {n:?}");
             srv.stop();
             let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn our_own_peer_uid_is_seen() {
-            let (a, _b) = UnixStream::pair().unwrap();
-            assert_eq!(imp::peer_uid(&a).unwrap(), imp::euid());
         }
     }
 }

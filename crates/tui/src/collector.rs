@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpuviewer_core::{
-    all_backends, normalize_pci_id, now_ms, Confidence, DeviceId, DynamicSample, Event,
-    EventEngine, EventKind, GpuBackend, HostSample, HostSampler, ProcessSample, Severity,
-    StaticInfo,
+    all_backends, now_ms, Confidence, DeviceId, DynamicSample, Event, EventEngine, EventKind,
+    GpuBackend, HostSample, HostSampler, ProcessSample, Severity, StaticInfo,
 };
 use gpuviewer_history::{
     BackgroundRecorder, DataSource, HistoryStore, Recorder, SqliteStore, StoreError,
@@ -677,42 +676,27 @@ impl Engine {
     ) -> Self {
         let mut devices = Vec::new();
         let mut event_engine = EventEngine::new();
-        // Normalized PCI address → name of the backend that registered it first.
-        let mut seen_pci: HashMap<String, &'static str> = HashMap::new();
-
-        for (bi, b) in backends.iter_mut().enumerate() {
-            for id in b.devices() {
-                // Cross-backend dedupe by PCI address (settled CLAUDE.md decision). First
-                // backend wins: registry order is nvidia → amd → intel, so the richest
-                // source for a device is canonical.
-                let pci_key = normalize_pci_id(&id.0);
-                if let Some(key) = &pci_key {
-                    if let Some(first) = seen_pci.get(key.as_str()) {
-                        eprintln!(
-                            "gpuviewer: {id} ({}) duplicates a device already registered by {first}; skipping",
-                            b.name()
-                        );
-                        continue;
-                    }
-                }
-                match b.static_info(&id) {
-                    Ok(info) => {
-                        if let Some(key) = pci_key {
-                            seen_pci.insert(key, b.name());
-                        }
-                        event_engine.register_device(id.clone(), format!("GPU{}", devices.len()));
-                        event_engine.register_pcie_max(
-                            id.clone(),
-                            info.pcie_max_gen,
-                            info.pcie_max_width,
-                        );
-                        devices.push((bi, id, info));
-                    }
-                    Err(e) => {
-                        eprintln!("gpuviewer: skipping {id} ({}): {e}", b.name());
-                    }
+        // Discovery + cross-backend PCI dedupe live in core (`discover_devices` — the
+        // function the registry-dedupe tests drive): first backend in registry order wins.
+        let (kept, skipped) = gpuviewer_core::discover_devices(&mut backends);
+        for skip in skipped {
+            match skip {
+                gpuviewer_core::DiscoverySkip::Duplicate(name, id, first) => eprintln!(
+                    "gpuviewer: {id} ({name}) duplicates a device already registered by {first}; skipping"
+                ),
+                gpuviewer_core::DiscoverySkip::NoInfo(name, id, e) => {
+                    eprintln!("gpuviewer: skipping {id} ({name}): {e}")
                 }
             }
+        }
+        for d in kept {
+            event_engine.register_device(d.id.clone(), format!("GPU{}", devices.len()));
+            event_engine.register_pcie_max(
+                d.id.clone(),
+                d.info.pcie_max_gen,
+                d.info.pcie_max_width,
+            );
+            devices.push((d.backend, d.id, d.info));
         }
 
         let mock_in_use = backends.iter().any(|b| b.name() == "mock");
@@ -1502,6 +1486,22 @@ pub struct EventSink {
     warned: bool,
 }
 
+/// An event string made inert for `cmd.exe`: every character cmd treats specially when a
+/// `%VAR%` expansion lands on its command line (`& | < > ^ % ! ( ) "` and line breaks) is
+/// removed, a double quote becomes a single one. What remains reads the same ("python
+/// pid 4521 attached") but cannot chain, redirect, or re-expand. Pure, so it is tested on
+/// every OS even though only the Windows hook path applies it.
+pub fn cmd_safe(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '&' | '|' | '<' | '>' | '^' | '%' | '!' | '(' | ')' => None,
+            '"' => Some('\''),
+            c if c.is_control() => Some(' '),
+            c => Some(c),
+        })
+        .collect()
+}
+
 /// At most this many `--on-event` spawns per rolling minute.
 const SINK_MAX_PER_MIN: usize = 60;
 
@@ -1581,17 +1581,46 @@ impl EventSink {
             c.args(["-c", &self.cmd]);
             c
         };
+        // Event text is attacker-influenced: titles carry PROCESS NAMES, and any local
+        // user can name a process `x & calc`. Under `cmd /C`, `%GPV_EVENT_TITLE%` is
+        // expanded into the command line BEFORE cmd parses it, so a raw title would be
+        // executed. On Windows every text value is therefore stripped of cmd's
+        // metacharacters ([`cmd_safe`]), and the exact event is offered only where no
+        // shell parses it: as JSON on the hook's stdin. (`sh -c "$VAR"` never re-parses
+        // a variable's value, so Unix keeps the exact strings and GPV_EVENT_JSON.)
+        let text = |s: &str| -> String {
+            if cfg!(windows) {
+                cmd_safe(s)
+            } else {
+                s.to_string()
+            }
+        };
         command
             .env("GPV_EVENT_KIND", env_token(event.kind))
             .env("GPV_EVENT_SEVERITY", env_token(event.severity))
             .env("GPV_EVENT_CONFIDENCE", env_token(event.confidence))
-            .env("GPV_EVENT_TITLE", &event.title)
-            .env("GPV_EVENT_EVIDENCE", &event.evidence)
-            .env("GPV_EVENT_DEVICE", &event.device.0)
-            .env("GPV_EVENT_TS_MS", event.ts_ms.to_string())
-            .env("GPV_EVENT_JSON", json);
+            .env("GPV_EVENT_TITLE", text(&event.title))
+            .env("GPV_EVENT_EVIDENCE", text(&event.evidence))
+            .env("GPV_EVENT_DEVICE", text(&event.device.0))
+            .env("GPV_EVENT_TS_MS", event.ts_ms.to_string());
+        if !cfg!(windows) {
+            command.env("GPV_EVENT_JSON", &json);
+        }
+        // stdin carries the event as one JSON line — and is never the TUI's terminal: an
+        // inherited tty stdin let a hook (`read`, an ssh prompt) steal keystrokes.
+        command.stdin(std::process::Stdio::piped());
         match command.spawn() {
-            Ok(child) => {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    // Off-thread: a hook that never reads must not block the collector
+                    // once the pipe buffer is full. EPIPE from a hook that exited without
+                    // reading is expected and ignored.
+                    let line = format!("{json}\n");
+                    std::thread::spawn(move || {
+                        use std::io::Write;
+                        let _ = stdin.write_all(line.as_bytes());
+                    });
+                }
                 self.window.push(now);
                 self.children.push((child, now));
             }
@@ -2238,6 +2267,10 @@ mod tests {
             cmdline: None,
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         }
     }
 
@@ -3067,7 +3100,18 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        inherited.try_lock().expect("nobody else holds it");
+        // The same fork-inheritance window this test is about can hit THIS acquire: a
+        // sibling test thread forking a child (e.g. the proc_signal tests' `sleep`) holds
+        // the just-dropped engine's fd for a few microseconds. Wait it out the same way.
+        let mut held = false;
+        for _ in 0..500 {
+            if inherited.try_lock().is_ok() {
+                held = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(held, "nobody else holds it (after the fork window)");
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
             drop(inherited);
@@ -4456,6 +4500,85 @@ mod tests {
         cleanup_db(&path);
     }
 
+    /// A local user can name a process `x & calc`; its name lands in event titles. On
+    /// Windows the hook sees a value with every cmd metacharacter removed.
+    #[test]
+    fn cmd_safe_neutralizes_cmd_metacharacters() {
+        let hostile = "evil&calc|x>out<in^%PATH%!v!(a)\"q\"\r\nnext";
+        let safe = cmd_safe(hostile);
+        for c in ['&', '|', '<', '>', '^', '%', '!', '(', ')', '"', '\r', '\n'] {
+            assert!(!safe.contains(c), "{c:?} survived in {safe:?}");
+        }
+        assert!(safe.starts_with("evilcalc") && safe.contains("PATH") && safe.contains("'q'"));
+        assert_eq!(
+            cmd_safe("python (pid 4521) attached to GPU0"),
+            "python pid 4521 attached to GPU0"
+        );
+    }
+
+    /// End to end on the real shell: a title carrying a command-chaining payload is
+    /// handed to the hook, which echoes it. The payload must never run (no marker file)
+    /// and the hook must still receive the exact event as JSON on stdin.
+    #[test]
+    fn on_event_hook_cannot_be_injected_through_a_process_name() {
+        let dir =
+            std::env::temp_dir().join(format!("gpv-inject-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.txt");
+        let stdin_copy = dir.join("stdin.json");
+        let pwned = dir.join("pwned");
+        #[cfg(windows)]
+        let (cmd, payload) = (
+            format!(
+                "echo %GPV_EVENT_TITLE%> \"{}\" & more > \"{}\"",
+                out.display(),
+                stdin_copy.display()
+            ),
+            format!("evil & echo x > \"{}\" & rem", pwned.display()),
+        );
+        #[cfg(not(windows))]
+        let (cmd, payload) = (
+            format!(
+                "echo \"$GPV_EVENT_TITLE\" > \"{}\"; cat > \"{}\"",
+                out.display(),
+                stdin_copy.display()
+            ),
+            format!(
+                "evil; touch \"{}\"; $(touch \"{}\")",
+                pwned.display(),
+                pwned.display()
+            ),
+        );
+        let mut sink = EventSink::new(cmd);
+        let ev = Event {
+            ts_ms: 7,
+            device: DeviceId("0000:01:00.0".into()),
+            kind: EventKind::ProcessAttached,
+            severity: Severity::Info,
+            confidence: Confidence::Fact,
+            title: payload.clone(),
+            evidence: "e".into(),
+        };
+        sink.fire(&ev);
+        sink.wait_all();
+        let mut got = String::new();
+        for _ in 0..500 {
+            got = std::fs::read_to_string(&stdin_copy).unwrap_or_default();
+            if !got.trim().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pwned.exists(), "the payload in a process name executed");
+        assert!(std::fs::read_to_string(&out).unwrap().contains("evil"));
+        let parsed: Event = serde_json::from_str(got.trim()).expect("event JSON on stdin");
+        assert_eq!(
+            parsed.title, payload,
+            "stdin carries the exact, unsanitized event"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn event_sink_rate_caps_spawns_per_minute() {
         let mut sink = EventSink::new("true".into());
@@ -4657,6 +4780,10 @@ pub(crate) mod scale {
                     )),
                     user: Some("alice".into()),
                     start_ms: Some(ts - 5_000),
+                    ppid: None,
+                    host_mem_bytes: None,
+                    enc_pct: None,
+                    dec_pct: None,
                 })
                 .collect())
         }

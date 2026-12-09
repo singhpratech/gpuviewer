@@ -64,7 +64,7 @@ asserts the output against this contract.
 One per collection tick. Example (wrapped for readability — the stream never wraps):
 
 ```json
-{"v":1,"type":"frame","ts_ms":1780000000000,"devices":[
+{"v":1,"type":"frame","ts_ms":1780000000000,"cadence_ms":1000,"devices":[
   {"id":"0000:01:00.0","name":"GeForce RTX 4090","mem_total_bytes":25769803776,
    "sample":{"ts_ms":1780000000000,"util_pct":97.2,"util_engine":null,
              "mem_used_bytes":21354232313,
@@ -94,6 +94,7 @@ One per collection tick. Example (wrapped for readability — the stream never w
 | `ts_ms`   | integer   | no       | Unix epoch milliseconds. One timestamp per collection frame — all devices in this line were sampled in the same tick. |
 | `devices` | array of device objects | no | One entry per registered device, in stable order. May be empty if no device answered. |
 | `host`    | object    | yes      | Whole-host CPU/RAM for this tick (below) — the CPU side a GPU stall is read against. The key is always present; `null` when the host could not be read at all (an object is only emitted when at least one of its metrics was observed). Additive. |
+| `cadence_ms` | integer | no      | The sleep the collector takes before the NEXT frame, ms. Equal to `--interval` normally; once every device has idled for 60 consecutive ticks the adaptive backoff stretches it to 5× the interval (at most 10 s), and any activity snaps it back. `ts_ms` is always the real sample time — a backed-off gap is a real gap — and this field is how a consumer tells a deliberate stretched gap from a stall: judge staleness against `max(3 × cadence_ms, 5 s)`. `--no-backoff` pins it to the interval. Additive (0.3.0). |
 
 ### Device object
 
@@ -167,6 +168,9 @@ means the source does not expose it — never a default.
 | `cmdline`   | string    | yes      | Command line, e.g. `"python train.py --config big.yaml"`: argv0 reduced to its basename, values of secret-looking arguments (`--*token*`, `--password`, `*_API_KEY=`, URL userinfo) replaced with `***`, capped at 240 characters. `null` when unreadable (another user's process, a kernel thread) and on Windows/macOS today. Additive. |
 | `user`      | string    | yes      | Owning user's name, resolved from the process's uid. `null` when unreadable or unresolvable — never a guessed name. Additive. |
 | `start_ms`  | integer   | yes      | Process start time, epoch ms, from the OS's own record of the process (e.g. `/proc/<pid>/stat`) — **not** when gpuviewer first saw it, so a process older than the session is never implied to have started with it. `null` when unreadable. Additive. |
+| `ppid`      | integer   | yes      | Parent process id (`/proc/<pid>/stat`), the edge of the TUI's process tree. `null` when unreadable and on Windows/macOS today. Additive (0.3.0). |
+| `host_mem_bytes` | integer | yes   | The process's HOST (CPU-side) resident memory, bytes (`/proc/<pid>/statm`). Never GPU memory, never added to `mem_bytes`. `null` when unreadable and on Windows/macOS today. Additive (0.3.0). |
+| `enc_pct` / `dec_pct` | number | yes | This process's share of the video encoder / decoder, percent (NVML per-process utilization samples, Linux only). Same weak-under-concurrency semantics as `util_pct`. `null` on every other source. Additive (0.3.0). |
 
 ### Host object
 
@@ -227,6 +231,31 @@ Emitted today:
 | `pcie_link_degraded` | likely | The GPU stayed ≥50% busy for an unbroken minute while its PCIe link generation sat below the reported maximum. Only the generation is judged (see `pcie_width`), only under load (idle downclocking is normal), and it narrates once per episode. A riser, a loose seat, or signal integrity are the usual causes — never asserted. Additive. |
 | `ecc_error` | fact | The uncorrectable-ECC counter rose (Critical), or was already non-zero at the session's first observation (Warning). Straight from the driver counter. Additive. |
 | `xid_error` | fact | The NVIDIA kernel driver logged an Xid error for this device; the title quotes the driver's own description and the evidence carries the raw kernel-log line. Repeats of the same Xid within a minute are folded and counted into the next narration. Requires a readable kernel log (CAP_SYSLOG, or `kernel.dmesg_restrict=0`); without one, no Xid events are emitted — `gpuviewer doctor` says which applies. Additive. |
+
+## Report object (`gpuviewer report --json`)
+
+Not part of the `--json` stream: `gpuviewer report --json` prints exactly ONE line, a
+`"type": "report"` object with `"v": 1`, the same versioning and compatibility promise as
+stream lines (a stream consumer skips it by rule (c)).
+
+| Field     | Type    | Nullable | Meaning |
+|-----------|---------|----------|---------|
+| `v`       | integer | no       | `1`. |
+| `type`    | string  | no       | `"report"`. |
+| `from_ms` / `to_ms` | integer | no | The window, unix ms, inclusive. |
+| `devices` | array of report-device objects | no | Every device the history knows, ordered by id. |
+| `events`  | array of event objects (the event line shape minus `v`/`type`) | no | The window's events, oldest first. |
+
+Report-device object: `id` (string), `name` (string), `has_samples` (bool — false when the
+window holds no rollups for this device; every number below is then `null`),
+`util_avg_pct`, `util_max_pct`, `temp_max_c` (number, nullable), `mem_max_bytes` (integer,
+nullable), `throttle_buckets` (integer, **nullable**: rollup buckets in which throttling was
+observed; `null` when no bucket in the window could observe the throttle state at all —
+WDDM, Apple, a NOT_SUPPORTED board — because "never observable" is not "0 throttled"),
+`throttle_observed_buckets` (integer: buckets in which the throttle state was readable; `0`
+together with a `null` count means unobservable), and `bucket_s` (integer, nullable: 60 when
+the counts are 1-minute buckets, 10 when only 10 s rows cover the window). `throttle_buckets`
+became nullable and the last two fields were added in 0.3.0.
 
 ## Compatibility promise
 

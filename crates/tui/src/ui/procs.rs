@@ -27,6 +27,9 @@ pub(super) enum Col {
     Mem,
     Util,
     Cpu,
+    Enc,
+    Dec,
+    Host,
     Runtime,
     Gone,
     SeenFor,
@@ -44,6 +47,9 @@ impl Col {
             Col::Mem => "mem",
             Col::Util => "util",
             Col::Cpu => "cpu",
+            Col::Enc => "enc",
+            Col::Dec => "dec",
+            Col::Host => "host mem",
             Col::Runtime => "runtime",
             Col::Gone => "gone by",
             Col::SeenFor => "seen for",
@@ -89,6 +95,15 @@ fn table_columns(rows: &[ProcRow], all_gpus: bool, replay: bool) -> Vec<(Col, u1
     v.push((Col::Cpu, 6, NAME_MIN));
     if !replay {
         v.push((Col::Runtime, 7, NAME_PREF));
+        // Live-only, and only when some row carries it: a source that never attributes
+        // host memory or the video engines must not grow a column of dashes.
+        if rows.iter().any(|r| r.host_mem.is_some()) {
+            v.push((Col::Host, 9, NAME_PREF));
+        }
+        if rows.iter().any(|r| r.enc.is_some() || r.dec.is_some()) {
+            v.push((Col::Enc, 4, NAME_PREF));
+            v.push((Col::Dec, 4, NAME_PREF));
+        }
     }
     v.push((Col::Kind, 4, NAME_PREF));
     if !replay {
@@ -142,12 +157,22 @@ fn cell(c: Col, r: &ProcRow, now: u64) -> String {
     match c {
         Col::Pid => r.key.pid.to_string(),
         Col::Gpu => r.key.dev.to_string(),
-        Col::Name => proc_display_name(&r.name, r.cmdline.as_deref(), r.container.as_deref()),
+        Col::Name => {
+            let name = proc_display_name(&r.name, r.cmdline.as_deref(), r.container.as_deref());
+            if r.depth == 0 {
+                name
+            } else {
+                format!("{}└ {name}", "  ".repeat(usize::from(r.depth) - 1))
+            }
+        }
         Col::User => r.user.clone().unwrap_or_else(|| "—".into()),
         Col::Kind => r.kind.label().to_string(),
         Col::Mem => fmt_opt_bytes(r.mem),
         Col::Util => fmt_opt_pct(r.util),
         Col::Cpu => fmt_opt_pct(r.cpu),
+        Col::Enc => fmt_opt_pct(r.enc),
+        Col::Dec => fmt_opt_pct(r.dec),
+        Col::Host => fmt_opt_bytes(r.host_mem),
         Col::Runtime => r
             .start_ms
             .map(|s| fmt_span(now.saturating_sub(s)))
@@ -237,7 +262,10 @@ fn render_table(
 
 /// " processes · mem↓ · all GPUs · /filter▏ "
 fn proc_title(v: &ProcView) -> String {
-    let mut t = format!(" processes · {}", v.sort.label());
+    let mut t = format!(" processes · {}", v.sort.label(v.reverse));
+    if v.tree {
+        t.push_str(" · tree");
+    }
     if v.all_gpus {
         t.push_str(" · all GPUs");
     }
@@ -302,6 +330,49 @@ pub(super) fn render_processes(
     render_live_and_exited(f, area, app, block, &rows, false);
 }
 
+/// The pane split: the live table's area and — when there are exits and room — the
+/// recently-exited section's. Shared by the renderer and the mouse hit-test.
+pub(super) fn split_exited(area: Rect, rows: &ProcRows) -> (Rect, Option<Rect>) {
+    if rows.exited.is_empty() || area.height < EXITED_MIN_PANE_H {
+        return (area, None);
+    }
+    let want = rows.exited.len() as u16 + 3;
+    let ex_h = want.min(area.height / 2).max(4);
+    let [a, b] = Layout::vertical([Constraint::Min(4), Constraint::Length(ex_h)]).areas(area);
+    (a, Some(b))
+}
+
+/// Which row of `rows` (an index into [`ProcRows::all`]) a click at `y` inside the pane
+/// `area` lands on — the same split and scroll the renderer uses. Header, borders and
+/// blank space below the last row hit nothing.
+pub(super) fn proc_row_at(
+    area: Rect,
+    rows: &ProcRows,
+    selected: Option<usize>,
+    y: u16,
+) -> Option<usize> {
+    let n_live = rows.live.len();
+    let (live_a, ex_a) = split_exited(area, rows);
+    let table = |a: Rect, len: usize, sel: Option<usize>| -> Option<usize> {
+        let first = a.y + 2; // border + header
+        if y < first || y >= a.bottom().saturating_sub(1) {
+            return None;
+        }
+        let visible = a.height.saturating_sub(3) as usize;
+        let i = scroll_offset(len, visible, sel) + usize::from(y - first);
+        (i < len).then_some(i)
+    };
+    if y >= live_a.y && y < live_a.bottom() {
+        return table(live_a, n_live, selected.filter(|&s| s < n_live));
+    }
+    let ex_a = ex_a?;
+    if y >= ex_a.y && y < ex_a.bottom() {
+        let sel = selected.and_then(|s| s.checked_sub(n_live));
+        return table(ex_a, rows.exited.len(), sel).map(|i| i + n_live);
+    }
+    None
+}
+
 /// The live table plus — when there are exits and room — the recently-exited section
 /// under it. The selection spans both lists (live rows first).
 fn render_live_and_exited(
@@ -316,7 +387,6 @@ fn render_live_and_exited(
     let sel = rows.position(app.procs.selected);
     let n_live = rows.live.len();
     let fits = area.height >= EXITED_MIN_PANE_H;
-    let show_exited = !rows.exited.is_empty() && fits;
     let hidden = rows.exited_hidden + if fits { 0 } else { rows.exited.len() };
     if hidden > 0 {
         let why = if rows.exited_hidden > 0 {
@@ -329,14 +399,7 @@ fn render_live_and_exited(
             Style::default().fg(Color::DarkGray),
         ));
     }
-    let (live_a, ex_a) = if show_exited {
-        let want = rows.exited.len() as u16 + 3;
-        let ex_h = want.min(area.height / 2).max(4);
-        let [a, b] = Layout::vertical([Constraint::Min(4), Constraint::Length(ex_h)]).areas(area);
-        (a, Some(b))
-    } else {
-        (area, None)
-    };
+    let (live_a, ex_a) = split_exited(area, rows);
 
     let avail = live_a.width.saturating_sub(2);
     let cols = fit_columns(
@@ -462,13 +525,13 @@ pub(super) fn energy_text(d: &ProcDetail) -> String {
 }
 
 /// Popup width: most of the frame, bounded so it stays readable.
-fn popup_width(full: Rect) -> u16 {
+pub(super) fn popup_width(full: Rect) -> u16 {
     full.width.saturating_sub(8).clamp(full.width.min(30), 110)
 }
 
 /// Centered popup rect `w` wide, tall enough for `lines` wrapped at the inner width
 /// (bounded by the frame).
-fn popup_area(full: Rect, w: u16, lines: &[Line]) -> Rect {
+pub(super) fn popup_area(full: Rect, w: u16, lines: &[Line]) -> Rect {
     let inner_w = w.saturating_sub(2).max(1) as usize;
     // Word wrap can spend a row more than the character count suggests: one row of
     // slack per wrapping line.
@@ -684,6 +747,11 @@ mod tests {
             cpu: None,
             start_ms: None,
             exit: None,
+            ppid: None,
+            host_mem: None,
+            enc: None,
+            dec: None,
+            depth: 0,
         }
     }
 

@@ -135,8 +135,12 @@ impl Dash {
     }
 }
 
-fn na_why(metric: &str, caveat: Option<&str>) -> String {
-    let mut s = format!("This driver does not report {metric} for this GPU here.");
+/// Why a live reading is "—": the source's structural reason from
+/// `gpuviewer_core::absence` (shared with `doctor` and the TUI info panel), naming the
+/// metric (`key` is the absence table's name for it).
+fn na_why(backend: Option<&str>, metric: &str, key: &str, caveat: Option<&str>) -> String {
+    let reason = gpuviewer_core::absence::why_absent(backend.unwrap_or(""), key);
+    let mut s = format!("No {metric} reading: {reason}.");
     if let Some(c) = caveat {
         s.push(' ');
         s.push_str(c);
@@ -581,6 +585,7 @@ pub fn live(app: &App) -> Dash {
 /// The legend chips for a live device: each reading's value now, and its context.
 fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pal) -> Vec<Reading> {
     let caveat = d.info.source_caveat.as_deref();
+    let backend = d.info.backend.as_deref();
     let slope = d.vram_slope_per_min(180_000);
     let mut v = vec![
         Reading {
@@ -592,7 +597,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 None => "duty cycle".into(),
             },
             color: pal.util,
-            why: na_why("utilization", caveat),
+            why: na_why(backend, "utilization", "util", caveat),
             area: false,
             hot: false,
         },
@@ -621,7 +626,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 }
             },
             color: pal.vram,
-            why: na_why("memory use", caveat),
+            why: na_why(backend, "memory use", "vram used", caveat),
             area: true,
             hot: false,
         },
@@ -635,7 +640,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 _ => "limit not reported".into(),
             },
             color: pal.amber,
-            why: na_why("board power", caveat),
+            why: na_why(backend, "board power", "power", caveat),
             area: false,
             hot: false,
         },
@@ -659,7 +664,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 v.join(" · ")
             },
             color: pal.red_text,
-            why: na_why("temperature", caveat),
+            why: na_why(backend, "temperature", "temp", caveat),
             area: false,
             hot: matches!((s.temp_c, d.info.temp_slowdown_c), (Some(c), Some(sd)) if c >= sd - 5.0),
         },
@@ -678,7 +683,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 v.join(" · ")
             },
             color: pal.purple,
-            why: na_why("the shader clock", caveat),
+            why: na_why(backend, "the shader clock", "sm clock", caveat),
             area: false,
             hot: false,
         },
@@ -697,7 +702,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 _ => String::new(),
             },
             color: pal.cyan,
-            why: "No fan reading: fanless (laptop/iGPU) or not exposed by this driver.".into(),
+            why: na_why(backend, "fan", "fan", None),
             area: false,
             hot: false,
         },
@@ -793,9 +798,11 @@ pub fn replay(app: &App) -> Dash {
         .flatten()
         .filter(|x| x.bucket_ms + 30_000 >= at);
     let not_rec = "Not recorded at this moment (gpuviewer was not running, or the host slept).";
-    let why_of = |m: &str| {
+    // A recording keeps no backend name, so the reason is the generic "not reported by
+    // this source" rather than a guessed driver.
+    let why_of = |m: &str, key: &str| {
         if row.is_some() {
-            na_why(m, None)
+            na_why(None, m, key, None)
         } else {
             not_rec.into()
         }
@@ -812,7 +819,7 @@ pub fn replay(app: &App) -> Dash {
                     format!("10s avg · range {a:.0}–{b:.0}%")
                 }),
             color: pal.util,
-            why: why_of("utilization"),
+            why: why_of("utilization", "util"),
             area: false,
             hot: false,
         },
@@ -826,7 +833,7 @@ pub fn replay(app: &App) -> Dash {
                     format!("of {} · 10s avg", units.bytes(t))
                 }),
             color: pal.vram,
-            why: why_of("memory use"),
+            why: why_of("memory use", "vram used"),
             area: true,
             hot: false,
         },
@@ -841,7 +848,7 @@ pub fn replay(app: &App) -> Dash {
                     format!("10s avg · peak {}", fmt::watts(m))
                 }),
             color: pal.amber,
-            why: why_of("board power"),
+            why: why_of("board power", "power"),
             area: false,
             hot: false,
         },
@@ -859,7 +866,7 @@ pub fn replay(app: &App) -> Dash {
                     format!("10s avg · max {}", units.temp(m))
                 }),
             color: pal.red_text,
-            why: why_of("temperature"),
+            why: why_of("temperature", "temp"),
             area: false,
             hot: false,
         },
@@ -877,7 +884,7 @@ pub fn replay(app: &App) -> Dash {
                     format!("MHz · range {a}–{b}")
                 }),
             color: pal.purple,
-            why: why_of("the shader clock"),
+            why: why_of("the shader clock", "sm clock"),
             area: false,
             hot: false,
         },

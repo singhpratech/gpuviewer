@@ -23,6 +23,111 @@ use crate::collector::{Engine, EngineConfig, FrameDevice};
 /// fdinfo engine util) need two reads; one second matches the default interval.
 const PROBE_GAP: Duration = Duration::from_secs(1);
 
+/// `doctor --json`: the same two-tick probe as [`report`], as ONE JSON object — the
+/// machine-readable form a hardware report or a script attaches. Every absent metric
+/// carries its reason; nothing here is recorded or written.
+pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String> {
+    use serde_json::{json, Value};
+    let (backends, skipped) = probe_backends(mock);
+    let mut backend_rows: Vec<Value> = backends
+        .iter()
+        .map(|b| {
+            json!({
+                "name": b.name(),
+                "status": "initialized",
+                "simulated": b.name() == "mock",
+            })
+        })
+        .collect();
+    for (n, why) in &skipped {
+        backend_rows.push(json!({"name": n, "status": "skipped", "reason": why}));
+    }
+    let mut engine = Engine::with_backends(
+        backends,
+        EngineConfig {
+            force_mock: mock,
+            persist: false,
+            ..Default::default()
+        },
+    );
+    let infos = engine.static_infos();
+    let _ = engine.tick();
+    std::thread::sleep(PROBE_GAP);
+    let frame = engine.tick();
+    let devices: Vec<Value> = infos
+        .iter()
+        .zip(frame.devices.iter())
+        .enumerate()
+        .map(|(i, (info, fd))| {
+            let metrics = fd.sample.as_ref().map(|s| {
+                let (have, _) = metric_split(s);
+                let absent: Vec<Value> =
+                    gpuviewer_core::absence::absent_with_reasons(&info.backend, s)
+                        .into_iter()
+                        .map(|(m, why)| json!({"metric": m, "why": why}))
+                        .collect();
+                json!({
+                    "available": have,
+                    "unavailable": absent,
+                    "engines": s.engines.as_ref().map(|e| {
+                        e.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+                    }),
+                })
+            });
+            json!({
+                "index": i,
+                "id": info.id.0,
+                "name": info.name,
+                "vendor": info.vendor,
+                "backend": info.backend,
+                "driver_version": info.driver_version,
+                "mem_total_bytes": info.mem_total_bytes,
+                "pcie_max_gen": info.pcie_max_gen,
+                "pcie_max_width": info.pcie_max_width,
+                // null = the device did not answer its probe (never an empty list).
+                "metrics": metrics,
+                "processes_visible": fd.processes.as_ref().map(Vec::len),
+                "process_columns": fd.processes.as_ref().map(|p| process_columns(p)),
+                "process_hint": info.process_hint,
+                "source_caveat": info.source_caveat,
+            })
+        })
+        .collect();
+    let any_nvidia = !mock && infos.iter().any(|i| i.vendor == Vendor::Nvidia);
+    let xid = if any_nvidia {
+        match gpuviewer_core::kmsg::xid_watch_status() {
+            Ok(()) => json!({"status": "enabled"}),
+            Err(why) => json!({"status": "off", "reason": why.to_string()}),
+        }
+    } else {
+        json!({"status": "not_applicable"})
+    };
+    let mut host = String::new();
+    host_section(&mut host, frame.host.as_ref())?;
+    let mut history = String::new();
+    history_section(&mut history, db)?;
+    let lines = |s: &str| -> Vec<String> {
+        s.lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
+    let v = json!({
+        "type": "doctor",
+        "v": 1,
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": os_line(),
+        "wsl_note": wsl_note(),
+        "mock": mock,
+        "backends": backend_rows,
+        "devices": devices,
+        "host": lines(&host),
+        "xid": xid,
+        "history": lines(&history),
+    });
+    Ok(serde_json::to_string_pretty(&v)?)
+}
+
 /// Build the full report. `db` is the history database the live session would record
 /// to (resolved by the caller with the same rules the recorder uses).
 pub fn report(mock: bool, db: Option<std::path::PathBuf>) -> Result<String> {
@@ -122,6 +227,11 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
             let (have, missing) = metric_split(s);
             writeln!(out, "        available     {}", list_or_none(&have))?;
             writeln!(out, "        unavailable   {}", list_or_none(&missing))?;
+            // Why each one is "—", grouped by reason: a dash with no reason reads as a
+            // broken device.
+            for (why, metrics) in gpuviewer_core::absence::absent_grouped(&info.backend, s) {
+                writeln!(out, "          why         {}: {why}", metrics.join(", "))?;
+            }
             if let Some(engines) = &s.engines {
                 let names: Vec<&str> = engines.iter().map(|e| e.name.as_str()).collect();
                 writeln!(out, "        engines       {}", list_or_none(&names))?;
@@ -190,36 +300,12 @@ fn apple_private_line(s: &DynamicSample) -> String {
     }
 }
 
-/// Every per-tick metric, split by whether this source reported it.
+/// Every per-tick metric, split by whether this source reported it (the list lives in
+/// `gpuviewer_core::absence`, shared with the TUI info panel and the GUI).
 fn metric_split(s: &DynamicSample) -> (Vec<&'static str>, Vec<&'static str>) {
-    let fields: [(&'static str, bool); 23] = [
-        ("util", s.util_pct.is_some()),
-        ("vram used", s.mem_used_bytes.is_some()),
-        ("power", s.power_mw.is_some()),
-        ("power limit", s.power_limit_mw.is_some()),
-        ("temp", s.temp_c.is_some()),
-        ("fan", s.fan_pct.is_some()),
-        ("sm clock", s.sm_clock_mhz.is_some()),
-        ("mem clock", s.mem_clock_mhz.is_some()),
-        ("encoder", s.encoder_pct.is_some()),
-        ("decoder", s.decoder_pct.is_some()),
-        ("throttle reasons", s.throttle.is_some()),
-        ("pcie gen", s.pcie_gen.is_some()),
-        ("pcie width", s.pcie_width.is_some()),
-        ("ecc", s.ecc_uncorrected.is_some()),
-        ("mem busy", s.mem_bw_util_pct.is_some()),
-        ("energy counter", s.energy_mj.is_some()),
-        ("pstate", s.pstate.is_some()),
-        ("fan rpm", s.fan_rpm.is_some()),
-        ("junction temp", s.temp_junction_c.is_some()),
-        ("mem temp", s.temp_mem_c.is_some()),
-        ("voltage", s.voltage_mv.is_some()),
-        ("engines", s.engines.is_some()),
-        ("util engine", s.util_engine.is_some()),
-    ];
     let mut have = Vec::new();
     let mut missing = Vec::new();
-    for (n, ok) in fields {
+    for (n, ok) in gpuviewer_core::absence::metric_presence(s) {
         // `util_engine` is only meaningful where util is an engine headline (WDDM);
         // listing it as "unavailable" everywhere else would read as a defect.
         if n == "util engine" && !ok {
@@ -239,13 +325,17 @@ fn metric_split(s: &DynamicSample) -> (Vec<&'static str>, Vec<&'static str>) {
 fn process_columns(p: &[ProcessSample]) -> String {
     let n = p.len();
     let count = |f: fn(&ProcessSample) -> bool| p.iter().filter(|x| f(x)).count();
-    let cols: [(&str, usize); 6] = [
+    let cols: [(&str, usize); 10] = [
         ("vram", count(|x| x.mem_bytes.is_some())),
         ("util", count(|x| x.util_pct.is_some())),
         ("cpu", count(|x| x.cpu_pct.is_some())),
         ("user", count(|x| x.user.is_some())),
         ("start time", count(|x| x.start_ms.is_some())),
         ("cmdline", count(|x| x.cmdline.is_some())),
+        ("ppid", count(|x| x.ppid.is_some())),
+        ("host mem", count(|x| x.host_mem_bytes.is_some())),
+        ("enc", count(|x| x.enc_pct.is_some())),
+        ("dec", count(|x| x.dec_pct.is_some())),
     ];
     cols.iter()
         .map(|(name, have)| format!("{name} {have}/{n}"))

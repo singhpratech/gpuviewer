@@ -481,6 +481,10 @@ mod tests {
                 cmdline: Some(format!("train.py --rank {pid}")),
                 user: None,
                 start_ms: None,
+                ppid: None,
+                host_mem_bytes: None,
+                enc_pct: None,
+                dec_pct: None,
             })
             .collect()
     }

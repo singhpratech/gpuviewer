@@ -28,7 +28,8 @@ pub enum Parsed {
 
 pub fn help_text() -> String {
     format!(
-        "gpuviewer-tray {} — keeps the gpuviewer flight recorder running in the background\n\n\
+        "gpuviewer-tray {} — {}\n\n\
+         Keeps gpuviewer recording in the background.\n\n\
          Runs `gpuviewer --json` as a supervised child (it holds the recording) and shows a\n\
          tray icon with per-GPU utilization/VRAM/temperature. Closing a gpuviewer window\n\
          never stops it; only the tray menu's Quit does (a clean stop: the recording's\n\
@@ -44,7 +45,8 @@ pub fn help_text() -> String {
          \x20                     these flags, then exit (no tray is started)\n\
          \x20 --version, -V       print version and exit\n\
          \x20 --help, -h          show this help",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        gpuviewer_ipc::TAGLINE,
     )
 }
 
@@ -261,6 +263,14 @@ pub fn is_executable(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every gpuviewer binary leads with the same one-sentence identity.
+    #[test]
+    fn help_leads_with_the_shared_tagline() {
+        let first = help_text().lines().next().unwrap().to_string();
+        assert!(first.starts_with("gpuviewer-tray "), "{first}");
+        assert!(first.ends_with(gpuviewer_ipc::TAGLINE), "{first}");
+    }
 
     fn opts(args: &[&str]) -> Options {
         match parse(args.iter().map(|s| s.to_string())).unwrap() {

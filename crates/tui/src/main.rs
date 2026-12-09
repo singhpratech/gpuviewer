@@ -1,4 +1,5 @@
-//! gpuviewer — the GPU flight recorder.
+//! gpuviewer — the GPU task manager that remembers what happened and tells you why
+//! (`gpuviewer_ipc::TAGLINE`): terminal UI, `--json` stream and the history subcommands.
 //!
 //! Modes:
 //!   gpuviewer                 interactive TUI (always-on persistence + narrated events)
@@ -14,11 +15,15 @@
 //! Persistence is on by default in the live modes: 10s/1m rollups + an event log go to the
 //! history database (separate `-mock` file under `--mock`). `report` reads it back.
 
+// Every unsafe block states why it is sound (`// SAFETY:`), enforced here.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod app;
 mod collector;
 mod config;
 mod doctor;
 mod proc_ledger;
+mod proc_signal;
 mod proc_view;
 mod signals;
 mod snapshot;
@@ -31,7 +36,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use collector::{
-    Collector, Engine, EngineConfig, FrameDevice, TickOutcome, MAX_CONSECUTIVE_PANICS,
+    Backoff, Collector, Engine, EngineConfig, FrameDevice, TickOutcome, MAX_CONSECUTIVE_PANICS,
 };
 use gpuviewer_core::mock::MockBackend;
 use gpuviewer_core::{
@@ -139,8 +144,12 @@ const CONFIG_DEFAULT_HELP: &str = "$XDG_CONFIG_HOME/gpuviewer/config.toml (else 
 /// help shows `cmd /C` + `%VAR%` — a `sh` incantation may not exist there at all.
 #[cfg(windows)]
 const ON_EVENT_SHELL_HELP: &str = "cmd /C";
+// NOT `%GPV_EVENT_TITLE%`: cmd expands a %VAR% into the command line before parsing it,
+// so text from a process name could chain commands. The values are stripped of cmd
+// metacharacters anyway (`collector::cmd_safe`); the example reads the variable inside
+// PowerShell, where it is never re-parsed as code.
 #[cfg(windows)]
-const ON_EVENT_EXAMPLE_HELP: &str = "--on-event \"curl -s -d %GPV_EVENT_TITLE% ntfy.sh/mytopic\"";
+const ON_EVENT_EXAMPLE_HELP: &str = "--on-event \"powershell -NoProfile -Command curl.exe -s -d $env:GPV_EVENT_TITLE ntfy.sh/mytopic\"";
 #[cfg(not(windows))]
 const ON_EVENT_SHELL_HELP: &str = "sh -c";
 #[cfg(not(windows))]
@@ -149,7 +158,7 @@ const ON_EVENT_EXAMPLE_HELP: &str = "--on-event 'curl -s -d \"$GPV_EVENT_TITLE\"
 /// The `--help` text. A function (not a const) only because the per-OS fragments above
 /// are interpolated; the wording is otherwise fixed.
 fn help_text() -> String {
-    format!("gpuviewer — the GPU flight recorder\n\n\
+    format!("gpuviewer {} — {}\n\n\
     USAGE:\n  \
       gpuviewer [--json] [--once] [--mock] [--interval <ms>] [--no-backoff]\n            \
                 [--db <path>] [--on-event <cmd>] [--no-mouse] [--color <when>]\n  \
@@ -158,7 +167,7 @@ fn help_text() -> String {
       gpuviewer export [--since <spec>] [--until <spec>] [--keep-cmdline] [--db <path>]\n                   \
                        [--mock] <out.gpvr>\n  \
       gpuviewer view <file.gpvr>\n  \
-      gpuviewer doctor [--db <path>] [--mock]\n  \
+      gpuviewer doctor [--db <path>] [--mock] [--json]\n  \
       gpuviewer config\n\n\
     LIVE OPTIONS:\n  \
       --json          stream one NDJSON frame per tick to stdout\n  \
@@ -179,8 +188,11 @@ fn help_text() -> String {
                       runs live-only (read-only modes like report/view are unrestricted)\n  \
       --on-event <c>  run `{ON_EVENT_SHELL_HELP} <c>` for every emitted event, with GPV_EVENT_KIND,\n                  \
                       GPV_EVENT_SEVERITY, GPV_EVENT_CONFIDENCE, GPV_EVENT_TITLE,\n                  \
-                      GPV_EVENT_EVIDENCE, GPV_EVENT_DEVICE, GPV_EVENT_TS_MS, GPV_EVENT_JSON\n                  \
-                      in the environment (capped at 60 spawns/min). Example:\n                  \
+                      GPV_EVENT_EVIDENCE, GPV_EVENT_DEVICE, GPV_EVENT_TS_MS (and, off\n                  \
+                      Windows, GPV_EVENT_JSON) in the environment and the event as one\n                  \
+                      JSON line on stdin (capped at 60 spawns/min). Titles contain process\n                  \
+                      names: quote variables; on Windows cmd metacharacters are stripped\n                  \
+                      from the values. Example:\n                  \
                       {ON_EVENT_EXAMPLE_HELP}\n  \
       --no-mouse      do not capture the mouse in the TUI (keeps the terminal's own text\n                  \
                       selection; with capture on: click a tab, wheel the story/process panes,\n                  \
@@ -220,12 +232,15 @@ fn help_text() -> String {
       --mock          read history-mock.db as the source\n\n\
     doctor — report what this build can see here: each backend (or why it was skipped),\n    \
     each device's available/unavailable metrics from a real two-tick probe, the Xid\n    \
-    kernel-log status, and the history database. Records nothing; paste it into bug reports\n\n\
+    kernel-log status, and the history database, each absent metric with its reason.\n    \
+    Records nothing; paste it into bug reports. --json prints one JSON object instead\n\n\
     view — replay a .gpvr file read-only: no backends, no recording, no live mode.\n    \
     q quits; arrows or a/d scrub (A/D pages, g/G ends); enter jumps to the selected event\n\n\
     GENERAL:\n  \
       --version, -V   print version and exit\n  \
-      --help, -h      show this help")
+      --help, -h      show this help",
+    env!("CARGO_PKG_VERSION"),
+    gpuviewer_ipc::TAGLINE)
 }
 
 /// Write `text` to stdout, treating a broken pipe as the consumer hanging up — these
@@ -583,7 +598,7 @@ fn main() -> Result<()> {
     // throw away (see signals.rs).
     signals::install();
     if args.json {
-        run_json(engine, args.interval, args.once)
+        run_json(engine, args.interval, args.once, args.backoff)
     } else {
         let collector = Collector::start(engine, args.interval, args.backoff);
         let mut app = app::App::new(collector);
@@ -703,6 +718,11 @@ struct FrameLine<'a> {
     /// Whole-host CPU/RAM this tick (additive): always present as a key, `null` when the
     /// host could not be read. Never part of the device array — the host is not a GPU.
     host: Option<&'a gpuviewer_core::HostSample>,
+    /// The sleep the collector takes before the NEXT frame, ms (additive, 0.3). Equal to
+    /// `--interval` normally; up to 5× (≤ 10 s) once every device has idled 60 ticks
+    /// (adaptive backoff). A consumer's staleness rule must read this rather than assume
+    /// the configured interval, or a deliberate backed-off gap reads as a stall.
+    cadence_ms: u64,
 }
 
 /// A frame device on the wire: the collector's [`FrameDevice`] plus the additive `info`
@@ -764,13 +784,19 @@ struct EventLine<'a> {
     event: &'a Event,
 }
 
-fn run_json(mut engine: Engine, interval: Duration, once: bool) -> Result<()> {
+fn run_json(mut engine: Engine, interval: Duration, once: bool, backoff: bool) -> Result<()> {
     // Static facts are queried once at startup; serialize them once per device id.
     let infos: std::collections::HashMap<DeviceId, WireInfo> = engine
         .static_infos()
         .iter()
         .map(|i| (i.id.clone(), WireInfo::of(i)))
         .collect();
+    // The same adaptive backoff the TUI collector runs (`--no-backoff` turns it off): the
+    // GUI's and the tray's live data come from THIS loop, so without it every desktop
+    // session polled an idle GPU at full rate — the bottom #1291 harm, and ~4.7% of a core
+    // on an idle laptop. Frame `ts_ms` stays the real sample time; the stretched sleep is
+    // announced per frame as `cadence_ms` so consumers judge staleness honestly.
+    let mut cadence = Backoff::new(backoff, interval, infos.len());
     loop {
         // The same panic firewall the TUI's collector thread runs behind: a panicked tick
         // emits its CollectorStall event line (an existing kind — the NDJSON contract is
@@ -807,10 +833,13 @@ fn run_json(mut engine: Engine, interval: Duration, once: bool) -> Result<()> {
                 continue;
             }
         };
+        let sleep = cadence.observe(&frame);
+        engine.set_cadence(sleep);
         let mut lines = vec![serde_json::to_string(&FrameLine {
             v: 1,
             kind: "frame",
             ts_ms: frame.ts_ms,
+            cadence_ms: sleep.as_millis() as u64,
             devices: frame
                 .devices
                 .iter()
@@ -846,7 +875,7 @@ fn run_json(mut engine: Engine, interval: Duration, once: bool) -> Result<()> {
         }
         // SIGTERM (`systemctl stop`), SIGINT, SIGHUP: the same clean end as `--once` — the
         // stream is still open, so the stop mark goes out as the final line.
-        if signals::sleep_or_shutdown(interval) {
+        if signals::sleep_or_shutdown(sleep) {
             emit_stop_mark(&mut engine);
             return Ok(());
         }
@@ -1020,8 +1049,32 @@ struct ReportDevice {
     temp_max_c: Option<f32>,
     /// Peak of the per-bucket average memory used, bytes (same as the text digest).
     mem_max_bytes: Option<u64>,
-    /// Rollup buckets in which at least one frame observed throttling.
-    throttle_buckets: u64,
+    /// Rollup buckets in which at least one frame observed throttling. `null` when NO
+    /// bucket in the window could observe the throttle bitmask at all (WDDM, Apple, a
+    /// NOT_SUPPORTED NVML board, pre-v3 rows): "never observable" is not "0 throttled".
+    throttle_buckets: Option<u64>,
+    /// Rollup buckets in which the throttle state was readable — the denominator for
+    /// `throttle_buckets`. 0 means throttling was unobservable for the whole window.
+    throttle_observed_buckets: u64,
+    /// Width of the buckets the counts above are in, seconds: 60 (the 1m tier, preferred
+    /// for a window summary) or 10 (when only 10s rows cover the window). `null` without
+    /// samples. A consumer comparing against a 10s timeline needs this — 3 one-minute
+    /// buckets are not 3 ten-second ones.
+    bucket_s: Option<u64>,
+}
+
+/// `(throttled buckets, observable buckets)` over a window's rollups. A bucket is
+/// observable if any of its frames read the throttle bitmask; a bucket with throttling
+/// recorded counts as observed even without the v3 tally (an asserted bit is a fact). The
+/// throttled count is `None` when nothing in the window was observable — reporting `0`
+/// there would turn a blind spot into an observed all-clear.
+fn throttle_summary(rows: &[gpuviewer_history::SampleRollup]) -> (Option<u64>, u64) {
+    let observed = rows
+        .iter()
+        .filter(|r| r.throttle_observed_n > 0 || r.throttle_n > 0)
+        .count() as u64;
+    let throttled = rows.iter().filter(|r| r.throttle_n > 0).count() as u64;
+    ((observed > 0).then_some(throttled), observed)
 }
 
 #[derive(Serialize)]
@@ -1047,15 +1100,18 @@ fn build_report_json(store: &SqliteStore, from: u64, to: u64) -> Result<String> 
         .map_err(|e| anyhow::anyhow!("reading events: {e}"))?;
     let mut out_devices = Vec::with_capacity(devices.len());
     for d in &devices {
+        let mut tier = Tier::OneMin;
         let mut rows = store
-            .samples_between(&d.device_id, from, to, Tier::OneMin)
+            .samples_between(&d.device_id, from, to, tier)
             .unwrap_or_default();
         if rows.is_empty() {
+            tier = Tier::TenSec;
             rows = store
-                .samples_between(&d.device_id, from, to, Tier::TenSec)
+                .samples_between(&d.device_id, from, to, tier)
                 .unwrap_or_default();
         }
         out_devices.push(ReportDevice {
+            bucket_s: (!rows.is_empty()).then_some(tier.width_ms() / 1000),
             id: d.device_id.clone(),
             name: d.name.clone(),
             has_samples: !rows.is_empty(),
@@ -1063,7 +1119,8 @@ fn build_report_json(store: &SqliteStore, from: u64, to: u64) -> Result<String> 
             util_max_pct: rows.iter().filter_map(|r| r.util_max).fold(None, fmax),
             temp_max_c: rows.iter().filter_map(|r| r.temp_max_c).fold(None, fmax),
             mem_max_bytes: rows.iter().filter_map(|r| r.mem_avg).max(),
-            throttle_buckets: rows.iter().filter(|r| r.throttle_n > 0).count() as u64,
+            throttle_buckets: throttle_summary(&rows).0,
+            throttle_observed_buckets: throttle_summary(&rows).1,
         });
     }
     let mut s = serde_json::to_string(&ReportJson {
@@ -1151,17 +1208,23 @@ fn build_report(store: &SqliteStore, from: u64, to: u64) -> Result<String> {
         let mem_max = rows.iter().filter_map(|r| r.mem_avg).max();
         // `throttle_n` counts throttled raw samples WITHIN one bucket; summing it across
         // rows would report sample counts under a "buckets" label (5x off at 1Hz/10s).
-        // Count buckets that saw any throttling, which is what the label promises.
-        let throttle_buckets = rows.iter().filter(|r| r.throttle_n > 0).count();
+        // Count buckets that saw any throttling, which is what the label promises — and
+        // only over buckets that could see throttling at all.
+        let throttle = match throttle_summary(&rows) {
+            (Some(n), observed) if observed == rows.len() as u64 => {
+                format!("throttle buckets {n}")
+            }
+            (Some(n), observed) => format!("throttle buckets {n} of {observed} observable"),
+            (None, _) => "throttle not observable on this source".to_string(),
+        };
 
         out.push_str(&format!(
-            "{short} ({}): util avg {} / max {}, temp max {}, mem max {}, throttle buckets {}\n",
+            "{short} ({}): util avg {} / max {}, temp max {}, mem max {}, {throttle}\n",
             d.name,
             fmt_pct(util_avg),
             fmt_pct(util_max),
             fmt_temp(temp_max),
             fmt_mem(mem_max),
-            throttle_buckets,
         ));
     }
 
@@ -1423,11 +1486,13 @@ fn seed_demo(path: &Path, from_ms: u64, to_ms: u64) -> Result<(usize, usize)> {
 
 fn run_doctor(it: impl Iterator<Item = String>) -> Result<()> {
     let mut mock = false;
+    let mut json = false;
     let mut db: Option<PathBuf> = None;
     let mut it = it;
     while let Some(a) = it.next() {
         match a.as_str() {
             "--mock" => mock = true,
+            "--json" => json = true,
             "--db" => db = Some(flag_path(&mut it, "--db")?),
             "--help" | "-h" => {
                 emit_line(&help_text());
@@ -1437,7 +1502,11 @@ fn run_doctor(it: impl Iterator<Item = String>) -> Result<()> {
         }
     }
     let db = db.or_else(|| default_history_path(mock).ok());
-    emit(&doctor::report(mock, db)?);
+    if json {
+        emit_line(&doctor::report_json(mock, db)?);
+    } else {
+        emit(&doctor::report(mock, db)?);
+    }
     Ok(())
 }
 
@@ -1577,7 +1646,7 @@ fn static_info_from_row(d: DeviceRow) -> StaticInfo {
 mod tests {
     use super::*;
     use gpuviewer_core::{EventKind, ThrottleReasons, Vendor};
-    use gpuviewer_history::{Recorder, SampleRollup, SqliteStore};
+    use gpuviewer_history::{Recorder, SqliteStore};
 
     // ---- since/until spec parser ----
 
@@ -1896,8 +1965,50 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Touch the SampleRollup import so the seeded-store helpers compile against the public
-    /// type even if a future refactor stops using it directly above.
-    #[allow(dead_code)]
-    fn _assert_rollup_type(_: SampleRollup) {}
+    /// Seed one device with frames whose throttle state is `throttle` (each frame), then
+    /// return both report renderings.
+    fn report_with_throttle(throttle: Option<ThrottleReasons>) -> (String, serde_json::Value) {
+        let path = scratch_path();
+        let (store, _) = SqliteStore::open(&path).unwrap();
+        let dev = DeviceId("0000:01:00.0".into());
+        let mut rec = Recorder::new(store);
+        rec.store_mut()
+            .register_device(&dev, "Test GPU", Vendor::Nvidia, Some(24 << 30))
+            .unwrap();
+        for ts in [1_000, 2_000, 11_000, 21_000] {
+            rec.observe(&dev, &full_sample(ts, 50.0, throttle), &[]);
+        }
+        rec.flush();
+        let text = build_report(rec.store(), 0, 60_000).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&build_report_json(rec.store(), 0, 60_000).unwrap()).unwrap();
+        drop(rec);
+        cleanup(&path);
+        (text, json)
+    }
+
+    /// A source that can never read the throttle bitmask (WDDM, Apple, NOT_SUPPORTED)
+    /// must not report "throttle buckets 0" — that is an all-clear nobody observed.
+    #[test]
+    fn report_says_unobservable_throttle_instead_of_zero() {
+        let (text, json) = report_with_throttle(None);
+        assert!(
+            text.contains("throttle not observable on this source"),
+            "unobservable throttle must say so:\n{text}"
+        );
+        assert!(!text.contains("throttle buckets 0"), "{text}");
+        let d = &json["devices"][0];
+        assert!(d["throttle_buckets"].is_null(), "{json}");
+        assert_eq!(d["throttle_observed_buckets"], 0);
+    }
+
+    /// The observed all-clear still reads as a real zero.
+    #[test]
+    fn report_says_zero_throttle_when_observed_clear() {
+        let (text, json) = report_with_throttle(Some(ThrottleReasons::default()));
+        assert!(text.contains("throttle buckets 0"), "{text}");
+        let d = &json["devices"][0];
+        assert_eq!(d["throttle_buckets"], 0);
+        assert!(d["throttle_observed_buckets"].as_u64().unwrap() > 0);
+    }
 }

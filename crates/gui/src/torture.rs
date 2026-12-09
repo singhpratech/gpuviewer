@@ -72,6 +72,10 @@ fn hostile_procs(i: usize) -> Vec<ProcessSample> {
             cmdline: Some(format!("python {}", "a".repeat(500))),
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         })
         .collect()
 }
@@ -128,6 +132,7 @@ fn app_with(n: usize, db: &Path) -> App {
                 mem_used_bytes: Some(1),
                 mem_total_bytes: Some(0),
             }),
+            cadence_ms: None,
         })))));
         if t % 10 == 0 && n > 0 {
             let _ = app.update(Message::Feed(Feed::Line(Line::Event(Box::new(Event {

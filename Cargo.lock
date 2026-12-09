@@ -1832,6 +1832,7 @@ dependencies = [
  "chrono",
  "gpuviewer-core",
  "gpuviewer-history",
+ "gpuviewer-ipc",
  "iced",
  "iced_test",
  "libc",
@@ -1853,9 +1854,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpuviewer-ipc"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "gpuviewer-tray"
 version = "0.3.0"
 dependencies = [
+ "gpuviewer-ipc",
  "ksni",
  "libc",
  "serde_json",
@@ -1874,8 +1886,10 @@ dependencies = [
  "chrono",
  "gpuviewer-core",
  "gpuviewer-history",
+ "gpuviewer-ipc",
  "libc",
  "ratatui",
+ "rusqlite",
  "serde",
  "serde_json",
  "signal-hook",

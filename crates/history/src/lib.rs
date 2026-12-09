@@ -10,10 +10,15 @@
 //!   [`BackgroundRecorder`] — the same fold, with the writes on a dedicated thread behind a
 //!   bounded, never-blocking queue (`writer.rs` documents the backpressure policy).
 
+// No FFI of its own: unsafe is forbidden outside tests (which set env vars).
+#![cfg_attr(not(test), forbid(unsafe_code))]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::{HashMap, VecDeque};
 
 use gpuviewer_core::{DeviceId, DynamicSample, Event, ProcessKind, ProcessSample};
 
+mod decode;
 pub mod store;
 mod writer;
 
@@ -23,6 +28,15 @@ pub use store::{
     DataSource, DeviceRow, ExportCounts, ProcessRollup, SampleRollup, SqliteStore, StoreError,
     Tier, RETAIN_10S_MS, RETAIN_1M_MS, RETAIN_EVENTS_MS, SCHEMA_VERSION,
 };
+
+/// `v.clamp(lo, hi)` that cannot panic. `u64::clamp` asserts `lo <= hi`, and a replay or
+/// timeline window can legitimately invert: a db whose earliest bucket lies after "now"
+/// (the clock stepped back, or a hostile `.gpvr`) puts the window start past its end. An
+/// inverted span is treated as the span between the two bounds, whichever order they
+/// arrive in — the UI then shows an empty or tiny window instead of aborting.
+pub fn clamp_ms(v: u64, lo: u64, hi: u64) -> u64 {
+    v.clamp(lo.min(hi), lo.max(hi))
+}
 
 /// Fixed-capacity ring of samples for one device's live window.
 pub struct DeviceHistory {
@@ -1355,6 +1369,10 @@ mod tests {
             cmdline: None,
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         };
         rec.observe(
             &d,

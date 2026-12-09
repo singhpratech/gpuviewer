@@ -55,9 +55,10 @@ pub fn view(app: &App) -> El<'_> {
         (Some(Ok(rep)), false) => {
             body = body.push(mono(
                 format!(
-                    "{} → {}",
+                    "{} → {}  ·  as of {} (rebuilt every minute)",
                     fmt::date_hm(rep.from_ms),
-                    fmt::date_hm(rep.to_ms)
+                    fmt::date_hm(rep.to_ms),
+                    fmt::clock(app.report.loaded_ms.max(rep.to_ms)),
                 ),
                 12.0,
                 pal.muted,
@@ -102,7 +103,18 @@ pub fn view(app: &App) -> El<'_> {
                         kv("peak util", fmt::pct_opt(d.util_max_pct), pal),
                         kv("peak VRAM", units.bytes_opt(d.mem_max_bytes), pal),
                         kv("max temp", units.temp_opt(d.temp_max_c), pal),
-                        kv("throttled 10s buckets", d.throttle_buckets.to_string(), pal),
+                        kv(
+                            match d.bucket_s {
+                                Some(60) => "throttled 1-min buckets",
+                                Some(10) => "throttled 10s buckets",
+                                _ => "throttled buckets",
+                            },
+                            match d.throttle_buckets {
+                                Some(n) => n.to_string(),
+                                None => "not observable on this source".to_string(),
+                            },
+                            pal,
+                        ),
                     ]
                     .spacing(6)
                     .into()

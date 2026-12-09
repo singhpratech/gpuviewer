@@ -149,6 +149,11 @@ pub struct LiveModel {
     pub last_frame_ms: Option<u64>,
     /// Recent frame-to-frame deltas (ms), newest last — the observed cadence.
     pub deltas: VecDeque<u64>,
+    /// The newest frame's announced `cadence_ms` — the sleep the collector said it would
+    /// take. Under adaptive backoff the next gap is this wide BY DESIGN, so staleness must
+    /// be judged against it, not only against the median of past gaps (which lags the
+    /// moment backoff engages and flashed a false STALE).
+    pub announced_cadence_ms: Option<u64>,
     pub frames: u64,
     pub ledger: Ledger,
     pub child_recording: ChildRecording,
@@ -185,7 +190,11 @@ impl LiveModel {
     /// collector's own stall threshold, applied to the GUI's view of it.
     pub fn stale_for(&self, now_ms: u64, interval_ms: u64) -> Option<u64> {
         let last = self.last_frame_ms?;
-        let cadence = self.cadence_ms().unwrap_or(interval_ms).max(interval_ms);
+        let cadence = self
+            .cadence_ms()
+            .unwrap_or(interval_ms)
+            .max(interval_ms)
+            .max(self.announced_cadence_ms.unwrap_or(0));
         let threshold = cadence.saturating_mul(3).max(5_000);
         let age = now_ms.saturating_sub(last);
         (age > threshold).then_some(age)
@@ -201,6 +210,7 @@ impl LiveModel {
             }
         }
         self.last_frame_ms = Some(f.ts_ms);
+        self.announced_cadence_ms = f.cadence_ms;
         self.frames += 1;
         if f.host.is_some() {
             self.host = f.host;
@@ -325,6 +335,7 @@ pub(crate) mod tests {
                 info: None,
             }],
             host: None,
+            cadence_ms: None,
         }
     }
 
@@ -395,6 +406,26 @@ pub(crate) mod tests {
         assert_eq!(m.stale_for(25_000 + 14_000, 1000), None);
         assert_eq!(m.stale_for(25_000 + 16_000, 1000), Some(16_000));
         assert_eq!(LiveModel::default().stale_for(10, 1000), None);
+    }
+
+    /// The moment backoff engages, past gaps are all 1 s but the collector has announced a
+    /// 5 s sleep: a 5.2 s gap is the plan, not a stall.
+    #[test]
+    fn announced_backoff_cadence_prevents_a_false_stale() {
+        let mut m = LiveModel::default();
+        for i in 0..6 {
+            m.fold_frame(frame(i * 1000, Some(sample(i * 1000, 0.0, None, 1)), None));
+        }
+        assert_eq!(
+            m.stale_for(5_000 + 5_200, 1000),
+            Some(5_200),
+            "no announcement"
+        );
+        let mut f = frame(6_000, Some(sample(6_000, 0.0, None, 1)), None);
+        f.cadence_ms = Some(5_000);
+        m.fold_frame(f);
+        assert_eq!(m.stale_for(6_000 + 5_200, 1000), None);
+        assert_eq!(m.stale_for(6_000 + 15_100, 1000), Some(15_100));
     }
 
     /// Break-it (time): a frame stamped a year ahead then the corrected clock, and stamps

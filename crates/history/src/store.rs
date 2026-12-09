@@ -503,7 +503,7 @@ impl SqliteStore {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|error| StoreError::Io {
+                private::create_dir(parent).map_err(|error| StoreError::Io {
                     what: "create the directory",
                     path: parent.to_path_buf(),
                     error,
@@ -703,6 +703,9 @@ impl SqliteStore {
     // ---- open helpers ----
 
     fn try_open_init(path: &Path) -> Result<Self, StoreError> {
+        // Owner-only BEFORE SQLite touches the file: SQLite creates `-wal`/`-shm` with the
+        // main file's mode, so a 0600 db keeps its whole family private.
+        private::secure_db_file(path);
         let conn = Connection::open(path)?;
         // Second forward-schema layer (the read-only probe in `open` is the first):
         // every route to a read-write connection re-checks BEFORE the pragmas and
@@ -739,18 +742,18 @@ impl SqliteStore {
     /// product depends on.
     fn acquire_instance_lock(db_path: &Path) -> Result<File, StoreError> {
         let lock_path = lock_path_for(db_path);
-        let file = OpenOptions::new()
-            .create(true)
+        let mut opts = OpenOptions::new();
+        opts.create(true)
             .write(true)
             // Explicitly no truncate: the file carries no data (the kernel lock state is
             // the whole mechanism), and truncating a sidecar another instance holds locked
             // would be pointless churn.
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|error| StoreError::LockIo {
-                lock_path: lock_path.clone(),
-                error,
-            })?;
+            .truncate(false);
+        private::owner_only(&mut opts);
+        let file = opts.open(&lock_path).map_err(|error| StoreError::LockIo {
+            lock_path: lock_path.clone(),
+            error,
+        })?;
         match file.try_lock() {
             // Hold the handle: the lock lives exactly as long as this `File` (the store
             // keeps it for the session; drop or process death releases it).
@@ -1191,13 +1194,11 @@ impl SqliteStore {
             tier.samples_table()
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(
-                params![device.0, sql_ms(from_ms), sql_ms(to_ms)],
-                sample_rollup_from_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let rows = stmt.query_map(
+            params![device.0, sql_ms(from_ms), sql_ms(to_ms)],
+            sample_rollup_from_row,
+        )?;
+        collect_valid(rows)
     }
 
     /// Events in `[from_ms, to_ms]`, oldest first. The stored kind/severity/confidence
@@ -1210,19 +1211,34 @@ impl SqliteStore {
              WHERE ts_ms >= ?1 AND ts_ms <= ?2 ORDER BY ts_ms ASC, id ASC"
         ))?;
         let rows = stmt.query_map(params![sql_ms(from_ms), sql_ms(to_ms)], |row| {
+            use crate::decode::{text, ts_ms};
             Ok((
-                row.get::<_, i64>(0)? as u64,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
+                ts_ms(row, 0),
+                text(row, 1),
+                text(row, 2),
+                text(row, 3),
+                text(row, 4),
+                text(row, 5),
+                text(row, 6),
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (ts_ms, device, kind, severity, confidence, title, evidence) = row?;
+            // A row whose key or text columns are unusable (wrong storage class in a
+            // hostile `.gpvr`) is skipped, like an unknown enum string below.
+            let (
+                Some(ts_ms),
+                Some(device),
+                Some(kind),
+                Some(severity),
+                Some(confidence),
+                Some(title),
+                evidence,
+            ) = row?
+            else {
+                continue;
+            };
+            let evidence = evidence.unwrap_or_default();
             let (Some(kind), Some(severity), Some(confidence)) = (
                 kind_from_str(&kind),
                 severity_from_str(&severity),
@@ -1273,10 +1289,8 @@ impl SqliteStore {
             "SELECT {cols} FROM processes_10s \
              WHERE device_id = ?1 AND bucket_ms = ?2 ORDER BY pid ASC"
         ))?;
-        let rows = stmt
-            .query_map(params![device.0, chosen], process_rollup_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let rows = stmt.query_map(params![device.0, chosen], process_rollup_from_row)?;
+        collect_valid(rows)
     }
 
     /// Every 10s rollup of ONE pid on one device in `[from_ms, to_ms]`, oldest first — the
@@ -1295,13 +1309,11 @@ impl SqliteStore {
             "SELECT {cols} FROM processes_10s WHERE device_id = ?1 AND pid = ?2 \
              AND bucket_ms >= ?3 AND bucket_ms <= ?4 ORDER BY bucket_ms ASC"
         ))?;
-        let rows = stmt
-            .query_map(
-                params![device.0, pid as i64, sql_ms(from_ms), sql_ms(to_ms)],
-                process_rollup_from_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let rows = stmt.query_map(
+            params![device.0, pid as i64, sql_ms(from_ms), sql_ms(to_ms)],
+            process_rollup_from_row,
+        )?;
+        collect_valid(rows)
     }
 
     /// How many OTHER pids shared at least one 10s bucket with `pid` on `device` within
@@ -1330,34 +1342,39 @@ impl SqliteStore {
         let mut stmt = self.conn.prepare(
             "SELECT device_id, name, vendor, mem_total_bytes FROM devices ORDER BY device_id ASC",
         )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(DeviceRow {
-                    device_id: DeviceId(row.get(0)?),
-                    name: row.get(1)?,
-                    vendor: vendor_from_str(&row.get::<_, String>(2)?),
-                    mem_total_bytes: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let rows = stmt.query_map([], |row| {
+            use crate::decode::{bounded_u64, text, MAX_MEM_BYTES};
+            Ok(text(row, 0).map(|id| DeviceRow {
+                device_id: DeviceId(id),
+                name: text(row, 1).unwrap_or_default(),
+                vendor: vendor_from_str(&text(row, 2).unwrap_or_default()),
+                mem_total_bytes: bounded_u64(row, 3, MAX_MEM_BYTES),
+            }))
+        })?;
+        collect_valid(rows)
     }
 
     /// Newest event timestamp in the log, optionally restricted to one kind — the seek
     /// anchor for `gpuviewer demo` (the most recent throttle onset) and for the file
     /// viewer (a recording opens at its last event). `None` when no such event exists.
     pub fn latest_event_ms(&self, kind: Option<EventKind>) -> Result<Option<u64>, StoreError> {
+        let ok = format!(
+            "typeof(ts_ms) = 'integer' AND ts_ms >= 0 AND ts_ms <= {}",
+            crate::decode::MAX_TS_MS
+        );
         let v: Option<i64> = match kind {
             Some(k) => self.conn.query_row(
-                "SELECT MAX(ts_ms) FROM events WHERE kind = ?1",
+                &format!("SELECT MAX(ts_ms) FROM events WHERE kind = ?1 AND {ok}"),
                 params![kind_to_str(k)],
-                |r| r.get(0),
+                |r| Ok(crate::decode::int(r, 0)),
             )?,
-            None => self
-                .conn
-                .query_row("SELECT MAX(ts_ms) FROM events", [], |r| r.get(0))?,
+            None => self.conn.query_row(
+                &format!("SELECT MAX(ts_ms) FROM events WHERE {ok}"),
+                [],
+                |r| Ok(crate::decode::int(r, 0)),
+            )?,
         };
-        Ok(v.map(|v| v as u64))
+        Ok(crate::decode::ts_from_i64(v))
     }
 
     /// Oldest bucket across both sample tiers, or `None` if no samples are stored. Defines the
@@ -1373,12 +1390,21 @@ impl SqliteStore {
 
     fn bucket_extreme(&self, agg: &str) -> Result<Option<u64>, StoreError> {
         // Combine the per-tier extreme; MIN-of-MINs / MAX-of-MAXs is correct for both aggs.
+        // Only integer buckets inside the plausible clock range count: a hostile `.gpvr`
+        // with one negative or far-future (or TEXT) `bucket_ms` must not stretch the
+        // replay window into a span whose start lies after its end.
         let sql = format!(
-            "SELECT {agg}(b) FROM (SELECT {agg}(bucket_ms) AS b FROM samples_10s \
-             UNION ALL SELECT {agg}(bucket_ms) AS b FROM samples_1m)"
+            "SELECT {agg}(b) FROM (SELECT {agg}(bucket_ms) AS b FROM samples_10s {ok} \
+             UNION ALL SELECT {agg}(bucket_ms) AS b FROM samples_1m {ok})",
+            ok = format_args!(
+                "WHERE typeof(bucket_ms) = 'integer' AND bucket_ms >= 0 AND bucket_ms <= {}",
+                crate::decode::MAX_TS_MS
+            ),
         );
-        let v: Option<i64> = self.conn.query_row(&sql, [], |r| r.get(0))?;
-        Ok(v.map(|v| v as u64))
+        let v: Option<i64> = self
+            .conn
+            .query_row(&sql, [], |r| Ok(crate::decode::int(r, 0)))?;
+        Ok(crate::decode::ts_from_i64(v))
     }
 
     /// Drop history past its retention window: 10s samples and per-process rows older than
@@ -1535,45 +1561,92 @@ impl SqliteStore {
 
 // ---- row decoders ----
 
-fn sample_rollup_from_row(row: &rusqlite::Row) -> rusqlite::Result<SampleRollup> {
-    Ok(SampleRollup {
-        device_id: DeviceId(row.get(0)?),
-        bucket_ms: row.get::<_, i64>(1)? as u64,
-        n: row.get::<_, i64>(2)? as u32,
-        util_min: row.get(3)?,
-        util_avg: row.get(4)?,
-        util_max: row.get(5)?,
-        mem_avg: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-        mem_max: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
-        power_avg_mw: row.get::<_, Option<i64>>(8)?.map(|v| v as u32),
-        power_max_mw: row.get::<_, Option<i64>>(9)?.map(|v| v as u32),
-        temp_avg_c: row.get(10)?,
-        temp_max_c: row.get(11)?,
-        fan_max_pct: row.get(12)?,
-        sm_clock_min: row.get::<_, Option<i64>>(13)?.map(|v| v as u32),
-        sm_clock_avg: row.get::<_, Option<i64>>(14)?.map(|v| v as u32),
-        sm_clock_max: row.get::<_, Option<i64>>(15)?.map(|v| v as u32),
-        throttle_n: row.get::<_, i64>(16)? as u32,
-        throttle_thermal_n: row.get::<_, i64>(17)? as u32,
-        throttle_power_n: row.get::<_, i64>(18)? as u32,
-        throttle_hw_n: row.get::<_, i64>(19)? as u32,
-        throttle_observed_n: row.get::<_, i64>(20)? as u32,
-    })
+/// Decode one `samples_*` row through the checked decoders (`decode.rs`). `Ok(None)` skips
+/// a row whose key (device id, bucket, frame count) is unusable; an implausible metric reads
+/// as `None`. Never an `Err` for a bad VALUE — one hostile row must not blank the window.
+fn sample_rollup_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<SampleRollup>> {
+    use crate::decode::*;
+    let (Some(device), Some(bucket_ms), Some(n)) = (text(row, 0), ts_ms(row, 1), count(row, 2))
+    else {
+        return Ok(None);
+    };
+    let util = |i| bounded_f32(row, i, 0.0, MAX_UTIL_PCT);
+    let mem = |i| bounded_u64(row, i, MAX_MEM_BYTES);
+    let power = |i| bounded_u32(row, i, MAX_POWER_MW);
+    let temp = |i| bounded_f32(row, i, MIN_TEMP_C, MAX_TEMP_C);
+    let clock = |i| bounded_u32(row, i, MAX_CLOCK_MHZ);
+    // The throttle tallies are one unit: if ANY is unreadable none can be trusted, and
+    // all-zero with `throttle_observed_n == 0` is exactly how the schema spells "unknown".
+    let throttle = match (
+        count(row, 16),
+        count(row, 17),
+        count(row, 18),
+        count(row, 19),
+        count(row, 20),
+    ) {
+        (Some(a), Some(b), Some(c), Some(d), Some(e)) => (a, b, c, d, e),
+        _ => (0, 0, 0, 0, 0),
+    };
+    Ok(Some(SampleRollup {
+        device_id: DeviceId(device),
+        bucket_ms,
+        n,
+        util_min: util(3),
+        util_avg: util(4),
+        util_max: util(5),
+        mem_avg: mem(6),
+        mem_max: mem(7),
+        power_avg_mw: power(8),
+        power_max_mw: power(9),
+        temp_avg_c: temp(10),
+        temp_max_c: temp(11),
+        fan_max_pct: bounded_f32(row, 12, 0.0, MAX_FAN_PCT),
+        sm_clock_min: clock(13),
+        sm_clock_avg: clock(14),
+        sm_clock_max: clock(15),
+        throttle_n: throttle.0,
+        throttle_thermal_n: throttle.1,
+        throttle_power_n: throttle.2,
+        throttle_hw_n: throttle.3,
+        throttle_observed_n: throttle.4,
+    }))
 }
 
-fn process_rollup_from_row(row: &rusqlite::Row) -> rusqlite::Result<ProcessRollup> {
-    Ok(ProcessRollup {
-        device_id: DeviceId(row.get(0)?),
-        bucket_ms: row.get::<_, i64>(1)? as u64,
-        pid: row.get::<_, i64>(2)? as u32,
-        name: row.get(3)?,
-        kind: kind_from_proc_str(&row.get::<_, String>(4)?),
-        mem_max: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-        util_avg: row.get(6)?,
-        cpu_avg: row.get(7)?,
-        container: row.get(8)?,
-        cmdline: row.get(9)?,
-    })
+/// Decode one `processes_10s` row; same contract as [`sample_rollup_from_row`].
+fn process_rollup_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<ProcessRollup>> {
+    use crate::decode::*;
+    let (Some(device), Some(bucket_ms), Some(pid)) = (
+        text(row, 0),
+        ts_ms(row, 1),
+        bounded_u32(row, 2, u64::from(u32::MAX)),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(ProcessRollup {
+        device_id: DeviceId(device),
+        bucket_ms,
+        pid,
+        name: text(row, 3).unwrap_or_default(),
+        kind: kind_from_proc_str(&text(row, 4).unwrap_or_default()),
+        mem_max: bounded_u64(row, 5, MAX_MEM_BYTES),
+        util_avg: bounded_f32(row, 6, 0.0, MAX_UTIL_PCT),
+        cpu_avg: bounded_f32(row, 7, 0.0, MAX_CPU_PCT),
+        container: text(row, 8),
+        cmdline: text(row, 9),
+    }))
+}
+
+/// Run a row-decoding query, dropping the rows the decoder refused.
+fn collect_valid<T>(
+    rows: impl Iterator<Item = rusqlite::Result<Option<T>>>,
+) -> Result<Vec<T>, StoreError> {
+    let mut out = Vec::new();
+    for r in rows {
+        if let Some(v) = r? {
+            out.push(v);
+        }
+    }
+    Ok(out)
 }
 
 // ---- enum <-> string helpers ----
@@ -1692,11 +1765,115 @@ fn sane_label(s: &str) -> Option<&str> {
 /// (`$GPUVIEWER_RECORDER`, else "gpuviewer") and its pid. Best-effort — the note only
 /// improves the lock loser's message; the kernel lock remains the whole mechanism.
 pub(crate) fn write_lock_holder(db_path: &Path, label: Option<&str>) {
+    use std::io::Write;
     let label = label.and_then(sane_label).unwrap_or("gpuviewer");
-    let _ = std::fs::write(
-        holder_path_for(db_path),
-        format!("{label}\npid {}\n", std::process::id()),
-    );
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    private::owner_only(&mut opts);
+    if let Ok(mut f) = opts.open(holder_path_for(db_path)) {
+        let _ = write!(f, "{label}\npid {}\n", std::process::id());
+    }
+}
+
+/// Owner-only permissions for everything a recording writes (CLAUDE.md security rules).
+///
+/// The history db holds every process name, user, container id and (redacted) command
+/// line seen on the GPU. It was created 0644 under a 0755 data dir, so any local user
+/// could read another user's GPU history wherever home directories are traversable. On
+/// Unix the data dir is now created 0700 and the db, its `-wal`/`-shm`, the lock and
+/// holder sidecars, and `.gpvr` exports 0600; an existing gpuviewer data dir and existing
+/// db files are tightened on the next write open. Windows needs nothing here: per-user
+/// `%LOCALAPPDATA%` already carries an owner-only ACL.
+mod private {
+    use std::fs::OpenOptions;
+    use std::path::Path;
+
+    /// `create_dir_all`, with the LAST component created owner-only. The gpuviewer data
+    /// dir itself (the default history location) is also tightened when it already exists
+    /// — a user-chosen `--db` directory is created private but never re-permissioned.
+    pub(super) fn create_dir(dir: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            if !dir.exists() {
+                if let Some(up) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(up)?;
+                }
+                match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let is_default = super::default_data_dir().ok().as_deref() == Some(dir);
+            if is_default {
+                if let Ok(m) = std::fs::metadata(dir) {
+                    let mode = m.permissions().mode();
+                    if mode & 0o077 != 0 {
+                        let _ = std::fs::set_permissions(
+                            dir,
+                            std::fs::Permissions::from_mode(mode & 0o700),
+                        );
+                    }
+                }
+            }
+            if dir.is_dir() {
+                Ok(())
+            } else {
+                std::fs::create_dir_all(dir)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(dir)
+        }
+    }
+
+    /// New files opened through `opts` are created 0600.
+    pub(super) fn owner_only(opts: &mut OpenOptions) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = opts;
+    }
+
+    /// Make the db file (pre-creating it empty — SQLite reads a zero-length file as an
+    /// empty database) and any existing `-wal`/`-shm` owner-only. Best effort: a file we
+    /// do not own cannot be re-permissioned, and the open then proceeds as before.
+    pub(super) fn secure_db_file(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !path.exists() {
+                let mut o = OpenOptions::new();
+                o.write(true).create_new(true);
+                owner_only(&mut o);
+                let _ = o.open(path);
+            }
+            let mut family = vec![path.to_path_buf()];
+            for ext in ["-wal", "-shm"] {
+                let mut p = path.as_os_str().to_os_string();
+                p.push(ext);
+                family.push(p.into());
+            }
+            for f in family {
+                if let Ok(m) = std::fs::symlink_metadata(&f) {
+                    let mode = m.permissions().mode();
+                    if m.is_file() && mode & 0o077 != 0 {
+                        let _ = std::fs::set_permissions(
+                            &f,
+                            std::fs::Permissions::from_mode(mode & 0o600),
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
 }
 
 /// Who holds the recording lock on `db_path`, per the note its holder wrote when it won
@@ -1873,6 +2050,49 @@ mod tests {
     /// A unique, non-existent scratch db path (same convention as the store tests in
     /// lib.rs: pid + counter under the temp dir); removed — with WAL/SHM/lock/corrupt
     /// siblings — by Drop so a failing test still tidies up.
+    /// Security: a recording and everything around it is owner-only on Unix — the data
+    /// dir 0700, the db, `-wal`, `-shm`, lock and holder sidecars, and an export 0600 —
+    /// and a pre-existing world-readable db is tightened on the next write open.
+    #[cfg(unix)]
+    #[test]
+    fn recording_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!(
+            "gpv-perm-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dir = root.join("data");
+        let db = dir.join("history.db");
+        {
+            let (store, _) = SqliteStore::open(&db).unwrap();
+            store
+                .register_device(&DeviceId("d".into()), "GPU", Vendor::Nvidia, None)
+                .unwrap();
+            assert_eq!(mode(&dir), 0o700, "data dir");
+            for ext in ["", "-wal", "-shm", ".lock"] {
+                let mut p = db.as_os_str().to_os_string();
+                p.push(ext);
+                let p = PathBuf::from(p);
+                if p.exists() {
+                    assert_eq!(mode(&p), 0o600, "{}", p.display());
+                } else {
+                    assert!(ext == "-wal" || ext == "-shm", "{} missing", p.display());
+                }
+            }
+            assert_eq!(mode(&holder_path_for(&db)), 0o600, "holder note");
+            let out = root.join("x.gpvr");
+            store.export_to(&out, 0, u64::MAX, false).unwrap();
+            assert_eq!(mode(&out), 0o600, "export");
+        }
+        // An older build's 0644 db is tightened on the next write open.
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(SqliteStore::open(&db).unwrap());
+        assert_eq!(mode(&db), 0o600, "existing db tightened");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     struct Scratch {
         path: PathBuf,
     }

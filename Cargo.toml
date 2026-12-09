@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/history", "crates/tui", "crates/tray", "crates/gui"]
+members = [
+    "crates/core",
+    "crates/history",
+    "crates/ipc",
+    "crates/tui",
+    "crates/tray",
+    "crates/gui",
+]
 # The tray is a member but NOT a default member: with two binaries in the default set,
 # a bare `cargo run -- …` (every dev command in CLAUDE.md) stops knowing which to run, and
 # release.yml's `cargo build --release --locked` would start compiling an unpackaged GUI
@@ -27,6 +34,7 @@ repository = "https://github.com/singhpratech/gpuviewer"
 # Without it `cargo publish` refuses the manifest. Bump these with the workspace version.
 gpuviewer-core = { version = "0.3.0", path = "crates/core" }
 gpuviewer-history = { version = "0.3.0", path = "crates/history" }
+gpuviewer-ipc = { version = "0.3.0", path = "crates/ipc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

@@ -152,33 +152,132 @@ pub fn cmdline_of(pid: u32) -> Option<String> {
 pub const CMDLINE_MAX_CHARS: usize = 240;
 
 /// Argument-name fragments whose VALUE is redacted ("--hf-token=…", "--password …",
-/// "AWS_SECRET_ACCESS_KEY=…"). Deliberately broad: redacting a harmless `--auth-mode`
-/// costs nothing, while leaking a token into a recording someone later exports is the
-/// kind of mistake a tool earns distrust for.
+/// "AWS_SECRET_ACCESS_KEY=…", "--key …", "--cookie …"). Deliberately broad: redacting a
+/// harmless `--keyframe-interval` costs a little readability, while leaking a token into
+/// a recording someone later exports is the kind of mistake a tool earns distrust for.
 const SECRET_HINTS: &[&str] = &[
     "token",
     "secret",
-    "passw",
+    "pass",
     "pwd",
-    "apikey",
-    "api-key",
-    "api_key",
+    "key",
     "auth",
     "credential",
     "private",
-    "access-key",
-    "access_key",
+    "bearer",
+    "cookie",
+    "session",
+    "signature",
+    "cert",
+    "jwt",
+];
+
+/// Whole name SEGMENTS (split on `-`, `_`, `.`) that mark a secret but are too short to
+/// match as substrings without redacting half of every ML command line (`--sigma` must
+/// stay readable; `--sig`, `sig=` and `GITHUB_PAT=` are signatures and tokens).
+const SECRET_NAMES: &[&str] = &["sig", "pw", "pat", "sas", "otp", "pin"];
+
+/// HTTP auth schemes: the word AFTER one of these is a credential (`Bearer eyJ…`,
+/// `-H "Authorization: Basic dXNlcjpwYXNz"`, `Token abc`).
+const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "token", "digest", "apikey"];
+
+/// Programs whose short password flag takes an ATTACHED value (`mysql -pHUNTER2`,
+/// `sshpass -pHUNTER2`) or a separate one (`redis-cli -a HUNTER2`). `(program, flag,
+/// attached)`: with `attached`, `-pVALUE` is redacted to `-p***`; a bare flag always
+/// redacts the next word.
+const SHORT_PASSWORD_FLAGS: &[(&str, &str, bool)] = &[
+    ("mysql", "-p", true),
+    ("mysqldump", "-p", true),
+    ("mysqladmin", "-p", true),
+    ("mysqlimport", "-p", true),
+    ("mysqlshow", "-p", true),
+    ("mariadb", "-p", true),
+    ("mariadb-dump", "-p", true),
+    ("sshpass", "-p", true),
+    ("redis-cli", "-a", false),
+    ("valkey-cli", "-a", false),
+    ("smbclient", "-U", false),
+    ("curl", "-u", false),
+    ("wget", "--password", false),
+];
+
+/// Hosts whose URL PATH is itself the credential: anyone holding a Slack/Discord/Teams
+/// webhook URL can post as it. The path is replaced, the host kept for context.
+const WEBHOOK_HOSTS: &[&str] = &[
+    "hooks.slack.com",
+    "discord.com",
+    "discordapp.com",
+    "canary.discord.com",
+    "ptb.discord.com",
+    "outlook.office.com",
+    "webhook.office.com",
+    "hooks.zapier.com",
+    "maker.ifttt.com",
+    "api.telegram.org",
 ];
 
 fn looks_secret(name: &str) -> bool {
-    let n = name.trim_start_matches('-').to_ascii_lowercase();
+    let n = name
+        .trim_start_matches('-')
+        .trim_end_matches(':')
+        .to_ascii_lowercase();
     SECRET_HINTS.iter().any(|h| n.contains(h))
+        || n.split(['-', '_', '.'])
+            .any(|seg| SECRET_NAMES.contains(&seg))
+}
+
+fn is_auth_scheme(word: &str) -> bool {
+    AUTH_SCHEMES.contains(&word.to_ascii_lowercase().as_str())
+}
+
+/// Redact a URL's secrets: `user:pass@` userinfo, the whole path on a webhook host, and
+/// the value of any secret-looking query parameter (`?token=…`, `&sig=…`,
+/// `X-Amz-Signature=…`). Returns `None` when the word is not a URL.
+fn redact_url(word: &str) -> Option<String> {
+    let (scheme, rest) = word.split_once("://")?;
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((_, h)) => ("***@", h),
+        None => ("", authority),
+    };
+    let host_lc = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let is_webhook = WEBHOOK_HOSTS
+        .iter()
+        .any(|w| host_lc == *w || host_lc.ends_with(&format!(".{w}")));
+    let path = if is_webhook && !path.is_empty() {
+        "/***".to_string()
+    } else if let Some((p, query)) = path.split_once('?') {
+        let q: Vec<String> = query
+            .split('&')
+            .map(|kv| match kv.split_once('=') {
+                Some((k, _)) if looks_secret(k) => format!("{k}=***"),
+                _ => kv.to_string(),
+            })
+            .collect();
+        format!("{p}?{}", q.join("&"))
+    } else {
+        path.to_string()
+    };
+    Some(format!("{scheme}://{userinfo}{host}{path}"))
 }
 
 /// Turn a raw NUL-separated `/proc/<pid>/cmdline` into a display string: argv0 reduced
-/// to its basename, values of secret-looking flags and `KEY=value` args replaced with
-/// `***`, `scheme://user:pass@host` userinfo stripped, length capped. `None` for an empty
+/// to its basename and secrets redacted to `***`, length capped. `None` for an empty
 /// command line (kernel threads, zombies).
+///
+/// What is redacted (the documented patterns — a heuristic, so `export` additionally
+/// drops command lines by default):
+/// - the value of a flag or `KEY=value` whose name contains a [`SECRET_HINTS`] fragment
+///   or is a [`SECRET_NAMES`] word (`--hf-token=…`, `--password …`, `--key …`,
+///   `AWS_SECRET_ACCESS_KEY=…`, `sig=…`), including `Name: value` header words;
+/// - the word after an HTTP auth scheme (`Authorization: Bearer …`, `Basic …`);
+/// - tool-specific short password flags ([`SHORT_PASSWORD_FLAGS`]: `mysql -pPASS`,
+///   `redis-cli -a PASS`, `curl -u user:pass`);
+/// - URL userinfo (`scheme://user:pass@host`), secret-looking query parameters, and the
+///   whole path of a webhook URL ([`WEBHOOK_HOSTS`]).
 pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw);
     // Every argv element is split into whitespace-separated words. A process that
@@ -200,30 +299,70 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
     if let Some(base) = args[0].rsplit('/').next() {
         args[0] = base.to_string();
     }
+    let prog = args[0].to_ascii_lowercase();
+    let short_flags: Vec<(&str, bool)> = SHORT_PASSWORD_FLAGS
+        .iter()
+        .filter(|(p, _, _)| prog == *p)
+        .map(|(_, f, attached)| (*f, *attached))
+        .collect();
     let mut redact_next = false;
     // The program word is checked too: a secret-shaped `KEY=value` is redacted wherever
     // it sits (a real program is never named `token=…`).
-    for a in args.iter_mut() {
+    for i in 0..args.len() {
+        let a = args[i].clone();
         if redact_next {
-            *a = "***".into();
             redact_next = false;
+            // `Authorization: Bearer xyz` — the header name armed the redaction, but the
+            // next word is the scheme; keep the scheme readable and redact the credential.
+            if is_auth_scheme(&a) {
+                redact_next = true;
+            } else {
+                args[i] = "***".into();
+            }
+            continue;
+        }
+        if i > 0 {
+            if let Some((flag, attached)) = short_flags.iter().find(|(f, _)| a.starts_with(f)) {
+                if a == *flag {
+                    redact_next = true;
+                    continue;
+                }
+                if *attached {
+                    args[i] = format!("{flag}***");
+                    continue;
+                }
+            }
+        }
+        if is_auth_scheme(&a) && i + 1 < args.len() {
+            redact_next = true;
+            continue;
+        }
+        if let Some(url) = redact_url(&a) {
+            args[i] = url;
             continue;
         }
         if let Some((k, _)) = a.split_once('=') {
             if looks_secret(k) {
-                *a = format!("{k}=***");
+                args[i] = format!("{k}=***");
                 continue;
             }
-        } else if a.starts_with('-') && looks_secret(a) {
+        } else if a.starts_with('-') && looks_secret(&a) {
             redact_next = true;
             continue;
-        }
-        // Credentials embedded in a URL: keep the scheme and host, drop the userinfo.
-        if let Some((scheme, rest)) = a.split_once("://") {
-            if let Some((userinfo, host)) = rest.split_once('@') {
-                if !userinfo.contains('/') {
-                    *a = format!("{scheme}://***@{host}");
+        } else if i > 0 && a.ends_with(':') && looks_secret(&a) {
+            // A header word: `Authorization: …`, `X-Api-Key: …`, `Cookie: …`.
+            redact_next = true;
+            continue;
+        } else if let Some((k, v)) = a.split_once(':') {
+            // `Authorization:Bearer` glued, or `X-Api-Key:abc`.
+            if i > 0 && !v.is_empty() && !k.contains('/') && looks_secret(k) {
+                if is_auth_scheme(v) {
+                    args[i] = format!("{k}:{v}");
+                    redact_next = true;
+                } else {
+                    args[i] = format!("{k}:***");
                 }
+                continue;
             }
         }
     }
@@ -282,6 +421,44 @@ pub fn parse_passwd(content: &str) -> HashMap<u32, String> {
 pub fn parse_stat_starttime(stat: &str) -> Option<u64> {
     let tail = stat.rsplit_once(')')?.1;
     tail.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// `ppid` (stat field 4): the parent process id — tail position 1 after the LAST `)`
+/// (same comm-with-parens trap as [`parse_stat_ticks`]).
+pub fn parse_stat_ppid(stat: &str) -> Option<u32> {
+    let tail = stat.rsplit_once(')')?.1;
+    tail.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Resident pages (the 2nd field) from `/proc/<pid>/statm`.
+pub fn parse_statm_resident_pages(statm: &str) -> Option<u64> {
+    statm.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// `sysconf(_SC_PAGESIZE)`, `None` if the call fails — statm counts pages, and a resident
+/// size is never computed against a made-up page size.
+pub fn page_size() -> Option<u64> {
+    // SAFETY: sysconf takes no pointers and has no preconditions.
+    let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    (v > 0).then_some(v as u64)
+}
+
+/// `(ppid, host resident bytes)` for a live pid — the process-tree edge and nvtop's
+/// HOST MEM column. Either is `None` when its file is unreadable (the pid exited, another
+/// user's process under `hidepid`). Host memory is the process's CPU-side RSS, never GPU
+/// memory.
+pub fn host_of(pid: u32) -> (Option<u32>, Option<u64>) {
+    let ppid = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .as_deref()
+        .and_then(parse_stat_ppid);
+    let rss = std::fs::read_to_string(format!("/proc/{pid}/statm"))
+        .ok()
+        .as_deref()
+        .and_then(parse_statm_resident_pages)
+        .zip(page_size())
+        .and_then(|(pages, ps)| pages.checked_mul(ps));
+    (ppid, rss)
 }
 
 /// Boot time, unix SECONDS, from `/proc/stat`'s `btime` line.
@@ -919,6 +1096,22 @@ mod tests {
     }
 
     #[test]
+    fn host_fields_parse_and_read_for_this_process() {
+        assert_eq!(
+            parse_statm_resident_pages("1000 250 30 1 0 400 0"),
+            Some(250)
+        );
+        assert_eq!(parse_statm_resident_pages("1000"), None);
+        assert_eq!(parse_stat_ppid("42 (a) b) S 7 1 1"), Some(7));
+        let (ppid, rss) = host_of(std::process::id());
+        assert!(ppid.is_some_and(|p| p > 0), "our own parent is readable");
+        assert!(
+            rss.is_some_and(|r| r > 1 << 20),
+            "a test binary has >1 MiB resident"
+        );
+    }
+
+    #[test]
     fn cmdline_empty_is_none_and_long_is_capped() {
         assert_eq!(parse_cmdline(b""), None);
         assert_eq!(
@@ -992,6 +1185,8 @@ mod fuzz {
             let line = stat_line(&comm, u, s, st);
             assert_eq!(parse_stat_ticks(&line), u.checked_add(s), "{line:?}");
             assert_eq!(parse_stat_starttime(&line), Some(st), "{line:?}");
+            // Field 4 (ppid) is encoded as 4*7 by `stat_line`.
+            assert_eq!(parse_stat_ppid(&line), Some(28), "{line:?}");
         }
     }
 
@@ -1007,6 +1202,8 @@ mod fuzz {
             };
             let _ = parse_stat_ticks(&t);
             let _ = parse_stat_starttime(&t);
+            let _ = parse_stat_ppid(&t);
+            let _ = parse_statm_resident_pages(&t);
             let _ = parse_status_uid(&t);
             let _ = parse_passwd(&t);
             let _ = parse_btime(&t);
@@ -1041,6 +1238,62 @@ mod fuzz {
                 }
             }
         }
+    }
+
+    /// A corpus of real-world leak shapes. Every `LEAK…` marker must be gone from the
+    /// output; every `KEEP…` marker must survive (redaction is not allowed to eat the
+    /// whole command line to be safe).
+    #[test]
+    fn real_world_leak_corpus_is_redacted() {
+        let cases: &[&str] = &[
+            "curl -H Authorization: Bearer LEAK01 https://api.example.com/KEEP01",
+            "curl -H Authorization:Bearer LEAK02 https://api.example.com",
+            "curl -H X-Api-Key: LEAK03 https://api.example.com",
+            "curl -H Cookie: LEAK04 https://example.com",
+            "curl -u alice:LEAK05 https://example.com/KEEP05",
+            "mysql -h db -u root -pLEAK06 KEEP06",
+            "mysqldump -pLEAK07 KEEP07",
+            "sshpass -pLEAK08 ssh host",
+            "redis-cli -h cache -a LEAK09 KEEP09",
+            "tool --key LEAK10 --epochs KEEP10",
+            "tool --pass LEAK11",
+            "tool --passphrase=LEAK12",
+            "tool --cookie LEAK13",
+            "tool --session-id=LEAK14",
+            "tool --sig LEAK15",
+            "tool --private-key-file LEAK16",
+            "notify https://hooks.slack.com/services/T000/B000/LEAK17",
+            "notify https://discord.com/api/webhooks/123/LEAK18",
+            "notify https://acme.webhook.office.com/webhookb2/LEAK19",
+            "fetch https://acct.blob.core.windows.net/c/f?sv=2020&sig=LEAK20&se=KEEP20",
+            "fetch https://s3.amazonaws.com/b/k?X-Amz-Signature=LEAK21&X-Amz-Credential=LEAK22",
+            "fetch https://example.com/cb?access_token=LEAK23&page=KEEP23",
+            "git clone https://user:LEAK24@github.com/org/KEEP24",
+            "psql postgresql://app:LEAK25@db:5432/KEEP25",
+            "python serve.py --hf-token LEAK26 --model KEEP26",
+            "env GITHUB_PAT=LEAK27 OPENAI_API_KEY=LEAK28 python KEEP28",
+            "tool --jwt LEAK29",
+            "tool --client-cert-password=LEAK30",
+            "app Bearer LEAK31",
+        ];
+        for c in cases {
+            let raw = c.replace(' ', "\0");
+            let out = parse_cmdline(raw.as_bytes()).unwrap();
+            assert!(!out.contains("LEAK"), "leaked: {c:?} -> {out:?}");
+            for keep in c.split(' ').filter(|w| w.contains("KEEP")) {
+                let marker = &keep[keep.find("KEEP").unwrap()..][..6];
+                assert!(
+                    out.contains(marker),
+                    "over-redacted {marker}: {c:?} -> {out:?}"
+                );
+            }
+        }
+        // Ordinary ML command lines stay readable — `--sigma` is not `--sig`.
+        assert_eq!(
+            parse_cmdline(b"python\0train.py\0--sigma\x000.5\0--epochs\x0090\0--lr\x003e-4")
+                .as_deref(),
+            Some("python train.py --sigma 0.5 --epochs 90 --lr 3e-4")
+        );
     }
 
     /// setproctitle-style command lines (the whole line rewritten into argv[0], space-

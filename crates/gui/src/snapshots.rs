@@ -115,6 +115,7 @@ fn fixture() -> &'static Fixture {
                         mem_used_bytes: Some(41 * (1 << 30)),
                         mem_total_bytes: Some(64 * (1 << 30)),
                     }),
+                    cadence_ms: Some(1000),
                 })),
             )));
             t_end = ts;
@@ -243,6 +244,157 @@ fn render(app: &App, needles: &[&str]) -> iced_test::simulator::Snapshot {
         );
     }
     sim.snapshot(&theme).expect("snapshot renders")
+}
+
+/// Whether text exactly `needle` is drawn wholly inside a `w`×`h` viewport and not
+/// clipped by any container — on screen, readable, not just present in the tree.
+fn fully_visible(sim: &mut Simulator<'_, Message>, needle: &str, w: f32, h: f32) -> bool {
+    let n = needle.to_string();
+    sim.find(move |c: Candidate<'_>| match c {
+        Candidate::Text {
+            content,
+            bounds,
+            visible_bounds,
+            ..
+        } if content == n.as_str() => {
+            let inside = bounds.x >= 0.0
+                && bounds.y >= 0.0
+                && bounds.x + bounds.width <= w + 0.5
+                && bounds.y + bounds.height <= h + 0.5;
+            let unclipped = visible_bounds
+                .is_some_and(|v| v.width + 0.5 >= bounds.width && v.height + 0.5 >= bounds.height);
+            (inside && unclipped).then_some(())
+        }
+        _ => None,
+    })
+    .is_ok()
+}
+
+/// The header at a phone-sized 320×240, a small 640×480 window, and 4K: every screen
+/// button and the "Simulated data" honesty pill are on screen and unclipped — the narrow
+/// layout stacks into two rows instead of pushing them off the right edge.
+#[test]
+fn header_fits_small_windows_and_4k() {
+    for (w, h) in [(320.0, 240.0), (640.0, 480.0), (3840.0, 2160.0)] {
+        let mut app = app_on(Screen::Live, false);
+        app.win_w = w;
+        let theme: Theme = app.pal().iced_theme();
+        let mut sim = simulator((w, h), view::view(&app));
+        for needle in ["Live", "Timeline", "Replay", "Report", "Simulated data"] {
+            assert!(
+                fully_visible(&mut sim, needle, w, h),
+                "{needle:?} clipped or off-screen at {w}x{h}"
+            );
+        }
+        sim.snapshot(&theme).expect("renders at this size");
+    }
+}
+
+/// Keyboard: 1-4 switch screens, `o` the overview, Ctrl+, Settings; `?` opens the
+/// shortcut list (rendered from the same table the handlers use) and Esc closes it.
+#[test]
+fn keyboard_shortcuts_navigate_and_list_themselves() {
+    use iced::keyboard::{key::Named, Key, Modifiers};
+    let mut app = app_on(Screen::Live, false);
+    let ch = |c: &str| Message::Key(Key::Character(c.into()));
+    let _ = app.update(ch("2"));
+    assert_eq!(app.screen, Screen::Timeline);
+    let _ = app.update(ch("4"));
+    assert_eq!(app.screen, Screen::Report);
+    let _ = app.update(ch("1"));
+    assert_eq!(app.screen, Screen::Live);
+    let _ = app.update(crate::app::shortcut(
+        Key::Character(",".into()),
+        Modifiers::CTRL,
+    ));
+    assert_eq!(app.screen, Screen::Settings);
+    let _ = app.update(Message::Key(Key::Named(Named::Escape)));
+    let _ = app.update(ch("?"));
+    assert!(app.shortcuts_open);
+    // Modal: a screen key does nothing while the list is open.
+    let _ = app.update(ch("2"));
+    assert_ne!(app.screen, Screen::Timeline);
+    render(
+        &app,
+        &[
+            "Keyboard shortcuts",
+            "Ctrl+,  (Cmd+, on macOS)",
+            "Esc or ? closes this",
+        ],
+    );
+    let _ = app.update(Message::Key(Key::Named(Named::Escape)));
+    assert!(!app.shortcuts_open);
+}
+
+/// The fixture's last live frame, cloned for a test to vary.
+fn last_frame() -> Frame {
+    fixture()
+        .lines
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Feed(crate::procs::Feed::Line(crate::wire::Line::Frame(f))) => {
+                Some((**f).clone())
+            }
+            _ => None,
+        })
+        .expect("the fixture has frames")
+}
+
+/// The honesty affordances, each rendered: an unread reading is "—" (never 0), a list
+/// cut off says "+N more", a silent collector tags the header STALE, and a lost device's
+/// readings say "LOST · frozen".
+#[test]
+fn honesty_affordances_render() {
+    let mut app = app_on(Screen::Live, false);
+    let mut f = last_frame();
+    f.ts_ms += 1_000;
+    let dev = &mut f.devices[0];
+    let s = dev.sample.as_mut().unwrap();
+    s.ts_ms = f.ts_ms;
+    s.temp_c = None; // unread → "—"
+    let mut procs = dev.processes.clone().unwrap();
+    for k in 0..20u32 {
+        procs.push(gpuviewer_core::ProcessSample {
+            pid: 60_000 + k,
+            name: format!("worker{k}"),
+            kind: gpuviewer_core::ProcessKind::Compute,
+            mem_bytes: Some(256 << 20),
+            ..Default::default()
+        });
+    }
+    dev.processes = Some(procs);
+    let ts = f.ts_ms;
+    let _ = app.update(Message::Feed(crate::procs::Feed::Line(
+        crate::wire::Line::Frame(Box::new(f)),
+    )));
+    app.fixed_now = Some(ts + 200);
+    let theme: Theme = app.pal().iced_theme();
+    {
+        let mut sim = simulator(SIZE, view::view(&app));
+        assert!(
+            has_text(&mut sim, "more — narrow with the filter"),
+            "+N more"
+        );
+        // The Temperature legend chip's value is the dash, with the reason on hover.
+        assert!(has_text(&mut sim, "—"), "unread temperature renders —");
+        assert!(!has_text(&mut sim, "STALE"), "fresh data is not tagged");
+        sim.snapshot(&theme).unwrap();
+    }
+    // The collector goes quiet for two minutes: the header says STALE.
+    app.fixed_now = Some(ts + 120_000);
+    {
+        let mut sim = simulator(SIZE, view::view(&app));
+        assert!(has_text(&mut sim, "STALE"), "a silent collector is tagged");
+    }
+    // The device is declared lost: every reading is marked frozen.
+    app.fixed_now = Some(ts + 200);
+    app.model.devices[0].lost_since = Some(ts);
+    let mut sim = simulator(SIZE, view::view(&app));
+    assert!(
+        has_text(&mut sim, "LOST · frozen"),
+        "lost readings are frozen, and say so"
+    );
 }
 
 #[test]

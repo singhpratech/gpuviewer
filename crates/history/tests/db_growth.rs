@@ -69,6 +69,10 @@ fn procs(dev: usize, n: usize) -> Vec<ProcessSample> {
                 cmdline: Some(cmd.into()),
                 user: None,
                 start_ms: None,
+                ppid: None,
+                host_mem_bytes: None,
+                enc_pct: None,
+                dec_pct: None,
             }
         })
         .collect()

@@ -9,6 +9,17 @@ use crate::fmt::{MemUnits, TempUnits};
 use crate::settings::INTERVALS;
 use crate::theme::ThemePref;
 
+fn scale_label(p: u16) -> &'static str {
+    match p {
+        80 => "80%",
+        100 => "100%",
+        125 => "125%",
+        150 => "150%",
+        200 => "200%",
+        _ => "custom",
+    }
+}
+
 fn seg<'a, T: PartialEq + Copy>(
     app: &'a App,
     opts: &[(T, &'static str)],
@@ -159,6 +170,17 @@ pub fn view(app: &App) -> El<'_> {
                 seg(app, &[(TempUnits::Celsius, "°C"), (TempUnits::Fahrenheit, "°F")], s.units.temp, Message::SetTempUnits)
             ),
             line(app, "Refresh interval", interval_note, seg(app, &intervals, s.interval_ms, Message::SetInterval)),
+            line(
+                app,
+                "Interface scale",
+                "Multiplies the system's own display scaling.".into(),
+                seg(
+                    app,
+                    &crate::settings::UI_SCALES.map(|p| (p, scale_label(p))),
+                    s.ui_scale_pct,
+                    Message::SetUiScale
+                )
+            ),
             line(
                 app,
                 "Keep recording in the tray",

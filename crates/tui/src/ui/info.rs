@@ -286,6 +286,23 @@ pub(super) fn info_lines(
             ]));
         }
     }
+    // Why each "—" above is a dash: the source's structural reason, grouped. A dash
+    // with no reason reads as a broken device; this says which absences are normal.
+    if let Some(s) = s {
+        for (k, (why, metrics)) in gpuviewer_core::absence::absent_grouped(&info.backend, s)
+            .into_iter()
+            .enumerate()
+        {
+            let text = format!("{}: {why}", metrics.join(", "));
+            for (j, part) in wrap(&text, note_w).into_iter().enumerate() {
+                let lbl = if k == 0 && j == 0 { "why —" } else { "" };
+                lines.push(Line::from(vec![
+                    label(lbl),
+                    Span::styled(part, Style::default().fg(Color::DarkGray)),
+                ]));
+            }
+        }
+    }
     lines
 }
 
@@ -423,6 +440,24 @@ mod tests {
                 "everything fits at 30 rows:\n{screen}"
             );
         }
+    }
+
+    /// An Intel device's dashes come with their reason (no hwmon on an iGPU, no VRAM
+    /// counter) — the panel says which absences are normal for the source.
+    #[test]
+    fn absent_metrics_say_why_for_the_source() {
+        let info = StaticInfo {
+            backend: "intel".into(),
+            ..bare_info()
+        };
+        let s = DynamicSample {
+            util_pct: Some(12.0),
+            ..Default::default()
+        };
+        let screen = render_panel(&info, Some(&s), 60, 60);
+        assert!(screen.contains("why —"), "{screen}");
+        assert!(screen.contains("no Intel hwmon here"), "{screen}");
+        assert!(screen.contains("VRAM-used counter"), "{screen}");
     }
 
     #[test]

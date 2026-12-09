@@ -4,7 +4,7 @@
 
 <h1 align="center">gpuviewer</h1>
 
-<p align="center"><strong>The GPU task manager that remembers.</strong></p>
+<p align="center"><strong>The GPU task manager that remembers what happened and tells you why.</strong></p>
 
 <p align="center">
 Your training run stalled at 2am? Scroll back and see why.<br />
@@ -142,8 +142,9 @@ gpuviewer --json                                      # NDJSON stream of frames 
 ```
 
 A `.gpvr` leaves process command lines out unless you pass `--keep-cmdline`, and
-secret-looking arguments (`--hf-token=…`, `*_API_KEY=…`) are redacted the moment they are
-read. Everything else — every key, the config file, boot-time recording, retention — is in
+arguments matching a documented set of secret patterns (`--hf-token=…`, `*_API_KEY=…`,
+URL passwords — the full list is in the guide) are redacted the moment they are read;
+anything in an unrecognized shape is not, so review before sharing. Everything else — every key, the config file, boot-time recording, retention — is in
 the [user guide](https://github.com/singhpratech/gpuviewer/blob/main/docs/guide.md).
 
 ## How it compares

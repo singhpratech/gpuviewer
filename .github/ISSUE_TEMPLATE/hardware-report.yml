@@ -16,8 +16,10 @@ body:
     attributes:
       label: Output of `gpuviewer doctor`
       description: |
-        Run `gpuviewer doctor` and paste everything it prints. It lists your OS and kernel,
-        the backends that loaded, each GPU's model and driver, and which metrics read.
+        Run `gpuviewer doctor` and paste everything it prints (or `gpuviewer doctor --json`
+        for the machine-readable form). It lists your OS and kernel, the backends that
+        loaded, each GPU's model and driver, which metrics read, and why each missing one
+        is missing.
         It also prints your history file's path — edit that out if you prefer.
       render: text
     validations:

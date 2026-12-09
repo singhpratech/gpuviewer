@@ -2,59 +2,18 @@
 //!
 //! The tray holds a kernel lock on its single-instance file for its whole life
 //! (`crates/tray/src/instance.rs`) and writes its pid beside it. Probing = trying that
-//! lock for an instant: held means a tray runs. This mirrors the tray's path rule
-//! (`instance::lock_path`) rather than linking the tray crate — the two programs share
-//! nothing but files — and a test pins the two copies together.
+//! lock for an instant: held means a tray runs. The path rule, the pid note and the
+//! exit code are the shared contract in `gpuviewer_ipc` — one copy for both programs.
 
-use std::ffi::OsString;
-use std::fs::{OpenOptions, TryLockError};
-use std::path::{Path, PathBuf};
+use std::fs::TryLockError;
+use std::path::Path;
 
-/// The tray's exit status for "another gpuviewer-tray already holds the instance lock"
-/// (`crates/tray/src/instance.rs` `ALREADY_RUNNING_EXIT`). Every other failure is a
-/// different code and must be reported, never read as "already running".
-pub const TRAY_ALREADY_RUNNING_EXIT: i32 = 3;
+pub use gpuviewer_ipc::{default_tray_lock_path as default_lock_path, launch_log_path, pid_path};
 
-/// The tray's instance-lock path: `$XDG_RUNTIME_DIR` (Linux) else the temp dir, with
-/// the user name on a shared temp dir. A copy of the tray's `instance::lock_path`.
-pub fn lock_path(
-    mock: bool,
-    runtime_dir: Option<OsString>,
-    temp_dir: &Path,
-    user: Option<String>,
-) -> PathBuf {
-    let mode = if mock { "-mock" } else { "" };
-    match runtime_dir.filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d).join(format!("gpuviewer-tray{mode}.lock")),
-        None => {
-            let user = user.filter(|u| !u.is_empty() && !u.contains(['/', '\\']));
-            let suffix = user.map(|u| format!("-{u}")).unwrap_or_default();
-            temp_dir.join(format!("gpuviewer-tray{mode}{suffix}.lock"))
-        }
-    }
-}
-
-pub fn default_lock_path(mock: bool) -> PathBuf {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .ok();
-    #[cfg(target_os = "linux")]
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
-    #[cfg(not(target_os = "linux"))]
-    let runtime = None;
-    lock_path(mock, runtime, &std::env::temp_dir(), user)
-}
-
-/// Where the tray writes its pid: beside the lock (a separate file — on Windows the
-/// held lock covers the lock file's whole range, so it cannot be read).
-pub fn pid_path(lock: &Path) -> PathBuf {
-    lock.with_extension("pid")
-}
-
-/// Where a tray this window launches writes its stderr: why it exited, if it did.
-pub fn launch_log_path(lock: &Path) -> PathBuf {
-    lock.with_extension("log")
-}
+/// The tray's exit status for "another gpuviewer-tray already holds the instance lock".
+/// Every other failure is a different code and must be reported, never read as "already
+/// running".
+pub const TRAY_ALREADY_RUNNING_EXIT: i32 = gpuviewer_ipc::ALREADY_RUNNING_EXIT as i32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayState {
@@ -69,7 +28,9 @@ pub enum TrayState {
 
 /// Probe the tray's instance lock without creating anything.
 pub fn probe(lock: &Path) -> TrayState {
-    let file = match OpenOptions::new().read(true).write(true).open(lock) {
+    // Read-only and never created; O_NOFOLLOW and owner-checked on Unix — a file another
+    // user planted is "unknown", never "a tray of ours".
+    let file = match gpuviewer_ipc::open_private_file(lock, gpuviewer_ipc::Access::Read) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TrayState::NotRunning,
         Err(e) => return TrayState::Unknown(format!("{}: {e}", lock.display())),
@@ -85,12 +46,14 @@ pub fn probe(lock: &Path) -> TrayState {
 }
 
 fn read_pid(p: &Path) -> Option<u32> {
-    std::fs::read_to_string(p)
+    use std::io::Read;
+    let mut s = String::new();
+    gpuviewer_ipc::open_private_file(p, gpuviewer_ipc::Access::Read)
         .ok()?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|&p| p > 1)
+        .take(64)
+        .read_to_string(&mut s)
+        .ok()?;
+    s.trim().parse().ok().filter(|&p| p > 1)
 }
 
 /// Ask the running tray to quit: SIGTERM, its clean-shutdown path (the recording's tail
@@ -140,12 +103,7 @@ pub const CAN_QUIT: bool = cfg!(unix);
 /// Held by tests to stand in for a running tray.
 #[cfg(test)]
 pub fn hold(lock: &Path, pid: u32) -> std::fs::File {
-    let f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(lock)
-        .unwrap();
+    let f = gpuviewer_ipc::open_private_file(lock, gpuviewer_ipc::Access::Lock).unwrap();
     f.try_lock().unwrap();
     std::fs::write(pid_path(lock), format!("{pid}\n")).unwrap();
     f
@@ -154,27 +112,6 @@ pub fn hold(lock: &Path, pid: u32) -> std::fs::File {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The GUI's copy of the tray's lock-path rule and exit code must stay the tray's:
-    /// a drift here makes the GUI probe a file no tray ever locks.
-    #[test]
-    fn mirrors_the_trays_instance_lock_and_exit_code() {
-        let tray = include_str!("../../tray/src/instance.rs");
-        let ours = include_str!("trayctl.rs");
-        let body = |src: &str| {
-            let a = src.find("pub fn lock_path(").expect("lock_path");
-            let b = a + src[a..].find("\n}\n").expect("end of lock_path");
-            src[a..b].to_string()
-        };
-        assert_eq!(body(tray), body(ours), "lock_path drifted from the tray's");
-        assert!(
-            tray.contains(&format!(
-                "pub const ALREADY_RUNNING_EXIT: u8 = {TRAY_ALREADY_RUNNING_EXIT};"
-            )),
-            "the tray's already-running exit code drifted"
-        );
-        assert!(tray.contains("with_extension(\"pid\")"), "the pid note");
-    }
 
     #[test]
     fn probe_tells_running_from_absent_and_reads_the_pid() {

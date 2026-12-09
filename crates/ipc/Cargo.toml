@@ -1,0 +1,28 @@
+[package]
+name = "gpuviewer-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/gpuviewer-ipc"
+description = "The local, per-user tray<->window contract shared by gpuviewer-tray and gpuviewer-gui: endpoint and lock naming, the private state directory, peer/owner checks, the hello handshake"
+keywords = ["gpu", "ipc", "gpuviewer"]
+categories = ["hardware-support"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }

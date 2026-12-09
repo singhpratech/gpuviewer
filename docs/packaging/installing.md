@@ -39,7 +39,8 @@ brew install singhpratech/tap/gpuviewer
 The tap installs the prebuilt release archive on Apple Silicon Macs and x86_64 Linux,
 and builds from source on Intel Macs (Rust is pulled in automatically). Homebrew sets no
 `com.apple.quarantine` attribute, so Gatekeeper never blocks the unsigned binaries.
-`brew upgrade` picks up new releases: the tap checks for one every day.
+`brew upgrade` picks up a new release once the tap's formula has been bumped to it — a
+manual step of each release, so the tap can trail a fresh GitHub release by a little.
 
 ## One-line install
 
@@ -60,9 +61,10 @@ your shell profile.
 
 - **install.sh** installs to `~/.local/bin` (override with `GPUVIEWER_BIN_DIR`); pin a
   version with `GPUVIEWER_VERSION`. It prints a PATH hint if the bin dir isn't on `PATH`,
-  but won't modify it for you. It installs no launcher entries. For an app-menu entry on
-  Linux, use the deb/rpm/AppImage, or copy `share/` from the
-  [tar.gz](#archives) into `~/.local/share`.
+  but won't modify it for you. On Linux it also installs the three app-menu entries and
+  the icons into `$XDG_DATA_HOME` (default `~/.local/share`), with `Exec=` pointing at the
+  installed binaries so the menu works before `PATH` does (`GPUVIEWER_NO_DESKTOP=1` skips
+  them).
 - **install.ps1** installs to `%LOCALAPPDATA%\Programs\gpuviewer` (override with `-BinDir`);
   pin with `-Version`. It idempotently appends the dir to the user-scope `Path` and
   creates a per-user Start-menu shortcut **gpuviewer** for the window app (`-NoShortcut`

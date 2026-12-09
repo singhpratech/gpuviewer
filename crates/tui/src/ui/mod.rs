@@ -156,23 +156,31 @@ pub fn render(f: &mut Frame, app: &App, shared: &Shared) {
     }
 }
 
-/// One centered line instead of a dashboard squeezed into illegibility.
+/// A short centered notice instead of a dashboard squeezed into illegibility. Three
+/// short lines, not one long one: a 40-column terminal must still read the whole
+/// message, including the size it needs and how to leave.
 fn render_too_small(f: &mut Frame, area: Rect) {
-    let msg = format!(
-        "terminal too small ({}x{}) — need ≥ {MIN_W}x{MIN_H} · q quits",
-        area.width, area.height
-    );
-    let line = Rect {
+    let lines = vec![
+        Line::from("terminal too small"),
+        Line::from(format!(
+            "{}x{} — need ≥ {MIN_W}x{MIN_H}",
+            area.width, area.height
+        )),
+        Line::from("q quits"),
+    ];
+    let h = (lines.len() as u16).min(area.height);
+    let rect = Rect {
         x: area.x,
-        y: area.y + area.height / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
         width: area.width,
-        height: area.height.min(1),
+        height: h,
     };
     f.render_widget(
-        Paragraph::new(Line::from(msg))
+        Paragraph::new(lines)
             .alignment(Alignment::Center)
+            .wrap(ratatui::widgets::Wrap { trim: true })
             .style(Style::default().add_modifier(Modifier::BOLD)),
-        line,
+        rect,
     );
 }
 
@@ -237,6 +245,7 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
     render_footer(f, lay.footer, app, shared);
     // The process detail popup (Space) draws over every pane; only help sits above it.
     procs::render_proc_popup(f, app, shared);
+    story::render_event_popup(f, app);
 }
 
 /// What a mouse position lands on.
@@ -244,8 +253,11 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
 pub(crate) enum Hit {
     /// A device tab, by index.
     Tab(usize),
-    Story,
-    Procs,
+    /// The story feed; `Some(index)` when the pointer is on an event row (the index
+    /// `App::story_selected` uses in the current mode).
+    Story(Option<usize>),
+    /// The process pane; `Some(index into ProcRows::all)` on a row.
+    Procs(Option<usize>),
     /// A timeline strip/lane column, as the timestamp the column owns.
     TimelineAt(u64),
     Nothing,
@@ -284,10 +296,34 @@ pub(crate) fn hit_test(app: &App, shared: &Shared, area: Rect, x: u16, y: u16) -
         return tabs::tab_at(app, shared, lay.tabs, x).map_or(Hit::Nothing, Hit::Tab);
     }
     if inside(lay.story) {
-        return Hit::Story;
+        let cap = lay.story.height.saturating_sub(2) as usize;
+        let row = (y > lay.story.y && y < lay.story.bottom().saturating_sub(1))
+            .then(|| usize::from(y - lay.story.y - 1));
+        let idx = row.and_then(|r| match app.replay_window() {
+            Some(w) => {
+                let (rows, skip) = story::replay_story_rows(app, w, cap);
+                rows.get(skip + r).copied().flatten()
+            }
+            None => {
+                let i = story::live_story_skip(app, cap) + r;
+                let n = shared
+                    .history
+                    .events()
+                    .iter()
+                    .filter(|e| app.story_filter.admits(e))
+                    .count();
+                (i < n).then_some(i)
+            }
+        });
+        return Hit::Story(idx);
     }
-    if lay.procs.is_some_and(inside) {
-        return Hit::Procs;
+    if let Some(p) = lay.procs.filter(|&p| inside(p)) {
+        let rows = match app.replay_window() {
+            Some(w) => app.procs.replay_rows(w, app.selected),
+            None => app.procs.live_rows(shared, app.selected),
+        };
+        let sel = rows.position(app.procs.selected);
+        return Hit::Procs(procs::proc_row_at(p, &rows, sel, y));
     }
     Hit::Nothing
 }
@@ -366,6 +402,15 @@ fn severity_rank(s: Severity) -> u8 {
 }
 
 /// Wall HH:MM:SS for event rows and the replay cursor.
+/// "2026-12-09 14:02:11" in local time — the event popup's full timestamp.
+fn fmt_datetime(ms: u64) -> String {
+    Local
+        .timestamp_millis_opt(ms as i64)
+        .single()
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
 fn fmt_clock(ms: u64) -> String {
     Local
         .timestamp_millis_opt(ms as i64)
@@ -694,7 +739,15 @@ mod tests {
         let app = App::new(collector);
         let (screen, _) = draw_sized(&app, &shared, 59, 20);
         assert!(
-            screen.contains("terminal too small (59x20)") && screen.contains("need ≥ 60x16"),
+            screen.contains("terminal too small")
+                && screen.contains("59x20 — need ≥ 60x16")
+                && screen.contains("q quits"),
+            "{screen}"
+        );
+        // A 40-column terminal reads the WHOLE notice — nothing cut off at the edge.
+        let (screen, _) = draw_sized(&app, &shared, 40, 10);
+        assert!(
+            screen.contains("40x10 — need ≥ 60x16") && screen.contains("q quits"),
             "{screen}"
         );
         assert!(
@@ -702,7 +755,7 @@ mod tests {
             "no panes below the minimum:\n{screen}"
         );
         let (screen, _) = draw_sized(&app, &shared, 80, 15);
-        assert!(screen.contains("terminal too small (80x15)"), "{screen}");
+        assert!(screen.contains("80x15 — need"), "{screen}");
         // Exactly the minimum renders the dashboard.
         let (screen, _) = draw_sized(&app, &shared, 60, 16);
         assert!(!screen.contains("too small"), "{screen}");
@@ -826,6 +879,10 @@ mod tests {
             cmdline: None,
             user: None,
             start_ms: None,
+            ppid: None,
+            host_mem_bytes: None,
+            enc_pct: None,
+            dec_pct: None,
         }];
         let screen = draw(&app, &shared);
         assert!(

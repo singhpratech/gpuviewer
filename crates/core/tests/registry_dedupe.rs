@@ -6,19 +6,12 @@
 //!
 //! `normalize_pci_id` itself is pure-tested in `model.rs`; what was untested is the
 //! collection-level behavior: which DEVICE survives, in which spelling, and what falls
-//! through. The production loop lives in `Engine::with_backends`
-//! (`crates/tui/src/collector.rs`, `pub(crate)` — not reachable from this crate), so
-//! `discover` below is a literal transcription of that loop's registry semantics, keyed
-//! on the REAL `normalize_pci_id` — the decision kernel is the production code path, the
-//! loop is the documented contract. If the discovery loop ever moves into core (e.g. a
-//! `pub fn` on `backend.rs`), switch this file to drive it directly and delete the
-//! transcription.
-
-use std::collections::HashMap;
+//! through. That loop is `gpuviewer_core::discover_devices` — the very function the
+//! collector's `Engine::with_backends` calls — so these tests drive production code, not
+//! a transcription of it.
 
 use gpuviewer_core::{
-    normalize_pci_id, BackendError, DeviceId, DynamicSample, GpuBackend, ProcessSample, StaticInfo,
-    Vendor,
+    BackendError, DeviceId, DynamicSample, GpuBackend, ProcessSample, StaticInfo, Vendor,
 };
 
 /// A scripted backend reporting a fixed device list. `broken` ids fail `static_info`
@@ -114,37 +107,14 @@ impl GpuBackend for ScriptedBackend {
     }
 }
 
-/// First-wins device discovery over an ordered backend set — the registry semantics from
-/// `Engine::with_backends` (collector.rs), keyed on the production `normalize_pci_id`:
-/// walk backends in registry order; skip a device whose normalized PCI key an earlier
-/// backend already CLAIMED; a key is claimed only once `static_info` succeeds (a backend
-/// that cannot describe the board must not block a later backend from registering it);
-/// ids `normalize_pci_id` refuses (`None`) are always kept — never merged.
+/// The PRODUCTION discovery loop (`gpuviewer_core::discover_devices`, which the
+/// collector's `Engine::with_backends` calls), reduced to the kept devices' static info.
 fn discover(mut backends: Vec<Box<dyn GpuBackend>>) -> Vec<StaticInfo> {
-    let mut devices = Vec::new();
-    let mut seen_pci: HashMap<String, &'static str> = HashMap::new();
-    for b in backends.iter_mut() {
-        for id in b.devices() {
-            let pci_key = normalize_pci_id(&id.0);
-            if let Some(key) = &pci_key {
-                if seen_pci.contains_key(key.as_str()) {
-                    continue; // an earlier backend already claimed this physical device
-                }
-            }
-            match b.static_info(&id) {
-                Ok(info) => {
-                    if let Some(key) = pci_key {
-                        seen_pci.insert(key, b.name());
-                    }
-                    devices.push(info);
-                }
-                Err(_) => {
-                    // Skipped device — like the registry, never fatal, never a claim.
-                }
-            }
-        }
-    }
-    devices
+    gpuviewer_core::discover_devices(&mut backends)
+        .0
+        .into_iter()
+        .map(|d| d.info)
+        .collect()
 }
 
 /// (a) NVML's 8-hex-digit-domain spelling and sysfs's 4-digit spelling of one physical

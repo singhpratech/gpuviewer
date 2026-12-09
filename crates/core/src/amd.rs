@@ -1327,6 +1327,10 @@ impl GpuBackend for AmdBackend {
                 cmdline: None,
                 user: None,
                 start_ms: None,
+                ppid: None,
+                host_mem_bytes: None,
+                enc_pct: None,
+                dec_pct: None,
             });
         }
         // Drop watermarks for pids that vanished from this device (exited processes).
@@ -1343,6 +1347,7 @@ impl GpuBackend for AmdBackend {
                 p.container = crate::proc_meta::container_of(p.pid);
                 p.cmdline = crate::proc_meta::cmdline_of(p.pid);
                 (p.user, p.start_ms) = self.pids.identity(p.pid);
+                (p.ppid, p.host_mem_bytes) = crate::proc_meta::host_of(p.pid);
             }
         }
 

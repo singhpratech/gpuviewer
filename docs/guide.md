@@ -68,9 +68,14 @@ The live view is a full GPU task manager, and every number on it has its "why" n
 and its history behind it.
 
 - **Process table that remembers.** `j`/`k` select a row (the selection follows the
-  process, not the row number, across re-sorts and ticks), `S` cycles the sort
-  (mem · util · cpu · pid · name · runtime), `/` filters by name, command line, user,
-  container or pid, `u` merges every GPU's processes into one list. Processes that left
+  process, not the row number, across re-sorts and ticks; a mouse click selects the row
+  under the pointer), `S` cycles the sort (mem · util · cpu · pid · name · runtime), `R`
+  reverses it (unknown values still sort last), `T` nests GPU processes under a GPU-using
+  parent (by `ppid`, live), `/` filters by name, command line, user, container or pid, `u`
+  merges every GPU's processes into one list. Columns join as the pane widens: `host mem`
+  (the process's CPU-side resident memory — never GPU memory) wherever `/proc` is
+  readable, and `enc`/`dec` (per-process video engine share) on NVIDIA under Linux, the
+  one source that attributes them per process. Processes that left
   the GPU this session stay in a **recently exited** section (`x` toggles it) with when
   they were gone by, how long they were seen and their peak VRAM. A list cut off by the
   pane says "+N more", never stops silently.
@@ -94,15 +99,24 @@ and its history behind it.
   past the in-memory ring (and labeled as such). A throttle strip under the chart marks
   throttled time in red, readable-and-quiet time as a dim dot, and unobservable time as
   blank.
-- **Quality of life.** `?` shows every key; the mouse selects tabs, scrolls the story and
-  process list and moves the timeline cursor; terminals down to 60×16 get a compact layout
-  (smaller ones get a one-line "terminal too small" notice, not a squashed lie);
+- **Quality of life.** `?` shows every key; the mouse selects tabs, story and process
+  rows, scrolls both lists and moves the timeline cursor; `e` opens a story event with its
+  raw evidence and whether it is a fact or a "likely" inference; the footer names the keys
+  for whatever is selected; terminals down to 60×16 get a compact layout (smaller ones get
+  a short "terminal too small" notice, not a squashed lie);
   `NO_COLOR`/`--color never` move every color's meaning onto bold/dim/reverse.
 
 Process rows carry the command line (`python train.py --config big.yaml`), so three
-`python` processes are told apart. Values of secret-looking arguments (`--hf-token=…`,
-`--password …`, `*_API_KEY=…`) are redacted at capture, including programs that rewrite
-their whole command line into argv0 (setproctitle).
+`python` processes are told apart. Values matching a documented set of secret patterns are
+redacted at capture, including programs that rewrite their whole command line into argv0
+(setproctitle): flags and `KEY=value` names containing token/secret/pass/pwd/key/auth/
+credential/private/bearer/cookie/session/signature/cert/jwt or a `sig`/`pw`/`pat`/`sas`/
+`otp`/`pin` segment (`--hf-token=…`, `--password …`, `GITHUB_PAT=…`), URL userinfo,
+webhook paths and secret query parameters, `Authorization: Bearer …`-style header words,
+and the attached/positional password forms of mysql-family `-p`, `sshpass -p`,
+`redis-cli -a`, `smbclient -U user%pw`, `curl -u` and `wget --password`. It is pattern
+matching, not a guarantee: a secret in an unrecognized shape passes through, which is why
+a `.gpvr` omits command lines unless you ask for them.
 
 <p align="center">
   <img src="assets/process.svg" width="880" alt="gpuviewer process detail popup in replay: the command line, first recorded time and seen-for span, VRAM and util peaks with sparklines, and device energy while it ran" />
@@ -153,6 +167,7 @@ gpuviewer report — 2026-06-06 22:00 .. 2026-06-07 08:41 (23 events: 17 facts, 
 
 GPU0 (GeForce RTX 4090): util avg 81% / max 99%, temp max 88°C, mem max 23.3 GiB, throttle buckets 14
 GPU1 (Radeon RX 7900 XTX): util avg 12% / max 87%, temp max 71°C, mem max 12.4 GiB, throttle buckets 0
+GPU2 (Intel Arc A770 via WDDM): util avg 3% / max 41%, temp max —, mem max 1.1 GiB, throttle not observable on this source
 
 23:41:07  INFO  [fact]    ollama (pid 7777) attached to GPU1, using 11.3 GiB
 02:14:31  WARN  [fact]    GPU0 began throttling (thermal) — clocks 2520→1815 MHz
@@ -163,8 +178,17 @@ GPU1 (Radeon RX 7900 XTX): util avg 12% / max 87%, temp max 71°C, mem max 12.4 
 ```
 
 (An illustration of the format; the numbers are an example, not a measurement.)
+"throttle buckets 0" means throttling was readable and never seen. A source that cannot read
+the throttle state at all (Windows WDDM, Apple, a board where NVML says NOT_SUPPORTED) says
+"throttle not observable on this source" instead: nobody watched, so there is no zero to
+report. When only part of the window was observable the line reads "throttle buckets N of M
+observable".
+
 `report --json` prints the same digest as one JSON object (`"type":"report"`) for scripts
-and dashboards.
+and dashboards. Per device: `has_samples`, `util_avg_pct`, `util_max_pct`, `temp_max_c`,
+`mem_max_bytes`, `throttle_buckets` (`null` when never observable), `throttle_observed_buckets`
+and `bucket_s` (60 when the counts are 1-minute buckets, 10 when only 10 s rows cover the
+window). Every number is nullable; `null` means unknown, never zero.
 
 ## Sharing an incident: export and view
 
@@ -189,11 +213,16 @@ and an existing output file is never overwritten.
   with N processes", Rewind, Export .gpvr;
 - the report and settings.
 
-It reads the recording read-only and gets live data from a `gpuviewer --json` child.
-Recording is the tray's job, so it starts `gpuviewer-tray` if it is not running; closing
-the window never stops the recorder (`--no-tray` makes the window record instead). If the
-live child dies, a banner names the cause and the restart time, and the child is restarted
-with a backoff. Unavailable readings render "—" with the reason on hover.
+It reads the recording read-only. Recording is the tray's job, so it starts
+`gpuviewer-tray` if it is not running; closing the window never stops the recorder
+(`--no-tray` makes the window record instead). Live data comes from ONE collector: while
+a tray of the same flavor (real or simulated) and the same history database runs, the
+window subscribes to the tray's local stream — the same NDJSON as `gpuviewer --json` —
+instead of polling the GPUs a second time. With no matching tray (its first seconds,
+`--no-tray`, another user's endpoint) it runs its own `gpuviewer --json` child and
+switches to the tray's stream once one appears; the header says which source is live. If
+its own child dies, a banner names the cause and the restart time, and the child is
+restarted with a backoff. Unavailable readings render "—" with the reason on hover.
 
 It ships in every release archive and package. The Linux menu entry, the AppImage's
 default, and the Windows Start-menu shortcut all open it (try `gpuviewer-gui --mock`). So
@@ -292,6 +321,7 @@ instead of quitting.
 | `i` | device info panel |
 | `p` | pause/resume collection |
 | `↑` `↓` / `w` `s` then `Enter` | jump to a story-feed event |
+| `e` | event detail: kind, fact vs likely inference, and the raw evidence (`Enter` replays from it) |
 | `r` | replay at the newest recorded moment |
 | `t` | timeline overview |
 | `v` | chart panels: util·VRAM · power·temp · clocks·fan · engines |
@@ -305,11 +335,14 @@ instead of quitting.
 |---|---|
 | `j` / `k` | select a process row |
 | `S` | sort: mem · util · cpu · pid · name · runtime |
+| `R` | reverse the sort direction (unknown values stay last) |
+| `T` | process tree by parent pid (live) |
+| `K` | end the selected live process — confirm with `y` (SIGTERM) or `K` (SIGKILL); only your own processes, and refused if the pid now belongs to a different process (Linux) |
 | `/` | filter (name, command line, user, container, pid); `Enter` keeps it, `Esc` clears it |
 | `Space` | process detail; `Enter` there rewinds to its first sighting, `Esc` closes |
 | `x` | show/hide recently exited processes (live) |
 | `u` | all GPUs' processes in one list |
-| mouse wheel | move the selection |
+| mouse wheel / click | move the selection / select the row under the pointer |
 
 | Replay | |
 |---|---|
@@ -319,6 +352,7 @@ instead of quitting.
 | `Home` / `g` | oldest recorded moment |
 | `End` / `G` | newest recorded moment |
 | `↑` `↓` / `w` `s` then `Enter` | jump to the selected event |
+| `e` | event detail with raw evidence (`Enter` seeks to it) |
 | `0`–`9` / `i` / `v` | jump to GPU · info panel · chart panels |
 | `t` / `c` / `f` | timeline · chart style · story filter |
 
@@ -361,6 +395,22 @@ About 85% of that is the 10 s per-process rows, at ~180 bytes per process per 10
 at which a compact process encoding (interning the repeated name/container/command line,
 roughly halving a row) would pay for itself — a schema change deliberately not made
 for typical setups, where the cost above is modest.
+
+**Its own cost on an idle machine.** Measured with `tools/bench-idle.sh` (the recorder,
+`gpuviewer --json` as the tray runs it, against the parked simulation
+`GPV_MOCK_SCENARIO=idle`, recording on, release build, Linux x86_64; CPU from
+`/proc/<pid>/stat`, peak RSS = `VmHWM`), 300 s run on 2026-12-09:
+
+| phase | CPU (% of one core) | peak RSS |
+|---|---|---|
+| first 60 s (1 s cadence, before the backoff engages) | 0.05% | 6.3 MiB |
+| steady state (idle backoff, 5 s cadence) | 0.03% | 6.3 MiB |
+
+These are the collector's and recorder's own costs over three simulated GPUs. A real
+backend adds its driver calls on top (NVML's PCIe-throughput calls alone block ~20 ms
+each, which is why they are not polled by default), and the idle backoff divides that
+cost by five as well. Not yet measured on real GPUs: `GPV_BENCH_REAL=1
+tools/bench-idle.sh 300` runs the same measurement against your hardware.
 
 **Writes never stall collection.** SQLite writes run on a dedicated writer thread fed by a
 bounded queue. If the disk cannot keep up, the queue sheds its OLDEST pending per-process

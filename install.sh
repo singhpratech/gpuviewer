@@ -146,6 +146,29 @@ for b in "$NAME" "$NAME-gui" "$NAME-tray"; do
   say "installed: $bin_dir/$b"
 done
 
+# Linux: the app-menu entries and icons the archive carries under share/ (0.3+), into the
+# per-user XDG data dir — the same files the .deb/.rpm install system-wide. Exec= is
+# rewritten to the absolute installed path, so the menu works even before $bin_dir is on
+# PATH. Opt out with GPUVIEWER_NO_DESKTOP=1. Cache refreshes are best-effort.
+if [ "$(uname -s)" = Linux ] && [ -d "$src/share/applications" ] && [ -z "${GPUVIEWER_NO_DESKTOP:-}" ]; then
+  data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+  mkdir -p "$data_dir/applications"
+  for f in "$src"/share/applications/*.desktop; do
+    sed -e "s|^Exec=\($NAME[a-z-]*\)|Exec=$bin_dir/\1|" -e "s|^TryExec=\($NAME[a-z-]*\)|TryExec=$bin_dir/\1|" \
+      "$f" > "$data_dir/applications/$(basename "$f")"
+    chmod 0644 "$data_dir/applications/$(basename "$f")"
+  done
+  if [ -d "$src/share/icons" ]; then
+    mkdir -p "$data_dir/icons"
+    cp -R "$src/share/icons/." "$data_dir/icons/"
+  fi
+  command -v update-desktop-database >/dev/null 2>&1 \
+    && update-desktop-database -q "$data_dir/applications" 2>/dev/null || true
+  command -v gtk-update-icon-cache >/dev/null 2>&1 \
+    && gtk-update-icon-cache -q -t "$data_dir/icons/hicolor" 2>/dev/null || true
+  say "installed: app-menu entries and icons in $data_dir"
+fi
+
 # PATH hint, never a shell-profile edit: tell the user exactly what to add, once.
 case ":$PATH:" in
   *":$bin_dir:"*) ;;

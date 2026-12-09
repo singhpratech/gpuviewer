@@ -8,6 +8,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
+#[path = "common/schema.rs"]
+mod schema;
+
 /// Every event `kind` documented in docs/spec/ndjson-v1.md — all emitted today.
 /// A kind on the wire that is not in this list is a spec violation, not a new feature.
 const DOCUMENTED_KINDS: &[&str] = &[
@@ -43,7 +46,12 @@ const DOCUMENTED_PROCESS_KINDS: &[&str] = &["compute", "graphics", "both", "unkn
 /// dir on ANY OS. The variables the local OS ignores are inert — resolution is env-based
 /// per OS, which is exactly what makes this redirection possible.
 fn run_once() -> Vec<String> {
-    let dir = std::env::temp_dir().join(format!("gpuviewer-ndjson-{}", std::process::id()));
+    // Unique per call: tests run in parallel, and two runs sharing one data dir would
+    // contend for the recording's instance lock (the loser runs live-only, without the
+    // session marks this suite asserts) and delete each other's scratch dir.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("gpuviewer-ndjson-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch data dir");
     let out = Command::new(env!("CARGO_BIN_EXE_gpuviewer"))
         .args(["--json", "--once", "--mock"])
@@ -238,6 +246,10 @@ fn assert_frame_device(dev: &Value) {
             "cmdline",
             "user",
             "start_ms",
+            "ppid",
+            "host_mem_bytes",
+            "enc_pct",
+            "dec_pct",
         ] {
             assert!(
                 p.get(key).is_some(),
@@ -393,6 +405,18 @@ fn v03_additive_fields_serialize_per_spec_and_old_lines_still_parse() {
     assert_eq!(v["kind"], "unknown", "the default kind asserts nothing");
     let v = serde_json::to_value(ProcessSample::default()).unwrap();
     assert!(v["user"].is_null() && v["start_ms"].is_null());
+    // 0.3.0 additive process fields: present as keys, null when unknown — never 0.
+    for k in ["ppid", "host_mem_bytes", "enc_pct", "dec_pct"] {
+        assert!(v.get(k).is_some_and(Value::is_null), "{k}: {v}");
+    }
+    let old: ProcessSample = serde_json::from_str(
+        r#"{"pid":1,"name":"x","kind":"compute","mem_bytes":null,"util_pct":null}"#,
+    )
+    .expect("a pre-0.3 process object still parses");
+    assert_eq!(
+        (old.ppid, old.host_mem_bytes, old.enc_pct),
+        (None, None, None)
+    );
 
     let h = HostSample {
         ts_ms: 7,
@@ -557,6 +581,15 @@ fn json_once_emits_one_conformant_frame_then_only_events() {
         })
         .collect();
 
+    // The machine-checkable half of the contract: every line validates against
+    // docs/spec/ndjson-v1.schema.json (the schema's automated consumer).
+    let schema = schema::Schema::load();
+    for (i, v) in parsed.iter().enumerate() {
+        if let Err(errs) = schema.validate(v) {
+            panic!("line {i} violates ndjson-v1.schema.json: {errs:#?}\n{v}");
+        }
+    }
+
     // Line 0 is the frame line for the tick.
     let frame = &parsed[0];
     assert_eq!(frame["v"], 1, "frame line must carry v:1");
@@ -622,5 +655,39 @@ fn json_once_emits_one_conformant_frame_then_only_events() {
         parsed.last().unwrap()["kind"],
         "recording_stopped",
         "the stop mark must be the stream's final line on a --once run: {kinds:?}"
+    );
+}
+
+/// The validator is not vacuous: it rejects the shapes the honesty rules forbid (a
+/// stand-in string for an unknown number, a missing required key, an undocumented kind).
+#[test]
+fn schema_validator_rejects_contract_violations() {
+    let schema = schema::Schema::load();
+    let lines = run_once();
+    let frame: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert!(schema.validate(&frame).is_ok());
+
+    let mut bad = frame.clone();
+    bad["devices"][0]["sample"]["util_pct"] = Value::String("n/a".into());
+    assert!(schema.validate(&bad).is_err(), "a string util must fail");
+
+    let mut bad = frame.clone();
+    bad.as_object_mut().unwrap().remove("cadence_ms");
+    assert!(schema.validate(&bad).is_err(), "cadence_ms is required");
+
+    let mut bad = frame.clone();
+    bad["v"] = Value::from(2);
+    assert!(schema.validate(&bad).is_err(), "v must be 1");
+
+    let ev = lines[1..]
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .next()
+        .expect("a --once run emits at least the session marks");
+    let mut bad = ev.clone();
+    bad["kind"] = Value::String("made_up_kind".into());
+    assert!(
+        schema.validate(&bad).is_err(),
+        "undocumented kind must fail"
     );
 }

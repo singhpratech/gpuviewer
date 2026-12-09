@@ -728,6 +728,10 @@ impl GpuBackend for NvidiaBackend {
                         cmdline: None,
                         user: None,
                         start_ms: None,
+                        ppid: None,
+                        host_mem_bytes: None,
+                        enc_pct: None,
+                        dec_pct: None,
                     });
             }
         }
@@ -748,6 +752,9 @@ impl GpuBackend for NvidiaBackend {
                     newest = newest.max(s.timestamp);
                     if let Some(p) = by_pid.get_mut(&s.pid) {
                         p.util_pct = Some(s.sm_util as f32);
+                        // The same sample carries the video engines: nvtop's ENC/DEC.
+                        p.enc_pct = Some(s.enc_util as f32);
+                        p.dec_pct = Some(s.dec_util as f32);
                     }
                 }
                 self.last_util_ts.insert(i, newest);
@@ -764,6 +771,7 @@ impl GpuBackend for NvidiaBackend {
                 p.container = crate::proc_meta::container_of(*pid);
                 p.cmdline = crate::proc_meta::cmdline_of(*pid);
                 (p.user, p.start_ms) = self.pids.identity(*pid);
+                (p.ppid, p.host_mem_bytes) = crate::proc_meta::host_of(*pid);
             }
         }
 
@@ -817,6 +825,10 @@ impl GpuBackend for NvidiaBackend {
                             cmdline: None,
                             user: None,
                             start_ms: None,
+                            ppid: None,
+                            host_mem_bytes: None,
+                            enc_pct: None,
+                            dec_pct: None,
                         },
                     );
                 }

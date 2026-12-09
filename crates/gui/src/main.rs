@@ -1,11 +1,17 @@
-//! gpuviewer-gui — the desktop face of the GPU flight recorder (iced).
+//! gpuviewer-gui — the desktop face of gpuviewer, the GPU task manager that remembers what
+//! happened and tells you why (iced).
 //!
 //! Live data: a `gpuviewer --json` child, parsed as NDJSON v1. Recording: gpuviewer-tray
 //! (started detached if it is not running), so closing the window never stops the
 //! recorder. History screens read the recording database READ-ONLY.
 
+// No FFI of its own — the GUI never needs unsafe.
+#![forbid(unsafe_code)]
 // A release build on Windows is a GUI app (no console window).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+/// The window's opening logical size (the header's layout starts from its width).
+pub const WINDOW_SIZE: (f32, f32) = (1440.0, 940.0);
 
 mod app;
 mod chart;
@@ -78,6 +84,7 @@ fn main() {
             .title(title)
             .subscription(App::subscription)
             .theme(|a: &App| Some(a.pal().iced_theme()))
+            .scale_factor(App::ui_scale)
             .default_font(view::widgets::SANS)
             .settings(iced::Settings {
                 fonts,
@@ -156,7 +163,7 @@ const APP_ID: &str = "gpuviewer-gui";
 fn window_settings() -> iced::window::Settings {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut w = iced::window::Settings {
-        size: iced::Size::new(1440.0, 940.0),
+        size: iced::Size::new(WINDOW_SIZE.0, WINDOW_SIZE.1),
         icon: icon::window_icon(),
         ..Default::default()
     };

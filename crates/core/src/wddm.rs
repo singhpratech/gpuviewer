@@ -487,6 +487,7 @@ pub mod pdh {
         // holding the Mutex; PDH itself is documented thread-safe per-query with
         // external synchronization, which the Mutex provides.
         unsafe impl Send for SharedPdh {}
+        // SAFETY: as for Send above — every access to the handles goes through the Mutex.
         unsafe impl Sync for SharedPdh {}
 
         /// The one process-wide query. `OnceLock` + `Mutex`: opened on first use, shared
@@ -500,6 +501,8 @@ pub mod pdh {
             fn open() -> Self {
                 let mut query = PDH_HQUERY::default();
                 // No data source (live machine), no user data.
+                // SAFETY: a null PCWSTR is the documented "live data" source, and `query`
+                // is a valid, writable out-param for the call's duration.
                 let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
                 if status != PDH_OK {
                     return SharedPdh {
@@ -557,6 +560,8 @@ pub mod pdh {
                             for h in handles.drain(..) {
                                 // Best effort: a failed remove leaks one stale counter,
                                 // which is preferable to aborting the snapshot.
+                                // SAFETY: `h` was added to this query and is drained
+                                // here, so it is removed exactly once and never reused.
                                 let _ = unsafe { PdhRemoveCounter(h) };
                             }
                             *handles = expand_and_add(st.query, stream.wildcard);
@@ -565,6 +570,7 @@ pub mod pdh {
                     }
                 }
 
+                // SAFETY: `st.query` is the open query, used only under the state Mutex.
                 let status = unsafe { PdhCollectQueryData(st.query) };
                 if status != PDH_OK {
                     if status == PDH_QUERY_PERF_DATA_TIMEOUT {
@@ -617,6 +623,8 @@ pub mod pdh {
         fn add_stream(query: PDH_HQUERY, path: &'static str) -> StreamMode {
             let wide = to_wide(path);
             let mut handle = PDH_HCOUNTER::default();
+            // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that outlives the call, the
+            // query is open, and `handle` is a valid out-param.
             let status =
                 unsafe { PdhAddEnglishCounterW(query, PCWSTR(wide.as_ptr()), 0, &mut handle) };
             if status == PDH_OK {
@@ -643,6 +651,8 @@ pub mod pdh {
         fn expand_and_add(query: PDH_HQUERY, path: &str) -> Vec<PDH_HCOUNTER> {
             let wide = to_wide(path);
             let mut len: u32 = 0;
+            // SAFETY: size-query call — no output buffer, `wide` is NUL-terminated and
+            // alive, `len` is a valid out-param.
             let status = unsafe {
                 PdhExpandWildCardPathW(PCWSTR::null(), PCWSTR(wide.as_ptr()), None, &mut len, 0)
             };
@@ -650,6 +660,8 @@ pub mod pdh {
                 return Vec::new();
             }
             let mut buf = vec![0u16; len as usize];
+            // SAFETY: `buf` holds exactly the `len` UTF-16 units the size query asked
+            // for, and `len` tells PDH that capacity.
             let status = unsafe {
                 PdhExpandWildCardPathW(
                     PCWSTR::null(),
@@ -671,6 +683,7 @@ pub mod pdh {
                 let mut entry_z: Vec<u16> = entry.to_vec();
                 entry_z.push(0);
                 let mut h = PDH_HCOUNTER::default();
+                // SAFETY: `entry_z` is NUL-terminated and alive; `h` is a valid out-param.
                 let status = unsafe { PdhAddCounterW(query, PCWSTR(entry_z.as_ptr()), 0, &mut h) };
                 if status == PDH_OK {
                     handles.push(h);
@@ -691,6 +704,7 @@ pub mod pdh {
             let fmt = PDH_FMT(PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100.0);
             let mut buf_bytes: u32 = 0;
             let mut count: u32 = 0;
+            // SAFETY: size-query call (no buffer); both out-params are valid.
             let status = unsafe {
                 PdhGetFormattedCounterArrayW(counter, fmt, &mut buf_bytes, &mut count, None)
             };
@@ -703,6 +717,8 @@ pub mod pdh {
             // needs 8-byte alignment, which Vec<u8> does not guarantee.
             let mut buf = vec![0u64; (buf_bytes as usize).div_ceil(8)];
             let items_ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            // SAFETY: `buf` is 8-byte aligned and at least `buf_bytes` long (rounded up),
+            // the size PDH asked for; `buf_bytes` passes that capacity back in.
             let status = unsafe {
                 PdhGetFormattedCounterArrayW(
                     counter,
@@ -715,11 +731,15 @@ pub mod pdh {
             if status != PDH_OK {
                 return;
             }
+            // SAFETY: on PDH_OK, PDH wrote `count` initialized items at the start of
+            // `buf`, which is aligned for the item type and still alive here.
             let items = unsafe { std::slice::from_raw_parts(items_ptr, count as usize) };
             for item in items {
                 if !item_value_is_trustworthy(item.FmtValue.CStatus) {
                     continue;
                 }
+                // SAFETY: `szName` points into `buf` (PDH packs the strings after the
+                // items) and is NUL-terminated; `buf` outlives this loop.
                 let name = match unsafe { item.szName.to_string() } {
                     Ok(n) => n,
                     Err(_) => continue,
@@ -819,6 +839,7 @@ pub mod adapters {
         /// would be noise. Empty on any failure: a machine where DXGI cannot enumerate
         /// is a machine where this backend honestly has nothing to show.
         pub fn enumerate() -> Vec<AdapterInfo> {
+            // SAFETY: no arguments; the returned COM pointer is owned by the wrapper.
             let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
                 Ok(f) => f,
                 Err(_) => return Vec::new(),
@@ -828,10 +849,13 @@ pub mod adapters {
                 // Any enumeration error ends the loop: DXGI_ERROR_NOT_FOUND is the
                 // documented terminator, and anything else means no further adapters
                 // are reachable either.
+                // SAFETY: `factory` is a live COM object; any ordinal is valid input
+                // (out-of-range returns DXGI_ERROR_NOT_FOUND).
                 let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(ordinal) } {
                     Ok(a) => a,
                     Err(_) => break,
                 };
+                // SAFETY: `adapter` is a live COM object; the descriptor is returned by value.
                 let desc = match unsafe { adapter.GetDesc1() } {
                     Ok(d) => d,
                     Err(_) => continue,
@@ -878,6 +902,7 @@ pub mod adapters {
                 AdapterLuid: luid,
                 hAdapter: 0,
             };
+            // SAFETY: `open` is a fully initialized struct the call reads and writes.
             if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) }.is_err() {
                 return None;
             }
@@ -888,12 +913,15 @@ pub mod adapters {
                 pPrivateDriverData: &mut addr as *mut _ as *mut core::ffi::c_void,
                 PrivateDriverDataSize: std::mem::size_of::<D3DKMT_ADAPTERADDRESS>() as u32,
             };
+            // SAFETY: `pPrivateDriverData` points at `addr`, alive for the call, and
+            // `PrivateDriverDataSize` is exactly its size.
             let status = unsafe { D3DKMTQueryAdapterInfo(&mut query) };
             let close = D3DKMT_CLOSEADAPTER {
                 hAdapter: open.hAdapter,
             };
             // Best-effort close: a leak of one kernel adapter handle is survivable; a
             // panic here is not.
+            // SAFETY: closes the handle opened above, exactly once.
             let _ = unsafe { D3DKMTCloseAdapter(&close) };
             if status.is_err() {
                 return None;
@@ -927,12 +955,14 @@ pub(crate) fn os_process_name(pid: u32) -> String {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    // SAFETY: plain value arguments; failure is an Err, never UB.
     let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(h) => h,
         Err(_) => return format!("pid {pid}"),
     };
     let mut buf = [0u16; 260];
     let mut len = buf.len() as u32;
+    // SAFETY: `handle` is open; `buf` has `len` UTF-16 units of capacity and `len` says so.
     let queried = unsafe {
         QueryFullProcessImageNameW(
             handle,
@@ -942,6 +972,7 @@ pub(crate) fn os_process_name(pid: u32) -> String {
         )
     };
     // Best-effort close — see pci_bdf_of for the rationale.
+    // SAFETY: closes the handle opened above, exactly once.
     let _ = unsafe { CloseHandle(handle) };
     if queried.is_ok() && len > 0 {
         let full = String::from_utf16_lossy(&buf[..len as usize]);
@@ -1167,6 +1198,10 @@ mod backend_impl {
                         cmdline: None,
                         user: None,
                         start_ms: None,
+                        ppid: None,
+                        host_mem_bytes: None,
+                        enc_pct: None,
+                        dec_pct: None,
                     }
                 })
                 .collect())

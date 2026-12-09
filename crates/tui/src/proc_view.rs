@@ -38,16 +38,22 @@ impl ProcSort {
         }
     }
 
-    /// Shown in the pane title, with the direction.
-    pub fn label(self) -> &'static str {
-        match self {
-            ProcSort::Mem => "mem↓",
-            ProcSort::Util => "util↓",
-            ProcSort::Cpu => "cpu↓",
-            ProcSort::Pid => "pid↑",
-            ProcSort::Name => "name↑",
-            ProcSort::Runtime => "runtime↓",
-        }
+    /// Shown in the pane title, with the direction (`reverse` = `R` flipped it).
+    pub fn label(self, reverse: bool) -> String {
+        let (name, natural_down) = match self {
+            ProcSort::Mem => ("mem", true),
+            ProcSort::Util => ("util", true),
+            ProcSort::Cpu => ("cpu", true),
+            ProcSort::Pid => ("pid", false),
+            ProcSort::Name => ("name", false),
+            ProcSort::Runtime => ("runtime", true),
+        };
+        let arrow = if natural_down != reverse {
+            '↓'
+        } else {
+            '↑'
+        };
+        format!("{name}{arrow}")
     }
 }
 
@@ -85,6 +91,15 @@ pub struct ProcRow {
     pub cpu: Option<f32>,
     pub start_ms: Option<u64>,
     pub exit: Option<ExitInfo>,
+    /// Parent pid (the tree view's edge); `None` when unreadable or in replay.
+    pub ppid: Option<u32>,
+    /// HOST resident memory — CPU-side, never GPU memory.
+    pub host_mem: Option<u64>,
+    /// Per-process video encoder / decoder share (NVML on Linux only).
+    pub enc: Option<f32>,
+    pub dec: Option<f32>,
+    /// Tree view: nesting depth under another listed GPU process (0 = a root).
+    pub depth: u16,
 }
 
 impl ProcRow {
@@ -105,6 +120,11 @@ impl ProcRow {
             cpu: p.cpu_pct,
             start_ms: p.start_ms,
             exit: None,
+            ppid: p.ppid,
+            host_mem: p.host_mem_bytes,
+            enc: p.enc_pct,
+            dec: p.dec_pct,
+            depth: 0,
         }
     }
 
@@ -138,6 +158,12 @@ impl ProcRow {
             cpu: p.cpu_avg,
             start_ms: None,
             exit: None,
+            // Not recorded: the tree, host memory and the video engines are live-only.
+            ppid: None,
+            host_mem: None,
+            enc: None,
+            dec: None,
+            depth: 0,
         }
     }
 
@@ -276,6 +302,10 @@ pub struct ProcView {
     /// `u`: every GPU's processes in one list, with a GPU column.
     pub all_gpus: bool,
     pub popup: Option<ProcPopup>,
+    /// `R`: the sort's direction is flipped (unknown values still sort last).
+    pub reverse: bool,
+    /// `T`: nest GPU processes under a listed GPU-using parent (`ppid`).
+    pub tree: bool,
 }
 
 impl Default for ProcView {
@@ -288,6 +318,8 @@ impl Default for ProcView {
             show_exited: true,
             all_gpus: false,
             popup: None,
+            reverse: false,
+            tree: false,
         }
     }
 }
@@ -309,21 +341,80 @@ fn none_last<T: PartialOrd>(a: Option<T>, b: Option<T>, desc: bool) -> Ordering 
     }
 }
 
-pub fn sort_rows(rows: &mut [ProcRow], sort: ProcSort) {
+/// Sort by `sort`, flipped when `reverse` — an unknown (`None`) value still sorts LAST
+/// in both directions: reversing a memory sort must not float the unmeasured rows to the
+/// top as if they were the smallest.
+pub fn sort_rows(rows: &mut [ProcRow], sort: ProcSort, reverse: bool) {
+    let flip = |o: Ordering| if reverse { o.reverse() } else { o };
     rows.sort_by(|a, b| {
         let primary = match sort {
-            ProcSort::Mem => none_last(a.mem, b.mem, true),
-            ProcSort::Util => none_last(a.util, b.util, true),
-            ProcSort::Cpu => none_last(a.cpu, b.cpu, true),
-            ProcSort::Pid => Ordering::Equal,
-            ProcSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            ProcSort::Mem => none_last(a.mem, b.mem, !reverse),
+            ProcSort::Util => none_last(a.util, b.util, !reverse),
+            ProcSort::Cpu => none_last(a.cpu, b.cpu, !reverse),
+            ProcSort::Pid => flip(a.key.pid.cmp(&b.key.pid)),
+            ProcSort::Name => flip(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             // Longest-running first = oldest start first.
-            ProcSort::Runtime => none_last(a.start_ms, b.start_ms, false),
+            ProcSort::Runtime => none_last(a.start_ms, b.start_ms, reverse),
         };
         primary
             .then(a.key.pid.cmp(&b.key.pid))
             .then(a.key.dev.cmp(&b.key.dev))
     });
+}
+
+/// Tree view: re-order already-sorted rows depth-first so a GPU process whose parent is
+/// ALSO a listed GPU process (same device) sits right under it, `depth` set for the
+/// indent. Siblings keep the sort order. A parent that is not on the GPU is not invented
+/// as a row — its children stay roots. Cycles (pid reuse races) cannot loop: every row is
+/// placed at most once.
+pub fn tree_order(rows: Vec<ProcRow>) -> Vec<ProcRow> {
+    let n = rows.len();
+    let parent_of: Vec<Option<usize>> = rows
+        .iter()
+        .map(|r| {
+            let pp = r.ppid?;
+            rows.iter()
+                .position(|p| p.key.dev == r.key.dev && p.key.pid == pp && p.key.pid != r.key.pid)
+        })
+        .collect();
+    let mut placed = vec![false; n];
+    let mut order: Vec<(usize, u16)> = Vec::with_capacity(n);
+    fn visit(
+        i: usize,
+        depth: u16,
+        parent_of: &[Option<usize>],
+        placed: &mut [bool],
+        order: &mut Vec<(usize, u16)>,
+    ) {
+        if placed[i] {
+            return;
+        }
+        placed[i] = true;
+        order.push((i, depth));
+        for c in 0..parent_of.len() {
+            if parent_of[c] == Some(i) {
+                visit(c, depth.saturating_add(1), parent_of, placed, order);
+            }
+        }
+    }
+    for i in 0..n {
+        if parent_of[i].is_none() {
+            visit(i, 0, &parent_of, &mut placed, &mut order);
+        }
+    }
+    // Rows caught in a parent cycle have no root; list them flat rather than drop them.
+    for i in 0..n {
+        visit(i, 0, &parent_of, &mut placed, &mut order);
+    }
+    let mut slots: Vec<Option<ProcRow>> = rows.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|(i, d)| {
+            let mut r = slots[i].take()?;
+            r.depth = d;
+            Some(r)
+        })
+        .collect()
 }
 
 impl ProcView {
@@ -355,7 +446,10 @@ impl ProcView {
             })
             .filter(|r| r.matches(&needle))
             .collect();
-        sort_rows(&mut live, self.sort);
+        sort_rows(&mut live, self.sort, self.reverse);
+        if self.tree {
+            live = tree_order(live);
+        }
 
         let exited: Vec<ProcRow> = shared
             .ledger
@@ -397,7 +491,7 @@ impl ProcView {
             })
             .filter(|r| r.matches(&needle))
             .collect();
-        sort_rows(&mut live, self.sort);
+        sort_rows(&mut live, self.sort, self.reverse);
         ProcRows {
             live,
             ..Default::default()
@@ -523,7 +617,61 @@ mod tests {
             cpu: None,
             start_ms: Some(1_000u64.saturating_sub(pid as u64)),
             exit: None,
+            ppid: None,
+            host_mem: None,
+            enc: None,
+            dec: None,
+            depth: 0,
         }
+    }
+
+    #[test]
+    fn reverse_flips_direction_but_unknown_stays_last() {
+        let mut rows = vec![
+            row(1, Some(10), "zeta"),
+            row(2, None, "Alpha"),
+            row(3, Some(30), "beta"),
+        ];
+        let pids = |r: &[ProcRow]| r.iter().map(|r| r.key.pid).collect::<Vec<_>>();
+        sort_rows(&mut rows, ProcSort::Mem, true);
+        assert_eq!(pids(&rows), vec![1, 3, 2], "mem asc, None STILL last");
+        sort_rows(&mut rows, ProcSort::Pid, true);
+        assert_eq!(pids(&rows), vec![3, 2, 1]);
+        sort_rows(&mut rows, ProcSort::Name, true);
+        assert_eq!(pids(&rows), vec![1, 3, 2]);
+        assert_eq!(ProcSort::Mem.label(false), "mem↓");
+        assert_eq!(ProcSort::Mem.label(true), "mem↑");
+        assert_eq!(ProcSort::Pid.label(true), "pid↓");
+    }
+
+    #[test]
+    fn tree_nests_gpu_children_under_gpu_parents_only() {
+        let mut a = row(10, Some(1), "torchrun");
+        let mut b = row(11, Some(5), "worker0");
+        b.ppid = Some(10);
+        let mut c = row(12, Some(9), "worker1");
+        c.ppid = Some(10);
+        let mut d = row(20, Some(2), "orphan");
+        d.ppid = Some(999); // parent not on the GPU: stays a root, nothing invented
+                            // A two-cycle from pid reuse must neither loop nor drop rows.
+        let mut e = row(30, None, "x");
+        e.ppid = Some(31);
+        let mut f = row(31, None, "y");
+        f.ppid = Some(30);
+        a.ppid = Some(1);
+        let mut rows = vec![d, c, a, b, e, f];
+        sort_rows(&mut rows, ProcSort::Mem, false);
+        let t = tree_order(rows);
+        let got: Vec<(u32, u16)> = t.iter().map(|r| (r.key.pid, r.depth)).collect();
+        assert_eq!(
+            got,
+            vec![(20, 0), (10, 0), (12, 1), (11, 1), (30, 0), (31, 1)],
+            "children follow their parent in sort order; cycles listed, not dropped"
+        );
+    }
+
+    fn sort_rows_fwd(rows: &mut [ProcRow], s: ProcSort) {
+        sort_rows(rows, s, false)
     }
 
     #[test]
@@ -533,22 +681,22 @@ mod tests {
             row(2, None, "Alpha"),
             row(3, Some(30), "beta"),
         ];
-        sort_rows(&mut rows, ProcSort::Mem);
+        sort_rows_fwd(&mut rows, ProcSort::Mem);
         let pids = |r: &[ProcRow]| r.iter().map(|r| r.key.pid).collect::<Vec<_>>();
         assert_eq!(pids(&rows), vec![3, 1, 2], "mem desc, None last");
-        sort_rows(&mut rows, ProcSort::Util);
+        sort_rows_fwd(&mut rows, ProcSort::Util);
         assert_eq!(pids(&rows), vec![3, 2, 1]);
-        sort_rows(&mut rows, ProcSort::Pid);
+        sort_rows_fwd(&mut rows, ProcSort::Pid);
         assert_eq!(pids(&rows), vec![1, 2, 3]);
-        sort_rows(&mut rows, ProcSort::Name);
+        sort_rows_fwd(&mut rows, ProcSort::Name);
         assert_eq!(pids(&rows), vec![2, 3, 1], "case-insensitive name");
-        sort_rows(&mut rows, ProcSort::Runtime);
+        sort_rows_fwd(&mut rows, ProcSort::Runtime);
         assert_eq!(
             pids(&rows),
             vec![3, 2, 1],
             "oldest start = longest runtime first"
         );
-        sort_rows(&mut rows, ProcSort::Cpu);
+        sort_rows_fwd(&mut rows, ProcSort::Cpu);
         assert_eq!(pids(&rows), vec![1, 2, 3], "all-None falls back to pid");
     }
 
@@ -556,10 +704,10 @@ mod tests {
     fn sort_cycle_visits_every_key_and_wraps() {
         let mut s = ProcSort::default();
         assert_eq!(s, ProcSort::Mem);
-        let mut seen = vec![s.label()];
+        let mut seen = vec![s.label(false)];
         for _ in 0..5 {
             s = s.next();
-            seen.push(s.label());
+            seen.push(s.label(false));
         }
         assert_eq!(
             seen,

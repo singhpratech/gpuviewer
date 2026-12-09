@@ -1,4 +1,5 @@
-//! gpuviewer-tray — keeps the flight recorder running in the background.
+//! gpuviewer-tray — keeps gpuviewer (the GPU task manager that remembers what happened and
+//! tells you why) recording in the background.
 //!
 //! Closing a gpuviewer window never stops recording: this process supervises a
 //! `gpuviewer --json` child that holds the history database, shows per-GPU state in a
@@ -7,6 +8,8 @@
 //! `recording_stopped` mark. A TUI opened meanwhile runs as the live-only lock loser and
 //! replays the same database read-only.
 
+// Every unsafe block states why it is sound (`// SAFETY:`), enforced here.
+#![deny(clippy::undocumented_unsafe_blocks)]
 // Release builds on Windows are GUI-subsystem: no console window behind the tray icon.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 

@@ -117,6 +117,29 @@ fn packages_declare_no_nvidia_dependency() {
     }
 }
 
+/// The GUI's display stack is dlopen'd (invisible to the DT_NEEDED scanners), so both
+/// packages must RECOMMEND it — weak, so a headless install still works for the TUI and
+/// the recorder.
+#[test]
+fn packages_recommend_the_guis_dlopened_display_stack() {
+    let manifest = read("crates/tui/Cargo.toml");
+    let deb = &manifest[manifest.find("[package.metadata.deb]").unwrap()..];
+    let rpm = &manifest[manifest.find("[package.metadata.generate-rpm]").unwrap()..];
+    for (what, meta) in [("deb", deb), ("rpm", rpm)] {
+        let line = meta
+            .lines()
+            .find(|l| l.trim_start().starts_with("recommends"))
+            .unwrap_or_else(|| panic!("{what}: no recommends"));
+        for lib in ["xkbcommon", "wayland-client"] {
+            assert!(line.contains(lib), "{what} recommends lacks {lib}: {line}");
+        }
+        assert!(
+            !meta.lines().any(|l| l.trim_start().starts_with("depends")),
+            "{what}: the display stack must be a weak dependency"
+        );
+    }
+}
+
 /// `key=value` lines of the `[Desktop Entry]` group.
 fn desktop_entry(name: &str) -> Vec<(String, String)> {
     let text = read(&format!("docs/packaging/{name}"));

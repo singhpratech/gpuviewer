@@ -24,6 +24,16 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # DRY RUN: build, package and verify every asset exactly as a tag would — on any branch
+  # — but create no release, upload nothing and attest nothing. `version` must equal the
+  # workspace version (the same fail-fast check a tag gets). Rehearse a release with it
+  # before pushing the tag.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Workspace version to rehearse (e.g. 0.3.0) — no release is created"
+        required: true
+        type: string
 
 # Default-deny; every job states exactly what it needs.
 permissions: {}
@@ -34,7 +44,7 @@ jobs:
     permissions:
       contents: write # create the draft release
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,6 +67,7 @@ jobs:
       # The notes carry the unsigned-binary instructions (§7) so users see them on
       # the release page itself, not only in docs.
       - name: Create draft release
+        if: github.event_name == 'push'
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release for $TAG already exists — reusing it (workflow re-run)"
@@ -126,7 +137,7 @@ jobs:
       id-token: write # attest-build-provenance (OIDC)
       attestations: write
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
       TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -214,6 +225,7 @@ jobs:
         run: tools/verify-release-assets.sh --only-present dist "${TAG#v}"
 
       - name: Attest build provenance
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -223,6 +235,7 @@ jobs:
             dist/*.AppImage
 
       - name: Upload to draft release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/* --clobber
@@ -238,7 +251,7 @@ jobs:
       id-token: write
       attestations: write
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
       TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -280,11 +293,13 @@ jobs:
           [System.IO.File]::WriteAllText($path, ($lines -join "`n") + "`n")
 
       - name: Attest build provenance
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.zip
 
       - name: Upload to draft release
+        if: github.event_name == 'push'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -303,7 +318,7 @@ jobs:
       id-token: write
       attestations: write
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
       TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -324,11 +339,13 @@ jobs:
           shasum -a 256 *.tar.gz > "SHA256SUMS-${TARGET}"
 
       - name: Attest build provenance
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
 
       - name: Upload to draft release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/* --clobber
@@ -336,6 +353,8 @@ jobs:
   # Completeness gate only — it does NOT publish. The release stays a draft and the
   # owner publishes manually after reviewing assets and notes.
   verify-assets:
+    # A dry run has no draft to download; each build job already verified its own assets.
+    if: github.event_name == 'push'
     needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     permissions:
@@ -344,7 +363,7 @@ jobs:
       # This job edits nothing.
       contents: write
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:

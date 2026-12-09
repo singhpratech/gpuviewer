@@ -18,9 +18,10 @@
 //! When the tray's stream ends (tray quit, or it dropped this window as too slow), the
 //! window reconnects at once, else falls back to its own child.
 //!
-//! Endpoint naming mirrors `crates/tray/src/endpoint.rs` (pinned by mirrored tests);
-//! ownership is verified again from this end — directory and socket owned by us and
-//! private, peer uid = ours (Unix); pipe owner SID = ours (Windows).
+//! Endpoint naming, the handshake type and the identity checks are the shared contract
+//! in `gpuviewer_ipc` (the tray serves with the same code); ownership is verified again
+//! from this end — directory and socket owned by us and private, peer uid = ours (Unix);
+//! pipe owner SID = ours (Windows).
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -30,7 +31,6 @@ use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc;
-use serde::Deserialize;
 
 use crate::procs::{ChildSpec, Feed};
 use crate::wire::{self, Line};
@@ -108,32 +108,16 @@ fn fmt_ms(ms: u64) -> String {
     }
 }
 
-/// The tray's handshake line (see `hello_line` in crates/tray/src/broadcast.rs).
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct Hello {
-    pub v: u64,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub pid: Option<u32>,
-    #[serde(default)]
-    pub mock: bool,
-    #[serde(default)]
-    pub db: Option<PathBuf>,
-    #[serde(default)]
-    pub interval_ms: Option<u64>,
-}
+/// The tray's handshake line — the shared contract type.
+pub use gpuviewer_ipc::Hello;
 
 pub fn parse_hello(line: &[u8]) -> Option<Hello> {
-    let h: Hello = serde_json::from_slice(line).ok()?;
-    (h.v == 1 && h.kind == "hello").then_some(h)
+    Hello::parse(line)
 }
 
 /// May this window show the tray's stream? `Err` = why not, in words for the header.
 pub fn decide(h: &Hello, want: &TrayWant) -> Result<(), String> {
-    if h.source != "gpuviewer-tray" {
+    if h.source != gpuviewer_ipc::HELLO_SOURCE {
         return Err("the live endpoint did not identify as gpuviewer-tray".into());
     }
     if h.mock != want.mock {
@@ -217,88 +201,29 @@ pub fn connect(want: &TrayWant) -> Result<TrayConn, NoTray> {
     imp::connect(want)
 }
 
-// ---- endpoint naming: mirrors crates/tray/src/endpoint.rs ----
+// ---- endpoint naming: the shared contract (gpuviewer_ipc) ----
 
-pub fn socket_name(mock: bool) -> &'static str {
-    if mock {
-        "live-mock.sock"
-    } else {
-        "live.sock"
-    }
-}
-
-#[cfg_attr(not(unix), allow(dead_code))]
-pub fn socket_dir(runtime_dir: Option<std::ffi::OsString>, temp_dir: &Path, uid: u32) -> PathBuf {
-    match runtime_dir.filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d).join("gpuviewer"),
-        None => temp_dir.join(format!("gpuviewer-{uid}")),
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn pipe_name(sid: &str, mock: bool) -> String {
-    let mode = if mock { "-mock" } else { "" };
-    format!(r"\\.\pipe\gpuviewer-live-{sid}{mode}")
-}
+#[cfg(windows)]
+use gpuviewer_ipc::pipe_name;
+#[cfg(unix)]
+use gpuviewer_ipc::socket_name;
 
 #[cfg(unix)]
 mod imp {
     use super::*;
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::os::unix::net::UnixStream;
 
-    pub fn euid() -> u32 {
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        unsafe { libc::geteuid() }
-    }
-
-    pub fn peer_uid(s: &UnixStream) -> std::io::Result<u32> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            // SAFETY: getsockopt writes at most `len` bytes into `cred`, a plain C struct.
-            let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-            let r = unsafe {
-                libc::getsockopt(
-                    s.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_PEERCRED,
-                    (&mut cred as *mut libc::ucred).cast(),
-                    &mut len,
-                )
-            };
-            if r != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(cred.uid)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            let (mut uid, mut gid) = (0, 0);
-            // SAFETY: plain FFI; both out-pointers are valid for the call.
-            if unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) } != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(uid)
-        }
-    }
+    pub use gpuviewer_ipc::{euid, peer_uid};
 
     /// Where a tray may be serving: the runtime-dir location first (Linux), then the
     /// temp-dir one — a tray started from another environment (autostart vs a terminal)
     /// may have resolved either.
     pub fn candidates(mock: bool) -> Vec<PathBuf> {
-        let uid = euid();
-        let temp = std::env::temp_dir();
-        let fallback = socket_dir(None, &temp, uid).join(socket_name(mock));
-        #[cfg(target_os = "linux")]
-        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-            return vec![
-                socket_dir(Some(rt), &temp, uid).join(socket_name(mock)),
-                fallback,
-            ];
-        }
-        vec![fallback]
+        gpuviewer_ipc::state_dir_candidates()
+            .into_iter()
+            .map(|d| d.join(socket_name(mock)))
+            .collect()
     }
 
     /// Open `path` only if it is provably this user's private endpoint.
@@ -369,121 +294,41 @@ mod imp {
 mod imp {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HANDLE,
-    };
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
-    };
-    use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, TOKEN_QUERY, TOKEN_USER,
-    };
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
     use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    /// Run `f` with the current user's SID.
-    fn with_user_sid<R>(f: impl FnOnce(PSID) -> R) -> Option<R> {
-        // SAFETY: out-pointers are valid for each call; the token handle is closed before
-        // returning; the u64-aligned buffer outlives every use of the SID inside it.
-        unsafe {
-            let mut token: HANDLE = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return None;
-            }
-            let mut len = 0u32;
-            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
-            let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
-            let ok = len != 0
-                && GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
-                    != 0;
-            CloseHandle(token);
-            if !ok {
-                return None;
-            }
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            Some(f(user.User.Sid))
-        }
-    }
-
-    fn sid_string(sid: PSID) -> Option<String> {
-        // SAFETY: `sid` is valid (from the token); the returned string is LocalFree'd.
-        unsafe {
-            let mut s: *mut u16 = std::ptr::null_mut();
-            if ConvertSidToStringSidW(sid, &mut s) == 0 {
-                return None;
-            }
-            let mut n = 0;
-            while *s.add(n) != 0 {
-                n += 1;
-            }
-            let out = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
-            LocalFree(s.cast());
-            Some(out)
-        }
-    }
-
-    /// Is the pipe behind `file` owned by `sid`? (A squatter — another user who
-    /// created the name first — owns its own pipe and cannot make us its owner.)
-    fn owned_by(file: &std::fs::File, sid: PSID) -> bool {
-        // SAFETY: the handle is open for the call; `owner` points into `sd`, which is
-        // LocalFree'd after the comparison.
-        unsafe {
-            let mut owner: PSID = std::ptr::null_mut();
-            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-            let r = GetSecurityInfo(
-                file.as_raw_handle() as HANDLE,
-                SE_KERNEL_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                &mut owner,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut sd,
-            );
-            let same = r == 0 && !owner.is_null() && EqualSid(owner, sid) != 0;
-            if !sd.is_null() {
-                LocalFree(sd);
-            }
-            same
-        }
-    }
 
     pub fn connect(want: &TrayWant) -> Result<TrayConn, NoTray> {
-        let opened = with_user_sid(|sid| {
-            let name = pipe_name(&sid_string(sid)?, want.mock);
-            let mut tries = 0;
-            let file = loop {
-                // Identification-level QoS: whoever serves the pipe (a squatter, before
-                // the owner check below runs) may learn who we are, never act as us.
-                match std::fs::OpenOptions::new()
-                    .read(true)
-                    .security_qos_flags(SECURITY_IDENTIFICATION)
-                    .open(&name)
-                {
-                    Ok(f) => break f,
-                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && tries < 3 => {
-                        tries += 1;
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                        return Some(Err(NoTray::Refused(
-                            "the live endpoint is not accessible to this user — ignored".into(),
-                        )));
-                    }
-                    Err(_) => return Some(Err(NoTray::Absent)),
+        let Ok(sid) = gpuviewer_ipc::win::user_sid_string() else {
+            return Err(NoTray::Absent);
+        };
+        let name = pipe_name(&sid, want.mock);
+        let mut tries = 0;
+        let file = loop {
+            // Identification-level QoS: whoever serves the pipe (a squatter, before the
+            // owner check below runs) may learn who we are, never act as us.
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(&name)
+            {
+                Ok(f) => break f,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && tries < 3 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-            };
-            Some(if owned_by(&file, sid) {
-                Ok(file)
-            } else {
-                Err(NoTray::Refused(
-                    "the live endpoint is owned by another user — ignored".into(),
-                ))
-            })
-        });
-        let file = opened.flatten().unwrap_or(Err(NoTray::Absent))?;
+                Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                    return Err(NoTray::Refused(
+                        "the live endpoint is not accessible to this user — ignored".into(),
+                    ));
+                }
+                Err(_) => return Err(NoTray::Absent),
+            }
+        };
+        if !gpuviewer_ipc::win::owned_by_current_user(&file) {
+            return Err(NoTray::Refused(
+                "the live endpoint is owned by another user — ignored".into(),
+            ));
+        }
         handshake(Box::new(file), want)
     }
 }
@@ -791,61 +636,20 @@ mod tests {
     }
 
     fn hello(mock: bool, db: Option<&str>, interval: Option<u64>) -> Hello {
-        Hello {
-            v: 1,
-            kind: "hello".into(),
-            source: "gpuviewer-tray".into(),
-            pid: Some(9),
-            mock,
-            db: db.map(PathBuf::from),
-            interval_ms: interval,
-        }
+        Hello::new(9, mock, db.map(Path::new), interval)
     }
 
-    /// Mirrors `endpoint_naming_is_pinned` in crates/tray/src/endpoint.rs verbatim.
-    #[test]
-    fn endpoint_naming_is_pinned() {
-        assert_eq!(socket_name(false), "live.sock");
-        assert_eq!(socket_name(true), "live-mock.sock");
-        assert_eq!(
-            socket_dir(Some("/run/user/1000".into()), Path::new("/tmp"), 1000),
-            PathBuf::from("/run/user/1000/gpuviewer")
-        );
-        assert_eq!(
-            socket_dir(Some("".into()), Path::new("/tmp"), 1000),
-            PathBuf::from("/tmp/gpuviewer-1000"),
-            "an empty runtime dir counts as unset"
-        );
-        assert_eq!(
-            socket_dir(None, Path::new("/var/folders/x/T"), 501),
-            PathBuf::from("/var/folders/x/T/gpuviewer-501")
-        );
-        assert_eq!(
-            pipe_name("S-1-5-21-1-2-3-1001", false),
-            r"\\.\pipe\gpuviewer-live-S-1-5-21-1-2-3-1001"
-        );
-        assert_eq!(
-            pipe_name("S-1-5-21-1-2-3-1001", true),
-            r"\\.\pipe\gpuviewer-live-S-1-5-21-1-2-3-1001-mock"
-        );
-    }
-
-    /// The exact line the tray sends (crates/tray/src/broadcast.rs `hello_line`).
+    /// A 0.3.0 tray's exact line, and the line today's shared type builds.
     #[test]
     fn the_trays_hello_parses() {
         let line = br#"{"db":null,"interval_ms":null,"mock":true,"pid":42,"source":"gpuviewer-tray","type":"hello","v":1,"version":"0.3.0"}"#;
         let h = parse_hello(line).unwrap();
-        assert_eq!(h, hello(true, None, None).clone_with_pid(42));
+        assert_eq!((h.pid, h.mock, h.db.clone()), (Some(42), true, None));
+        let built = hello(true, None, None);
+        assert_eq!(parse_hello(&built.line()), Some(built));
         assert!(parse_hello(br#"{"v":1,"type":"frame","ts_ms":1}"#).is_none());
         assert!(parse_hello(br#"{"v":2,"type":"hello"}"#).is_none());
         assert!(parse_hello(b"\xff junk").is_none());
-    }
-
-    impl Hello {
-        fn clone_with_pid(mut self, pid: u32) -> Self {
-            self.pid = Some(pid);
-            self
-        }
     }
 
     #[test]
@@ -909,7 +713,7 @@ mod tests {
         use iced::futures::StreamExt;
         use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::os::unix::net::UnixListener;
 
         fn scratch(name: &str) -> PathBuf {
             let d = std::env::temp_dir().join(format!("gvg-{}-{name}", std::process::id()));
@@ -1015,12 +819,6 @@ mod tests {
                 Err(NoTray::Absent)
             ));
             let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn peer_uid_of_our_own_socket_is_ours() {
-            let (a, _b) = UnixStream::pair().unwrap();
-            assert_eq!(imp::peer_uid(&a).unwrap(), imp::euid());
         }
 
         /// No tray wanted (or none found): the window's own child, as before, and the

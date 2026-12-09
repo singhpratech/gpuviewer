@@ -19,6 +19,10 @@ pub struct Frame {
     /// `null` (or absent, from a pre-0.3 binary) = the host could not be read.
     #[serde(default)]
     pub host: Option<HostSample>,
+    /// The collector's announced sleep before the next frame (adaptive backoff), ms.
+    /// `None` from a binary that predates the field.
+    #[serde(default)]
+    pub cadence_ms: Option<u64>,
 }
 
 /// A frame's device object.
@@ -134,8 +138,13 @@ pub struct ReportDevice {
     pub temp_max_c: Option<f32>,
     #[serde(default)]
     pub mem_max_bytes: Option<u64>,
+    /// `None` when throttling was never observable in the window (the report emits
+    /// `null`) — rendered as "not observable", never as 0.
     #[serde(default)]
-    pub throttle_buckets: u64,
+    pub throttle_buckets: Option<u64>,
+    /// Width of the counted buckets, seconds (60 or 10); `None` from an older binary.
+    #[serde(default)]
+    pub bucket_s: Option<u64>,
 }
 
 fn tolerant_events<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Event>, D::Error> {
@@ -253,7 +262,7 @@ mod tests {
             {"ts_ms":1,"device":"a","kind":"from_the_future","severity":"info","confidence":"fact","title":"t","evidence":"e"}]}"#;
         let rep = parse_report(&r.replace('\n', "")).unwrap();
         assert_eq!(rep.devices[0].temp_max_c, None);
-        assert_eq!(rep.devices[0].throttle_buckets, 3);
+        assert_eq!(rep.devices[0].throttle_buckets, Some(3));
         assert_eq!(rep.events.len(), 1);
         assert!(parse_report("").is_err());
         assert!(parse_report(r#"{"type":"frame"}"#).is_err());

@@ -84,19 +84,8 @@ pub fn hello_line(
     db: Option<&std::path::Path>,
     interval_ms: Option<u64>,
 ) -> Vec<u8> {
-    let v = serde_json::json!({
-        "v": 1,
-        "type": "hello",
-        "source": "gpuviewer-tray",
-        "version": env!("CARGO_PKG_VERSION"),
-        "pid": pid,
-        "mock": mock,
-        "db": db.map(|p| p.to_string_lossy().into_owned()),
-        "interval_ms": interval_ms,
-    });
-    let mut line = v.to_string().into_bytes();
-    line.push(b'\n');
-    line
+    // The shared contract type: the window parses with the same struct.
+    gpuviewer_ipc::Hello::new(pid, mock, db, interval_ms).line()
 }
 
 impl Hub {
