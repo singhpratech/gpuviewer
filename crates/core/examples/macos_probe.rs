@@ -14,8 +14,8 @@
 //! and CoreFoundation externs, no `gpuviewer_core::apple` import, no crate deps):
 //! - it must compile on every CI leg (`clippy --all-targets -D warnings`) even before the
 //!   `apple` feature/module wiring lands — a probe that can't build can't probe;
-//! - probing the private dylib is the point, so the probe must not depend on the gated
-//!   Tier C plumbing it exists to de-risk (design §4.6 keeps that plumbing unbuilt);
+//! - probing the private dylib is the point, so the probe must not depend on the Tier C
+//!   plumbing it exists to de-risk (if that plumbing breaks, the probe must still run);
 //! - CoreFoundation is a public OS framework — direct externs are fine under the
 //!   no-vendor-SDK rule (its target is vendor SDKs with soname churn, not the OS).
 //!

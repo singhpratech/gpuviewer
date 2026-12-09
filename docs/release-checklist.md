@@ -125,7 +125,17 @@ Tip: smoke tests on real GPUs record to the default `history.db`. Use
 - [ ] **DG1 force_probe drop release** — Doc-only: find the exact kernel release that
   dropped DG1's force_probe requirement; record in the driver matrix.
 
-## Apple Silicon (v2 — macOS; all under the WWDC26 §4.6 re-check gate)
+## Apple Silicon (v2 — macOS; §4.6 gate outcome in the design doc's 2026-12-08 addendum)
+
+- [ ] **Tier B/C live readings on a real Apple Silicon Mac** — Precondition: the owner's
+  MacBook, a GPU load (a Metal game/benchmark or `mlx_lm`) and idle.
+  Run: `cargo test -p gpuviewer-core --lib apple_backend_real -- --nocapture`, then
+  `gpuviewer doctor` and the TUI, beside `sudo powermetrics --samplers gpu_power -i 1000`
+  and Activity Monitor's GPU History.
+  Pass: util/engines track Activity Monitor; power and clock track powermetrics' GPU
+  power / active frequency within reason; idle reads idle; nothing panics. Commit the
+  printed `stat|` lines as `perfstats-<chip>-<macos>.txt`. **Only then** remove
+  `apple::UNVERIFIED_NOTE` and doctor's `APPLE_UNVERIFIED` wording together.
 
 - [ ] **`In use` vs `Alloc system memory` vs wired budget** — Precondition: Apple Silicon
   Mac + mlx_lm.

@@ -126,6 +126,9 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
                 let names: Vec<&str> = engines.iter().map(|e| e.name.as_str()).collect();
                 writeln!(out, "        engines       {}", list_or_none(&names))?;
             }
+            if info.vendor == Vendor::Apple {
+                writeln!(out, "        private       {}", apple_private_line(s))?;
+            }
         }
         None => writeln!(
             out,
@@ -156,6 +159,35 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
         writeln!(out, "        caveat        {c}")?;
     }
     Ok(())
+}
+
+/// Wording for every Apple Tier B/C reading until the owner confirms them on a real
+/// Apple Silicon Mac — change together with `gpuviewer_core::apple::UNVERIFIED_NOTE`
+/// (which labels the same readings in the device caveat).
+const APPLE_UNVERIFIED: &str = "private macOS interface; not yet verified on real hardware";
+
+/// The Apple readings that came from private interfaces (IOKit PerformanceStatistics /
+/// IOReport) this probe, each named as what it is — memory is the GPU's in-use unified
+/// memory, never VRAM — followed by [`APPLE_UNVERIFIED`].
+fn apple_private_line(s: &DynamicSample) -> String {
+    let read: Vec<&str> = [
+        ("util", s.util_pct.is_some()),
+        ("engines", s.engines.is_some()),
+        (
+            "memory used (unified, not VRAM)",
+            s.mem_used_bytes.is_some(),
+        ),
+        ("power", s.power_mw.is_some()),
+        ("sm clock", s.sm_clock_mhz.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(n, ok)| ok.then_some(n))
+    .collect();
+    if read.is_empty() {
+        format!("none read on this machine (Tier B/C: {APPLE_UNVERIFIED})")
+    } else {
+        format!("{} — {APPLE_UNVERIFIED}", read.join(", "))
+    }
 }
 
 /// Every per-tick metric, split by whether this source reported it.
@@ -336,5 +368,43 @@ fn wsl_note() -> Option<&'static str> {
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_private_readings_are_named_and_marked_unverified() {
+        let s = DynamicSample {
+            util_pct: Some(12.0),
+            mem_used_bytes: Some(1 << 30),
+            power_mw: Some(4_000),
+            ..Default::default()
+        };
+        let line = apple_private_line(&s);
+        assert!(line.starts_with("util, memory used (unified, not VRAM), power — "));
+        assert!(line.ends_with("private macOS interface; not yet verified on real hardware"));
+        // Absent readings are not listed (no "engines", no "sm clock").
+        assert!(
+            !line.contains("engines") && !line.contains("sm clock"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn apple_private_line_with_nothing_read_still_says_unverified() {
+        let line = apple_private_line(&DynamicSample::default());
+        assert!(line.starts_with("none read on this machine"), "{line}");
+        assert!(line.contains("not yet verified on real hardware"), "{line}");
+    }
+
+    #[test]
+    fn mock_doctor_has_no_apple_private_line() {
+        // The mock simulates NVIDIA/AMD/Intel only: the Apple wording must never leak
+        // onto another vendor's device.
+        let r = report(true, None).expect("mock doctor report");
+        assert!(!r.contains("        private "), "{r}");
     }
 }

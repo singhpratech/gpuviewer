@@ -198,8 +198,10 @@ strips; the help overlay and process popup are modal to it.
 v1 = Linux only (NVIDIA/AMD/Intel), TUI + `--json`, history + events. v1.5 = Windows (NVML+PDH
 dual-source in `nvidia.rs` plus cross-vendor OS-surface `wddm.rs` for AMD/Intel and NVML-less
 NVIDIA). v2 = macOS Apple Silicon (device-level only) + iced GUI. **The Windows and macOS
-backends are already in-tree and CI-compiled** — `apple.rs` ships Tier A (public Metal) now,
-Tiers B/C are a None-everywhere stub behind the WWDC26 re-check gate. The v-numbers gate
+backends are already in-tree and CI-compiled** — `apple.rs` ships Tier A (public Metal) plus
+live Tier B (IOKit PerformanceStatistics) and Tier C (IOReport via dlopen2) since the §4.6
+gate addendum (2026-12-08); B/C readings are labeled "not yet verified on real hardware"
+(caveat + `doctor`) until the owner confirms on an Apple Silicon Mac. The v-numbers gate
 *release and hardware validation* (`docs/release-checklist.md`), not code presence. Punted
 entirely from v1: control features (fan/OC — LACT owns it), daemon/client split, Prometheus
 exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
@@ -311,7 +313,12 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 - **macOS**: guard every Metal selector with `respondsToSelector:` (objc2's `exception` feature
   is banned — compiled-C shim). `refresh_processes` returns empty **by OS prohibition**, with a
   hint that blames the OS, not the app. `mem_total` is Metal's `recommendedMaxWorkingSetSize` —
-  a unified-memory working-set budget, **not** VRAM.
+  a unified-memory working-set budget, **not** VRAM; `mem_used` is IOAccelerator `In use
+  system memory` (GPU in-use unified memory, also not VRAM). Tier C power/clock are interval
+  readings: the first tick is `None` by construction. temp/fan/throttle stay `None` (no
+  public sudo-free source; SMC keys are out). All B/C decisions live in the any-OS-tested
+  `apple::parse`; the FFI modules only extract. `apple_backend_real_readings_are_honest`
+  (macOS-only) runs the real backend on the CI leg and prints what it read.
 
 ## Testing strategy (CI has no GPUs)
 

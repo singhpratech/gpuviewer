@@ -1,0 +1,17 @@
+# SYNTHETIC PerformanceStatistics dictionary, M1-class (AGXAccelerator family).
+# Key set modeled on publicly posted `ioreg -r -c IOAccelerator -d 2` dumps from M1
+# machines; VALUES are hand-chosen for the tests, not captured by this project.
+# Line form: stat|<key>|<value> (what the macOS CI test prints — see README).
+stat|Device Utilization %|23
+stat|Renderer Utilization %|21
+stat|Tiler Utilization %|7
+stat|In use system memory|1610612736
+# Allocation, not usage: must land in its own field, never in mem_used.
+stat|Alloc system memory|2147483648
+# Driver-side figure: exact key matching must keep it out of mem_used.
+stat|In use system memory (driver)|0
+stat|Allocated PB Size|1572864
+stat|TiledSceneBytes|524288
+stat|SplitSceneCount|0
+stat|recoveryCount|0
+stat|lastRecoveryTime|0
