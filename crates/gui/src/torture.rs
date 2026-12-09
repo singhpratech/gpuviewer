@@ -11,7 +11,6 @@ use gpuviewer_core::{
     Severity,
 };
 use iced::Theme;
-use iced_test::Simulator;
 
 use crate::app::{App, ChildState, Message, ProcTab, Screen};
 use crate::cli::Options;
@@ -19,7 +18,7 @@ use crate::history::tests::{scratch, seed};
 use crate::ledger::ProcKey;
 use crate::procs::Feed;
 use crate::settings::Settings as GuiSettings;
-use crate::snapshots::{has_text, settings};
+use crate::snapshots::{has_text, simulator};
 use crate::view;
 use crate::wire::{Frame, Line, WireDevice};
 
@@ -164,7 +163,7 @@ fn screens(app: &mut App) -> Vec<Screen> {
 
 fn draw(app: &App, size: (f32, f32), snapshot: bool) {
     let theme: Theme = app.pal().iced_theme();
-    let mut sim = Simulator::with_size(settings(), size, view::view(app));
+    let mut sim = simulator(size, view::view(app));
     if snapshot {
         sim.snapshot(&theme).expect("snapshot renders");
     }
@@ -264,7 +263,7 @@ fn a_child_that_dies_mid_stream_is_stated_on_the_dashboard() {
     let _ = app.update(Message::Feed(Feed::Exited(
         "gpuviewer exited (exit status: 101): thread 'main' panicked".into(),
     )));
-    let mut sim = Simulator::with_size(settings(), (1440.0, 980.0), view::view(&app));
+    let mut sim = simulator((1440.0, 980.0), view::view(&app));
     assert!(
         has_text(&mut sim, "The live collector stopped"),
         "a dead collector must be named on screen"
@@ -290,7 +289,7 @@ fn a_missing_or_unstartable_collector_is_a_clear_error() {
         for n in [0usize, 2] {
             let mut app = app_with(n, &db);
             let _ = app.update(Message::Feed(feed.clone()));
-            let mut sim = Simulator::with_size(settings(), (1440.0, 980.0), view::view(&app));
+            let mut sim = simulator((1440.0, 980.0), view::view(&app));
             assert!(
                 has_text(&mut sim, "Could not start the live collector"),
                 "n={n}"

@@ -1373,8 +1373,13 @@ impl Engine {
             batch.push(ev.clone());
             if let Some(rec) = &mut self.recorder {
                 rec.record_events(&batch);
-                // The mark is on disk before a `--json` consumer can see it on stdout.
-                rec.sync(WRITER_DRAIN_GRACE);
+                // The mark is on disk before a `--json` consumer can see it on stdout —
+                // when the writer is draining at all. A writer that already missed the
+                // grace is not waited on again (the mark says so); stacking a second
+                // full grace made a hung disk a minute-plus exit.
+                if drained {
+                    rec.sync(WRITER_DRAIN_GRACE);
+                }
             }
             if let Some(sink) = &mut self.sink {
                 for e in &batch {

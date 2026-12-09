@@ -208,6 +208,20 @@ pub(crate) fn settings() -> Settings {
     }
 }
 
+/// Every test simulator is built here. Construction creates the headless renderer, and
+/// with the default (wgpu) backend two threads creating Vulkan instances at once crashed
+/// the Vulkan loader (SIGSEGV in `vkEnumerateInstanceExtensionProperties` on an NVIDIA
+/// host — the "flaky" GUI test binary). CI pins `ICED_TEST_BACKEND=tiny-skia` and never
+/// hit it; local runs do. Only construction is serialized: rendering stays parallel.
+pub(crate) fn simulator<'a>(
+    size: impl Into<iced::Size>,
+    element: impl Into<iced::Element<'a, Message>>,
+) -> Simulator<'a, Message> {
+    static RENDERER_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = RENDERER_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    Simulator::with_size(settings(), size, element)
+}
+
 pub(crate) fn has_text(sim: &mut Simulator<'_, Message>, needle: &str) -> bool {
     let n = needle.to_string();
     sim.find(move |c: Candidate<'_>| match c {
@@ -220,7 +234,7 @@ pub(crate) fn has_text(sim: &mut Simulator<'_, Message>, needle: &str) -> bool {
 /// Render `app`, assert every needle is on screen, and return the snapshot.
 fn render(app: &App, needles: &[&str]) -> iced_test::simulator::Snapshot {
     let theme: Theme = app.pal().iced_theme();
-    let mut sim = Simulator::with_size(settings(), SIZE, view::view(app));
+    let mut sim = simulator(SIZE, view::view(app));
     for n in needles {
         assert!(
             has_text(&mut sim, n),
@@ -280,7 +294,7 @@ fn dashboard_renders_the_story() {
 #[test]
 fn legend_chips_toggle_and_sparklines_promote() {
     let mut app = app_on(Screen::Live, false);
-    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    let mut sim = simulator(SIZE, view::view(&app));
     sim.click("Power").expect("the Power chip is clickable");
     sim.click("Temperature")
         .expect("the temperature sparkline is clickable");
@@ -311,26 +325,26 @@ fn legend_chips_toggle_and_sparklines_promote() {
 fn the_device_rail_collapses() {
     let mut app = app_on(Screen::Live, false);
     let name = crate::fmt::ellipsize(&app.model.devices[1].name, 24);
-    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    let mut sim = simulator(SIZE, view::view(&app));
     assert!(has_text(&mut sim, &name), "expanded: full cards");
     drop(sim);
     let _ = app.update(Message::ToggleRail { narrow: false });
     assert!(app.settings.rail_collapsed, "the choice is a setting");
-    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    let mut sim = simulator(SIZE, view::view(&app));
     assert!(!has_text(&mut sim, &name), "collapsed: no names");
     assert!(!has_text(&mut sim, "Closing this window keeps recording"));
     assert!(has_text(&mut sim, "All"), "the overview stays reachable");
     drop(sim);
     let _ = app.update(Message::ToggleRail { narrow: false });
     // A narrow window collapses it without touching the setting.
-    let mut sim = Simulator::with_size(settings(), (820.0, 700.0), view::view(&app));
+    let mut sim = simulator((820.0, 700.0), view::view(&app));
     assert!(!has_text(&mut sim, &name), "auto-collapsed below 900 px");
     sim.snapshot(&app.pal().iced_theme())
         .expect("narrow renders");
     drop(sim);
     let _ = app.update(Message::ToggleRail { narrow: true });
     assert!(!app.settings.rail_collapsed && app.rail_narrow_open);
-    let mut sim = Simulator::with_size(settings(), (820.0, 700.0), view::view(&app));
+    let mut sim = simulator((820.0, 700.0), view::view(&app));
     assert!(
         has_text(&mut sim, &name),
         "opened by hand on a narrow window"
@@ -343,7 +357,7 @@ fn the_drawer_collapses_to_a_summary() {
     let mut app = app_on(Screen::Live, false);
     let _ = app.update(Message::ToggleDrawer);
     assert!(!app.settings.drawer_open);
-    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    let mut sim = simulator(SIZE, view::view(&app));
     assert!(has_text(&mut sim, "Processes & events"));
     let d = crate::view::dashboard::live(&app);
     let summary = crate::view::dashboard::drawer_summary(&app, &d);
@@ -365,13 +379,13 @@ fn settings_tell_the_truth_about_a_running_tray() {
     let lock = scratch("tray-running").with_file_name("gpuviewer-tray.lock");
     app.tray_lock = Some(lock.clone());
     app.probe_tray();
-    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    let mut sim = simulator(SIZE, view::view(&app));
     assert!(has_text(&mut sim, "recording stops when the window"));
     assert!(!has_text(&mut sim, "still running"));
     drop(sim);
     let held = crate::trayctl::hold(&lock, 4242);
     app.probe_tray();
-    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    let mut sim = simulator(SIZE, view::view(&app));
     assert!(has_text(&mut sim, "still running and keeps recording"));
     assert!(!has_text(&mut sim, "recording stops when the window"));
     if crate::trayctl::CAN_QUIT {
@@ -474,7 +488,7 @@ fn report_and_settings_render() {
 #[test]
 fn clicking_a_device_card_selects_it() {
     let app = app_on(Screen::Live, false);
-    let mut sim = Simulator::with_size(settings(), SIZE, view::view(&app));
+    let mut sim = simulator(SIZE, view::view(&app));
     let name = app.model.devices[1].name.clone();
     sim.click(crate::fmt::ellipsize(&name, 24).as_str())
         .expect("card name is clickable");

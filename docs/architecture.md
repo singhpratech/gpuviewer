@@ -196,7 +196,12 @@ Real-hardware checks are a manual pre-release checklist:
   (`crates/history/src/writer.rs`), so the 10-second boundary that completes 80,000
   per-process rows at 16 GPUs × 5,000 processes no longer runs inside a collection tick.
   A writer that falls behind sheds the oldest pending per-process rows (never device
-  rollups or events first) and narrates it as `recording_degraded`. Disk use per day is
+  rollups or events first) and narrates it as `recording_degraded`. At exit the collector
+  waits for the writer at most once (30 s), and the stop mark says whether the tail was
+  written; a writer that missed that grace gets only one more second, so a hung disk
+  cannot hold exit for minutes. The tray kills a child that has not stopped after 5 s
+  (25 s on Windows); the lost stop mark is then narrated as an unclean end by the next
+  session. Disk use per day is
   measured in [`guide.md`](guide.md#retention-and-where-history-lives).
 - **Next:** a Prometheus exporter, multi-host views, a signed macOS `.app`, and
   vendor-depth Windows AMD/Intel beyond what the WDDM counters expose.

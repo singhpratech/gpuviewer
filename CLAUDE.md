@@ -288,6 +288,45 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   A TUI that loses the recording lock still replays the holder's db read-only
   (`EngineConfig::replay_db_path`) — that is how a TUI opened beside the tray replays.
 
+## Process seams (0.3 — tray ⇄ GUI ⇄ collector; change together)
+
+- **Exit codes.** `gpuviewer-tray`: 0 clean quit (also `--autostart`/`-h`/`-V`), **3 =
+  already running** (`instance::ALREADY_RUNNING_EXIT` via `LockError::exit_code`; the
+  holder's pid is in a `.pid` note beside its lock), 2 = usage/bad path, 1 = any other
+  failure (incl. a lock IO error). The GUI's `procs::launch_tray` treats ONLY 3 as
+  `AlreadyRunning` (`trayctl::TRAY_ALREADY_RUNNING_EXIT`, pinned against the tray source);
+  every other early exit is `Failed` and toasted with the tray log's last line.
+  `gpuviewer-gui`: 1 = cannot open a window (no/unreachable display), 2 = usage. TUI with no
+  terminal: 1. Never reuse 3 for anything else in the tray.
+- **Who polls.** While the tray runs and owns recording, its child is the ONLY collector:
+  a GUI whose tray launch came back `Started` *or* `AlreadyRunning` keeps `tray_owns_recording`
+  and `livesource` subscribes once the `hello` matches (flavor, db, interval). A tray that
+  `Failed`/`NotFound` leaves the GUI on its own `--no-persist` child — nothing records, and
+  the toast + recording pill say so; it keeps probing every 5 s. `--no-tray` or the setting
+  Off → own child that persists, never the stream (and `trayctl` tells the truth if a tray
+  still holds the lock). Known limits, documented not fixed: `db: null` is matched against
+  the GUI's own default-path resolution (a tray started with another `XDG_DATA_HOME` would
+  wrongly match); a tray child without `--interval` is assumed 1000 ms (a config-file
+  interval can make the match wrong); a viewer dropped as slow misses the live events until
+  it reconnects (they are in the db for timeline/replay).
+- **IPC threat model** (`docs/architecture.md` "One collector, many viewers"): same-user
+  only. Unix: private 0700 dir we own (symlink/foreign refused), 0600 socket, peer uid
+  checked on BOTH ends, a stale socket removed only if ours and dead. Windows: per-SID pipe
+  name, explicit owner+DACL (the default DACL lets every local user read), first-instance
+  flag, remote clients rejected; the GUI checks the pipe owner SID at Identification QoS.
+  The stream carries process names and (redacted) command lines — never widen access.
+- **Stop marks and the writer thread.** The tray stops the endpoint AFTER its child exits,
+  so `recording_stopped` is the last line every viewer sees; over-long (>1 MiB) and non-v1
+  lines are never forwarded. `Engine::finish` flushes then `sync`s the writer for up to
+  `WRITER_DRAIN_GRACE` (30 s) ONCE; if that times out the mark says "writer still busy",
+  finish does not wait again, and `BackgroundRecorder::drop` waits only
+  `WRITER_DRAIN_AFTER_TIMEOUT` (1 s) — stacked graces once made a hung disk a 90 s exit. The
+  tray's `STOP_GRACE` (5 s unix / 25 s Windows) is deliberately SHORTER: a child whose writer
+  cannot drain in that time is killed, its stop mark is lost, and the next session's
+  unclean-start narration covers the gap. Do not raise `STOP_GRACE` to match the writer —
+  quitting the tray must stay prompt. The handoff is unaffected: the instance lock lives
+  with the store on the writer thread and is released when it drains (or at process exit).
+
 ## Key map (0.3 — keep `ui/help.rs` SECTIONS, `docs/guide.md`, and this in sync)
 
 Live: `q`/`Esc` quit · Tab/←→/`a``d` GPU · `0`-`9` GPU by tab index (chips count from 0,
@@ -477,7 +516,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   never stolen, end-to-end over a real socket), and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
   flake — any new test that execs a file it just wrote needs the same care).
-- The GUI (`crates/gui`, 100 tests on Linux, 97 on macOS, 85 on Windows — `--list` counts
+- The GUI (`crates/gui`, 101 tests on Linux, 98 on macOS, 86 on Windows — `--list` counts
   the ignored screenshot dump; `tests/no_display.rs` runs the real binary with no/an
   unreachable display): NDJSON folding, live source (hello match rules, foreign/loose
   endpoints refused, flavor-mismatch fallback, own-child→tray handover and back), ledger,
@@ -485,7 +524,11 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   settings/CLI, recording-pill holder wording, the window id vs the launcher entry, an
   iced_test snapshot of every screen, and `torture.rs` (every screen at 1×1/320×240/
   1440×980/3840×2160 with 0/1/16 hostile devices over seeded/missing/corrupt/foreign dbs;
-  the dead/unstartable-child banners). A dead live child is restarted on a 1 s→60 s doubling
+  the dead/unstartable-child banners). Every test simulator is built through
+  `snapshots::simulator`, which serializes renderer construction: locally (no
+  `ICED_TEST_BACKEND`) iced_test uses wgpu, and two threads creating Vulkan instances at
+  once SIGSEGV'd the test binary inside the Vulkan loader — never call
+  `Simulator::with_size` directly in a test. A dead live child is restarted on a 1 s→60 s doubling
   backoff (`ChildRestart`; a healthy minute resets it; `ChildSpec.generation` keys the
   subscription) and named above the frozen panes. Its
   screenshots `docs/assets/gui-*.png` come from the same fixture:
@@ -535,8 +578,8 @@ GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
 lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 40,
 intel_fixtures 53, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
-every leg checks the tray's test count ≥ 62 and the GUI's ≥ 85 (the Windows counts;
-Linux enumerates 76 and 100, macOS 76 and 97); the macOS leg also runs `apple_backend_real` as its own
+every leg checks the tray's test count ≥ 62 and the GUI's ≥ 86 (the Windows counts;
+Linux enumerates 76 and 101, macOS 76 and 98); the macOS leg also runs `apple_backend_real` as its own
 `--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them
 without a recorded reason. The manual-only `macos-probe` job lives in
 its **own** workflow, `.github/workflows/macos-probe.yml` (workflow_dispatch) — it was moved

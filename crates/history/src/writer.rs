@@ -65,6 +65,13 @@ impl Default for WriterLimits {
 /// (composed after [`BackgroundRecorder::sync`]) already admitted.
 pub const WRITER_DRAIN_GRACE: Duration = Duration::from_secs(30);
 
+/// Drop's wait once a [`BackgroundRecorder::sync`] has already timed out: the writer is
+/// hung or far behind, and waiting out [`WRITER_DRAIN_GRACE`] again (finish, then Drop)
+/// stacked a hung disk into a minute-plus exit — longer than any supervisor (the tray
+/// kills its child after 5 s on unix) will wait. The stop mark already said "writer
+/// still busy".
+pub const WRITER_DRAIN_AFTER_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Queue counters, for diagnostics and the scale harness.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WriterStats {
@@ -198,6 +205,8 @@ pub struct BackgroundRecorder {
     shared: Arc<Shared>,
     handle: Option<JoinHandle<()>>,
     path: PathBuf,
+    /// The last [`Self::sync`] timed out with the writer still busy.
+    gave_up: std::sync::atomic::AtomicBool,
 }
 
 impl BackgroundRecorder {
@@ -241,6 +250,7 @@ impl BackgroundRecorder {
             shared,
             handle,
             path,
+            gave_up: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -329,6 +339,7 @@ impl BackgroundRecorder {
     /// `timeout`. `true` = drained; `false` = the writer is still busy (a slow or hung
     /// disk) — the caller must not claim the queued writes landed.
     pub fn sync(&self, timeout: Duration) -> bool {
+        use std::sync::atomic::Ordering;
         let deadline = Instant::now() + timeout;
         let mut st = self.shared.lock();
         while !st.queue.is_empty() || st.writing {
@@ -337,6 +348,7 @@ impl BackgroundRecorder {
             }
             let now = Instant::now();
             if now >= deadline {
+                self.gave_up.store(true, Ordering::SeqCst);
                 return false;
             }
             st = match self.shared.idle.wait_timeout(st, deadline - now) {
@@ -344,6 +356,7 @@ impl BackgroundRecorder {
                 Err(e) => e.into_inner().0,
             };
         }
+        self.gave_up.store(false, Ordering::SeqCst);
         true
     }
 
@@ -372,7 +385,12 @@ impl Drop for BackgroundRecorder {
     fn drop(&mut self) {
         self.shared.lock().closed = true;
         self.shared.work.notify_all();
-        let drained = self.sync(WRITER_DRAIN_GRACE);
+        let grace = if self.gave_up.load(std::sync::atomic::Ordering::SeqCst) {
+            WRITER_DRAIN_AFTER_TIMEOUT
+        } else {
+            WRITER_DRAIN_GRACE
+        };
+        let drained = self.sync(grace);
         if let Some(h) = self.handle.take() {
             if drained {
                 // Drained and closed: the writer is returning (dropping the store and
@@ -382,7 +400,7 @@ impl Drop for BackgroundRecorder {
                 eprintln!(
                     "gpuviewer: the history writer did not finish within {}s; exiting \
                      without waiting for it (queued writes may be lost)",
-                    WRITER_DRAIN_GRACE.as_secs()
+                    grace.as_secs()
                 );
             }
         }
@@ -711,5 +729,25 @@ mod tests {
         assert!(!rec.sync(Duration::from_millis(50)));
         drop(release);
         assert!(rec.sync(Duration::from_secs(10)));
+    }
+
+    /// Exit on a hung disk is bounded ONCE: after a `sync` has timed out, Drop waits only
+    /// [`WRITER_DRAIN_AFTER_TIMEOUT`], not a second full [`WRITER_DRAIN_GRACE`] (finish +
+    /// Drop stacked into a minute-plus exit, past any supervisor's patience).
+    #[test]
+    fn drop_after_a_timed_out_sync_does_not_wait_the_full_grace_again() {
+        let scratch = Scratch::new();
+        let mut rec = background(&scratch, WriterLimits::default());
+        let release = stall(&rec);
+        rec.record_events(&[event_at(&dev("gpu0"), 1, EventKind::ThrottleStart, "x")]);
+        assert!(!rec.sync(Duration::from_millis(50)));
+        let t = Instant::now();
+        drop(rec);
+        assert!(
+            t.elapsed() < WRITER_DRAIN_AFTER_TIMEOUT + Duration::from_secs(5),
+            "Drop waited {:?} on a writer that already missed its grace",
+            t.elapsed()
+        );
+        drop(release);
     }
 }

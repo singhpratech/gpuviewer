@@ -350,6 +350,13 @@ mod tests {
         drop(rx); // the viewer went away
         hub.publish(b"{\"v\":1,\"type\":\"frame\",\"ts_ms\":7}", Kind::Frame);
         hub.publish(b"{\"v\":1,\"type\":\"frame\",\"ts_ms\":8}", Kind::Frame);
+        // The writer thread notices the hang-up on its own schedule: under load it can
+        // have dequeued the hello without yet failing the write, so both frames still
+        // fit. Wait for it (bounded) instead of asserting a scheduling order.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub.subscribers() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(hub.subscribers(), 0);
         let rx = sub(&hub);
         assert_eq!(next(&rx), String::from_utf8_lossy(HELLO));

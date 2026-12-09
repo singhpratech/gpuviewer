@@ -216,6 +216,9 @@ pub fn visible_keys(app: &App) -> Vec<ProcKey> {
 
 const W_PID: f32 = 62.0;
 const W_USER: f32 = 84.0;
+/// Mono 13 px characters that fit [`W_USER`] after its padding. A longer user name is
+/// ellipsized with the full name on hover — it used to run into the VRAM column.
+const USER_CHARS: usize = 9;
 const W_NUM: f32 = 78.0;
 const W_SPARK: f32 = 104.0;
 
@@ -369,15 +372,25 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
             )
             .width(Length::Fill)
             .padding([0, 6]),
-            cell(
-                r.user.clone(),
-                if replay_at.is_some() {
-                    "User is not recorded in replay."
-                } else {
-                    user_why
-                },
-                W_USER
-            ),
+            match r.user.as_deref() {
+                Some(u) if u.chars().count() > USER_CHARS => container(tip(
+                    mono(fmt::ellipsize(u, USER_CHARS), 13.0, pal.text),
+                    u.to_string(),
+                    pal,
+                ))
+                .width(W_USER)
+                .padding([0, 6])
+                .into(),
+                _ => cell(
+                    r.user.clone(),
+                    if replay_at.is_some() {
+                        "User is not recorded in replay."
+                    } else {
+                        user_why
+                    },
+                    W_USER,
+                ),
+            },
             container(match r.vram {
                 Some(b) => El::from(mono_b(units.bytes(b), 13.0, pal.text)),
                 None => tip(mono(NA, 13.0, pal.muted), vram_why.clone(), pal),
@@ -508,6 +521,16 @@ mod tests {
             spark: Vec::new(),
             search: String::new(),
         }
+    }
+
+    /// Fira Mono advances 0.6 em: the ellipsized name plus the cell padding must fit the
+    /// User column, or it overprints VRAM (seen on a real 12-character login).
+    #[test]
+    fn a_long_user_name_fits_its_column() {
+        assert!(USER_CHARS as f32 * 13.0 * 0.6 + 12.0 <= W_USER);
+        let shown = crate::fmt::ellipsize("averylongloginname", USER_CHARS);
+        assert_eq!(shown.chars().count(), USER_CHARS);
+        assert!(shown.ends_with('…'));
     }
 
     #[test]
