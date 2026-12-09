@@ -534,6 +534,7 @@ fn unobservable_throttle_serializes_as_null_and_roundtrips() {
         temp_mem_c: None,
         voltage_mv: None,
         engines: None,
+        ..Default::default()
     };
     let v = serde_json::to_value(&sample).expect("sample serializes");
     assert!(
@@ -690,4 +691,159 @@ fn schema_validator_rejects_contract_violations() {
         schema.validate(&bad).is_err(),
         "undocumented kind must fail"
     );
+}
+
+/// The 0.3.1 additive sample fields: every key present on a real frame (null when
+/// unobserved — never 0, never `[]`), every shape the backends can produce validates
+/// against ndjson-v1.schema.json when spliced into a real frame, the observed-cause map
+/// travels as `{field: code}`, pre-0.3.1 lines still parse, and the spec documents every
+/// field and every cause code this build can emit.
+#[test]
+fn v031_additive_fields_validate_and_are_documented() {
+    use gpuviewer_core::absence::cause;
+    use gpuviewer_core::{DynamicSample, MigInstance, MigState, NvLinkState, RemappedRows};
+
+    const NEW: [&str; 19] = [
+        "ecc_corrected",
+        "retired_pages",
+        "retired_pages_pending",
+        "remapped_rows",
+        "bar1_used_bytes",
+        "bar1_total_bytes",
+        "gtt_used_bytes",
+        "gtt_total_bytes",
+        "graphics_clock_mhz",
+        "video_clock_mhz",
+        "pcie_tx_kb_s",
+        "pcie_rx_kb_s",
+        "media_pct",
+        "rc6_pct",
+        "mig",
+        "nvlink",
+        "absence",
+        // Re-documented in 0.3.1 (AMD fills them now): still present on every sample.
+        "pcie_gen",
+        "ecc_uncorrected",
+    ];
+
+    // On the wire: every key on every mock device.
+    let lines = run_once();
+    let frame: Value = serde_json::from_str(&lines[0]).unwrap();
+    for d in frame["devices"].as_array().unwrap() {
+        for k in NEW {
+            assert!(d["sample"].get(k).is_some(), "{k} missing: {}", d["sample"]);
+        }
+    }
+    // The simulated boards fill what their real counterparts would.
+    let nv = &frame["devices"][0]["sample"];
+    assert!(nv["bar1_total_bytes"].is_u64() && nv["video_clock_mhz"].is_u64());
+    assert_eq!(
+        nv["absence"]["pcie_tx_kb_s"], "opt_in",
+        "opt-in is off by default"
+    );
+    let amd = &frame["devices"][1]["sample"];
+    assert!(amd["gtt_used_bytes"].is_u64() && amd["media_pct"].is_number());
+    assert!(
+        amd["encoder_pct"].is_null(),
+        "never a fabricated enc/dec split"
+    );
+    assert_eq!(amd["absence"]["encoder_pct"], "combined_in_media");
+    let intel = &frame["devices"][2]["sample"];
+    let rc6 = intel["rc6_pct"].as_f64().expect("intel rc6");
+    assert!((0.0..=100.0).contains(&rc6));
+
+    // Blind sample: every new key null.
+    let blind = serde_json::to_value(DynamicSample::default()).unwrap();
+    for k in NEW {
+        assert!(blind[k].is_null(), "absent {k} must be null: {blind}");
+    }
+
+    // Full shapes, spliced into the real frame and validated against the schema.
+    let mut full = DynamicSample {
+        ts_ms: 1,
+        ecc_corrected: Some(17),
+        retired_pages: Some(2),
+        retired_pages_pending: Some(false),
+        remapped_rows: Some(RemappedRows {
+            correctable: 3,
+            uncorrectable: 1,
+            pending: true,
+            failed: false,
+        }),
+        bar1_used_bytes: Some(42 << 20),
+        bar1_total_bytes: Some(256 << 20),
+        gtt_used_bytes: Some(1 << 30),
+        gtt_total_bytes: Some(16 << 30),
+        graphics_clock_mhz: Some(1500),
+        video_clock_mhz: Some(1305),
+        pcie_tx_kb_s: Some(1200),
+        pcie_rx_kb_s: Some(98_000),
+        media_pct: Some(23.0),
+        rc6_pct: Some(99.5),
+        mig: Some(MigState {
+            enabled: true,
+            pending_enabled: Some(false),
+            instances: Some(vec![MigInstance {
+                index: 0,
+                name: Some("MIG 1g.10gb".into()),
+                mem_used_bytes: Some(13 << 20),
+                mem_total_bytes: None,
+            }]),
+        }),
+        nvlink: Some(vec![
+            NvLinkState {
+                link: 0,
+                active: true,
+            },
+            NvLinkState {
+                link: 1,
+                active: false,
+            },
+        ]),
+        ..Default::default()
+    };
+    full.note_absent("util_pct", cause::MIG_ENABLED);
+    let v = serde_json::to_value(&full).unwrap();
+    assert_eq!(v["absence"]["util_pct"], "mig_enabled");
+    assert_eq!(v["remapped_rows"]["pending"], true);
+    assert_eq!(v["mig"]["instances"][0]["mem_total_bytes"], Value::Null);
+    assert_eq!(v["nvlink"][1]["active"], false);
+    let schema = schema::Schema::load();
+    for sample in [v.clone(), blind] {
+        let mut f = frame.clone();
+        f["devices"][0]["sample"] = sample;
+        if let Err(errs) = schema.validate(&f) {
+            panic!("0.3.1 sample violates the schema: {errs:#?}");
+        }
+    }
+    // A shape the schema must REFUSE (rc6 over 100) proves the new property is checked.
+    let mut f = frame.clone();
+    f["devices"][0]["sample"]["rc6_pct"] = serde_json::json!(150.0);
+    assert!(
+        schema.validate(&f).is_err(),
+        "rc6_pct > 100 must not validate"
+    );
+    let back: DynamicSample = serde_json::from_value(v).unwrap();
+    assert_eq!(back, full, "round-trips losslessly");
+
+    // A 0.3.0 sample line (none of the new keys) still parses, all None.
+    let old: DynamicSample = serde_json::from_str(r#"{"ts_ms":5,"util_pct":12.0}"#).unwrap();
+    assert_eq!((old.mig, old.nvlink, old.absence), (None, None, None));
+    assert_eq!((old.ecc_corrected, old.rc6_pct), (None, None));
+
+    // Spec and schema document every field and every cause code.
+    let spec = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/spec/ndjson-v1.md"
+    ))
+    .unwrap();
+    for k in NEW {
+        assert!(spec.contains(&format!("`{k}`")), "spec must document {k}");
+    }
+    for code in cause::ALL {
+        assert!(
+            spec.contains(&format!("`{code}`")),
+            "spec must list cause {code}"
+        );
+    }
 }

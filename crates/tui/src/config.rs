@@ -75,16 +75,20 @@ pub struct Config {
     pub mouse: Option<bool>,
     pub color: Option<ColorMode>,
     pub no_backoff: Option<bool>,
+    /// Opt-in NVML PCIe throughput sampling (`--pcie-throughput`): ~40 ms blocking per
+    /// NVIDIA GPU per tick, so off unless asked for.
+    pub pcie_throughput: Option<bool>,
 }
 
 /// The keys this build understands, in the order `gpuviewer config` prints them.
-pub const KEYS: [&str; 6] = [
+pub const KEYS: [&str; 7] = [
     "interval_ms",
     "chart_style",
     "story_filter",
     "mouse",
     "color",
     "no_backoff",
+    "pcie_throughput",
 ];
 
 /// The per-OS config directory, resolved through `get` (the process environment in
@@ -224,6 +228,10 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 Value::Bool(b) => cfg.no_backoff = Some(b),
                 _ => warnings.push(bad("true or false")),
             },
+            "pcie_throughput" => match value {
+                Value::Bool(b) => cfg.pcie_throughput = Some(b),
+                _ => warnings.push(bad("true or false")),
+            },
             other => warnings.push(format!(
                 "line {lineno}: unknown key {other:?} — ignoring it (known: {})",
                 KEYS.join(", ")
@@ -314,7 +322,8 @@ mod tests {
                     story_filter = 'warnings'\n\
                     mouse = false\n\
                     color = never\n\
-                    no_backoff = true\n";
+                    no_backoff = true\n\
+                    pcie_throughput = true\n";
         let (cfg, warnings) = parse(text);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
@@ -326,8 +335,12 @@ mod tests {
                 mouse: Some(false),
                 color: Some(ColorMode::Never),
                 no_backoff: Some(true),
+                pcie_throughput: Some(true),
             }
         );
+        let (cfg, warnings) = parse("pcie_throughput = 1\n");
+        assert_eq!(cfg.pcie_throughput, None, "only a real bool turns it on");
+        assert!(warnings[0].contains("pcie_throughput must be true or false"));
     }
 
     #[test]

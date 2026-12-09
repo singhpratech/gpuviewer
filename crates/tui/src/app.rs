@@ -1955,6 +1955,7 @@ mod tests {
             temp_mem_c: None,
             voltage_mv: None,
             engines: None,
+            ..Default::default()
         }
     }
 

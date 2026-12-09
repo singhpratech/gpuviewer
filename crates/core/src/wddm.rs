@@ -19,14 +19,16 @@
 //!   stays correct (KB4490156). DXGI's `QueryVideoMemoryInfo` is **never** used for
 //!   device-used: it reports the *calling process's* budget/usage by design and would show
 //!   gpuviewer's own ~0 — a silently-wrong number, the worst kind.
-//! - **temp_c, power_mw, fan_pct, sm_clock_mhz, mem_clock_mhz are `None` on this
-//!   backend** — Windows exposes no public temperature/power/clock API for AMD/Intel GPUs
-//!   without installing vendor SDKs (ADLX/IGCL), which the no-vendor-SDK rule forbids.
-//!   The UI renders these as unavailable; fabricating them is not an option. The two
-//!   known semi-public paths are explicitly out of scope per §3.6: D3DKMT
-//!   `KMTQAITYPE_ADAPTERPERFDATA` (driver-optional kernel thunk, deci-°C, power in 0.1%
-//!   units) is a future opportunistic probe, and DXCore's QueryState telemetry is still
-//!   prerelease. Do not "fix" these in.
+//! - **temp_c, fan_rpm and mem_clock_mhz come from D3DKMT `KMTQAITYPE_ADAPTERPERFDATA`**
+//!   (WDK-documented, WDDM 2.4+, no admin — Task Manager's GPU temperature source) when
+//!   the driver implements it; this REVERSES §3.6's original "out of scope" call, see the
+//!   2026-12-09 addendum in cross-platform.md. A driver that does not answer, or answers
+//!   with a field left 0, yields `None` with that observed cause (`adapters::decode_perf`)
+//!   — 0.0 °C is never a temperature. **power_mw, fan_pct and sm_clock_mhz stay `None`**:
+//!   ADAPTERPERFDATA reports power only as tenths of a percent of an unstated maximum
+//!   (not watts — converting needs a TDP no API gives), has no commanded fan duty, and
+//!   carries no core clock; vendor SDKs (ADLX/IGCL) remain forbidden. DXCore's
+//!   QueryState telemetry is still prerelease and still out of scope.
 //! - **throttle is `None`**: this source cannot observe throttling at all, and the §5.4
 //!   `Option<ThrottleReasons>` model makes that unobservability representable — `None`
 //!   means "unobserved", and the event engine/UI/rollups treat it as a blind spot. The
@@ -821,8 +823,71 @@ pub mod adapters {
         format!("wddm:{vendor_id:04x}:{device_id:04x}:{ordinal}")
     }
 
+    /// The raw fields of one `D3DKMT_ADAPTER_PERFDATA` answer (d3dkmthk.h, WDDM 2.4+)
+    /// gpuviewer reads, plus `MaxFanRPM` from `D3DKMT_ADAPTER_PERFDATACAPS` when that
+    /// query answered. Units are the header's: `Temperature` deci-°C, `MemoryFrequency`
+    /// Hz. `Power` (tenths of a percent of an UNSTATED maximum — not watts) is
+    /// deliberately not carried: converting it would need a TDP no API gives us.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct PerfData {
+        pub temperature_deci_c: u32,
+        pub fan_rpm: u32,
+        pub memory_frequency_hz: u64,
+        pub max_fan_rpm: Option<u32>,
+    }
+
+    /// What one ADAPTERPERFDATA answer means for the sample, plus the observed absence
+    /// causes (absence.rs) for what it could not say.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct PerfReading {
+        pub temp_c: Option<f32>,
+        pub fan_rpm: Option<u32>,
+        pub mem_clock_mhz: Option<u32>,
+        pub causes: Vec<(&'static str, &'static str)>,
+    }
+
+    /// Decode an ADAPTERPERFDATA answer (`None` = the driver did not answer the query).
+    ///
+    /// Drivers that implement the query only partly leave fields at 0, and a 0 there is
+    /// "unreported", not a measurement: 0.0 °C is not a GPU temperature and 0 Hz is not
+    /// a memory clock. The one real zero is a fan stopped at idle (zero-RPM boards) —
+    /// trusted only when the caps query reports a fan (`MaxFanRPM` > 0). Out-of-range
+    /// values (a sign-flipped or garbage word) are refused, never clamped.
+    pub fn decode_perf(p: Option<&PerfData>) -> PerfReading {
+        use crate::absence::cause;
+        let mut r = PerfReading::default();
+        let Some(p) = p else {
+            for f in ["temp_c", "fan_rpm", "mem_clock_mhz"] {
+                r.causes.push((f, cause::PERFDATA_UNAVAILABLE));
+            }
+            return r;
+        };
+        if p.temperature_deci_c == 0 {
+            r.causes.push(("temp_c", cause::PERFDATA_ZERO));
+        } else {
+            let c = p.temperature_deci_c as f32 / 10.0;
+            r.temp_c = (c > 0.0 && c < 150.0).then_some(c);
+        }
+        let has_fan = p.max_fan_rpm.is_some_and(|m| m > 0);
+        if p.fan_rpm == 0 && !has_fan {
+            r.causes.push(("fan_rpm", cause::PERFDATA_ZERO));
+        } else {
+            r.fan_rpm = (p.fan_rpm < 30_000).then_some(p.fan_rpm);
+        }
+        if p.memory_frequency_hz == 0 {
+            r.causes.push(("mem_clock_mhz", cause::PERFDATA_ZERO));
+        } else {
+            // Saturating: a garbage u64::MAX must be refused below, not overflow here.
+            let mhz = p.memory_frequency_hz.saturating_add(500_000) / 1_000_000;
+            r.mem_clock_mhz = u32::try_from(mhz)
+                .ok()
+                .filter(|&m| (1..=100_000).contains(&m));
+        }
+        r
+    }
+
     #[cfg(target_os = "windows")]
-    pub use windows_impl::enumerate;
+    pub use windows_impl::{enumerate, perf_data};
 
     #[cfg(target_os = "windows")]
     mod windows_impl {
@@ -927,6 +992,70 @@ pub mod adapters {
                 return None;
             }
             bdf_string(addr.BusNumber, addr.DeviceNumber, addr.FunctionNumber)
+        }
+
+        /// `D3DKMTQueryAdapterInfo(ADAPTERPERFDATA)` (+ `_CAPS` for the fan maximum) for
+        /// the adapter `luid`, physical adapter 0. Documented in the WDK's d3dkmthk.h
+        /// (WDDM 2.4+, Windows 10 1803+), readable WITHOUT admin — the same source Task
+        /// Manager's GPU temperature uses. Drivers are free not to implement it: any
+        /// failure is `None` (the caller says so), never a crash. The handle is opened and
+        /// closed per call: adapter handles go stale across a driver restart, and two
+        /// kernel round-trips per tick are cheap next to a PDH collection.
+        pub fn perf_data(luid_high: i32, luid_low: u32) -> Option<super::PerfData> {
+            use windows::Wdk::Graphics::Direct3D::{
+                D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo,
+                D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTER_PERFDATACAPS, D3DKMT_CLOSEADAPTER,
+                D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, KMTQAITYPE_ADAPTERPERFDATA,
+                KMTQAITYPE_ADAPTERPERFDATA_CAPS,
+            };
+
+            let mut open = D3DKMT_OPENADAPTERFROMLUID {
+                AdapterLuid: LUID {
+                    LowPart: luid_low,
+                    HighPart: luid_high,
+                },
+                hAdapter: 0,
+            };
+            // SAFETY: `open` is a fully initialized struct the call reads and writes.
+            if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) }.is_err() {
+                return None;
+            }
+            // PhysicalAdapterIndex 0 (in): the first physical adapter of a linked chain.
+            let mut perf = D3DKMT_ADAPTER_PERFDATA::default();
+            let mut query = D3DKMT_QUERYADAPTERINFO {
+                hAdapter: open.hAdapter,
+                Type: KMTQAITYPE_ADAPTERPERFDATA,
+                pPrivateDriverData: &mut perf as *mut _ as *mut core::ffi::c_void,
+                PrivateDriverDataSize: std::mem::size_of::<D3DKMT_ADAPTER_PERFDATA>() as u32,
+            };
+            // SAFETY: `pPrivateDriverData` points at `perf`, alive for the call, and
+            // `PrivateDriverDataSize` is exactly its size (the windows crate's repr(C)
+            // mirror of the d3dkmthk.h struct).
+            let status = unsafe { D3DKMTQueryAdapterInfo(&mut query) };
+            let mut caps = D3DKMT_ADAPTER_PERFDATACAPS::default();
+            let mut caps_query = D3DKMT_QUERYADAPTERINFO {
+                hAdapter: open.hAdapter,
+                Type: KMTQAITYPE_ADAPTERPERFDATA_CAPS,
+                pPrivateDriverData: &mut caps as *mut _ as *mut core::ffi::c_void,
+                PrivateDriverDataSize: std::mem::size_of::<D3DKMT_ADAPTER_PERFDATACAPS>() as u32,
+            };
+            // SAFETY: as above — `caps` is alive for the call and the size is exact.
+            let caps_status = unsafe { D3DKMTQueryAdapterInfo(&mut caps_query) };
+            let close = D3DKMT_CLOSEADAPTER {
+                hAdapter: open.hAdapter,
+            };
+            // Best-effort close — see pci_bdf_of.
+            // SAFETY: closes the handle opened above, exactly once.
+            let _ = unsafe { D3DKMTCloseAdapter(&close) };
+            if status.is_err() {
+                return None;
+            }
+            Some(super::PerfData {
+                temperature_deci_c: perf.Temperature,
+                fan_rpm: perf.FanRPM,
+                memory_frequency_hz: perf.MemoryFrequency,
+                max_fan_rpm: caps_status.is_ok().then_some(caps.MaxFanRPM),
+            })
         }
     }
 }
@@ -1082,12 +1211,15 @@ mod backend_impl {
                 process_hint,
                 // §3.4/§5.4: the mandatory honesty label for this source's headline —
                 // utilization is the busiest single engine's scheduler duty-cycle (the
-                // per-tick engine name rides in DynamicSample::util_engine), and the
-                // missing power/temp/clock columns are an OS gap, not a device gap.
+                // per-tick engine name rides in DynamicSample::util_engine). Temperature,
+                // fan RPM and memory clock come from D3DKMT ADAPTERPERFDATA where the
+                // driver implements it (2026-12-09 addendum to §3.6); power and the core
+                // clock have no public watt/MHz source on Windows.
                 source_caveat: Some(
                     "utilization is the busiest engine's WDDM scheduler (VidSch) \
-                     duty-cycle, not whole-GPU capacity; Windows exposes no public \
-                     power/temperature/clock API for this GPU"
+                     duty-cycle, not whole-GPU capacity; temperature/fan/memory clock \
+                     come from the driver's D3DKMT performance data when it reports \
+                     them, and Windows has no public power or core-clock source"
                         .into(),
                 ),
                 // No public PCIe link API through the OS GPU surfaces (§3.4).
@@ -1109,24 +1241,26 @@ mod backend_impl {
             // busiest engine's *name* travels with the number (util_engine) so the UI
             // can say WHICH engine made the claim: "Copy 97%" ≠ "3D 97%".
             let headline = pdh::device_util(&snap.engine_util, high, low);
+            // D3DKMT ADAPTERPERFDATA (2026-12-09 §3.6 addendum): temperature, fan RPM and
+            // memory clock without admin, where the driver implements the query.
+            let perf = adapters::decode_perf(adapters::perf_data(high, low).as_ref());
 
-            Ok(DynamicSample {
+            let mut sample = DynamicSample {
                 ts_ms: now_ms(),
                 util_pct: headline.as_ref().map(|h| h.pct as f32),
                 util_engine: headline.map(|h| h.engtype),
                 // Adapter-level Dedicated Usage: the VidMm number (KB4490156). NEVER
                 // QueryVideoMemoryInfo — that is the calling process's own view (§3.4).
                 mem_used_bytes: pdh::adapter_bytes(&snap.adapter_dedicated, high, low),
-                // Windows exposes no public power/temperature/fan/clock API for AMD and
-                // Intel GPUs without vendor SDKs (which the no-vendor-SDK rule forbids):
-                // honest None, rendered as "unavailable" by the UI. The driver-optional
-                // D3DKMT ADAPTERPERFDATA probe and DXCore telemetry are explicitly out of
-                // scope for v1.5 (§3.6) — do not "fix" these in.
+                // ADAPTERPERFDATA reports power only as tenths of a percent of an
+                // unstated maximum — not watts, so not converted (no TDP source).
                 power_mw: None,
-                temp_c: None,
+                temp_c: perf.temp_c,
+                // RPM only; a percent would need the commanded duty, which it lacks.
                 fan_pct: None,
+                // No public core-clock source (ADAPTERPERFDATA carries memory only).
                 sm_clock_mhz: None,
-                mem_clock_mhz: None,
+                mem_clock_mhz: perf.mem_clock_mhz,
                 // Per-engtype busy% — engtype names are an open set matched by name; a
                 // GPU without that engine type yields None, not 0 (§3.4).
                 encoder_pct: pdh::engtype_util(&snap.engine_util, high, low, "VideoEncode")
@@ -1146,12 +1280,33 @@ mod backend_impl {
                 mem_bw_util_pct: None,
                 energy_mj: None,
                 pstate: None,
-                fan_rpm: None,
+                fan_rpm: perf.fan_rpm,
                 temp_junction_c: None,
                 temp_mem_c: None,
                 voltage_mv: None,
                 engines: None,
-            })
+                ecc_corrected: None,
+                retired_pages: None,
+                retired_pages_pending: None,
+                remapped_rows: None,
+                bar1_used_bytes: None,
+                bar1_total_bytes: None,
+                gtt_used_bytes: None,
+                gtt_total_bytes: None,
+                graphics_clock_mhz: None,
+                video_clock_mhz: None,
+                pcie_tx_kb_s: None,
+                pcie_rx_kb_s: None,
+                media_pct: None,
+                rc6_pct: None,
+                mig: None,
+                nvlink: None,
+                absence: None,
+            };
+            for (field, code) in perf.causes {
+                sample.note_absent(field, code);
+            }
+            Ok(sample)
         }
 
         fn refresh_processes(
@@ -1569,6 +1724,54 @@ mod tests {
         // anything unrecognized renders as the honest generic "GPU".
         assert_eq!(vendor_of(0x1414), Vendor::Unknown);
         assert_eq!(vendor_of(0xABCD), Vendor::Unknown);
+    }
+
+    #[test]
+    fn adapter_perfdata_decodes_units_and_refuses_unreported_zeros() {
+        use super::adapters::{decode_perf, PerfData};
+        use crate::absence::cause;
+        // Full answer: deci-°C → °C, Hz → MHz, a real fan RPM.
+        let r = decode_perf(Some(&PerfData {
+            temperature_deci_c: 655,
+            fan_rpm: 1_420,
+            memory_frequency_hz: 1_250_000_000,
+            max_fan_rpm: Some(3_300),
+        }));
+        assert_eq!(
+            (r.temp_c, r.fan_rpm, r.mem_clock_mhz),
+            (Some(65.5), Some(1_420), Some(1_250))
+        );
+        assert!(r.causes.is_empty());
+        // A zero-RPM board at idle: 0 IS a reading when the caps report a fan.
+        let r = decode_perf(Some(&PerfData {
+            temperature_deci_c: 400,
+            fan_rpm: 0,
+            memory_frequency_hz: 0,
+            max_fan_rpm: Some(3_300),
+        }));
+        assert_eq!(r.fan_rpm, Some(0));
+        assert_eq!(r.mem_clock_mhz, None);
+        assert_eq!(r.causes, vec![("mem_clock_mhz", cause::PERFDATA_ZERO)]);
+        // An iGPU driver that answers with zeros: nothing is claimed, each zero named.
+        let r = decode_perf(Some(&PerfData::default()));
+        assert_eq!((r.temp_c, r.fan_rpm, r.mem_clock_mhz), (None, None, None));
+        assert_eq!(r.causes.len(), 3);
+        assert!(r.causes.iter().all(|(_, c)| *c == cause::PERFDATA_ZERO));
+        // No answer at all: the cause says the driver does not implement it.
+        let r = decode_perf(None);
+        assert_eq!((r.temp_c, r.fan_rpm, r.mem_clock_mhz), (None, None, None));
+        assert!(r
+            .causes
+            .iter()
+            .all(|(_, c)| *c == cause::PERFDATA_UNAVAILABLE));
+        // Garbage words are refused, never clamped.
+        let r = decode_perf(Some(&PerfData {
+            temperature_deci_c: u32::MAX,
+            fan_rpm: u32::MAX,
+            memory_frequency_hz: u64::MAX,
+            max_fan_rpm: Some(3_000),
+        }));
+        assert_eq!((r.temp_c, r.fan_rpm, r.mem_clock_mhz), (None, None, None));
     }
 
     #[test]

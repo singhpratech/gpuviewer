@@ -40,6 +40,7 @@ pub mod mock;
 pub mod model;
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 pub mod nvidia;
+pub mod options;
 #[cfg(target_os = "linux")]
 pub mod proc_meta;
 // Deliberately no target_os fence (unlike the design §9 sketch): the module's
@@ -57,8 +58,10 @@ pub use events::{Confidence, Event, EventEngine, EventKind, Severity};
 pub use host::HostSampler;
 pub use model::{
     fmt_bytes, normalize_pci_id, now_ms, DeviceId, DynamicSample, EngineUtil, HostSample,
-    ProcessKind, ProcessSample, StaticInfo, ThrottleReasons, Vendor,
+    MigInstance, MigState, NvLinkState, ProcessKind, ProcessSample, RemappedRows, StaticInfo,
+    ThrottleReasons, Vendor,
 };
+pub use options::{pcie_throughput_enabled, set_pcie_throughput};
 #[cfg(target_os = "linux")]
 pub use proc_meta::{container_of, parse_cgroup, CpuTracker};
 
@@ -336,6 +339,7 @@ mod tests {
             temp_mem_c: None,
             voltage_mv: None,
             engines: None,
+            ..Default::default()
         };
         let events = engine.observe(&dev, &sample, Some(&procs), Some(1 << 30), None);
         assert!(
@@ -375,6 +379,7 @@ mod tests {
             temp_mem_c: None,
             voltage_mv: None,
             engines: None,
+            ..Default::default()
         };
         let procs = vec![ProcessSample {
             pid: 4521,
@@ -459,6 +464,7 @@ mod tests {
                 temp_mem_c: None,
                 voltage_mv: None,
                 engines: None,
+                ..Default::default()
             }
         }
         let run = |end_clock: u32| -> Event {
@@ -544,6 +550,7 @@ mod tests {
                 temp_mem_c: None,
                 voltage_mv: None,
                 engines: None,
+                ..Default::default()
             }
         }
         let thermal = Some(ThrottleReasons {
@@ -628,6 +635,7 @@ mod tests {
             temp_mem_c: None,
             voltage_mv: None,
             engines: None,
+            ..Default::default()
         };
         let mut engine = EventEngine::new();
         let dev = DeviceId("test".into());
@@ -690,6 +698,7 @@ mod tests {
             temp_mem_c: None,
             voltage_mv: None,
             engines: None,
+            ..Default::default()
         };
         let proc_named = |pid: u32, name: &str, mem: Option<u64>| ProcessSample {
             pid,
@@ -774,6 +783,7 @@ mod tests {
             temp_mem_c: None,
             voltage_mv: None,
             engines: None,
+            ..Default::default()
         }
     }
 
@@ -1041,6 +1051,7 @@ mod tests {
             temp_mem_c: None,
             voltage_mv: None,
             engines: None,
+            ..Default::default()
         }
     }
 

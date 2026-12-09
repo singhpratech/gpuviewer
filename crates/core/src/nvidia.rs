@@ -51,19 +51,118 @@ use nvml_wrapper::enum_wrappers::device::{
     Clock, PerformanceState, TemperatureSensor, TemperatureThreshold,
 };
 use nvml_wrapper::enums::device::{SampleValue, UsedGpuMemory};
-#[cfg(any(target_os = "windows", test))]
 use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::Nvml;
 
+use crate::absence::cause;
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
-    now_ms, DeviceId, DynamicSample, ProcessKind, ProcessSample, StaticInfo, ThrottleReasons,
-    Vendor,
+    now_ms, DeviceId, DynamicSample, MigInstance, MigState, NvLinkState, ProcessKind,
+    ProcessSample, RemappedRows, StaticInfo, ThrottleReasons, Vendor,
 };
 
 /// Map any per-metric NVML error to `None` — absence is a normal outcome.
 fn opt<T, E>(r: Result<T, E>) -> Option<T> {
     r.ok()
+}
+
+/// The observed cause worth recording for a failed per-metric NVML call (absence.rs).
+/// NOT_SUPPORTED records nothing: the structural reason already says it, worded per
+/// metric ("NVML reports no fan on this board"). A missing entry point is an older
+/// driver; anything else (GPU lost, unknown, no permission) is a failed query — said as
+/// such, never dressed up as "not supported".
+fn error_cause(e: &NvmlError) -> Option<&'static str> {
+    match e {
+        NvmlError::NotSupported => None,
+        NvmlError::FailedToLoadSymbol(_) | NvmlError::FunctionNotFound => {
+            Some(cause::DRIVER_TOO_OLD)
+        }
+        _ => Some(cause::QUERY_FAILED),
+    }
+}
+
+/// Per-tick collector of observed absence causes: `got` is `opt` that also remembers
+/// WHY a reading failed, applied to the sample once it is built.
+#[derive(Default)]
+struct Causes(Vec<(&'static str, &'static str)>);
+
+impl Causes {
+    fn got<T>(&mut self, field: &'static str, r: Result<T, NvmlError>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if let Some(c) = error_cause(&e) {
+                    self.0.push((field, c));
+                }
+                None
+            }
+        }
+    }
+
+    fn note(&mut self, field: &'static str, code: &'static str) {
+        self.0.push((field, code));
+    }
+
+    fn apply(self, s: &mut DynamicSample) {
+        for (f, c) in self.0 {
+            s.note_absent(f, c);
+        }
+    }
+}
+
+/// NVLink links NVML can describe (NVML_NVLINK_MAX_LINKS in nvml.h, 18 since Hopper).
+const NVLINK_MAX_LINKS: u32 = 18;
+
+/// MIG mode as NVML encodes it (`NVML_DEVICE_MIG_ENABLE`).
+const MIG_ENABLE: u32 = 1;
+
+/// Fold `nvmlDeviceGetMigMode`'s (current, pending) into the model: the pending mode is
+/// only reported when it differs from the current one (a mode change waiting on a reset).
+fn mig_state(current: u32, pending: u32, instances: Option<Vec<MigInstance>>) -> MigState {
+    let enabled = current == MIG_ENABLE;
+    let pending_enabled = pending == MIG_ENABLE;
+    MigState {
+        enabled,
+        pending_enabled: (pending_enabled != enabled).then_some(pending_enabled),
+        instances: if enabled { instances } else { None },
+    }
+}
+
+/// The links of one GPU, probed in index order until the first link NVML refuses (a
+/// board without NVLink refuses link 0 with NOT_SUPPORTED → `None`, one cheap call per
+/// tick). `probe(link)` is `is_active` for that link.
+fn nvlink_states(mut probe: impl FnMut(u32) -> Option<bool>) -> Option<Vec<NvLinkState>> {
+    let mut out = Vec::new();
+    for link in 0..NVLINK_MAX_LINKS {
+        match probe(link) {
+            Some(active) => out.push(NvLinkState { link, active }),
+            None => break,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `nvmlDeviceGetRemappedRows` (Ampere+ datacenter), which nvml-wrapper 0.12 does not
+/// wrap: called through the wrapper's own loaded symbol table, so a driver without the
+/// entry point is `FailedToLoadSymbol` (→ `None`), never a panic — the generated
+/// `NvmlLib::nvmlDeviceGetRemappedRows` method `expect`s the symbol, so it is NOT used.
+fn remapped_rows(nvml: &Nvml, d: &nvml_wrapper::Device) -> Result<RemappedRows, NvmlError> {
+    let sym = nvml
+        .lib()
+        .nvmlDeviceGetRemappedRows
+        .as_ref()
+        .map_err(|e| NvmlError::FailedToLoadSymbol(e.to_string()))?;
+    let (mut corr, mut unc, mut pending, mut failed) = (0, 0, 0, 0);
+    // SAFETY: `d.handle()` is a live device handle owned by `nvml` (which outlives this
+    // call); the four out-pointers are distinct, initialized locals the call writes once.
+    let ret = unsafe { sym(d.handle(), &mut corr, &mut unc, &mut pending, &mut failed) };
+    nvml_wrapper::error::nvml_try(ret)?;
+    Ok(RemappedRows {
+        correctable: corr,
+        uncorrectable: unc,
+        pending: pending != 0,
+        failed: failed != 0,
+    })
 }
 
 /// WSL kernels self-identify via the release string (e.g.
@@ -590,9 +689,45 @@ impl GpuBackend for NvidiaBackend {
             .device_by_index(i)
             .map_err(|e| BackendError::Unavailable(e.to_string()))?;
 
+        let mut causes = Causes::default();
+        // MIG state first: it explains a NOT_SUPPORTED utilization below. Device-level
+        // only — the mode and each MIG device's memory (NVML has no per-instance
+        // utilization; that needs DCGM). GeForce boards answer NOT_SUPPORTED → None.
+        let mig = opt(d.mig_mode()).map(|m| {
+            let instances = (m.current == MIG_ENABLE)
+                .then(|| {
+                    let max = opt(d.mig_device_count())?;
+                    let list: Vec<MigInstance> = (0..max)
+                        .filter_map(|i| {
+                            // Unpopulated slots answer NOT_FOUND/INVALID_ARG — skipped.
+                            let m = d.mig_device_by_index(i).ok()?;
+                            let mem = opt(m.memory_info());
+                            Some(MigInstance {
+                                index: i,
+                                name: opt(m.name()),
+                                mem_used_bytes: mem.as_ref().map(|x| x.used),
+                                mem_total_bytes: mem.map(|x| x.total),
+                            })
+                        })
+                        .collect();
+                    Some(list)
+                })
+                .flatten();
+            mig_state(m.current, m.pending, instances)
+        });
         // Device-level duty-cycle utilization. MIG-enabled GPUs legitimately return
-        // NOT_SUPPORTED here → None (Linux-only concern: MIG does not exist on Windows).
-        let util = opt(d.utilization_rates());
+        // NOT_SUPPORTED here → None (Linux-only concern: MIG does not exist on Windows),
+        // and the cause says MIG rather than "this board".
+        let util = match d.utilization_rates() {
+            Ok(u) => Some(u),
+            Err(NvmlError::NotSupported) if mig.as_ref().is_some_and(|m| m.enabled) => {
+                for f in ["util_pct", "mem_bw_util_pct"] {
+                    causes.note(f, cause::MIG_ENABLED);
+                }
+                None
+            }
+            Err(e) => causes.got("util_pct", Err(e)),
+        };
         // Pre-R510: FailedToLoadSymbol → None, same floor as static_info.
         let nvml_mem_used = opt(d.memory_info()).map(|m| m.used);
         // §2.3: under WDDM, NVML's `used` is the driver's view of a *virtualized* space
@@ -616,31 +751,76 @@ impl GpuBackend for NvidiaBackend {
         // NEVER the all-false default: that would assert "not throttling" as a fact this
         // tick did not observe (§5.4 — the fabricated negative the model change exists
         // to make unrepresentable).
-        let throttle = opt(d.current_throttle_reasons()).map(map_throttle);
+        let throttle = causes
+            .got("throttle", d.current_throttle_reasons())
+            .map(map_throttle);
+        let bar1 = causes.got("bar1_used_bytes", d.bar1_memory_info());
+        // NOT_SUPPORTED on non-ECC parts and when ECC is disabled → None, never 0.
+        let ecc_uncorrected = causes.got(
+            "ecc_uncorrected",
+            d.total_ecc_errors(
+                nvml_wrapper::enum_wrappers::device::MemoryError::Uncorrected,
+                nvml_wrapper::enum_wrappers::device::EccCounter::Volatile,
+            ),
+        );
+        // Page retirement and row remapping act on ECC-detected errors. Without a
+        // readable ECC counter their counts are not observations: a GeForce RTX 4090
+        // Laptop (no ECC) answered nvmlDeviceGetRemappedRows with SUCCESS and all zeros,
+        // which would read as "checked, nothing remapped". Gated → None.
+        let ecc_present = ecc_uncorrected.is_some();
+        // Page retirement (pre-Ampere datacenter): both causes must answer, or the sum
+        // would understate.
+        let retired_pages = ecc_present
+            .then(|| {
+                use nvml_wrapper::enum_wrappers::device::RetirementCause::*;
+                let sbe = causes.got("retired_pages", d.retired_pages(MultipleSingleBitEccErrors));
+                let dbe = sbe
+                    .as_ref()
+                    .and_then(|_| causes.got("retired_pages", d.retired_pages(DoubleBitEccError)));
+                sbe.zip(dbe).map(|(a, b)| (a.len() + b.len()) as u64)
+            })
+            .flatten();
+        // PCIe throughput is OPT-IN: each direction's read blocks ~20 ms inside the
+        // driver (a byte counter over a 20 ms window) — see `crate::options`.
+        let (pcie_tx_kb_s, pcie_rx_kb_s) = if crate::options::pcie_throughput_enabled() {
+            use nvml_wrapper::enum_wrappers::device::PcieUtilCounter;
+            (
+                causes.got("pcie_tx_kb_s", d.pcie_throughput(PcieUtilCounter::Send)),
+                causes.got("pcie_rx_kb_s", d.pcie_throughput(PcieUtilCounter::Receive)),
+            )
+        } else {
+            causes.note("pcie_tx_kb_s", cause::OPT_IN);
+            causes.note("pcie_rx_kb_s", cause::OPT_IN);
+            (None, None)
+        };
+        let nvlink = nvlink_states(|l| d.link_wrapper_for(l).is_active().ok());
 
-        Ok(DynamicSample {
+        let mut sample = DynamicSample {
             ts_ms: now_ms(),
             util_pct: util.as_ref().map(|u| u.gpu as f32),
             // NVML utilization is a whole-device duty-cycle, not an engine headline.
             util_engine: None,
             mem_used_bytes,
-            power_mw: opt(d.power_usage()),
-            temp_c: opt(d.temperature(TemperatureSensor::Gpu)).map(|t| t as f32),
-            fan_pct: opt(d.fan_speed(0)).map(|f| f as f32),
-            sm_clock_mhz: opt(d.clock_info(Clock::SM)),
-            mem_clock_mhz: opt(d.clock_info(Clock::Memory)),
-            encoder_pct: opt(d.encoder_utilization()).map(|e| e.utilization as f32),
-            decoder_pct: opt(d.decoder_utilization()).map(|e| e.utilization as f32),
+            power_mw: causes.got("power_mw", d.power_usage()),
+            temp_c: causes
+                .got("temp_c", d.temperature(TemperatureSensor::Gpu))
+                .map(|t| t as f32),
+            fan_pct: causes.got("fan_pct", d.fan_speed(0)).map(|f| f as f32),
+            sm_clock_mhz: causes.got("sm_clock_mhz", d.clock_info(Clock::SM)),
+            mem_clock_mhz: causes.got("mem_clock_mhz", d.clock_info(Clock::Memory)),
+            encoder_pct: causes
+                .got("encoder_pct", d.encoder_utilization())
+                .map(|e| e.utilization as f32),
+            decoder_pct: causes
+                .got("decoder_pct", d.decoder_utilization())
+                .map(|e| e.utilization as f32),
             throttle,
-            // Cheap reads (no PCIe-throughput sampling — that is the ~20ms blocking call).
-            power_limit_mw: opt(d.enforced_power_limit()),
-            pcie_gen: opt(d.current_pcie_link_gen()),
-            pcie_width: opt(d.current_pcie_link_width()),
-            // NOT_SUPPORTED on non-ECC parts and when ECC is disabled → None, never 0.
-            ecc_uncorrected: opt(d.total_ecc_errors(
-                nvml_wrapper::enum_wrappers::device::MemoryError::Uncorrected,
-                nvml_wrapper::enum_wrappers::device::EccCounter::Volatile,
-            )),
+            // Cheap reads (PCIe-throughput sampling — the ~20ms blocking call — is opt-in
+            // and read above).
+            power_limit_mw: causes.got("power_limit_mw", d.enforced_power_limit()),
+            pcie_gen: causes.got("pcie_gen", d.current_pcie_link_gen()),
+            pcie_width: causes.got("pcie_width", d.current_pcie_link_width()),
+            ecc_uncorrected,
             // The memory-controller duty-cycle rides the same utilization call as util.
             mem_bw_util_pct: util.as_ref().map(|u| u.memory as f32),
             // Volta+; NOT_SUPPORTED elsewhere (and on some laptop parts) → None.
@@ -656,7 +836,38 @@ impl GpuBackend for NvidiaBackend {
             voltage_mv: None,
             // NVML has no per-engine busy split beyond the separate enc/dec numbers.
             engines: None,
-        })
+            // Same volatile counter family as ecc_uncorrected: None on non-ECC parts.
+            ecc_corrected: causes.got(
+                "ecc_corrected",
+                d.total_ecc_errors(
+                    nvml_wrapper::enum_wrappers::device::MemoryError::Corrected,
+                    nvml_wrapper::enum_wrappers::device::EccCounter::Volatile,
+                ),
+            ),
+            retired_pages,
+            retired_pages_pending: ecc_present
+                .then(|| causes.got("retired_pages_pending", d.are_pages_pending_retired()))
+                .flatten(),
+            remapped_rows: ecc_present
+                .then(|| causes.got("remapped_rows", remapped_rows(&self.nvml, &d)))
+                .flatten(),
+            bar1_used_bytes: bar1.as_ref().map(|b| b.used),
+            bar1_total_bytes: bar1.map(|b| b.total),
+            // AMD-only (GTT) / Intel-only (RC6) / AMD-only combined media figure.
+            gtt_used_bytes: None,
+            gtt_total_bytes: None,
+            graphics_clock_mhz: causes.got("graphics_clock_mhz", d.clock_info(Clock::Graphics)),
+            video_clock_mhz: causes.got("video_clock_mhz", d.clock_info(Clock::Video)),
+            pcie_tx_kb_s,
+            pcie_rx_kb_s,
+            media_pct: None,
+            rc6_pct: None,
+            mig,
+            nvlink,
+            absence: None,
+        };
+        causes.apply(&mut sample);
+        Ok(sample)
     }
 
     fn refresh_processes(&mut self, dev: &DeviceId) -> Result<Vec<ProcessSample>, BackendError> {
@@ -847,6 +1058,58 @@ mod tests {
         windows_source_caveat, DriverModelClass, NvmlError, NvmlThrottle, PdhAttribution,
         PerformanceState, SampleValue, UsedGpuMemory,
     };
+
+    #[test]
+    fn mig_state_reports_pending_only_when_it_differs() {
+        use super::{mig_state, MigInstance};
+        let inst = || {
+            Some(vec![MigInstance {
+                index: 0,
+                name: Some("1g.10gb".into()),
+                mem_used_bytes: Some(1),
+                mem_total_bytes: Some(10),
+            }])
+        };
+        let on = mig_state(1, 1, inst());
+        assert!(on.enabled && on.pending_enabled.is_none());
+        assert_eq!(on.instances.as_ref().map(Vec::len), Some(1));
+        // Off now, on after the next reset: says so; an instance list is never claimed
+        // for a GPU whose MIG mode is off.
+        let flip = mig_state(0, 1, inst());
+        assert_eq!((flip.enabled, flip.pending_enabled), (false, Some(true)));
+        assert_eq!(flip.instances, None);
+    }
+
+    #[test]
+    fn nvlink_probe_stops_at_the_first_refused_link() {
+        use super::nvlink_states;
+        // No NVLink: link 0 refused → None, never an empty list.
+        assert_eq!(nvlink_states(|_| None), None);
+        // Two links, the second down; link 2 refused ends the probe.
+        let v = nvlink_states(|l| match l {
+            0 => Some(true),
+            1 => Some(false),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(v.len(), 2);
+        assert!(v[0].active && !v[1].active && v[1].link == 1);
+        // Bounded by NVML's maximum even if every probe answers.
+        assert_eq!(nvlink_states(|_| Some(true)).unwrap().len(), 18);
+    }
+
+    #[test]
+    fn error_cause_separates_not_supported_from_failures() {
+        use super::error_cause;
+        use crate::absence::cause;
+        assert_eq!(error_cause(&NvmlError::NotSupported), None);
+        assert_eq!(
+            error_cause(&NvmlError::FailedToLoadSymbol("x".into())),
+            Some(cause::DRIVER_TOO_OLD)
+        );
+        assert_eq!(error_cause(&NvmlError::GpuLost), Some(cause::QUERY_FAILED));
+        assert_eq!(error_cause(&NvmlError::Unknown), Some(cause::QUERY_FAILED));
+    }
 
     #[test]
     fn pstate_maps_to_its_index_and_unknown_is_none() {

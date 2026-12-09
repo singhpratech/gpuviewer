@@ -1520,3 +1520,221 @@ fn i915_energy_leap_is_refused_not_wrapped() {
     assert_eq!(b.refresh_dynamic(&dev).unwrap().power_mw, None);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+// ---- observed absence causes (regrade rows 3/5/11: never a false cause) ----
+
+use gpuviewer_core::absence::{cause, why_absent_in};
+
+/// Strip every fdinfo engine-counter line (`drm-engine-*` / `drm-cycles-*` /
+/// `drm-total-cycles-*`) from every client of a scratch tree — what a kernel below the
+/// dialect's gate prints.
+fn strip_engine_keys(scratch: &Path) {
+    for pid in std::fs::read_dir(scratch.join("proc")).unwrap().flatten() {
+        let Ok(fds) = std::fs::read_dir(pid.path().join("fdinfo")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let text = std::fs::read_to_string(fd.path()).unwrap();
+            let kept: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    !(l.starts_with("drm-engine-")
+                        || l.starts_with("drm-cycles-")
+                        || l.starts_with("drm-total-cycles-"))
+                })
+                .collect();
+            std::fs::write(fd.path(), kept.join("\n") + "\n").unwrap();
+        }
+    }
+}
+
+fn set_osrelease(scratch: &Path, release: &str) {
+    std::fs::create_dir_all(scratch.join("proc/sys/kernel")).unwrap();
+    std::fs::write(scratch.join("proc/sys/kernel/osrelease"), release).unwrap();
+}
+
+#[test]
+fn sleeping_gt_is_named_asleep_not_unexposed() {
+    // Regression: act_freq reading 0 used to leave sm clock None with the reason "not
+    // exposed by i915/xe sysfs on this kernel" — false: the file exists, the GT sleeps.
+    let scratch = scratch_copy("asleep", "intel-i915-kernel6.8");
+    let act = scratch.join("sys/class/drm/card1/gt_act_freq_mhz");
+    std::fs::write(&act, "0\n").unwrap();
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.sm_clock_mhz, None);
+    assert_eq!(s.absence_cause("sm_clock_mhz"), Some(cause::GT_ASLEEP));
+    let why = why_absent_in("intel", "sm clock", &s);
+    assert_eq!(why, "GT asleep (RC6) — no clock while idle");
+    assert!(!why.contains("not exposed"));
+
+    // Awake again: a reading, and no stale cause.
+    std::fs::write(&act, "1850\n").unwrap();
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.sm_clock_mhz, Some(1850));
+    assert_eq!(s.absence_cause("sm_clock_mhz"), None);
+
+    // A kernel with no act/cur file at all: no observed cause, the structural reason
+    // names the missing file — it is not "asleep".
+    std::fs::remove_file(&act).unwrap();
+    std::fs::remove_file(scratch.join("sys/class/drm/card1/gt_cur_freq_mhz")).unwrap();
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.absence_cause("sm_clock_mhz"), None);
+    assert!(why_absent_in("intel", "sm clock", &s).contains("actual-frequency file"));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn i915_rc6_pct_is_per_gt_residency_over_wall_time() {
+    // The Arc tree pre-stages a decoy pair: per-GT gt/gt0/rc6_residency_ms (read) and
+    // the legacy card-level power/rc6_residency_ms (must not be).
+    let scratch = scratch_copy("rc6-i915", "intel-i915-kernel6.12-arc");
+    let per_gt = scratch.join("sys/class/drm/card1/gt/gt0/rc6_residency_ms");
+    let legacy = scratch.join("sys/class/drm/card1/power/rc6_residency_ms");
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.rc6_pct, None, "first sample has no interval");
+    assert_eq!(s.absence_cause("rc6_pct"), Some(cause::FIRST_SAMPLE));
+
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    bump_u64(&per_gt, 100);
+    bump_u64(&legacy, 1_000_000); // the decoy would read as a pinned 100%
+    let s = b.refresh_dynamic(&dev).unwrap();
+    let pct = s.rc6_pct.expect("second sample has an interval");
+    // 100 ms asleep over >= 200 ms of wall time.
+    assert!(pct > 10.0 && pct <= 50.0, "rc6 {pct}");
+    assert_eq!(s.absence_cause("rc6_pct"), None);
+
+    // A counter that went backwards (driver reload) is no reading, never negative.
+    std::fs::write(&per_gt, "5\n").unwrap();
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().rc6_pct, None);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn xe_rc6_pct_reads_gtidle_idle_residency() {
+    let scratch = scratch_copy("rc6-xe", "intel-xe-kernel6.15-bmg");
+    let idle = scratch.join("sys/class/drm/card0/device/tile0/gt0/gtidle/idle_residency_ms");
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().rc6_pct, None);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    // Slept the whole interval and then some (timer skew): clamped to 100, never more.
+    bump_u64(&idle, 10_000);
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().rc6_pct, Some(100.0));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn util_reason_is_the_privilege_wall_when_unprivileged() {
+    // Regression: the reason said "needs i915 5.19+ / xe 6.11+" on a 7.0 kernel. An
+    // unprivileged run's real cause is that only its own clients are visible.
+    let scratch = scratch_copy("why-unpriv", "intel-i915-kernel6.12-arc");
+    set_osrelease(&scratch, "7.0.0-42-generic\n");
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.absence_cause("util_pct"), Some(cause::NEEDS_PRIVILEGE));
+    assert_eq!(s.absence_cause("engines"), Some(cause::NEEDS_PRIVILEGE));
+    let why = why_absent_in("intel", "util", &s);
+    assert!(why.contains("only your own clients"), "{why}");
+    assert!(!why.contains("5.19"), "{why}");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn util_reason_follows_the_privileged_scan() {
+    let scratch = scratch_copy("why-priv", "intel-i915-kernel6.12-arc");
+    make_privileged(&scratch);
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let mut tick = || {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        b.refresh_dynamic(&dev).unwrap()
+    };
+    // First scan: clients and counters exist, but there is no interval yet.
+    let s = tick();
+    assert_eq!(s.engines, None);
+    assert_eq!(s.absence_cause("engines"), Some(cause::FIRST_SAMPLE));
+    let s = tick();
+    assert!(s.engines.is_some());
+    assert_eq!(s.absence_cause("engines"), None);
+
+    // A client appears mid-interval: refused, and the cause says why.
+    let fdinfo = scratch.join("proc/5200/fdinfo");
+    let blob = std::fs::read_to_string(fdinfo.join("11")).unwrap();
+    std::fs::write(
+        fdinfo.join("12"),
+        blob.replace("drm-client-id:\t91", "drm-client-id:\t92"),
+    )
+    .unwrap();
+    let s = tick();
+    assert_eq!(s.engines, None);
+    assert_eq!(s.absence_cause("util_pct"), Some(cause::CLIENT_CHURN));
+
+    // Nothing has the GPU open (complete view): "no GPU clients", not a kernel gate.
+    for pid in std::fs::read_dir(scratch.join("proc")).unwrap().flatten() {
+        let _ = std::fs::remove_dir_all(pid.path().join("fdinfo"));
+    }
+    let s = tick();
+    assert_eq!(s.absence_cause("engines"), Some(cause::NO_CLIENTS));
+    assert!(why_absent_in("intel", "engines", &s).contains("no GPU clients"));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn kernel_too_old_is_said_only_when_the_kernel_is_too_old() {
+    // Clients without engine counters: on a 5.15 kernel that IS the i915 gate...
+    let old = scratch_copy("why-old", "intel-i915-kernel6.12-arc");
+    make_privileged(&old);
+    strip_engine_keys(&old);
+    set_osrelease(&old, "5.15.0-91-generic\n");
+    let mut b = IntelBackend::with_root(&old).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.absence_cause("util_pct"), Some(cause::KERNEL_TOO_OLD));
+    assert!(why_absent_in("intel", "util", &s).contains("this kernel is older"));
+    let _ = std::fs::remove_dir_all(&old);
+
+    // ...on a 7.0 kernel (or an unreadable release) it is NOT: the driver simply printed
+    // no counters, and the reason says that instead.
+    for release in [Some("7.0.0-42-generic\n"), None] {
+        let new = scratch_copy("why-new", "intel-i915-kernel6.12-arc");
+        make_privileged(&new);
+        strip_engine_keys(&new);
+        if let Some(r) = release {
+            set_osrelease(&new, r);
+        }
+        let mut b = IntelBackend::with_root(&new).unwrap();
+        let dev = b.devices().remove(0);
+        let s = b.refresh_dynamic(&dev).unwrap();
+        assert_eq!(
+            s.absence_cause("util_pct"),
+            Some(cause::NO_ENGINE_COUNTERS),
+            "{release:?}"
+        );
+        assert!(!why_absent_in("intel", "util", &s).contains("older"));
+        let _ = std::fs::remove_dir_all(&new);
+    }
+}
+
+#[test]
+fn integrated_gpu_absences_say_integrated() {
+    // MTL iGPU at 0000:00:02.0, no hwmon: temperature/power/VRAM/link are absent because
+    // it is integrated — not because of a kernel gate for discrete boards.
+    let mut b = IntelBackend::with_root(fixture("intel-i915-igpu-mtl")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    for f in ["temp_c", "power_mw", "mem_used_bytes", "pcie_gen"] {
+        assert_eq!(s.absence_cause(f), Some(cause::INTEGRATED), "{f}");
+    }
+    assert!(why_absent_in("intel", "temp", &s).starts_with("integrated GPU"));
+    assert!(why_absent_in("intel", "vram used", &s).contains("shares system RAM"));
+    // A discrete Arc names no such cause.
+    let mut b = IntelBackend::with_root(fixture("intel-i915-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.absence_cause("mem_used_bytes"), None);
+}

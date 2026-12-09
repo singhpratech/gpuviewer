@@ -40,6 +40,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::absence::cause;
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
     now_ms, DeviceId, DynamicSample, EngineUtil, ProcessKind, ProcessSample, StaticInfo,
@@ -707,6 +708,54 @@ struct IntelDevice {
     /// attribute visibility is fixed at hwmon registration). Fixed for the session, so
     /// the energy watermark can never difference two different channels' counters.
     power_channel: Option<PowerChannel>,
+    /// On PCI bus 0 — the CPU's own integrated GPU (Intel always places it at
+    /// `0000:00:02.0`): no hwmon, VRAM or slot link of its own, so those absences are
+    /// named as such instead of as a missing kernel feature.
+    integrated: bool,
+}
+
+/// What the actual-frequency file said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActFreq {
+    Mhz(u32),
+    /// The file reads 0: the GT is power-gated (RC6) — not clocked, not "0 MHz".
+    Asleep,
+    /// No act file and no cur fallback (or unparsable): this kernel does not expose it.
+    Absent,
+}
+
+/// `{domain}:{bus}:…` → is the bus 00 (the integrated GPU's bus on every Intel platform)?
+fn on_bus_zero(pci: &str) -> bool {
+    pci.split(':').nth(1) == Some("00")
+}
+
+/// Parse a kernel release ("7.0.0-42-generic", "6.11.0-rc3") to (major, minor).
+fn kernel_version(osrelease: &str) -> Option<(u32, u32)> {
+    let mut it = osrelease.trim().split(['.', '-', '+']);
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// The kernel that first prints this dialect's fdinfo engine counters: i915
+/// `drm-engine-*` busy-ns 5.19, xe `drm-cycles-*` 6.11.
+fn engine_counter_gate(dialect: Dialect) -> (u32, u32) {
+    match dialect {
+        Dialect::I915 => (5, 19),
+        Dialect::Xe => (6, 11),
+    }
+}
+
+/// RC6/idle residency share of an interval, %: Δresidency-ms over Δwall-ms. A counter
+/// that went backwards (driver reload) or no elapsed time → `None`. Skew between the two
+/// clocks can push the ratio a hair over 100 — clamped, never reported as >100%.
+fn residency_pct(prev_res: u64, prev_ts: u64, cur_res: u64, cur_ts: u64) -> Option<f32> {
+    let wall = cur_ts.checked_sub(prev_ts)?;
+    if wall == 0 {
+        return None;
+    }
+    let res = cur_res.checked_sub(prev_res)?;
+    Some((res as f64 / wall as f64 * 100.0).min(100.0) as f32)
 }
 
 impl IntelDevice {
@@ -745,7 +794,7 @@ impl IntelDevice {
     /// absence is the model's idiom for it. The requested file (`cur`) only covers an
     /// absent `act` file (old kernels) — it is never consulted for a sleeping GT,
     /// because claiming the requested clock while the GT sleeps would be a lie.
-    fn act_freq_mhz(&self) -> Option<u32> {
+    fn act_freq(&self) -> ActFreq {
         let (act, cur) = match self.dialect {
             Dialect::I915 => (
                 self.card_path.join("gt_act_freq_mhz"),
@@ -757,9 +806,22 @@ impl IntelDevice {
             ),
         };
         match read_parse::<u32>(&act) {
-            Some(0) => None,
-            Some(mhz) => Some(mhz),
-            None => read_parse(&cur),
+            Some(0) => ActFreq::Asleep,
+            Some(mhz) => ActFreq::Mhz(mhz),
+            None => read_parse(&cur).map_or(ActFreq::Absent, ActFreq::Mhz),
+        }
+    }
+
+    /// Cumulative RC6 (GT power-gated) residency, ms. i915: the per-GT
+    /// `gt/gt0/rc6_residency_ms` (the render GT, matching the freq/throttle reads),
+    /// falling back to the legacy card-level `power/rc6_residency_ms` on kernels without
+    /// the gt/ tree. xe: `tile0/gt0/gtidle/idle_residency_ms` (GT-C6). Both are readable
+    /// without privileges.
+    fn rc6_residency_ms(&self) -> Option<u64> {
+        match self.dialect {
+            Dialect::I915 => read_parse(&self.card_path.join("gt/gt0/rc6_residency_ms"))
+                .or_else(|| read_parse(&self.card_path.join("power/rc6_residency_ms"))),
+            Dialect::Xe => read_parse(&self.dev_path.join("tile0/gt0/gtidle/idle_residency_ms")),
         }
     }
 
@@ -910,6 +972,7 @@ fn discover(root: &Path) -> Vec<IntelDevice> {
             .as_deref()
             .and_then(|h| resolve_power_channel(h, dialect));
         devs.push(IntelDevice {
+            integrated: on_bus_zero(&pci),
             id: DeviceId(pci.to_ascii_lowercase()),
             dialect,
             card_path,
@@ -931,6 +994,11 @@ pub struct IntelBackend {
     last_cycles: HashMap<(DeviceId, u32), (u64, u64)>,
     /// Per-device hwmon energy watermark (cumulative µJ, wall ms) for derived power.
     last_energy: HashMap<DeviceId, (u64, u64)>,
+    /// Per-device RC6 residency watermark (cumulative ms, wall ms) for `rc6_pct`.
+    last_rc6: HashMap<DeviceId, (u64, u64)>,
+    /// The running kernel's (major, minor) from `{root}/proc/sys/kernel/osrelease`, read
+    /// once — so "kernel too old" is only ever said when it is true.
+    kernel: Option<(u32, u32)>,
     /// Per-device client-counter baseline for the device engine split.
     last_split: HashMap<DeviceId, EngineWatermark>,
     /// Per-device: engine classes any client has ever exposed this session.
@@ -968,12 +1036,17 @@ impl IntelBackend {
             ));
         }
         let process_hint = fdinfo_process_hint(&root);
+        let kernel = read_trim(&root.join("proc/sys/kernel/osrelease"))
+            .as_deref()
+            .and_then(kernel_version);
         Ok(Self {
             root,
             devs,
             last_render: HashMap::new(),
             last_cycles: HashMap::new(),
             last_energy: HashMap::new(),
+            last_rc6: HashMap::new(),
+            kernel,
             last_split: HashMap::new(),
             seen_classes: HashMap::new(),
             pending_scan: HashMap::new(),
@@ -998,7 +1071,7 @@ impl IntelBackend {
         dev: &DeviceId,
         dialect: Dialect,
         scan: &FdinfoScan,
-    ) -> Option<Vec<EngineUtil>> {
+    ) -> Result<Vec<EngineUtil>, Option<&'static str>> {
         let seen = self.seen_classes.entry(dev.clone()).or_default();
         for classes in scan.clients.values() {
             for (i, c) in classes.iter().enumerate() {
@@ -1016,9 +1089,28 @@ impl IntelBackend {
         if scan.anonymous_client {
             // Next interval starts from a scan we could not account for: no baseline.
             self.last_split.remove(dev);
-            return None;
+            return Err(Some(cause::CLIENT_CHURN));
         }
-        engine_split(dialect, &prev?, scan.ts_ms, &scan.clients, &seen)
+        // Why there is no split, named from what this scan saw — never a guess.
+        if scan.clients.is_empty() {
+            return Err(Some(cause::NO_CLIENTS));
+        }
+        if !seen.iter().any(|&s| s) {
+            return Err(Some(match self.kernel {
+                Some(k) if k < engine_counter_gate(dialect) => cause::KERNEL_TOO_OLD,
+                _ => cause::NO_ENGINE_COUNTERS,
+            }));
+        }
+        let Some(prev) = prev else {
+            return Err(Some(cause::FIRST_SAMPLE));
+        };
+        if prev.clients.len() != scan.clients.len()
+            || scan.clients.keys().any(|k| !prev.clients.contains_key(k))
+        {
+            return Err(Some(cause::CLIENT_CHURN));
+        }
+        // A class refused for a bad counter/capacity: no single honest cause to name.
+        engine_split(dialect, &prev, scan.ts_ms, &scan.clients, &seen).ok_or(None)
     }
 }
 
@@ -1069,8 +1161,9 @@ impl GpuBackend for IntelBackend {
 
     fn refresh_dynamic(&mut self, dev: &DeviceId) -> Result<DynamicSample, BackendError> {
         let d = self.device(dev)?;
-        let (pci, dialect) = (d.id.0.clone(), d.dialect);
-        let sm_clock_mhz = d.act_freq_mhz();
+        let (pci, dialect, integrated) = (d.id.0.clone(), d.dialect, d.integrated);
+        let act_freq = d.act_freq();
+        let rc6_res = d.rc6_residency_ms();
         let hwmon = d.hwmon.clone();
         // The cap on the same resolved channel as power_mw, re-read per tick so a changed
         // PL1 is narrated (power_limit_changed).
@@ -1083,9 +1176,18 @@ impl GpuBackend for IntelBackend {
         // One wall timestamp for the whole frame (per CLAUDE.md).
         let ts = now_ms();
         // Derived power from the cumulative energy counter; first sighting → None.
+        let mut power_first = false;
         let power_mw = energy_uj.and_then(|cur| {
             let prev = self.last_energy.insert(dev.clone(), (cur, ts));
+            power_first = prev.is_none();
             prev.and_then(|(p_uj, p_ts)| energy_delta_mw(p_uj, p_ts, cur, ts))
+        });
+        // RC6 residency share of the interval (cumulative ms → %), same watermark idiom.
+        let mut rc6_first = false;
+        let rc6_pct = rc6_res.and_then(|cur| {
+            let prev = self.last_rc6.insert(dev.clone(), (cur, ts));
+            rc6_first = prev.is_none();
+            prev.and_then(|(p, p_ts)| residency_pct(p, p_ts, cur, ts))
         });
 
         // Per-engine split from fdinfo — only when the scan can see EVERY client
@@ -1093,13 +1195,16 @@ impl GpuBackend for IntelBackend {
         // clients would understate the device and read as a measurement → None. The scan
         // is stashed so this tick's `refresh_processes` reuses it instead of walking
         // /proc twice.
-        let engines = if self.process_hint.is_none() {
+        let (engines, engines_cause) = if self.process_hint.is_none() {
             let scan = scan_fdinfo(&self.root, &pci);
             let split = self.update_split(dev, dialect, &scan);
             self.pending_scan.insert(dev.clone(), scan);
-            split
+            match split {
+                Ok(e) => (Some(e), None),
+                Err(why) => (None, why),
+            }
         } else {
-            None
+            (None, Some(cause::NEEDS_PRIVILEGE))
         };
         // The busiest engine is the headline (as on WDDM), named by `util_engine`.
         let headline = engines.as_deref().and_then(busiest_engine);
@@ -1108,7 +1213,14 @@ impl GpuBackend for IntelBackend {
             None => (None, None),
         };
 
-        Ok(DynamicSample {
+        let sm_clock_mhz = match act_freq {
+            ActFreq::Mhz(m) => Some(m),
+            ActFreq::Asleep | ActFreq::Absent => None,
+        };
+        let fan_rpm = hwmon.as_deref().and_then(fan_rpm);
+        let temp_mem_c = hwmon.as_deref().and_then(|h| vram_temp_c(h, dialect));
+
+        let mut sample = DynamicSample {
             ts_ms: ts,
             // Device-level busyness has no unprivileged source: the perf PMU needs
             // root/CAP_PERFMON (xe PMU 6.15+), and summing fdinfo across clients we may
@@ -1152,12 +1264,67 @@ impl GpuBackend for IntelBackend {
             // whole-device energy.
             energy_mj: None,
             pstate: None,
-            fan_rpm: hwmon.as_deref().and_then(fan_rpm),
+            fan_rpm,
             temp_junction_c: None,
-            temp_mem_c: hwmon.as_deref().and_then(|h| vram_temp_c(h, dialect)),
+            temp_mem_c,
             voltage_mv: None,
             engines,
-        })
+            ecc_corrected: None,
+            retired_pages: None,
+            retired_pages_pending: None,
+            remapped_rows: None,
+            bar1_used_bytes: None,
+            bar1_total_bytes: None,
+            gtt_used_bytes: None,
+            gtt_total_bytes: None,
+            graphics_clock_mhz: None,
+            video_clock_mhz: None,
+            pcie_tx_kb_s: None,
+            pcie_rx_kb_s: None,
+            media_pct: None,
+            rc6_pct,
+            mig: None,
+            nvlink: None,
+            absence: None,
+        };
+        // Observed causes (absence.rs): what THIS tick saw, so the UI never names a
+        // false one — a sleeping GT is not "not exposed", an unprivileged run is not "an
+        // old kernel".
+        if act_freq == ActFreq::Asleep {
+            sample.note_absent("sm_clock_mhz", cause::GT_ASLEEP);
+        }
+        if let Some(why) = engines_cause {
+            sample.note_absent("util_pct", why);
+            sample.note_absent("engines", why);
+        }
+        if rc6_first {
+            sample.note_absent("rc6_pct", cause::FIRST_SAMPLE);
+        }
+        if power_first {
+            sample.note_absent("power_mw", cause::FIRST_SAMPLE);
+        }
+        if integrated {
+            // The iGPU has no hwmon, VRAM or slot link of its own: say that, rather
+            // than a kernel gate that does not apply to it.
+            if hwmon.is_none() {
+                for f in [
+                    "power_mw",
+                    "power_limit_mw",
+                    "temp_c",
+                    "fan_pct",
+                    "fan_rpm",
+                    "temp_junction_c",
+                    "temp_mem_c",
+                    "voltage_mv",
+                ] {
+                    sample.note_absent(f, cause::INTEGRATED);
+                }
+            }
+            for f in ["mem_used_bytes", "pcie_gen", "pcie_width"] {
+                sample.note_absent(f, cause::INTEGRATED);
+            }
+        }
+        Ok(sample)
     }
 
     fn refresh_processes(&mut self, dev: &DeviceId) -> Result<Vec<ProcessSample>, BackendError> {

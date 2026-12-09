@@ -223,6 +223,143 @@ pub struct DynamicSample {
     /// recordings and streams.
     #[serde(default)]
     pub engines: Option<Vec<EngineUtil>>,
+    /// Correctable (single-bit) ECC memory errors since the driver loaded: NVML's volatile
+    /// counter, or the `ce:` count of amdgpu's `ras/umc_err_count`. `None` on parts
+    /// without ECC/RAS or with it disabled — never `0` for "no ECC". (0.3.1, additive.)
+    #[serde(default)]
+    pub ecc_corrected: Option<u64>,
+    /// Memory pages the NVIDIA driver has retired (both causes summed: multiple
+    /// single-bit errors, and double-bit errors). Pre-Ampere datacenter parts; Ampere and
+    /// newer remap rows instead (see `remapped_rows`). `None` where unsupported.
+    #[serde(default)]
+    pub retired_pages: Option<u64>,
+    /// Whether a page retirement is waiting for the next driver reload to take effect.
+    #[serde(default)]
+    pub retired_pages_pending: Option<bool>,
+    /// NVIDIA row remapping (Ampere+ datacenter parts): rows remapped for correctable
+    /// and uncorrectable errors, a remap pending a GPU reset, and a remap that failed.
+    /// `None` where unsupported (every GeForce board).
+    #[serde(default)]
+    pub remapped_rows: Option<RemappedRows>,
+    /// BAR1 aperture in use, bytes (NVML) — the CPU-visible window into device memory.
+    /// NOT VRAM: a full BAR1 blocks mappings while VRAM still has room.
+    #[serde(default)]
+    pub bar1_used_bytes: Option<u64>,
+    /// BAR1 aperture size, bytes.
+    #[serde(default)]
+    pub bar1_total_bytes: Option<u64>,
+    /// GTT (system memory mapped for the GPU) in use, bytes — amdgpu
+    /// `mem_info_gtt_used`. NOT VRAM, never summed into `mem_used_bytes`.
+    #[serde(default)]
+    pub gtt_used_bytes: Option<u64>,
+    /// GTT size, bytes (`mem_info_gtt_total`).
+    #[serde(default)]
+    pub gtt_total_bytes: Option<u64>,
+    /// Graphics clock, MHz (NVML `NVML_CLOCK_GRAPHICS`; usually equal to the SM clock).
+    #[serde(default)]
+    pub graphics_clock_mhz: Option<u32>,
+    /// Video (encode/decode engine) clock, MHz (NVML `NVML_CLOCK_VIDEO`).
+    #[serde(default)]
+    pub video_clock_mhz: Option<u32>,
+    /// PCIe transmit throughput, KB/s exactly as NVML reports it (a byte counter over a
+    /// 20 ms window inside the call). OPT-IN: each read blocks ~20 ms per direction, so
+    /// it is `None` unless enabled (`--pcie-throughput` / `pcie_throughput = true`).
+    #[serde(default)]
+    pub pcie_tx_kb_s: Option<u32>,
+    /// PCIe receive throughput, KB/s — same source, cost and opt-in as `pcie_tx_kb_s`.
+    #[serde(default)]
+    pub pcie_rx_kb_s: Option<u32>,
+    /// Multimedia (video) engine busy %, encode AND decode combined — AMD `gpu_metrics`
+    /// `average_mm_activity` (UVD/VCN). VCN does not split encode from decode, so this
+    /// is deliberately NOT spread over `encoder_pct`/`decoder_pct`. `None` where unexposed.
+    #[serde(default)]
+    pub media_pct: Option<f32>,
+    /// Share of the last interval the GT spent power-gated asleep, % — Intel RC6
+    /// residency (i915 `gt/gt0/rc6_residency_ms`) or xe `gtidle/idle_residency_ms`. 100
+    /// means the GPU slept the whole interval. `None` on the first sample (needs two
+    /// readings) and where unexposed.
+    #[serde(default)]
+    pub rc6_pct: Option<f32>,
+    /// MIG (Multi-Instance GPU) state — DEVICE-LEVEL only: the mode, plus each instance's
+    /// memory. Per-instance utilization is not exposed by NVML (it needs DCGM), so none
+    /// is claimed. `None` on GPUs without MIG support (every consumer board).
+    #[serde(default)]
+    pub mig: Option<MigState>,
+    /// NVLink links this GPU has, with whether each is up. `None` on boards without
+    /// NVLink (NVML NOT_SUPPORTED on link 0) — never an empty list for "no NVLink".
+    #[serde(default)]
+    pub nvlink: Option<Vec<NvLinkState>>,
+    /// Why some absent metrics of THIS sample are absent, as the backend observed it at
+    /// runtime: sample field name (`"sm_clock_mhz"`) → cause code (`"gt_asleep"`). Only
+    /// causes a backend actually observed are listed; a metric missing here falls back to
+    /// its source's structural reason in [`crate::absence`]. Codes are an open set (a
+    /// consumer must tolerate unknown ones). `None` when nothing was observed.
+    #[serde(default)]
+    pub absence: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// NVIDIA row-remapping counters (`nvmlDeviceGetRemappedRows`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemappedRows {
+    /// Rows remapped because of correctable errors.
+    pub correctable: u32,
+    /// Rows remapped because of uncorrectable errors.
+    pub uncorrectable: u32,
+    /// A remap is pending: it takes effect at the next GPU reset.
+    pub pending: bool,
+    /// A remap failed — the board has run out of spare rows for some bank.
+    pub failed: bool,
+}
+
+/// MIG mode and instances of one physical GPU (device-level only).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MigState {
+    /// MIG mode is on now.
+    pub enabled: bool,
+    /// MIG mode after the next GPU reset, when it differs from now — `None` when the
+    /// pending mode equals the current one or is unreadable.
+    #[serde(default)]
+    pub pending_enabled: Option<bool>,
+    /// The MIG devices (GPU instance × compute instance) NVML lists, with memory only.
+    /// `None` when MIG is off or the listing failed — never `[]` standing in for unknown.
+    #[serde(default)]
+    pub instances: Option<Vec<MigInstance>>,
+}
+
+/// One MIG device as NVML lists it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MigInstance {
+    /// NVML's MIG device index on its parent GPU.
+    pub index: u32,
+    /// The profile name NVML reports ("NVIDIA A100 1g.5gb"), when readable.
+    pub name: Option<String>,
+    pub mem_used_bytes: Option<u64>,
+    pub mem_total_bytes: Option<u64>,
+}
+
+/// One NVLink link's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NvLinkState {
+    /// Link index, 0-based.
+    pub link: u32,
+    /// The link is up.
+    pub active: bool,
+}
+
+impl DynamicSample {
+    /// Record that `field` (a sample field name, e.g. `"sm_clock_mhz"`) is absent for
+    /// the runtime cause `code` (see [`crate::absence::cause`]). Overwrites an earlier
+    /// cause for the same field: the last observation wins.
+    pub fn note_absent(&mut self, field: &str, code: &str) {
+        self.absence
+            .get_or_insert_with(Default::default)
+            .insert(field.to_string(), code.to_string());
+    }
+
+    /// The runtime cause code recorded for `field`, if any.
+    pub fn absence_cause(&self, field: &str) -> Option<&str> {
+        self.absence.as_ref()?.get(field).map(String::as_str)
+    }
 }
 
 /// `Default` is `Unknown` — the only kind that asserts nothing.

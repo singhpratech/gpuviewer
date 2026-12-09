@@ -171,7 +171,120 @@ pub unsafe extern "C" fn nvmlDeviceGetFieldValues(
     NVML_SUCCESS
 }
 
+// ---- 0.3.1 metrics ----
+
+/// Row remapping (Ampere+ datacenter) — a call nvml-wrapper 0.12 does not wrap: the
+/// backend reaches it through the wrapper's own symbol table, and this proves the raw
+/// call's argument order (correctable, uncorrectable, pending, failure).
+///
+/// # Safety
+/// The four out-pointers must be valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetRemappedRows(
+    _device: *mut c_void,
+    corr: *mut c_uint,
+    unc: *mut c_uint,
+    pending: *mut c_uint,
+    failure: *mut c_uint,
+) -> c_uint {
+    if corr.is_null() || unc.is_null() || pending.is_null() || failure.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe {
+        *corr = 3;
+        *unc = 1;
+        *pending = 1;
+        *failure = 0;
+    }
+    NVML_SUCCESS
+}
+
+/// A datacenter-style ECC counter: uncorrected (type 1) = 0, corrected (type 0) = 7 —
+/// distinct so a swapped error type shows. Row remapping is only reported beside it.
+///
+/// Not exported under `--cfg geforce` (a consumer board without ECC).
+///
+/// # Safety
+/// `count` must be a valid pointer or null.
+#[cfg(not(geforce))]
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetTotalEccErrors(
+    _device: *mut c_void,
+    error_type: c_uint,
+    _counter_type: c_uint,
+    count: *mut u64,
+) -> c_uint {
+    if count.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe { *count = if error_type == 0 { 7 } else { 0 } };
+    NVML_SUCCESS
+}
+
+/// `nvmlBAR1Memory_t`: total, free, used — in that order.
+#[repr(C)]
+pub struct Bar1Memory {
+    pub total: u64,
+    pub free: u64,
+    pub used: u64,
+}
+
+/// # Safety
+/// `mem` must be a valid pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetBAR1MemoryInfo(
+    _device: *mut c_void,
+    mem: *mut Bar1Memory,
+) -> c_uint {
+    if mem.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe {
+        *mem = Bar1Memory {
+            total: 256 << 20,
+            free: 214 << 20,
+            used: 42 << 20,
+        };
+    }
+    NVML_SUCCESS
+}
+
+/// Per-domain clocks: GRAPHICS 0 → 1500, SM 1 → 1495, MEM 2 → 9001, VIDEO 3 → 1305 —
+/// distinct so a swapped domain shows.
+///
+/// # Safety
+/// `clock` must be a valid pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetClockInfo(
+    _device: *mut c_void,
+    kind: c_uint,
+    clock: *mut c_uint,
+) -> c_uint {
+    if clock.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let mhz = match kind {
+        0 => 1500,
+        1 => 1495,
+        2 => 9001,
+        3 => 1305,
+        _ => return NVML_ERROR_INVALID_ARGUMENT,
+    };
+    unsafe { *clock = mhz };
+    NVML_SUCCESS
+}
+
+/// A GeForce-class board: no MIG.
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetMigMode(
+    _device: *mut c_void,
+    _current: *mut c_uint,
+    _pending: *mut c_uint,
+) -> c_uint {
+    NVML_ERROR_NOT_SUPPORTED
+}
+
 // Deliberately NOT exported (do not add without updating the loader test's
 // FailedToLoadSymbol assertions): nvmlDeviceGetTemperature, nvmlDeviceGetMemoryInfo_v2,
 // nvmlDeviceGetUtilizationRates, nvmlDeviceGetFanSpeedRPM, nvmlDeviceGetPciInfo_v3,
-// and everything else.
+// nvmlDeviceGetPcieThroughput, nvmlDeviceGetNvLinkState, and everything else.

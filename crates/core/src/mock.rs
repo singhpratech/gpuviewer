@@ -411,6 +411,7 @@ impl TrainSim {
         } else {
             self.rng.range(390_000.0, 448_000.0)
         };
+        let pcie = crate::options::pcie_throughput_enabled();
 
         DynamicSample {
             ts_ms,
@@ -452,6 +453,34 @@ impl TrainSim {
             voltage_mv: Some((650.0 + clock * 0.16) as u32),
             // NVML exposes no per-engine split.
             engines: None,
+            ecc_corrected: None,
+            retired_pages: None,
+            retired_pages_pending: None,
+            remapped_rows: None,
+            // Resizable BAR off: the classic 256 MiB window, a sliver of it mapped.
+            bar1_used_bytes: Some(if idle { 9 } else { 41 } * 1024 * 1024),
+            bar1_total_bytes: Some(256 * 1024 * 1024),
+            gtt_used_bytes: None,
+            gtt_total_bytes: None,
+            graphics_clock_mhz: Some(clock as u32),
+            video_clock_mhz: Some(if idle { 555 } else { 1_950 }),
+            // Off unless opted in (`--pcie-throughput`) — the mock says so the way the
+            // real backend does; opted in, a training step's host↔device traffic.
+            pcie_tx_kb_s: pcie.then_some((800.0 + util * 120.0) as u32),
+            pcie_rx_kb_s: pcie.then_some((1_500.0 + util * 260.0) as u32),
+            media_pct: None,
+            rc6_pct: None,
+            mig: None,
+            nvlink: None,
+            absence: (!pcie).then(|| {
+                [
+                    ("pcie_tx_kb_s", crate::absence::cause::OPT_IN),
+                    ("pcie_rx_kb_s", crate::absence::cause::OPT_IN),
+                ]
+                .into_iter()
+                .map(|(f, c)| (f.to_string(), c.to_string()))
+                .collect()
+            }),
         }
     }
 
@@ -554,6 +583,34 @@ impl DesktopSim {
             temp_mem_c: Some(if self.ollama_present { 78.0 } else { 48.0 }),
             voltage_mv: Some(if self.ollama_present { 1_050 } else { 750 }),
             engines: None,
+            ecc_corrected: None,
+            retired_pages: None,
+            retired_pages_pending: None,
+            remapped_rows: None,
+            bar1_used_bytes: None,
+            bar1_total_bytes: None,
+            // Inference keeps a little in GTT (staging buffers) beside the VRAM.
+            gtt_used_bytes: Some(if self.ollama_present { 412 } else { 96 } * 1024 * 1024),
+            gtt_total_bytes: Some(16 * GIB),
+            graphics_clock_mhz: None,
+            video_clock_mhz: None,
+            pcie_tx_kb_s: None,
+            pcie_rx_kb_s: None,
+            // VCN idle: nothing encodes or decodes in an LLM server.
+            media_pct: Some(0.0),
+            rc6_pct: None,
+            mig: None,
+            nvlink: None,
+            // Like the real backend: VCN is one combined figure, never split.
+            absence: Some(
+                [
+                    ("encoder_pct", crate::absence::cause::COMBINED_IN_MEDIA),
+                    ("decoder_pct", crate::absence::cause::COMBINED_IN_MEDIA),
+                ]
+                .into_iter()
+                .map(|(f, c)| (f.to_string(), c.to_string()))
+                .collect(),
+            ),
         }
     }
 
@@ -694,6 +751,24 @@ impl IntelSim {
                     })
                     .collect(),
             ),
+            ecc_corrected: None,
+            retired_pages: None,
+            retired_pages_pending: None,
+            remapped_rows: None,
+            bar1_used_bytes: None,
+            bar1_total_bytes: None,
+            gtt_used_bytes: None,
+            gtt_total_bytes: None,
+            graphics_clock_mhz: None,
+            video_clock_mhz: None,
+            pcie_tx_kb_s: None,
+            pcie_rx_kb_s: None,
+            media_pct: None,
+            // The GT sleeps whenever no engine has work.
+            rc6_pct: Some((100.0 - peak).clamp(0.0, 100.0) as f32),
+            mig: None,
+            nvlink: None,
+            absence: None,
         }
     }
 

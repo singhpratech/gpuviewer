@@ -1172,6 +1172,7 @@ mod tests {
             temp_mem_c: None,
             voltage_mv: None,
             engines: None,
+            ..Default::default()
         }
     }
 
@@ -1314,6 +1315,61 @@ mod tests {
             n, 1,
             "fully-observed near-idle GPU plus hot CPU must still narrate exactly once"
         );
+    }
+
+    /// A graphics-only client that attaches with a big allocation and burns CPU beside a
+    /// near-idle GPU (a game loading, a browser GPU process) is not a compute job that
+    /// "fell back to the CPU": CpuSpillover must stay silent. A Compute holder with the
+    /// identical trace narrates (the control), and C+G / Unknown still qualify.
+    #[test]
+    fn spillover_never_blames_a_graphics_only_holder() {
+        let dev = DeviceId("test".into());
+        let run = |kind: ProcessKind| {
+            let mut engine = EventEngine::new();
+            engine.register_device(dev.clone(), "GPU0".into());
+            drive_opt(&mut engine, &dev, 0..=0, Some(3.0), &[]);
+            let p = ProcessSample {
+                kind,
+                ..proc_with(4242, "steam-game", 6 << 30, Some(0.0), Some(400.0))
+            };
+            drive_opt(&mut engine, &dev, 1_000..=91_000, Some(5.0), &[p])
+                .into_iter()
+                .filter(|e| e.kind == EventKind::CpuSpillover)
+                .count()
+        };
+        assert_eq!(
+            run(ProcessKind::Graphics),
+            0,
+            "graphics-only never qualifies"
+        );
+        assert_eq!(run(ProcessKind::Compute), 1, "control: compute narrates");
+        assert_eq!(run(ProcessKind::Both), 1);
+        assert_eq!(
+            run(ProcessKind::Unknown),
+            1,
+            "fdinfo that cannot tell still counts"
+        );
+    }
+
+    /// Hang with BOTH a larger compositor and a compute holder attached: the episode
+    /// anchors to the compute holder, never to the bigger graphics allocation.
+    #[test]
+    fn hang_anchors_to_the_compute_holder_beside_a_bigger_compositor() {
+        let mut engine = EventEngine::new();
+        let dev = DeviceId("test".into());
+        engine.register_device(dev.clone(), "GPU0".into());
+        let shell = ProcessSample {
+            kind: ProcessKind::Graphics,
+            ..proc_with(1800, "gnome-shell", 6 << 30, Some(0.0), None)
+        };
+        let job = proc_with(7000, "python3", 2 << 30, Some(0.0), None);
+        let out = drive_opt(&mut engine, &dev, 0..=900_000, Some(0.0), &[shell, job]);
+        let hang = out
+            .iter()
+            .find(|e| e.kind == EventKind::HangSuspected)
+            .expect("the compute holder is a hang candidate");
+        assert!(hang.title.contains("python3"), "{}", hang.title);
+        assert!(!hang.title.contains("gnome-shell"), "{}", hang.title);
     }
 
     /// A busy 1 Hz sample carrying the state-change fields under test.

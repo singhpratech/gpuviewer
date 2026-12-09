@@ -62,7 +62,9 @@ cargo build --release --workspace           # all three binaries (what every rel
 
 Flags: `--json`, `--once`, `--mock`, `--interval <ms>` (default 1000, clamped to min 100 with
 a stderr warning), `--db <path>`, `--no-persist` (disable recording — replay and `report` need
-it), `--no-backoff` (disable the adaptive idle cadence), `--on-event 'CMD'` (per event, with
+it), `--no-backoff` (disable the adaptive idle cadence), `--pcie-throughput` (opt-in NVML
+PCIe TX/RX: each read blocks ~20 ms per direction per GPU per tick, so it is off by default;
+`gpuviewer_core::set_pcie_throughput`), `--on-event 'CMD'` (per event, with
 `GPV_EVENT_*` env vars, capped 60 spawns/min; `sh -c` on Unix, `cmd /C` on Windows),
 `--no-mouse`, `--color auto|always|never` (auto honors a non-empty `NO_COLOR`; an explicit
 flag/config beats it), `-V`/`-h`. `--once` WITHOUT `--json` is the human snapshot
@@ -72,13 +74,17 @@ from a `watch` loop, no fight for the recording lock).
 `export` takes `--since`/`--until`/`--db`/`--mock`/`--keep-cmdline` plus one output path (an
 inverted window is refused); `doctor` takes `--db`/`--mock`/`--json` (one
 `"type":"doctor"` object) and never opens the db for writing; every absent metric it lists
-carries its per-source reason from `gpuviewer_core::absence` (shared with the TUI info panel
-and the GUI's "—" tooltips). Time specs:
+carries its reason from `gpuviewer_core::absence` (shared with the TUI info panel
+and the GUI's "—" tooltips): the OBSERVED cause the backend recorded on that sample
+(`DynamicSample::note_absent` → `sample.absence`, e.g. `gt_asleep`, `needs_privilege`,
+`kernel_too_old` only when the kernel really is older) via `why_absent_in`, else the
+structural `why_absent` text — which must never name a cause it cannot know. Time specs:
 `30s`/`45m`/`12h`/`7d` or `HH:MM` (today, else yesterday); default window 24h. **Subcommands
 must be the first argument** (`gpuviewer --mock report` fails with "unknown flag: report").
 
 `config.toml` (`config.rs`, hand-parsed flat `key = value` — no toml crate, so no MSRV/lock
-risk): keys `interval_ms`, `chart_style`, `story_filter`, `mouse`, `color`, `no_backoff`;
+risk): keys `interval_ms`, `chart_style`, `story_filter`, `mouse`, `color`, `no_backoff`,
+`pcie_throughput`;
 precedence CLI flag > config > `NO_COLOR` env > default. Path is env-var-only like the data
 dir (empty var = unset): Linux `$XDG_CONFIG_HOME/gpuviewer/` else `~/.config/gpuviewer/`;
 macOS `~/Library/Application Support/gpuviewer/`; Windows `%APPDATA%\gpuviewer\` else
@@ -487,7 +493,10 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   `PDH_FMT_NOCAP100`, restated locally because windows-rs 0.62.2 lacks the const — without it
   PDH silently caps at 100 and summed multi-engine numbers go quietly wrong. Never use DXGI
   `QueryVideoMemoryInfo` for device memory (it reports the *calling process's* own budget).
-  wddm temp/power/fan/clocks/throttle are `None` by design (§3.6 — "do not fix these in").
+  wddm temp/fan RPM/mem clock come from D3DKMT ADAPTERPERFDATA (no admin; a 0 is
+  "unreported" → `None` with cause `perfdata_zero`) since the 2026-12-09 §3.6 addendum;
+  power (PERFDATA `Power` is a percent of an unstated max — never watts), fan %, SM clock
+  and throttle stay `None` by design.
   LUIDs are session-scoped and never persisted: persistent identity is the D3DKMT PCI BDF, and
   the non-PCI fallback id deliberately refuses dedupe.
 - **macOS**: guard every Metal selector with `respondsToSelector:` (objc2's `exception` feature
@@ -608,8 +617,8 @@ not a `default-members` entry (so bare `cargo run -- …` still means `gpuviewer
 builds don't compile it) — a bare `cargo test` silently skips the tray's and GUI's tests (the
 GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
-lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 40,
-intel_fixtures 53, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
+lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 46,
+intel_fixtures 60, nvml_stub_loader 5, enumerated via `cargo test --test <t> -- --list`), and
 every leg checks the tray's test count ≥ 62, the GUI's ≥ 86 and the ipc crate's ≥ 3 (the
 Windows counts; Linux enumerates 76, 103 and 5); the Linux leg mounts a 4 MiB tmpfs and runs
 the ignored `real_enospc` test (a REAL full disk: Degraded → Recovered, file intact); the macOS leg also runs `apple_backend_real` as its own

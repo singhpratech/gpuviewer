@@ -197,9 +197,94 @@ const SHORT_PASSWORD_FLAGS: &[(&str, &str, bool)] = &[
     ("redis-cli", "-a", false),
     ("valkey-cli", "-a", false),
     ("smbclient", "-U", false),
-    ("curl", "-u", false),
+    // curl's `-u`/`-U` take `user:password`; attached (`-ualice:pw`) is valid curl.
+    ("curl", "-u", true),
+    ("curl", "-U", true),
+    ("curl", "--user", false),
+    ("curl", "--proxy-user", false),
     ("wget", "--password", false),
+    // openssl: `-k PASS` / `-K HEXKEY` (enc); `-pass`/`-passin`/`-passout` are already
+    // caught by the "pass" hint.
+    ("openssl", "-k", false),
+    ("openssl", "-K", false),
 ];
+
+/// Container CLIs whose `-p` is a PASSWORD only under `login` (`docker login -u me -p
+/// PASS`); everywhere else `-p` publishes a port (`docker run -p 8080:80`) and stays.
+const LOGIN_CLIS: &[&str] = &["docker", "podman", "nerdctl", "buildah", "skopeo", "helm"];
+
+/// Vendor token prefixes recognised ANYWHERE in a word, with the minimum length of the
+/// `[A-Za-z0-9_-]` run that must follow before it counts as a token: a bare
+/// `hf_…`/`ghp_…`/`sk-…` pasted as a positional argument has no secret-looking flag in
+/// front of it. The prefix stays (it says what kind of credential was there); the rest
+/// becomes `***`. The minimums keep ordinary words readable: `sk-learn`, `hf_hub`,
+/// `AKIA` in prose. Longest prefixes first (`sk-ant-` before `sk-`). `AKIA` (an AWS
+/// access key id) must be followed by exactly 16 upper-case letters/digits.
+const VENDOR_TOKENS: &[(&str, usize)] = &[
+    ("github_pat_", 20),
+    ("sk-ant-", 20),
+    ("sk-proj-", 20),
+    ("sk-", 20),
+    ("hf_", 20),
+    ("ghp_", 20),
+    ("gho_", 20),
+    ("ghu_", 20),
+    ("ghs_", 20),
+    ("ghr_", 20),
+    ("glpat-", 20),
+    ("xoxb-", 10),
+    ("xoxa-", 10),
+    ("xoxp-", 10),
+    ("xapp-", 10),
+    ("AKIA", 16),
+];
+
+fn token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// The `(prefix len, run len)` of a [`VENDOR_TOKENS`] token starting at `rest`, if any.
+fn vendor_token_at(rest: &str) -> Option<(usize, usize)> {
+    VENDOR_TOKENS.iter().find_map(|(prefix, min)| {
+        let tail = rest.strip_prefix(prefix)?;
+        let run = tail.find(|c: char| !token_char(c)).unwrap_or(tail.len());
+        let ok = if *prefix == "AKIA" {
+            run == 16
+                && tail[..run]
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        } else {
+            run >= *min
+        };
+        ok.then_some((prefix.len(), run))
+    })
+}
+
+/// Redact every [`VENDOR_TOKENS`] token inside `word`, keeping its prefix. A prefix only
+/// counts at a token boundary — word start or after a non-token char (`=`, `:`, `/`,
+/// `@`) — so the `sk-` inside `task-…` is not a token. `None` when nothing changed.
+fn redact_vendor_tokens(word: &str) -> Option<String> {
+    let mut out = String::with_capacity(word.len());
+    let mut changed = false;
+    let mut prev_is_token_char = false;
+    let mut rest = word;
+    while let Some(c) = rest.chars().next() {
+        if !prev_is_token_char {
+            if let Some((plen, run)) = vendor_token_at(rest) {
+                out.push_str(&rest[..plen]);
+                out.push_str("***");
+                rest = &rest[plen + run..];
+                changed = true;
+                prev_is_token_char = true;
+                continue;
+            }
+        }
+        out.push(c);
+        prev_is_token_char = token_char(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    changed.then_some(out)
+}
 
 /// Hosts whose URL PATH is itself the credential: anyone holding a Slack/Discord/Teams
 /// webhook URL can post as it. The path is replaced, the host kept for context.
@@ -274,8 +359,12 @@ fn redact_url(word: &str) -> Option<String> {
 ///   or is a [`SECRET_NAMES`] word (`--hf-token=…`, `--password …`, `--key …`,
 ///   `AWS_SECRET_ACCESS_KEY=…`, `sig=…`), including `Name: value` header words;
 /// - the word after an HTTP auth scheme (`Authorization: Bearer …`, `Basic …`);
-/// - tool-specific short password flags ([`SHORT_PASSWORD_FLAGS`]: `mysql -pPASS`,
-///   `redis-cli -a PASS`, `curl -u user:pass`);
+/// - tool-specific password flags ([`SHORT_PASSWORD_FLAGS`]: `mysql -pPASS`,
+///   `redis-cli -a PASS`, `curl -u user:pass` / `--user user:pass`, `openssl -k PASS`;
+///   `-p PASS` of `docker`/`podman`/`nerdctl`… only under `login` — elsewhere `-p` is a
+///   port);
+/// - bare vendor tokens anywhere in a word ([`VENDOR_TOKENS`]: `hf_…`, `ghp_…`/`gho_…`,
+///   `github_pat_…`, `sk-…`/`sk-ant-…`, `xox[abp]-…`, `AKIA…`, `glpat-…`), prefix kept;
 /// - URL userinfo (`scheme://user:pass@host`), secret-looking query parameters, and the
 ///   whole path of a webhook URL ([`WEBHOOK_HOSTS`]).
 pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
@@ -300,11 +389,14 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
         args[0] = base.to_string();
     }
     let prog = args[0].to_ascii_lowercase();
-    let short_flags: Vec<(&str, bool)> = SHORT_PASSWORD_FLAGS
+    let mut short_flags: Vec<(&str, bool)> = SHORT_PASSWORD_FLAGS
         .iter()
         .filter(|(p, _, _)| prog == *p)
         .map(|(_, f, attached)| (*f, *attached))
         .collect();
+    if LOGIN_CLIS.contains(&prog.as_str()) && args.iter().skip(1).any(|a| a == "login") {
+        short_flags.push(("-p", true));
+    }
     let mut redact_next = false;
     // The program word is checked too: a secret-shaped `KEY=value` is redacted wherever
     // it sits (a real program is never named `token=…`).
@@ -329,6 +421,11 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
                 }
                 if *attached {
                     args[i] = format!("{flag}***");
+                    continue;
+                }
+                // Long-flag `--user=alice:pw` form.
+                if flag.starts_with("--") && a[flag.len()..].starts_with('=') {
+                    args[i] = format!("{flag}=***");
                     continue;
                 }
             }
@@ -364,6 +461,13 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
                 }
                 continue;
             }
+        }
+    }
+    // Last pass: bare vendor tokens wherever they survived (a positional `hf_…`, an
+    // `OPENAI=sk-…` whose name gave no hint, a token inside a header value).
+    for a in &mut args {
+        if let Some(r) = redact_vendor_tokens(a) {
+            *a = r;
         }
     }
     let joined = args.join(" ");
@@ -1275,6 +1379,30 @@ mod fuzz {
             "tool --jwt LEAK29",
             "tool --client-cert-password=LEAK30",
             "app Bearer LEAK31",
+            // 0.3.1: bare vendor tokens, login/openssl/curl forms.
+            "huggingface-cli login --token hf_LEAK32abcdefghijklmnopqrstu",
+            "python dl.py hf_LEAK33abcdefghijklmnopqrstuvwx KEEP33",
+            "git push https://ghp_LEAK34abcdefghijklmnopqrstuvwxyz0123@github.com/o/KEEP34",
+            "tool ghp_LEAK35abcdefghijklmnopqrstuvwxyz0123 gho_LEAK36abcdefghijklmnopqrstuv",
+            "tool github_pat_11LEAK37ABCDEFGHIJ_abcdefghijklmnopqrstuvwxyz",
+            "env OPENAI=sk-LEAK38abcdefghijklmnopqrstuvwxyz python KEEP38",
+            "claude -k sk-ant-api03-LEAK39abcdefghijklmnopqrstuvwxyz",
+            "slackcat xoxb-1234-LEAK40abcdef",
+            "slackcat xoxp-1234-LEAK41abcdef xoxa-2-LEAK42abcdef",
+            "glab --header=X:glpat-LEAK44abcdefghijklmnop",
+            "docker login -u me -p LEAK45 registry.example.com/KEEP45",
+            "podman login --username me -pLEAK46 quay.io",
+            "nerdctl login -p LEAK47 ghcr.io",
+            "openssl enc -aes-256-cbc -k LEAK48 -in KEEP48",
+            "openssl enc -aes-256-cbc -K LEAK49 -iv KEEP49",
+            "openssl rsa -passin pass:LEAK50 -in KEEP50",
+            "openssl pkcs12 -pass pass:LEAK51",
+            "curl -ualice:LEAK52 https://example.com/KEEP52",
+            "curl --user alice:LEAK53 https://example.com",
+            "curl --user=alice:LEAK54 https://example.com",
+            "curl --proxy-user bob:LEAK55 -U bob:LEAK56 https://x.example",
+            "wget https://alice:LEAK57@example.com/KEEP57",
+            "rsync rsync://bob:LEAK58@host/KEEP58",
         ];
         for c in cases {
             let raw = c.replace(' ', "\0");
@@ -1288,6 +1416,38 @@ mod fuzz {
                 );
             }
         }
+        // An AWS access key id carries no "LEAK" marker room (exactly 16 [A-Z0-9]).
+        assert_eq!(
+            parse_cmdline(b"aws-shim\0AKIAIOSFODNN7EXAMPLE\0KEEP").as_deref(),
+            Some("aws-shim AKIA*** KEEP")
+        );
+        // Ports stay readable outside `login`; prefixes alone or short are not tokens.
+        for keep in [
+            "docker run -p 8080:80 nginx",
+            "podman run -p 5432:5432 postgres",
+            "pip install sk-learn hf_transfer",
+            "python run.py --task-name sk-small --hf_home /data",
+            "python run.py --run-name mask-abcdefghijklmnopqrstuvwxyz",
+            "echo AKIA is an AWS prefix",
+            "ls xoxb-short",
+            "curl --user-agent Mozilla/5.0 https://example.com",
+        ] {
+            let raw = keep.replace(' ', "\0");
+            assert_eq!(
+                parse_cmdline(raw.as_bytes()).as_deref(),
+                Some(keep),
+                "{keep}"
+            );
+        }
+        // The prefix survives so the reader knows what kind of credential sat there.
+        assert_eq!(
+            parse_cmdline(b"dl\0hf_abcdefghijklmnopqrstuvwxyz\0").as_deref(),
+            Some("dl hf_***")
+        );
+        assert_eq!(
+            parse_cmdline(b"curl\0--user=alice:pw\0x").as_deref(),
+            Some("curl --user=*** x")
+        );
         // Ordinary ML command lines stay readable — `--sigma` is not `--sig`.
         assert_eq!(
             parse_cmdline(b"python\0train.py\0--sigma\x000.5\0--epochs\x0090\0--lr\x003e-4")

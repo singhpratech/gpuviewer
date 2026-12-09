@@ -60,7 +60,7 @@ pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String>
         .enumerate()
         .map(|(i, (info, fd))| {
             let metrics = fd.sample.as_ref().map(|s| {
-                let (have, _) = metric_split(s);
+                let (have, _) = metric_split(&info.backend, s);
                 let absent: Vec<Value> =
                     gpuviewer_core::absence::absent_with_reasons(&info.backend, s)
                         .into_iter()
@@ -224,7 +224,7 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
     }
     match &fd.sample {
         Some(s) => {
-            let (have, missing) = metric_split(s);
+            let (have, missing) = metric_split(&info.backend, s);
             writeln!(out, "        available     {}", list_or_none(&have))?;
             writeln!(out, "        unavailable   {}", list_or_none(&missing))?;
             // Why each one is "—", grouped by reason: a dash with no reason reads as a
@@ -301,22 +301,19 @@ fn apple_private_line(s: &DynamicSample) -> String {
 }
 
 /// Every per-tick metric, split by whether this source reported it (the list lives in
-/// `gpuviewer_core::absence`, shared with the TUI info panel and the GUI).
-fn metric_split(s: &DynamicSample) -> (Vec<&'static str>, Vec<&'static str>) {
-    let mut have = Vec::new();
-    let mut missing = Vec::new();
-    for (n, ok) in gpuviewer_core::absence::metric_presence(s) {
-        // `util_engine` is only meaningful where util is an engine headline (WDDM);
-        // listing it as "unavailable" everywhere else would read as a defect.
-        if n == "util engine" && !ok {
-            continue;
-        }
-        if ok {
-            have.push(n);
-        } else {
-            missing.push(n);
-        }
-    }
+/// `gpuviewer_core::absence`, shared with the TUI info panel and the GUI). "Unavailable"
+/// is EXACTLY the reasoned list below it: metrics that cannot apply to this backend
+/// (BAR1 on an Intel iGPU, RC6 on NVIDIA) are not listed as missing, and every listed
+/// metric has a "why" line.
+fn metric_split(backend: &str, s: &DynamicSample) -> (Vec<&'static str>, Vec<&'static str>) {
+    let have = gpuviewer_core::absence::metric_presence(s)
+        .into_iter()
+        .filter_map(|(n, ok)| ok.then_some(n))
+        .collect();
+    let missing = gpuviewer_core::absence::absent_with_reasons(backend, s)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
     (have, missing)
 }
 
@@ -488,6 +485,38 @@ mod tests {
         let line = apple_private_line(&DynamicSample::default());
         assert!(line.starts_with("none read on this machine"), "{line}");
         assert!(line.contains("not yet verified on real hardware"), "{line}");
+    }
+
+    /// Real RTX 4090 Laptop + i915 iGPU doctor run (2026-12-09): the Intel row listed
+    /// "bar1 used, graphics clock, mig, nvlink…" as unavailable — metrics that cannot
+    /// exist there — and "pcie rx" with no reason line. Unavailable = the reasoned list.
+    #[test]
+    fn unavailable_lists_only_applicable_metrics_each_with_a_reason() {
+        let s = DynamicSample::default();
+        for backend in ["intel", "nvidia", "amd", "wddm", "apple"] {
+            let (_, missing) = metric_split(backend, &s);
+            let reasoned: Vec<&str> = gpuviewer_core::absence::absent_with_reasons(backend, &s)
+                .into_iter()
+                .map(|(m, _)| m)
+                .collect();
+            assert_eq!(missing, reasoned, "{backend}");
+            assert!(!missing.contains(&"pcie rx"), "{backend}: {missing:?}");
+            assert!(!missing.contains(&"util engine"), "{backend}: {missing:?}");
+        }
+        let (_, intel) = metric_split("intel", &s);
+        for m in [
+            "bar1 used",
+            "graphics clock",
+            "mig",
+            "nvlink",
+            "gtt used",
+            "media",
+        ] {
+            assert!(!intel.contains(&m), "intel lists {m}: {intel:?}");
+        }
+        assert!(intel.contains(&"rc6") && intel.contains(&"util"));
+        let (_, nvidia) = metric_split("nvidia", &s);
+        assert!(!nvidia.contains(&"rc6") && nvidia.contains(&"mig"));
     }
 
     #[test]

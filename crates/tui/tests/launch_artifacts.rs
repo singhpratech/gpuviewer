@@ -604,6 +604,8 @@ fn help_documents_the_launch_artifacts() {
         "chart_style",
         "story_filter",
         "no_backoff",
+        "--pcie-throughput",
+        "pcie_throughput",
         "press ? for every key",
     ] {
         assert!(stdout.contains(needle), "--help must mention {needle:?}");
@@ -698,6 +700,7 @@ fn config_subcommand_reports_path_and_effective_values() {
         "mouse = true    # default",
         "color = \"auto\"    # default — colors on",
         "no_backoff = false    # default",
+        "pcie_throughput = false    # default",
     ] {
         assert!(stdout.contains(needle), "missing {needle:?}:\n{stdout}");
     }
@@ -1640,5 +1643,44 @@ fn json_stream_backs_off_on_an_idle_machine_and_says_so() {
         frames.iter().all(|&(_, c)| c == 100),
         "--no-backoff must hold the interval: {frames:?}"
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `--pcie-throughput` (and the `pcie_throughput` config key) turns the opt-in NVML PCIe
+/// throughput sampling on; without it the frame says WHY the readings are absent.
+#[test]
+fn pcie_throughput_is_opt_in_from_flag_and_config() {
+    let dir = scratch_dir("pcie-opt-in");
+    let nvidia_sample = |out: &std::process::Output| -> serde_json::Value {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let first = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        let v: serde_json::Value = serde_json::from_str(&first).unwrap();
+        v["devices"][0]["sample"].clone()
+    };
+    let run = |extra: &[&str]| {
+        bin_hermetic(&dir)
+            .args(["--json", "--once", "--mock", "--no-persist"])
+            .args(extra)
+            .output()
+            .expect("failed to spawn")
+    };
+    let off = nvidia_sample(&run(&[]));
+    assert!(off["pcie_tx_kb_s"].is_null());
+    assert_eq!(off["absence"]["pcie_tx_kb_s"], "opt_in");
+    let on = nvidia_sample(&run(&["--pcie-throughput"]));
+    assert!(on["pcie_tx_kb_s"].as_u64().is_some(), "{on}");
+    assert!(on["pcie_rx_kb_s"].as_u64().is_some(), "{on}");
+    assert!(on["absence"].get("pcie_tx_kb_s").is_none(), "{on}");
+    std::fs::write(hermetic_config_file(&dir), "pcie_throughput = true\n").unwrap();
+    let cfg = nvidia_sample(&run(&[]));
+    assert!(cfg["pcie_tx_kb_s"].as_u64().is_some(), "{cfg}");
     std::fs::remove_dir_all(&dir).ok();
 }

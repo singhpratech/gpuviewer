@@ -1320,3 +1320,156 @@ fn garbage_sysfs_values_read_as_unavailable_never_as_numbers() {
 
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+// ---- 0.3.1 metrics: GTT, combined VCN media, RAS ECC, slot link ----------------------
+
+use gpuviewer_core::absence::{cause, why_absent_in};
+use gpuviewer_core::amd::{decode_gpu_metrics_media, parse_ras_err_count, pcie_gen_of, slot_link};
+
+#[test]
+fn gtt_is_read_as_its_own_reading_never_added_to_vram() {
+    // Phoenix APU: 3.5 GiB of GTT beside the UMA carve-out VRAM.
+    let mut b = AmdBackend::with_root(fixture("amd-phoenix-apu-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.gtt_used_bytes, Some(3_758_096_384));
+    assert_eq!(s.gtt_total_bytes, Some(16_106_127_360));
+    assert!(s.mem_used_bytes.unwrap() < 3_758_096_384, "GTT is not VRAM");
+    // A card without the files: None, never 0.
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!((s.gtt_used_bytes, s.gtt_total_bytes), (None, None));
+}
+
+#[test]
+fn vcn_media_is_one_combined_figure_never_split_into_enc_dec() {
+    // v1_3 blob: gfx@16 = 99 and umc@18 = 41 are the neighbouring decoys; mm@20 = 23.
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.media_pct, Some(23.0));
+    assert_eq!((s.encoder_pct, s.decoder_pct), (None, None));
+    assert_eq!(
+        s.absence_cause("encoder_pct"),
+        Some(cause::COMBINED_IN_MEDIA)
+    );
+    assert!(why_absent_in("amd", "decoder", &s).contains("one combined figure"));
+
+    // MI300 v1_5: vcn_activity[4] = [12, 57, absent, 3] → the busiest instance; the
+    // jpeg_activity[0] = 88 right after the array is never read.
+    let mut b = AmdBackend::with_root(fixture("amd-mi300-kernel6.12")).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().media_pct, Some(57.0));
+
+    // APU revisions (centi-percent on some ASICs) and Vega20's v1_0 are refused: the
+    // Phoenix v2_1 tree carries a nonzero mm word that must NOT be reported.
+    let mut b = AmdBackend::with_root(fixture("amd-phoenix-apu-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.media_pct, None);
+    assert_eq!(
+        s.absence_cause("encoder_pct"),
+        None,
+        "no media → no 'combined' claim"
+    );
+    let mut b = AmdBackend::with_root(fixture("amd-vega20-radeonvii-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().media_pct, None);
+}
+
+#[test]
+fn media_decoder_refuses_sentinels_out_of_range_and_lying_sizes() {
+    let v13 = |mm: u16| {
+        let mut b = vec![0u8; 120];
+        b[0..2].copy_from_slice(&120u16.to_le_bytes());
+        b[2] = 1;
+        b[3] = 3;
+        b[20..22].copy_from_slice(&mm.to_le_bytes());
+        b
+    };
+    assert_eq!(
+        decode_gpu_metrics_media(&v13(0)),
+        Some(0.0),
+        "idle VCN is a reading"
+    );
+    assert_eq!(decode_gpu_metrics_media(&v13(100)), Some(100.0));
+    assert_eq!(
+        decode_gpu_metrics_media(&v13(0xFFFF)),
+        None,
+        "never-written sentinel"
+    );
+    assert_eq!(
+        decode_gpu_metrics_media(&v13(101)),
+        None,
+        "unit unknown → refused"
+    );
+    let mut lying = v13(30);
+    lying[0..2].copy_from_slice(&96u16.to_le_bytes());
+    assert_eq!(decode_gpu_metrics_media(&lying), None);
+    assert_eq!(decode_gpu_metrics_media(&v13(30)[..60]), None, "truncated");
+    assert_eq!(decode_gpu_metrics_media(&[]), None);
+}
+
+#[test]
+fn ras_umc_counts_are_memory_ecc_and_other_blocks_are_ignored() {
+    // MI300: ras/umc_err_count = ue 2 / ce 17; ras/gfx_err_count (99/999) is a decoy —
+    // a different block, never summed into memory ECC.
+    let mut b = AmdBackend::with_root(fixture("amd-mi300-kernel6.12")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!((s.ecc_uncorrected, s.ecc_corrected), (Some(2), Some(17)));
+    // A consumer card has no ras/ tree: None, never 0.
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!((s.ecc_uncorrected, s.ecc_corrected), (None, None));
+    assert!(why_absent_in("amd", "ecc corrected", &s).contains("RAS"));
+
+    assert_eq!(parse_ras_err_count("ue: 0\nce: 5\n"), (Some(0), Some(5)));
+    assert_eq!(parse_ras_err_count("ce: x\n"), (None, None));
+    assert_eq!(parse_ras_err_count(""), (None, None));
+}
+
+fn topo(rel: &str) -> PathBuf {
+    fixture("amd-pcie-topology/sys/devices/pci0000-00").join(rel)
+}
+
+#[test]
+fn slot_link_reads_the_upstream_bridge_never_the_internal_switch() {
+    // Navi 31 behind its internal switch in a Gen3 slot, trained to x8: the GPU's own
+    // files (16 GT/s x16) and the switch's downstream port (16 GT/s x16) are decoys.
+    let gpu = topo("0000-00-01.1/0000-01-00.0/0000-02-00.0/0000-03-00.0");
+    let l = slot_link(&gpu).expect("a walkable dGPU topology");
+    assert_eq!(l.port, topo("0000-00-01.1/0000-01-00.0"));
+    // Max: the card's upstream port can do Gen4 x16, the slot only Gen3 — the lower end.
+    assert_eq!((l.max_gen, l.max_width), (Some(3), Some(16)));
+    let cur = std::fs::read_to_string(l.port.join("current_link_speed")).unwrap();
+    assert_eq!(pcie_gen_of(&cur), Some(3));
+
+    // A card directly on the root port (no internal switch): its own link is the slot.
+    let polaris = topo("0000-00-03.1/0000-05-00.0");
+    let l = slot_link(&polaris).unwrap();
+    assert_eq!(l.port, polaris);
+    assert_eq!((l.max_gen, l.max_width), (Some(3), Some(16)));
+}
+
+#[test]
+fn slot_link_refuses_apus_and_unwalkable_topologies() {
+    // APU (no pp_dpm_pcie): its "link" is an on-die bus — None, not 16 GT/s x16.
+    assert_eq!(slot_link(&topo("0000-00-08.1/0000-c1-00.0")), None);
+    // Straight off the root-complex dir: no PCI partner to compare against.
+    assert_eq!(slot_link(&topo("0000-02.0")), None);
+    assert_eq!(slot_link(&topo("0000-00-02.0")), None);
+    // The committed per-card trees are not a PCI chain: every existing fixture stays None.
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let info = b.static_info(&dev).unwrap();
+    assert_eq!((info.pcie_max_gen, info.pcie_max_width), (None, None));
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().pcie_gen, None);
+
+    assert_eq!(pcie_gen_of("2.5 GT/s PCIe"), Some(1));
+    assert_eq!(pcie_gen_of("32.0 GT/s PCIe"), Some(5));
+    assert_eq!(pcie_gen_of("Unknown"), None);
+    assert_eq!(pcie_gen_of("12 GT/s"), None, "no rounding to a neighbour");
+}
