@@ -57,7 +57,7 @@ impl ksni::Tray for SniTray {
 
     /// Left click.
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.ctl.open_tui();
+        self.ctl.open_viewer();
         self.refresh();
     }
 
@@ -73,7 +73,7 @@ impl ksni::Tray for SniTray {
             StandardItem {
                 label: "Open gpuviewer".into(),
                 activate: Box::new(|t: &mut Self| {
-                    t.ctl.open_tui();
+                    t.ctl.open_viewer();
                     t.refresh();
                 }),
                 ..Default::default()

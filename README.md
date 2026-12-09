@@ -259,10 +259,13 @@ your system tray: closing a gpuviewer window no longer stops the recording; only
 tray's right-click **Quit** does (a clean stop — the recording's tail and its stop mark are
 written). The icon's color shows the GPUs' state (idle, busy, throttling, lost, unknown),
 the tooltip lists util/VRAM/temperature per GPU ("—" for an unreadable value, never 0),
-left-click opens the TUI in a terminal — where replay reads the tray's recording — and the
-menu has Pause/Resume recording and a "Start at login" checkbox (Linux autostart entry,
-macOS LaunchAgent, Windows HKCU Run). It supervises `gpuviewer --json` as a child, so it is
-the same recorder, lock and clean-shutdown path as the TUI. The tray is not in the release
+left-click opens `gpuviewer-gui` when it is installed (else the TUI in a terminal) — where
+replay reads the tray's recording — and the menu has Pause/Resume recording and a "Start at
+login" checkbox (Linux autostart entry, macOS LaunchAgent, Windows HKCU Run). It supervises
+`gpuviewer --json` as a child, so it is the same recorder, lock and clean-shutdown path as
+the TUI. While the tray records, a gpuviewer you start does not compete for the history
+file: it runs live-only and says "recorded by gpuviewer-tray". If a gpuviewer was recording
+before the tray started, the tray takes over within about a second of it exiting. The tray is not in the release
 archives yet; build it with `cargo install --path crates/tray` (Linux needs a
 StatusNotifierItem host — KDE, Cinnamon, or GNOME with the AppIndicator extension).
 

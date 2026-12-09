@@ -112,9 +112,12 @@ impl ThrottleReasons {
     }
 }
 
-/// One engine's busy share, for sources that expose per-engine utilization (Intel
-/// render/video/compute/copy, AMD gfx/compute/dma, WDDM 3D/Copy/VideoDecode). Like the
-/// headline `util_pct`, `pct` is a duty-cycle (time the engine had work), not capacity.
+/// One engine's busy share, for sources that expose per-engine utilization. TODAY only
+/// the Intel backend fills it (render/video/video-enhance/compute/copy, both the i915
+/// and xe dialects; the mock simulates one Intel device with it). NVIDIA, AMD, WDDM and
+/// Apple emit `None` — not because the hardware has no engines, but because this build
+/// does not read a per-engine split from those sources yet. Like the headline
+/// `util_pct`, `pct` is a duty-cycle (time the engine had work), not capacity.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EngineUtil {
     /// The engine's name as the source reports it ("render", "video", "3D", "Copy"…) —
@@ -213,8 +216,10 @@ pub struct DynamicSample {
     #[serde(default)]
     pub voltage_mv: Option<u32>,
     /// Per-engine busy %, for sources that expose engines separately (see
-    /// [`EngineUtil`]). `None` when the source has no per-engine view — never an empty
-    /// list standing in for "unknown". `serde(default)` for older recordings and streams.
+    /// [`EngineUtil`] — today the Intel backend only). `None` means "this source offers
+    /// no per-engine split here" — never an empty list standing in for "unknown", and
+    /// never a claim the device has a single engine. `serde(default)` for older
+    /// recordings and streams.
     #[serde(default)]
     pub engines: Option<Vec<EngineUtil>>,
 }

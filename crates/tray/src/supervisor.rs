@@ -23,17 +23,48 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::opts::Options;
-use crate::status::{truncate, Collector, Recording, Status};
+use crate::status::{truncate, Collector, LockedOut, Recording, Status};
 
 const POLL: Duration = Duration::from_millis(250);
 const RESTART_MIN: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(60);
 /// A child that ran this long before dying resets the restart backoff.
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
-/// While another instance holds the history lock, the child runs live-only (it records
-/// nothing, so restarting it costs nothing); retry this often so the tray takes the
-/// recording over once that instance quits.
-pub const LOCK_RETRY: Duration = Duration::from_secs(60);
+/// While another instance (typically a TUI started before the tray) holds the history
+/// lock, the child runs live-only. The tray takes the recording over the moment that
+/// instance quits: it probes the held lock file this often — a non-blocking try-lock,
+/// released at once — and restarts the child only when the lock is free, so it never
+/// fights the holder and never leaves more than about a probe interval unrecorded.
+pub const LOCK_PROBE: Duration = Duration::from_secs(1);
+/// When the refusal named no lock file to probe (an older gpuviewer), restart the
+/// live-only child on this backoff instead: first retry after `LOCK_RETRY_MIN`, doubling
+/// to `LOCK_RETRY_MAX` (a few seconds, not the minute it used to be).
+pub const LOCK_RETRY_MIN: Duration = Duration::from_secs(2);
+pub const LOCK_RETRY_MAX: Duration = Duration::from_secs(30);
+/// The environment variable that labels the child as the tray's recorder in the history
+/// lock's holder note — a TUI that then loses the lock says "recording is handled by
+/// gpuviewer-tray" instead of reporting a conflict (mirrors
+/// `gpuviewer_history::store::{RECORDER_ENV, TRAY_RECORDER}`; no path dependency).
+pub const RECORDER_ENV: &str = "GPUVIEWER_RECORDER";
+pub const TRAY_RECORDER: &str = "gpuviewer-tray";
+
+/// Is the lock on `path` free right now? A non-blocking exclusive try-lock, released
+/// immediately (dropping the handle). `None` = cannot tell (unopenable for a reason
+/// other than absence) — the caller falls back to the timed retry. A missing file means
+/// nobody holds it.
+pub fn lock_is_free(path: &Path) -> Option<bool> {
+    use std::fs::{OpenOptions, TryLockError};
+    let file = match OpenOptions::new().read(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(true),
+        Err(_) => return None,
+    };
+    match file.try_lock() {
+        Ok(()) => Some(true),
+        Err(TryLockError::WouldBlock) => Some(false),
+        Err(TryLockError::Error(_)) => None,
+    }
+}
 /// SIGTERM is honoured within ~100ms; the closed-pipe path needs the child's next write,
 /// which a backed-off idle cadence can delay by up to 10s (twice, worst case).
 #[cfg(unix)]
@@ -121,6 +152,8 @@ fn run(
 ) {
     let mut paused = false;
     let mut backoff = RESTART_MIN;
+    let mut lock_retry = LOCK_RETRY_MIN;
+    set(status, |s| s.interval_hint_ms = opts.interval_ms);
     loop {
         let Some(bin) = resolve() else {
             set(status, |s| {
@@ -150,6 +183,7 @@ fn run(
             }
         };
         let started = Instant::now();
+        let mut last_probe = Instant::now();
 
         let outcome = loop {
             match rx.recv_timeout(POLL) {
@@ -167,10 +201,33 @@ fn run(
             }
             let locked_out = {
                 let s = status.lock().unwrap_or_else(|e| e.into_inner());
-                matches!(&s.recording, Recording::Off(why) if why.starts_with("another gpuviewer"))
+                if s.recording == Recording::On {
+                    lock_retry = LOCK_RETRY_MIN;
+                }
+                s.locked_out.clone()
             };
-            if locked_out && started.elapsed() >= LOCK_RETRY {
-                break Outcome::Restart;
+            match locked_out {
+                None => {}
+                Some(LockedOut::At(lock)) => {
+                    if last_probe.elapsed() >= LOCK_PROBE {
+                        last_probe = Instant::now();
+                        match lock_is_free(&lock) {
+                            Some(true) => break Outcome::Restart,
+                            Some(false) => {}
+                            // Cannot probe: the timed retry, as for an unnamed lock.
+                            None if started.elapsed() >= lock_retry => {
+                                lock_retry = (lock_retry * 2).min(LOCK_RETRY_MAX);
+                                break Outcome::Restart;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                Some(LockedOut::Unknown) if started.elapsed() >= lock_retry => {
+                    lock_retry = (lock_retry * 2).min(LOCK_RETRY_MAX);
+                    break Outcome::Restart;
+                }
+                Some(LockedOut::Unknown) => {}
             }
         };
 
@@ -259,6 +316,8 @@ fn spawn_child(
 ) -> std::io::Result<Running> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
+        // The child is THE recorder while the tray runs: its lock holder note says so.
+        .env(RECORDER_ENV, TRAY_RECORDER)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -459,6 +518,86 @@ while :; do sleep 0.05; done
             std::thread::sleep(Duration::from_millis(20));
         }
         sup.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The handoff: a child that lost the history lock to a TUI is NOT restarted while
+    /// the lock is held (no fighting), and is restarted within a couple of seconds of the
+    /// holder releasing it (it used to wait out a fixed 60s). The child carries the
+    /// tray-recorder label in its environment.
+    #[test]
+    fn a_locked_out_child_takes_over_promptly_once_the_lock_frees() {
+        let dir = scratch("sup-handoff");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("history.db.lock");
+        let holder = std::fs::File::create(&lock).unwrap();
+        holder.lock().unwrap();
+        let count = dir.join("count");
+        let env_seen = dir.join("env");
+        let script = format!(
+            "echo x >> '{c}'\necho \"$GPUVIEWER_RECORDER\" > '{e}'\n\
+             echo 'gpuviewer: history persistence disabled (store open failed): another \
+             gpuviewer instance is already recording to {db} (instance lock {l} is held) \
+             — close it, or use --db elsewhere / --no-persist' >&2\n\
+             trap 'exit 0' TERM\necho '{FRAME}'\necho '{FRAME}'\n\
+             while :; do sleep 0.05; done\n",
+            c = count.display(),
+            e = env_seen.display(),
+            db = dir.join("history.db").display(),
+            l = lock.display(),
+        );
+        let bin = fake_gpuviewer(&dir, &script);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let b = bin.clone();
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), move || {
+            Some(b.clone())
+        });
+        wait_for(&status, "locked out", |s| {
+            s.locked_out == Some(LockedOut::At(lock.clone())) && s.frames == 2
+        });
+        assert!(
+            matches!(&status.lock().unwrap().recording, Recording::Off(why)
+            if why.starts_with("another gpuviewer"))
+        );
+        let spawns = || {
+            std::fs::read_to_string(&count)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        // Held: several probe intervals pass without a restart.
+        std::thread::sleep(LOCK_PROBE * 2 + Duration::from_millis(500));
+        assert_eq!(spawns(), 1, "never fights a held lock");
+        assert_eq!(
+            std::fs::read_to_string(&env_seen).unwrap().trim(),
+            TRAY_RECORDER
+        );
+        // The holder exits: the tray's child is restarted promptly.
+        let freed = Instant::now();
+        drop(holder);
+        while spawns() < 2 {
+            assert!(
+                freed.elapsed() < LOCK_PROBE * 3,
+                "no takeover within {:?} of the lock freeing",
+                LOCK_PROBE * 3
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sup.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_probe_sees_held_and_free_locks() {
+        let dir = scratch("probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("x.lock");
+        assert_eq!(lock_is_free(&lock), Some(true), "absent = nobody holds it");
+        let f = std::fs::File::create(&lock).unwrap();
+        f.lock().unwrap();
+        assert_eq!(lock_is_free(&lock), Some(false));
+        drop(f);
+        assert_eq!(lock_is_free(&lock), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

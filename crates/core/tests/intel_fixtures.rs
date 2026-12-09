@@ -1436,3 +1436,68 @@ fn copy_tree(src: &Path, dst: &Path) {
         }
     }
 }
+
+/// Multi-GPU per-pid cache regression (round-1 review), xe dialect: device 1's refresh
+/// (which does not list our pid) must not wipe device 0's CPU baseline, and a pid on both
+/// devices gets ONE CPU reading per tick. The process is THIS test process (CPU% reads
+/// the live `/proc/<pid>/stat`), attached via a scratch fdinfo tree.
+#[test]
+fn two_devices_keep_each_others_cpu_baselines() {
+    let me = std::process::id();
+    let scratch =
+        std::env::temp_dir().join(format!("gpuviewer-intel-two-dev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    for (card, slot) in [("card0", "0000:03:00.0"), ("card1", "0000:04:00.0")] {
+        let dev = scratch.join("sys/class/drm").join(card).join("device");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("vendor"), "0x8086\n").unwrap();
+        std::fs::write(
+            dev.join("uevent"),
+            format!("DRIVER=xe\nPCI_SLOT_NAME={slot}\n"),
+        )
+        .unwrap();
+    }
+    let proc_dir = scratch.join(format!("proc/{me}"));
+    std::fs::create_dir_all(proc_dir.join("fdinfo")).unwrap();
+    std::fs::write(proc_dir.join("comm"), "trainer\n").unwrap();
+    let fd = |pdev: &str| {
+        format!(
+            "drm-driver:\txe\ndrm-pdev:\t{pdev}\ndrm-total-vram0:\t1024 KiB\n\
+             drm-cycles-rcs:\t100\ndrm-total-cycles-rcs:\t1000\ndrm-engine-capacity-rcs:\t1\n"
+        )
+    };
+    std::fs::write(proc_dir.join("fdinfo/5"), fd("0000:03:00.0")).unwrap();
+
+    let spin = |ms: u64| {
+        let t = std::time::Instant::now();
+        let mut x = 0u64;
+        while t.elapsed() < std::time::Duration::from_millis(ms) {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+    };
+    let cpu = |procs: &[gpuviewer_core::ProcessSample]| {
+        procs.iter().find(|p| p.pid == me).map(|p| p.cpu_pct)
+    };
+
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let devs = b.devices();
+    assert_eq!(devs.len(), 2);
+    assert_eq!(cpu(&b.refresh_processes(&devs[0]).unwrap()), Some(None));
+    assert_eq!(cpu(&b.refresh_processes(&devs[1]).unwrap()), None);
+    spin(60);
+    let t2 = cpu(&b.refresh_processes(&devs[0]).unwrap()).flatten();
+    assert!(
+        t2.is_some_and(|p| p > 0.0),
+        "CPU% lost its baseline: {t2:?}"
+    );
+    b.refresh_processes(&devs[1]).unwrap();
+
+    std::fs::write(proc_dir.join("fdinfo/6"), fd("0000:04:00.0")).unwrap();
+    spin(60);
+    let a = cpu(&b.refresh_processes(&devs[0]).unwrap()).flatten();
+    let c = cpu(&b.refresh_processes(&devs[1]).unwrap()).flatten();
+    assert!(a.is_some_and(|p| p > 0.0), "{a:?}");
+    assert_eq!(a, c, "one pid, one tick, one CPU reading");
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}

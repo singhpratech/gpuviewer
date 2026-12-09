@@ -313,7 +313,7 @@
               "type": "null"
             }
           ],
-          "description": "Per-engine busy percent for sources that expose engines separately. null when the source has no per-engine view \u2014 never [] standing in for unknown."
+          "description": "Per-engine busy percent for sources that expose engines separately \u2014 filled today by the Intel backend only (NVIDIA, AMD, WDDM and Apple emit null). null means this source offers no per-engine split here \u2014 never [] standing in for unknown."
         }
       }
     },

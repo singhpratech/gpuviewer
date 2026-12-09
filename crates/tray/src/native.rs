@@ -136,10 +136,10 @@ pub fn run(ctl: Arc<Controller>, term: Arc<AtomicBool>) -> Result<(), String> {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            })) => ctl.open_tui(),
+            })) => ctl.open_viewer(),
             Event::UserEvent(UserEvent::Menu(e)) => {
                 if e.id == *items.open.id() {
-                    ctl.open_tui();
+                    ctl.open_viewer();
                 } else if e.id == *items.pause.id() {
                     ctl.toggle_pause();
                 } else if e.id == *items.autostart.id() {

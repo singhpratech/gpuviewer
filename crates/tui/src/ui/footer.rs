@@ -106,9 +106,18 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
                 Some(ReplayBlock::Unreadable) => " · replay unavailable (history db unreadable)",
                 None => "",
             };
+            // A lock loser records nothing: say who does, so the session never reads as
+            // recording (and the tray handoff is visible where the user looks).
+            let recorder = match shared.recorded_by.as_deref() {
+                Some(r) if r == gpuviewer_history::store::TRAY_RECORDER => {
+                    " · recorded by gpuviewer-tray".to_string()
+                }
+                Some(_) => " · not recording (another gpuviewer holds the history)".to_string(),
+                None => String::new(),
+            };
             format!(
-                " gpuviewer{mock_tag}{paused}{cadence}{hint}  ? help · q quit · p pause · \
-                 r replay · t timeline"
+                " gpuviewer{mock_tag}{paused}{cadence}{hint}{recorder}  ? help · q quit · \
+                 p pause · r replay · t timeline"
             )
         }
     };

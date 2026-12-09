@@ -85,7 +85,18 @@ fn print_stdout(text: &str) {
 
 fn main() -> ExitCode {
     let o = match opts::parse(std::env::args().skip(1)) {
-        Ok(opts::Parsed::Run(o)) => o,
+        // Relative paths are resolved HERE, once: the child, the opened TUI, and the
+        // autostart entry must all name the same files.
+        Ok(opts::Parsed::Run(o)) => match std::env::current_dir() {
+            Ok(cwd) => o.absolutized(&cwd),
+            Err(e) => {
+                if o.db.as_ref().is_some_and(|p| p.is_relative()) {
+                    log!("gpuviewer-tray: cannot resolve a relative --db (no cwd: {e})");
+                    return ExitCode::from(2);
+                }
+                o
+            }
+        },
         Ok(opts::Parsed::Help) => {
             print_stdout(&opts::help_text());
             return ExitCode::SUCCESS;

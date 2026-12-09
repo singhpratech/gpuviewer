@@ -579,7 +579,11 @@ impl SqliteStore {
         match file.try_lock() {
             // Hold the handle: the lock lives exactly as long as this `File` (the store
             // keeps it for the session; drop or process death releases it).
-            Ok(()) => Ok(file),
+            Ok(()) => {
+                let env = std::env::var(RECORDER_ENV).ok();
+                write_lock_holder(db_path, env.as_deref());
+                Ok(file)
+            }
             Err(TryLockError::WouldBlock) => Err(StoreError::Locked {
                 path: db_path.to_path_buf(),
             }),
@@ -1431,6 +1435,52 @@ fn lock_path_for(db_path: &Path) -> PathBuf {
     let mut p = db_path.as_os_str().to_os_string();
     p.push(".lock");
     PathBuf::from(p)
+}
+
+/// The environment variable a supervising process sets on the recorder it starts, so
+/// the lock holder note ([`lock_holder`]) names it. `gpuviewer-tray` sets it to
+/// [`TRAY_RECORDER`] on its `gpuviewer --json` child.
+pub const RECORDER_ENV: &str = "GPUVIEWER_RECORDER";
+/// The holder label of a recorder supervised by gpuviewer-tray.
+pub const TRAY_RECORDER: &str = "gpuviewer-tray";
+
+/// The holder-note sidecar: `<db>.lock.holder`. A SEPARATE file from `<db>.lock`
+/// because Windows' `LockFileEx` locks the whole byte range of the lock file, so a
+/// second process could not even read a note written inside it.
+fn holder_path_for(db_path: &Path) -> PathBuf {
+    let mut p = lock_path_for(db_path).into_os_string();
+    p.push(".holder");
+    PathBuf::from(p)
+}
+
+/// A holder label is a short program name: `[A-Za-z0-9._-]`, at most 40 chars.
+fn sane_label(s: &str) -> Option<&str> {
+    let s = s.trim();
+    (!s.is_empty()
+        && s.len() <= 40
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    .then_some(s)
+}
+
+/// Written right after the instance lock is won: who records into this file
+/// (`$GPUVIEWER_RECORDER`, else "gpuviewer") and its pid. Best-effort — the note only
+/// improves the lock loser's message; the kernel lock remains the whole mechanism.
+pub(crate) fn write_lock_holder(db_path: &Path, label: Option<&str>) {
+    let label = label.and_then(sane_label).unwrap_or("gpuviewer");
+    let _ = std::fs::write(
+        holder_path_for(db_path),
+        format!("{label}\npid {}\n", std::process::id()),
+    );
+}
+
+/// Who holds the recording lock on `db_path`, per the note its holder wrote when it won
+/// the lock. Meaningful only right after a [`StoreError::Locked`] (the note of a holder
+/// that has since exited is stale by construction); `None` when there is no readable,
+/// well-formed note.
+pub fn lock_holder(db_path: &Path) -> Option<String> {
+    let note = std::fs::read_to_string(holder_path_for(db_path)).ok()?;
+    sane_label(note.lines().next()?).map(str::to_string)
 }
 
 /// Percent-encode a filesystem path for a `file:` SQLite URI: `%`, `?`, and `#` would

@@ -65,7 +65,34 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     Ok(Parsed::Run(o))
 }
 
+/// `p` made absolute against `cwd` (unchanged when already absolute).
+fn absolute(p: &Path, cwd: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
 impl Options {
+    /// Resolve the path-valued flags against the tray's own working directory, once, at
+    /// startup. Everything downstream — the child, the TUI opened in a terminal (which
+    /// starts in the HOME directory, not ours), and above all the autostart entry (run at
+    /// login from yet another cwd) — must name the SAME files, or a relative `--db`
+    /// silently splits the recording across files. A bare `--gpuviewer` program name
+    /// (no directory part) stays a PATH lookup, which resolves the same anywhere.
+    pub fn absolutized(mut self, cwd: &Path) -> Self {
+        if let Some(db) = &self.db {
+            self.db = Some(absolute(db, cwd));
+        }
+        if let Some(g) = &self.gpuviewer {
+            if g.components().count() > 1 || g.starts_with(".") {
+                self.gpuviewer = Some(absolute(g, cwd));
+            }
+        }
+        self
+    }
+
     /// Flags shared by the child and the TUI: the same data source and database, so the
     /// TUI's replay reads exactly what the tray records.
     fn source_args(&self) -> Vec<OsString> {
@@ -149,6 +176,28 @@ pub fn resolve_gpuviewer(
     find_in_path(GPUVIEWER_EXE, path_var, exists)
 }
 
+pub const GUI_EXE: &str = if cfg!(windows) {
+    "gpuviewer-gui.exe"
+} else {
+    "gpuviewer-gui"
+};
+
+/// Resolve the desktop GUI for "Open gpuviewer": a sibling of this executable (the
+/// packaged layout), then the first `PATH` hit. `None` = no GUI installed — the caller
+/// falls back to the TUI in a terminal.
+pub fn resolve_gui(
+    self_exe: Option<&Path>,
+    path_var: Option<OsString>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(sibling) = self_exe.and_then(Path::parent).map(|d| d.join(GUI_EXE)) {
+        if exists(&sibling) {
+            return Some(sibling);
+        }
+    }
+    find_in_path(GUI_EXE, path_var, exists)
+}
+
 /// First `PATH` entry containing `program`.
 pub fn find_in_path(
     program: &str,
@@ -221,6 +270,65 @@ mod tests {
         assert!(strs(Options::default().tui_args()).is_empty());
         let o = opts(&["--mock", "--gpuviewer", "/opt/gv"]);
         assert_eq!(strs(o.self_args()), ["--mock", "--gpuviewer", "/opt/gv"]);
+    }
+
+    /// Round-1 regression: a relative `--db`/`--gpuviewer` was written into the autostart
+    /// entry as typed, so the login launch (another cwd) recorded into a different file.
+    #[test]
+    fn relative_paths_are_made_absolute_before_reaching_autostart() {
+        let cwd = if cfg!(windows) {
+            PathBuf::from(r"C:\work")
+        } else {
+            PathBuf::from("/work")
+        };
+        let o = opts(&["--db", "h.db", "--gpuviewer", "bin/gv"]).absolutized(&cwd);
+        let args = o.self_args();
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--db"),
+                cwd.join("h.db").into_os_string(),
+                OsString::from("--gpuviewer"),
+                cwd.join("bin/gv").into_os_string(),
+            ]
+        );
+        for a in [&args[1], &args[3]] {
+            assert!(Path::new(a).is_absolute(), "{a:?}");
+        }
+        // The child and the opened TUI get the same absolute file.
+        assert!(o
+            .child_args(false)
+            .contains(&cwd.join("h.db").into_os_string()));
+        assert!(o.tui_args().contains(&cwd.join("h.db").into_os_string()));
+        // Absolute paths and a bare program name (a PATH lookup) are left alone.
+        let abs = cwd.join("x.db");
+        let o =
+            opts(&["--db", abs.to_str().unwrap(), "--gpuviewer", "gpuviewer"]).absolutized(&cwd);
+        assert_eq!(o.db, Some(abs));
+        assert_eq!(o.gpuviewer, Some(PathBuf::from("gpuviewer")));
+        let o = opts(&["--gpuviewer", "./gv"]).absolutized(&cwd);
+        assert_eq!(o.gpuviewer, Some(cwd.join("./gv")));
+    }
+
+    /// "Open gpuviewer" prefers the GUI next to the tray, then on PATH; none → None (the
+    /// caller falls back to the terminal TUI).
+    #[test]
+    fn gui_resolution_prefers_the_sibling_then_path() {
+        let exe = Path::new("/opt/gv/gpuviewer-tray");
+        let sibling = Path::new("/opt/gv").join(GUI_EXE);
+        let in_path = Path::new("/usr/bin").join(GUI_EXE);
+        let path_var = std::env::join_paths(["/usr/local/bin", "/usr/bin"]).ok();
+        assert_eq!(
+            resolve_gui(Some(exe), path_var.clone(), |_| true),
+            Some(sibling)
+        );
+        let only = |want: PathBuf| move |p: &Path| p == want;
+        assert_eq!(
+            resolve_gui(Some(exe), path_var.clone(), only(in_path.clone())),
+            Some(in_path)
+        );
+        assert_eq!(resolve_gui(Some(exe), path_var, |_| false), None);
+        assert_eq!(resolve_gui(None, None, |_| true), None);
     }
 
     #[test]

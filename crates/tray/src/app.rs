@@ -83,15 +83,40 @@ impl Controller {
         self.with_status(|s| status::tooltip_text(s, now_ms, max_chars))
     }
 
-    /// "Open gpuviewer": the TUI in a terminal. It finds the history lock held by our
-    /// child, runs as the live-only lock loser, and replays the same file read-only.
-    pub fn open_tui(&self) {
-        let r = match resolve_gpuviewer(&self.opts) {
+    /// "Open gpuviewer": the desktop GUI (`gpuviewer-gui` next to this binary, then on
+    /// PATH) when installed, else the TUI in a terminal. Either finds the history lock
+    /// held by our child, runs live-only without competing for it, and replays the same
+    /// file read-only. The viewer gets the same `--mock`/`--db` source flags as the TUI
+    /// (none in the default setup), so it reads exactly what the tray records.
+    pub fn open_viewer(&self) {
+        let gui = opts::resolve_gui(
+            std::env::current_exe().ok().as_deref(),
+            std::env::var_os("PATH"),
+            opts::is_executable,
+        );
+        let r = match viewer_choice(gui, resolve_gpuviewer(&self.opts)) {
+            Viewer::Gui(gui) => {
+                match terminal::spawn(&terminal::gui_plan(&gui, &self.opts.tui_args())) {
+                    Ok(()) => Ok(()),
+                    // A GUI that cannot even start must not leave the click doing nothing.
+                    Err(e) => {
+                        log!("gpuviewer-tray: {e} — opening the terminal TUI instead");
+                        self.open_tui_in_terminal()
+                    }
+                }
+            }
+            Viewer::Tui(_) => self.open_tui_in_terminal(),
+            Viewer::None => Err("neither gpuviewer-gui nor gpuviewer was found".to_string()),
+        };
+        self.note(r);
+    }
+
+    fn open_tui_in_terminal(&self) -> Result<(), String> {
+        match resolve_gpuviewer(&self.opts) {
             None => Err("the gpuviewer binary was not found".to_string()),
             Some(bin) => terminal::plan_for_this_os(&bin, &self.opts.tui_args())
                 .and_then(|plan| terminal::spawn(&plan)),
-        };
-        self.note(r);
+        }
     }
 
     pub fn toggle_pause(&self) {
@@ -130,6 +155,24 @@ impl Controller {
     }
 }
 
+/// What "Open gpuviewer" launches.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Viewer {
+    Gui(PathBuf),
+    Tui(PathBuf),
+    None,
+}
+
+/// The GUI when installed, else the terminal TUI — the GUI is the richer viewer and
+/// needs no terminal emulator.
+pub fn viewer_choice(gui: Option<PathBuf>, tui: Option<PathBuf>) -> Viewer {
+    match (gui, tui) {
+        (Some(g), _) => Viewer::Gui(g),
+        (None, Some(t)) => Viewer::Tui(t),
+        (None, None) => Viewer::None,
+    }
+}
+
 fn resolve_gpuviewer(o: &Options) -> Option<PathBuf> {
     opts::resolve_gpuviewer(
         o.gpuviewer.as_deref(),
@@ -148,4 +191,25 @@ fn self_exe() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
         .unwrap_or_else(|| PathBuf::from("gpuviewer-tray"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Open gpuviewer" prefers the desktop GUI and falls back to the terminal TUI.
+    #[test]
+    fn open_prefers_the_gui_and_falls_back_to_the_tui() {
+        let (g, t) = (
+            PathBuf::from("/b/gpuviewer-gui"),
+            PathBuf::from("/b/gpuviewer"),
+        );
+        assert_eq!(
+            viewer_choice(Some(g.clone()), Some(t.clone())),
+            Viewer::Gui(g.clone())
+        );
+        assert_eq!(viewer_choice(Some(g.clone()), None), Viewer::Gui(g));
+        assert_eq!(viewer_choice(None, Some(t.clone())), Viewer::Tui(t));
+        assert_eq!(viewer_choice(None, None), Viewer::None);
+    }
 }
