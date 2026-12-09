@@ -87,25 +87,27 @@ jobs:
       # files, NDJSON folding) run everywhere; the supervisor tests are unix-only and the
       # registry round trip Windows-only. Guard the count like the fixture suites below:
       # a cfg gate that silently drops the crate's tests must fail, not pass green.
-      # Floor = the smallest per-OS count on 2026-12-09 (Windows: 55; Linux/macOS: 63 — the
-      # eight supervisor tests and the non-UTF-8 autostart refusal are unix-only, the
-      # registry round trip Windows-only; +4 everywhere: the bounded child-line reader).
+      # Floor = the smallest per-OS count on 2026-12-09 after the live-stream fan-out
+      # (Windows: 62; Linux/macOS: 76 — the ten supervisor tests, the five socket
+      # endpoint tests and the non-UTF-8 autostart refusal are unix-only, the registry
+      # round trip Windows-only; the bounded child-line reader's four run everywhere).
       - name: Tray test-count floor
         shell: bash
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-tray -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-tray enumerates $n tests (floor: 55)"
-          if [ "$n" -lt 55 ]; then
-            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 55"
+          echo "gpuviewer-tray enumerates $n tests (floor: 62)"
+          if [ "$n" -lt 62 ]; then
+            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 62"
             exit 1
           fi
 
       # gpuviewer-gui (crates/gui, iced) is likewise a non-default workspace member built,
       # linted and tested by the --workspace steps on every leg; its tests include the
       # headless iced_test snapshot of every screen. Same lying-green guard as the tray.
-      # Floor = the smallest per-OS count on 2026-12-08 after both break-it passes (Windows:
-      # 68; Linux/macOS: 70 — the two fake-child stream tests are unix-only). `--list`
+      # Floor = the smallest per-OS count on 2026-12-09 after the live-stream source
+      # (Windows: 72; Linux/macOS: 83 — the two fake-child stream tests and the nine
+      # socket live-source tests are unix-only). `--list`
       # includes the ignored screenshot dump. The iced build needs no apt packages: winit/wayland/x11/xkbcommon
       # are all dlopen'd (verified building with pkg-config finding nothing).
       - name: GUI test-count floor
@@ -113,9 +115,9 @@ jobs:
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-gui -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-gui enumerates $n tests (floor: 68)"
-          if [ "$n" -lt 68 ]; then
-            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 68"
+          echo "gpuviewer-gui enumerates $n tests (floor: 72)"
+          if [ "$n" -lt 72 ]; then
+            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 72"
             exit 1
           fi
 

@@ -24,6 +24,20 @@ serde_json.workspace = true
 chrono.workspace = true
 iced = { version = "=0.14.0", features = ["canvas", "fira-sans"] }
 
+# The tray's live-stream endpoint (livesource.rs): verifying that the socket/pipe is
+# this user's before trusting what it streams. OS system libraries, not vendor SDKs.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 iced_test = "=0.14.0"
 rusqlite.workspace = true

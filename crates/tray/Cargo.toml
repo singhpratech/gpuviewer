@@ -52,4 +52,15 @@ tao = { version = "=0.37.3", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # "Start at login" = an HKCU\...\Run value. OS system library, not a vendor SDK.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    # The live-stream named pipe (endpoint.rs): per-user security descriptor, overlapped
+    # writes with a timeout. OS system libraries, not a vendor SDK.
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::broadcast::Hub;
 use crate::opts::Options;
 use crate::status::{truncate, Collector, LockedOut, Recording, Status};
 
@@ -84,16 +85,18 @@ pub struct Supervisor {
 
 impl Supervisor {
     /// `resolve` finds the gpuviewer binary (re-run before every spawn, so installing it
-    /// while the tray waits is picked up).
+    /// while the tray waits is picked up). Every NDJSON v1 line the child prints is also
+    /// handed to `hub` (when given), which re-broadcasts it to local viewers.
     pub fn start(
         opts: Options,
         status: Arc<Mutex<Status>>,
+        hub: Option<Arc<Hub>>,
         resolve: impl Fn() -> Option<PathBuf> + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let handle = std::thread::Builder::new()
             .name("supervisor".into())
-            .spawn(move || run(&opts, &status, &rx, &resolve))
+            .spawn(move || run(&opts, &status, hub.as_ref(), &rx, &resolve))
             .expect("spawn supervisor thread");
         Self {
             tx,
@@ -147,6 +150,7 @@ fn wait_cmd(rx: &Receiver<Cmd>, d: Duration, paused: &mut bool) -> bool {
 fn run(
     opts: &Options,
     status: &Arc<Mutex<Status>>,
+    hub: Option<&Arc<Hub>>,
     rx: &Receiver<Cmd>,
     resolve: &dyn Fn() -> Option<PathBuf>,
 ) {
@@ -170,7 +174,7 @@ fn run(
         };
         // Reset BEFORE the spawn: the reader threads start folding lines immediately.
         set(status, |s| s.child_spawned(paused));
-        let mut running = match spawn_child(&bin, &opts.child_args(paused), status) {
+        let mut running = match spawn_child(&bin, &opts.child_args(paused), status, hub) {
             Ok(r) => r,
             Err(e) => {
                 set(status, |s| {
@@ -313,6 +317,7 @@ fn spawn_child(
     bin: &Path,
     args: &[OsString],
     status: &Arc<Mutex<Status>>,
+    hub: Option<&Arc<Hub>>,
 ) -> std::io::Result<Running> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
@@ -340,6 +345,7 @@ fn spawn_child(
 
     if let Some(out) = child.stdout.take() {
         let (status, stop) = (Arc::clone(status), Arc::clone(&stop));
+        let hub = hub.cloned();
         readers.push(std::thread::spawn(move || {
             let mut r = BufReader::new(out);
             let mut line = Vec::new();
@@ -352,7 +358,16 @@ fn spawn_child(
                 match read_line_bounded(&mut r, &mut line, MAX_LINE_BYTES) {
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Line) => {
-                        set(&status, |s| s.apply_line(&String::from_utf8_lossy(&line)))
+                        let mut kind = crate::broadcast::Kind::NotV1;
+                        set(&status, |s| {
+                            kind = s.apply_line(&String::from_utf8_lossy(&line))
+                        });
+                        // Outside the status lock; never blocks (bounded per-viewer
+                        // queues), so a slow viewer can never back-pressure the child.
+                        // An over-long line is never forwarded: it was dropped whole.
+                        if let Some(hub) = &hub {
+                            hub.publish(&line, kind);
+                        }
                     }
                     Ok(LineRead::TooLong(n)) => {
                         let note = too_long_note("stdout", n);
@@ -624,6 +639,7 @@ while :; do sleep 0.05; done
                 ..Default::default()
             },
             Arc::clone(&status),
+            None,
             move || Some(b.clone()),
         );
         wait_for(&status, "recording", |s| s.recording == Recording::On);
@@ -660,7 +676,7 @@ while :; do sleep 0.05; done
         );
         let status = Arc::new(Mutex::new(Status::default()));
         let b = bin.clone();
-        let sup = Supervisor::start(Options::default(), Arc::clone(&status), move || {
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), None, move || {
             Some(b.clone())
         });
         wait_for(&status, "first frame", |s| s.frames == 1);
@@ -697,7 +713,7 @@ while :; do sleep 0.05; done
         );
         let status = Arc::new(Mutex::new(Status::default()));
         let b = bin.clone();
-        let sup = Supervisor::start(Options::default(), Arc::clone(&status), move || {
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), None, move || {
             Some(b.clone())
         });
         wait_for(
@@ -739,7 +755,7 @@ while :; do sleep 0.05; done
         );
         let status = Arc::new(Mutex::new(Status::default()));
         let b = bin.clone();
-        let sup = Supervisor::start(Options::default(), Arc::clone(&status), move || {
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), None, move || {
             Some(b.clone())
         });
         wait_for(&status, "the frames after the junk line", |s| s.frames >= 3);
@@ -769,14 +785,40 @@ while :; do sleep 0.05; done
                 n = MAX_LINE_BYTES + 4096
             ),
         );
+        // A live viewer must see the two frames and nothing of the discarded line.
+        use crate::broadcast::Sink;
+        struct Chan(mpsc::Sender<Vec<u8>>);
+        impl Sink for Chan {
+            fn write_bounded(&mut self, b: &[u8]) -> std::io::Result<()> {
+                self.0
+                    .send(b.to_vec())
+                    .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let hub = Hub::new(b"{\"v\":1,\"type\":\"hello\"}\n".to_vec());
+        let (tx, rx) = mpsc::channel();
+        assert!(hub.subscribe(Chan(tx)));
         let status = Arc::new(Mutex::new(Status::default()));
         let b = bin.clone();
-        let sup = Supervisor::start(Options::default(), Arc::clone(&status), move || {
-            Some(b.clone())
-        });
+        let sup = Supervisor::start(
+            Options::default(),
+            Arc::clone(&status),
+            Some(Arc::clone(&hub)),
+            move || Some(b.clone()),
+        );
         wait_for(&status, "both frames around the long line", |s| {
             s.frames >= 2
         });
+        let seen: Vec<Vec<u8>> = (0..3)
+            .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        assert!(seen[0].starts_with(b"{\"v\":1,\"type\":\"hello\""));
+        assert_eq!(seen[1], format!("{FRAME}\n").into_bytes());
+        assert_eq!(
+            seen[2],
+            format!("{FRAME}\n").into_bytes(),
+            "the over-long line never reaches a viewer"
+        );
         {
             let s = status.lock().unwrap();
             let note = s.notice.as_deref().unwrap_or_default();
@@ -819,7 +861,7 @@ while :; do sleep 0.05; done
         let bin = fake_gpuviewer(&dir, &script);
         let status = Arc::new(Mutex::new(Status::default()));
         let b = bin.clone();
-        let sup = Supervisor::start(Options::default(), Arc::clone(&status), move || {
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), None, move || {
             Some(b.clone())
         });
         wait_for(&status, "locked out", |s| {
@@ -857,6 +899,64 @@ while :; do sleep 0.05; done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One collector, many viewers: the child's NDJSON v1 lines reach a subscribed
+    /// viewer byte for byte (junk does not), a viewer connecting later paints from the
+    /// latest frame at once, and the stop mark is the last line a viewer gets on quit.
+    #[test]
+    fn child_lines_are_rebroadcast_to_viewers_unchanged() {
+        use crate::broadcast::{Hub, Sink};
+        struct Chan(mpsc::Sender<Vec<u8>>);
+        impl Sink for Chan {
+            fn write_bounded(&mut self, b: &[u8]) -> std::io::Result<()> {
+                self.0
+                    .send(b.to_vec())
+                    .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let _serial = serial();
+        let dir = scratch("sup-fanout");
+        let ev = r#"{"v":1,"type":"event","kind":"idle_gap","title":"café"}"#;
+        let stop = r#"{"v":1,"type":"event","kind":"recording_stopped","severity":"info"}"#;
+        let script = format!(
+            "STOP='{stop}'\ntrap 'echo \"$STOP\"; exit 0' TERM\necho '{FRAME}'\necho 'junk'\n\
+             echo '{ev}'\nwhile :; do sleep 0.05; done\n"
+        );
+        let bin = fake_gpuviewer(&dir, &script);
+        let hello = b"{\"v\":1,\"type\":\"hello\"}\n";
+        let hub = Hub::new(hello.to_vec());
+        let (tx, rx) = mpsc::channel();
+        assert!(hub.subscribe(Chan(tx)));
+        let status = Arc::new(Mutex::new(Status::default()));
+        let b = bin.clone();
+        let sup = Supervisor::start(
+            Options::default(),
+            Arc::clone(&status),
+            Some(Arc::clone(&hub)),
+            move || Some(b.clone()),
+        );
+        let next = |rx: &Receiver<Vec<u8>>| {
+            String::from_utf8(rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap()
+        };
+        assert_eq!(next(&rx).as_bytes(), hello);
+        assert_eq!(next(&rx), format!("{FRAME}\n"));
+        assert_eq!(
+            next(&rx),
+            format!("{ev}\n"),
+            "the junk line is not forwarded"
+        );
+        let (tx2, rx2) = mpsc::channel();
+        assert!(hub.subscribe(Chan(tx2)));
+        assert_eq!(next(&rx2).as_bytes(), hello);
+        assert_eq!(next(&rx2), format!("{FRAME}\n"), "latest frame first");
+        sup.shutdown();
+        assert_eq!(
+            next(&rx),
+            format!("{stop}\n"),
+            "the stop mark reaches the viewer"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn lock_probe_sees_held_and_free_locks() {
         let dir = scratch("probe");
@@ -875,7 +975,7 @@ while :; do sleep 0.05; done
     fn a_missing_binary_is_a_stated_failure() {
         let _serial = serial();
         let status = Arc::new(Mutex::new(Status::default()));
-        let sup = Supervisor::start(Options::default(), Arc::clone(&status), || None);
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), None, || None);
         wait_for(
             &status,
             "failed",

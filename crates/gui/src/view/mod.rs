@@ -114,6 +114,23 @@ pub fn header(app: &App) -> El<'_> {
             pal,
         ));
     }
+    // Where the live numbers come from: the tray's collector, or this window's own.
+    if let Some(src) = app
+        .live_source
+        .as_ref()
+        .filter(|_| app.screen != Screen::Replay)
+    {
+        left = left.push(tip(
+            pill(
+                mono_b(src.label(), 11.0, pal.muted),
+                pal.raised,
+                pal.muted,
+                Some(pal.border),
+            ),
+            src.tooltip(),
+            pal,
+        ));
+    }
     if app.screen == Screen::Replay {
         left = left.push(pill(
             mono_b("REPLAY", 11.0, pal.amber),

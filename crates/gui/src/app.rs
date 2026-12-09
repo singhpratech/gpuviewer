@@ -235,6 +235,9 @@ pub struct App {
     pub tray: Option<TrayLaunch>,
     pub autostart: Option<Result<bool, String>>,
     pub child: ChildState,
+    /// Where the live frames come from (the tray's stream or our own child), for the
+    /// header. `None` until the feed has said.
+    pub live_source: Option<crate::livesource::LiveSource>,
     pub notes: Vec<String>,
     pub rec: RecStatus,
     pub range_cache: RangeCache,
@@ -347,6 +350,7 @@ impl App {
             tray: None,
             autostart: None,
             child: ChildState::Detached,
+            live_source: None,
             notes: Vec::new(),
             rec: RecStatus::Unknown,
             range_cache: RangeCache::default(),
@@ -392,6 +396,16 @@ impl App {
                 .opts
                 .child_args(self.interval_ms(), !self.tray_owns_recording()),
             generation: self.child_restart.generation,
+            // While the tray records, its collector is already polling: subscribe to its
+            // stream when it serves this source instead of polling a second time.
+            tray: self
+                .tray_owns_recording()
+                .then(|| crate::livesource::TrayWant {
+                    mock: self.opts.mock,
+                    db: self.db_path.clone(),
+                    default_db: crate::history::default_path(self.opts.mock),
+                    interval_ms: self.interval_ms(),
+                }),
         }
     }
 
@@ -692,6 +706,7 @@ impl App {
 
     fn on_feed(&mut self, f: Feed) -> Task<Message> {
         match f {
+            Feed::Source(src) => self.live_source = Some(src),
             Feed::Started { pid } => {
                 self.child = ChildState::Running(pid);
                 self.child_restart.started_ms = Some(self.now());

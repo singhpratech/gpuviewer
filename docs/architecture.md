@@ -21,10 +21,100 @@ gpuviewer-tui       ratatui — live · overview · timeline · replay, process 
                     story feed + report · demo · export (.gpvr) · view · config
                     (+ --json mode, --once snapshot)
 gpuviewer-tray      tray icon supervising `gpuviewer --json` (reads the NDJSON contract;
-                    ksni on Linux, tray-icon + tao on Windows/macOS)
-gpuviewer-gui       iced desktop app: live data from a `gpuviewer --json --no-persist` child,
+                    ksni on Linux, tray-icon + tao on Windows/macOS); re-broadcasts that
+                    stream to local viewers over a per-user socket / named pipe
+gpuviewer-gui       iced desktop app: live data from the tray's stream when it serves the
+                    same source, else its own `gpuviewer --json --no-persist` child;
                     history read-only; starts gpuviewer-tray, which owns the recording
 ```
+
+## One collector, many viewers
+
+While `gpuviewer-tray` runs, its `gpuviewer --json` child is the only process polling the
+GPUs. The tray re-broadcasts that child's NDJSON v1 lines — byte for byte, never
+re-encoded — to local subscribers, and the desktop app subscribes instead of starting a
+second collector of its own (`crates/tray/src/{broadcast,endpoint}.rs`,
+`crates/gui/src/livesource.rs`).
+
+- **Endpoint.** Linux/macOS: a Unix domain socket, `live.sock` (`live-mock.sock` for a
+  `--mock` tray), in `$XDG_RUNTIME_DIR/gpuviewer/` on Linux when that is set, else in
+  `<temp dir>/gpuviewer-<uid>/` (on macOS `$TMPDIR`, which is already per-user). This is
+  session state, like the tray's instance lock beside it, so it stays out of the
+  history-db resolver and the tray keeps its no-path-dependency rule. Windows: a named pipe,
+  `\\.\pipe\gpuviewer-live-<user SID>[-mock]`.
+- **Handshake.** Every connection starts with one line,
+  `{"v":1,"type":"hello","source":"gpuviewer-tray","version":…,"pid":…,"mock":…,"db":…,"interval_ms":…}`
+  (`db`/`interval_ms` are `null` when the tray uses gpuviewer's defaults). That is an
+  additive v1 line: generic consumers ignore an unknown `"type"`. Next comes the tray's
+  latest frame, so a viewer paints at once instead of waiting up to a backed-off 10 s
+  tick, and then every line as the child prints it.
+- **When the GUI uses it.** Only while the tray owns the recording (the default; the GUI's
+  `--no-tray` keeps its own recording child), and only when the hello matches: the same
+  flavor (simulated vs real — never mixed), the same history database (`db: null` means
+  gpuviewer's default for that flavor, as resolved in the GUI's environment), and a
+  sampling interval at least as fast as the window asks for. Anything else and the window
+  runs its own `--no-persist` child, as before. The header says which: **live via tray**,
+  or **live, own collector**, with a tooltip giving the reason. While on its own child the
+  window probes the endpoint every 5 s (30 s after a mismatch). The GUI starts the tray at
+  boot, so its first seconds run on its own child; it hands over when the tray answers,
+  killing that child (it was `--no-persist`, so nothing is lost) without a restart banner.
+  When the tray's stream ends (the tray quit, or dropped the window as slow) the window
+  reconnects at once, else falls back to its own child. A cached frame the window has
+  already shown is never folded twice.
+- **Back-pressure.** Each subscriber has its own writer thread and a bounded queue (64
+  lines). Publishing is a non-blocking `try_send`. A subscriber whose queue is full is
+  dropped on the spot, and any single write blocked for 5 s ends that subscriber too. A
+  stuck viewer can therefore never stall the tray's stdout reader, and so never the
+  recorder child behind its pipe. A dropped viewer reconnects and repaints from the latest
+  frame. At most 16 viewers are served at once.
+
+**Threat model.** The stream carries what `gpuviewer --json` prints: device telemetry and
+per-process rows, including process names, users, and (redacted) command lines. That
+belongs to the user who runs the tray, and to nobody else on the machine. The design keeps
+it local and per-user, and it refuses to be fooled by another local user:
+
+- *No network.* There is no TCP listener and no address to bind. The Windows pipe sets
+  `PIPE_REJECT_REMOTE_CLIENTS`.
+- *Disclosure to other local users.* Unix: the directory is created 0700 and must be a real
+  directory (not a symlink) owned by the tray's uid. A loose mode on our own directory is
+  tightened, and one owned by anyone else is refused, never used. The socket is chmod 0600,
+  and every accepted peer's uid is checked (`SO_PEERCRED` / `getpeereid`) and refused unless
+  it matches. Windows: the pipe gets an explicit security descriptor. Its owner and its only
+  ACE are the current user's SID. The default named-pipe DACL is not used because it also
+  grants Everyone read access.
+- *Spoofing (a fake tray feeding the window invented numbers).* The GUI checks again from
+  its end before trusting a byte. Unix: the directory must be private and ours, the socket
+  must be a socket owned by our uid, and the server's peer uid must be ours. Windows: the
+  pipe's owner SID must equal ours. A squatter that created the name first owns its own pipe
+  and cannot make us its owner. The tray creates its first instance with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, so on a squatted name it refuses to serve rather than
+  joining someone else's pipe. The GUI opens the pipe at Identification QoS, so a server
+  can never impersonate it.
+- *Stale endpoints.* A crashed tray's socket file is removed by the next tray only when it
+  is a socket owned by us and a connect to it is refused. A live endpoint, or anything that
+  is not a socket, is never touched. The GUI treats a leftover file as "no tray".
+- *Out of scope.* Root/Administrator, and other processes running as the same user, can
+  already read the GPU state and `/proc` directly. The endpoint grants them nothing new.
+  An endpoint-mismatch in the GUI only ever falls back to polling for itself; it never
+  shows another source's data.
+
+**Measured** (2026-12-09). Setup: one Linux laptop with 20 threads and an RTX 4090 Laptop
+GPU; release builds; default 1 s interval; the GUI under Xvfb with a private D-Bus
+session; scratch data and runtime directories. Each run is 30 s of CPU time (utime+stime
+from `/proc`), taken after a 12 s warm-up so the GUI has already handed over to the tray.
+Figures are percent of one core, summed over the tray, its child, the GUI, and the GUI's
+child where one exists:
+
+| run | before (0.3.0 at 61a9ec0) | after |
+|---|---|---|
+| real GPU, run 1 | 12.3% (tray child 5.2, GUI child 5.7, GUI 1.4) | 7.2% (tray child 5.8, GUI 1.5, no GUI child) |
+| real GPU, run 2 | 12.9% (tray child 5.9, GUI child 5.9, GUI 1.1) | 6.7% (tray child 5.8, GUI 0.8, no GUI child) |
+| `--mock` | 1.50% (each child 0.03, GUI 1.4) | 1.53% (tray child 0.07, GUI 1.4) |
+
+With real GPUs the second NVML poller is gone, which saves about 5.5 points of one core.
+With `--mock` the simulated child costs almost nothing, so there is nothing to save, and
+the difference is noise. Other builds were running on the machine at the same time. The
+GUI's own figure is for software rendering under Xvfb.
 
 Built in Rust, with an all-Rust dependency tree apart from the bundled SQLite. Missing
 drivers degrade gracefully, `NOT_SUPPORTED` is a normal per-metric outcome, and the tool

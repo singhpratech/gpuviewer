@@ -14,6 +14,7 @@ mod fmt;
 mod history;
 mod ledger;
 mod live;
+mod livesource;
 mod procs;
 mod record;
 mod settings;

@@ -205,11 +205,30 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   `--autostart on|off|status` edits/prints the login entry and exits (the GUI's "Start at
   login" setting delegates here); it writes the same entry as the menu toggle
   (`app::autostart_command`). The tray passes the viewer it opens only the source flags
-  (`--mock`/`--db`), which the GUI and TUI both accept.
+  (`--mock`/`--db`), which the GUI and TUI both accept. **One collector, many viewers**:
+  `broadcast.rs` re-broadcasts the child's NDJSON v1 lines byte for byte (junk never) to
+  local subscribers — a `hello` handshake line first (source/pid/mock/db/interval; `null`
+  = gpuviewer's default), then the latest frame, then everything after; per-subscriber
+  writer thread + bounded queue (64 lines, 5 s write timeout, ≤16 viewers): a full queue
+  DROPS that viewer, publishing never blocks the reader (and so never the recorder child).
+  `endpoint.rs`: Unix socket `live.sock`/`live-mock.sock` in `$XDG_RUNTIME_DIR/gpuviewer/`
+  (Linux) else `<temp>/gpuviewer-<uid>/` — session state beside the instance lock, NOT the
+  data dir (no history-resolver dependency); dir 0700 + ours (symlink/foreign refused), socket
+  0600, peer uid checked, a stale socket removed only when it is ours and refuses a connect.
+  Windows: `\\.\pipe\gpuviewer-live-<SID>[-mock]` with an explicit owner+DACL = the user
+  SID (the default pipe DACL grants Everyone read), `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+  `PIPE_REJECT_REMOTE_CLIENTS`, overlapped writes. Threat model: `docs/architecture.md`.
 - `crates/gui` — `gpuviewer-gui` (iced `=0.14.0`, not a default member). Same split as the
-  tray: live data = a `gpuviewer --json --no-persist` CHILD parsed as NDJSON v1 (`wire.rs`;
-  static facts come from the additive per-device `info` object); recording = the tray,
-  started detached at boot (`--no-tray` or the setting → the child records instead).
+  tray: live data = NDJSON v1 (`wire.rs`; static facts come from the additive per-device
+  `info` object) from `livesource.rs` — the tray's re-broadcast when its `hello` matches
+  (same mock flavor, same db, tray interval ≤ ours; endpoint verified ours from this end
+  too: private dir, our-uid socket + peer uid / pipe owner SID, Identification QoS), else a
+  `gpuviewer --json --no-persist` CHILD; while on the child it probes every 5 s (30 s after
+  a mismatch) and hands over (kills the no-persist child, no restart banner); a tray stream
+  that ends reconnects at once, else falls back. Header pill: "live via tray" / "live, own
+  collector" + reason (`Feed::Source`). Endpoint naming mirrors the tray's (mirrored pinned
+  tests). Recording = the tray, started detached at boot (`--no-tray` or the setting → the
+  child records instead, and the tray stream is never used).
   History screens open the db READ-ONLY via `gpuviewer_history` (`history.rs`) and load
   into `App` in `update` — views never query. Report/export shell out to `gpuviewer
   report --json` / `gpuviewer export`. Pure modules (`why.rs` banner logic, `ledger.rs`,
@@ -291,7 +310,8 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 - **Workspace of three crates + two process frontends**: `gpuviewer-core` (collection),
   `gpuviewer-history` (rings + SQLite), frontend (`gpuviewer-tui`, ratatui 0.30), plus
   `gpuviewer-tray` and `gpuviewer-gui` — separate processes that get LIVE data from a
-  `gpuviewer --json` child over NDJSON v1, never a library link to the collector (keeps GUI
+  `gpuviewer --json` child over NDJSON v1 (the GUI preferably from the TRAY's child via its
+  local re-broadcast — one collector, many viewers), never a library link to the collector (keeps GUI
   deps out of the TUI and the collector in one place). **The tray is THE recorder** while it
   runs (its child persists; the GUI's child runs `--no-persist`, so closing the window never
   stops recording); the GUI reads history READ-ONLY through `gpuviewer-history` and never
@@ -435,14 +455,18 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   and (linux) a TUI whose pty hangs up exiting 0 with its stop mark. Keep new CLI surfaces
   covered there. `src/torture.rs` (cfg(test)) renders every surface at 1×1…220×70 with
   0/1/3/16 devices and mashes 100k seeded keys and mouse events against mode invariants.
-- The tray (`crates/tray`, 63 tests on Linux/macOS, 55 on Windows; the child's stdout/stderr
-  lines are capped at `MAX_LINE_BYTES` = 1 MiB — longer ones are discarded with a note): tooltip honesty,
+- The tray (`crates/tray`, 76 tests on Linux/macOS, 62 on Windows; the child's stdout/stderr
+  lines are capped at `MAX_LINE_BYTES` = 1 MiB — longer ones are discarded with a note and
+  never forwarded to viewers): tooltip honesty,
   terminal order, autostart files + the AppImage `--tray` entry, single-instance lock,
-  NDJSON folding, icon pixels, and (unix) the supervisor against a fake gpuviewer script
+  NDJSON folding, icon pixels, broadcast fan-out (0/1/3 viewers, slow viewer dropped,
+  reconnect), (unix) the socket endpoint (0700/0600, stale-socket cleanup, live endpoint
+  never stolen, end-to-end over a real socket), and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
   flake — any new test that execs a file it just wrote needs the same care).
-- The GUI (`crates/gui`, 70 tests on Linux/macOS, 68 on Windows — `--list` counts the
-  ignored screenshot dump): NDJSON folding, ledger, chart geometry, banner logic,
+- The GUI (`crates/gui`, 83 tests on Linux/macOS, 72 on Windows — `--list` counts the
+  ignored screenshot dump): NDJSON folding, live source (hello match rules, foreign/loose
+  endpoints refused, flavor-mismatch fallback, own-child→tray handover and back), ledger, chart geometry, banner logic,
   settings/CLI, recording-pill holder wording, the window id vs the launcher entry, an
   iced_test snapshot of every screen, and `torture.rs` (every screen at 1×1/320×240/
   1440×980/3840×2160 with 0/1/16 hostile devices over seeded/missing/corrupt/foreign dbs;
@@ -496,8 +520,8 @@ GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
 lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 40,
 intel_fixtures 53, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
-every leg checks the tray's test count ≥ 55 and the GUI's ≥ 68 (the Windows counts;
-Linux/macOS enumerate 63 and 70); the macOS leg also runs `apple_backend_real` as its own
+every leg checks the tray's test count ≥ 62 and the GUI's ≥ 72 (the Windows counts;
+Linux/macOS enumerate 76 and 83); the macOS leg also runs `apple_backend_real` as its own
 `--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them
 without a recorded reason. The manual-only `macos-probe` job lives in
 its **own** workflow, `.github/workflows/macos-probe.yml` (workflow_dispatch) — it was moved

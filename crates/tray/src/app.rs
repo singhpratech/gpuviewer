@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::broadcast::{self, Hub};
 use crate::opts::{self, Options};
 use crate::status::{self, IconState, Status};
 use crate::supervisor::Supervisor;
-use crate::{autostart, terminal};
+use crate::{autostart, endpoint, terminal};
 
 /// How often the frontends refresh tooltip and icon.
 pub const REFRESH: std::time::Duration = std::time::Duration::from_secs(2);
@@ -28,6 +29,9 @@ pub struct Controller {
     pub opts: Options,
     pub status: Arc<Mutex<Status>>,
     supervisor: Mutex<Option<Supervisor>>,
+    /// The local live-stream endpoint viewers subscribe to (`None` when it could not be
+    /// opened — the tray still records; viewers then run their own collector).
+    endpoint: Mutex<Option<endpoint::Server>>,
     paused: AtomicBool,
     autostart: AtomicBool,
 }
@@ -40,17 +44,37 @@ pub fn now_ms() -> u64 {
 }
 
 impl Controller {
-    /// Start supervising the recorder child.
+    /// Start supervising the recorder child, and serve its stream to local viewers.
     pub fn start(opts: Options) -> Arc<Self> {
         let status = Arc::new(Mutex::new(Status::default()));
+        let hub = Hub::new(broadcast::hello_line(
+            std::process::id(),
+            opts.mock,
+            opts.db.as_deref(),
+            opts.interval_ms,
+        ));
+        let server = match endpoint::serve_default(&hub, opts.mock) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log!(
+                    "gpuviewer-tray: not serving the live stream to viewers ({e}); \
+                     they will run their own collector"
+                );
+                None
+            }
+        };
         let o = opts.clone();
-        let supervisor = Supervisor::start(opts.clone(), Arc::clone(&status), move || {
-            resolve_gpuviewer(&o)
-        });
+        let supervisor = Supervisor::start(
+            opts.clone(),
+            Arc::clone(&status),
+            server.is_some().then_some(hub),
+            move || resolve_gpuviewer(&o),
+        );
         Arc::new(Self {
             opts,
             status,
             supervisor: Mutex::new(Some(supervisor)),
+            endpoint: Mutex::new(server),
             paused: AtomicBool::new(false),
             autostart: AtomicBool::new(autostart::is_enabled()),
         })
@@ -153,6 +177,15 @@ impl Controller {
             .take();
         if let Some(s) = sup {
             s.shutdown();
+        }
+        // After the child: its stop mark is the last line viewers receive.
+        let ep = self
+            .endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(ep) = ep {
+            ep.stop();
         }
     }
 }
