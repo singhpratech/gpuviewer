@@ -32,6 +32,8 @@ impl Sig {
 }
 
 /// What happened, phrased for the footer notice.
+// Every variant but Unsupported is built only by the Linux signal path.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Sent,

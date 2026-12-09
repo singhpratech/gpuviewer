@@ -24,6 +24,8 @@
 //! pipe owner SID = ours (Windows).
 
 use std::io::{BufRead, BufReader, Read};
+// `Path` is used by the unix socket client and the tests only.
+#[cfg_attr(windows, allow(unused_imports))]
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +47,8 @@ pub const PROBE_EVERY: Duration = Duration::from_secs(5);
 /// subscriber thread.
 pub const PROBE_AFTER_MISMATCH: Duration = Duration::from_secs(30);
 /// The handshake must arrive this fast (the tray sends it on accept).
+// The named-pipe client on Windows has no read timeout to set.
+#[cfg_attr(windows, allow(dead_code))]
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const HELLO_MAX_BYTES: u64 = 64 * 1024;
 
