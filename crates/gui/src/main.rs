@@ -12,6 +12,7 @@ mod chart;
 mod cli;
 mod fmt;
 mod history;
+mod icon;
 mod ledger;
 mod live;
 mod livesource;
@@ -19,6 +20,7 @@ mod procs;
 mod record;
 mod settings;
 mod theme;
+mod trayctl;
 mod view;
 mod why;
 mod wire;
@@ -53,28 +55,95 @@ fn main() {
             );
         }
     }
+    // No display: say so and exit 1 BEFORE iced (whose event-loop creation panics).
+    if let Some(why) = display_problem(|k| std::env::var_os(k)) {
+        no_window(&why);
+    }
     let mut fonts: Vec<std::borrow::Cow<'static, [u8]>> = Vec::new();
     for f in view::widgets::FONT_BYTES {
         fonts.push(std::borrow::Cow::Borrowed(f));
     }
-    let result = iced::application(move || App::boot(opts.clone()), App::update, view::view)
-        .title(title)
-        .subscription(App::subscription)
-        .theme(|a: &App| Some(a.pal().iced_theme()))
-        .default_font(view::widgets::SANS)
-        .settings(iced::Settings {
-            fonts,
-            default_font: view::widgets::SANS,
-            antialiasing: true,
-            ..Default::default()
-        })
-        .window(window_settings())
-        .antialiasing(true)
-        .run();
-    if let Err(e) = result {
-        eprintln!("gpuviewer-gui: {e}");
-        std::process::exit(1);
+    // A display that is named but unreachable (a dead X server, a stale socket) only
+    // shows when winit tries it, and iced turns that error into a panic
+    // (`expect("Create event loop")`) before anything else runs. Catch exactly that one
+    // and report it as the clear error it is; any other panic keeps its normal course.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !is_event_loop_failure(&panic_text(info.payload())) {
+            default_hook(info);
+        }
+    }));
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        iced::application(move || App::boot(opts.clone()), App::update, view::view)
+            .title(title)
+            .subscription(App::subscription)
+            .theme(|a: &App| Some(a.pal().iced_theme()))
+            .default_font(view::widgets::SANS)
+            .settings(iced::Settings {
+                fonts,
+                default_font: view::widgets::SANS,
+                antialiasing: true,
+                ..Default::default()
+            })
+            .window(window_settings())
+            .antialiasing(true)
+            .run()
+    }));
+    match run {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            eprintln!("gpuviewer-gui: {e}");
+            std::process::exit(1);
+        }
+        Err(payload) => {
+            let text = panic_text(payload.as_ref());
+            if is_event_loop_failure(&text) {
+                let detail = text
+                    .trim_start_matches("Create event loop")
+                    .trim_start_matches(": ");
+                no_window(&format!("the display could not be opened ({detail})"));
+            }
+            std::panic::resume_unwind(payload);
+        }
     }
+}
+
+/// Exit 1 with a clear "no window possible" message (and the terminal alternative).
+fn no_window(why: &str) -> ! {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "gpuviewer-gui: cannot open a window: {why}\n\
+         gpuviewer-gui needs a graphical session (X11 or Wayland). Without one, use the \
+         terminal UI: gpuviewer"
+    );
+    std::process::exit(1);
+}
+
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// iced_winit's `expect("Create event loop")`: the display could not be opened.
+fn is_event_loop_failure(panic: &str) -> bool {
+    panic.starts_with("Create event loop")
+}
+
+/// On X11/Wayland platforms, the reason no display can be reached from the
+/// environment alone (none of the variables winit looks for is set); `None` = try.
+/// macOS and Windows always have their window server.
+fn display_problem(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
+    if cfg!(any(windows, target_os = "macos")) {
+        return None;
+    }
+    let set = |k: &str| get(k).is_some_and(|v| !v.is_empty());
+    if set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET") || set("DISPLAY") {
+        return None;
+    }
+    Some("no display — neither WAYLAND_DISPLAY nor DISPLAY is set".into())
 }
 
 /// The X11 WM_CLASS / Wayland app_id. iced sets it from `application_id` verbatim, and an
@@ -88,6 +157,7 @@ fn window_settings() -> iced::window::Settings {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut w = iced::window::Settings {
         size: iced::Size::new(1440.0, 940.0),
+        icon: icon::window_icon(),
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
@@ -126,5 +196,42 @@ mod main_tests {
             super::window_settings().platform_specific.application_id,
             super::APP_ID
         );
+        assert!(
+            super::window_settings().icon.is_some(),
+            "the window carries the app icon"
+        );
+    }
+
+    /// Review regression: with no display the window panicked (iced's
+    /// `expect("Create event loop")`, exit 101). The environment check names the cause;
+    /// the panic text is recognized for a display that is set but unreachable.
+    #[test]
+    fn no_display_is_detected_before_iced() {
+        use std::ffi::OsString;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| OsString::from(*v))
+            }
+        };
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(super::display_problem(env(&[])), None);
+        } else {
+            assert!(super::display_problem(env(&[])).is_some());
+            assert!(
+                super::display_problem(env(&[("DISPLAY", ""), ("WAYLAND_DISPLAY", "")])).is_some()
+            );
+            assert_eq!(super::display_problem(env(&[("DISPLAY", ":0")])), None);
+            assert_eq!(
+                super::display_problem(env(&[("WAYLAND_DISPLAY", "wayland-0")])),
+                None
+            );
+        }
+        assert!(super::is_event_loop_failure(
+            "Create event loop: Os(OsError { error: Misc(\"neither WAYLAND_DISPLAY nor DISPLAY\") })"
+        ));
+        assert!(!super::is_event_loop_failure("index out of bounds"));
     }
 }

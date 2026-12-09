@@ -63,6 +63,63 @@ impl Range {
     }
 }
 
+/// A reading the main chart can plot. The legend chips toggle them; the sparkline strip
+/// promotes one to be the only series.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Metric {
+    Util,
+    Vram,
+    Power,
+    Temp,
+    Clock,
+    Fan,
+}
+
+impl Metric {
+    pub const ALL: [Metric; 6] = [
+        Metric::Util,
+        Metric::Vram,
+        Metric::Power,
+        Metric::Temp,
+        Metric::Clock,
+        Metric::Fan,
+    ];
+
+    fn bit(self) -> u8 {
+        1 << Metric::ALL.iter().position(|&m| m == self).unwrap_or(0)
+    }
+}
+
+/// Which readings the main chart plots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown(u8);
+
+impl Default for Shown {
+    /// Utilization and VRAM: the questions people open a GPU monitor with.
+    fn default() -> Self {
+        Shown(Metric::Util.bit() | Metric::Vram.bit())
+    }
+}
+
+impl Shown {
+    pub fn has(self, m: Metric) -> bool {
+        self.0 & m.bit() != 0
+    }
+
+    pub fn toggle(&mut self, m: Metric) {
+        self.0 ^= m.bit();
+    }
+
+    pub fn only(m: Metric) -> Shown {
+        Shown(m.bit())
+    }
+
+    /// The single series on, if exactly one is.
+    pub fn sole(self) -> Option<Metric> {
+        (self.0.count_ones() == 1).then(|| Metric::ALL.into_iter().find(|&m| self.has(m)))?
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcTab {
     Running,
@@ -118,6 +175,20 @@ pub enum Message {
     Nav(Screen),
     SelectDevice(usize),
     Range(Range),
+    /// A legend chip: show/hide that series in the main chart.
+    ToggleSeries(Metric),
+    /// A sparkline: make that reading the main chart's only series.
+    Promote(Metric),
+    /// The device rail's chevron; `narrow` = the window is below the auto-collapse width
+    /// (the toggle then opens the rail for this session instead of changing the setting).
+    ToggleRail {
+        narrow: bool,
+    },
+    ToggleDrawer,
+    /// Quit the running gpuviewer-tray (Settings offers it when recording is set to this
+    /// window but a tray still records).
+    QuitTray,
+    TrayQuit(Result<(), String>),
     ProcTab(ProcTab),
     Filter(String),
     Sort(Col),
@@ -251,6 +322,14 @@ pub struct App {
     last_db_poll: u64,
     /// Restarting a live child that died (the tray's policy, mirrored).
     pub child_restart: ChildRestart,
+    /// Which readings the main chart plots.
+    pub shown: Shown,
+    /// The device rail opened by hand on a window too narrow for it (this session only).
+    pub rail_narrow_open: bool,
+    /// The tray's instance lock (set at boot; `None` = never probed — tests).
+    pub tray_lock: Option<PathBuf>,
+    /// Whether a gpuviewer-tray runs, from the last probe of its lock.
+    pub tray_state: Option<crate::trayctl::TrayState>,
 }
 
 /// The live child's restart policy: a child that ended — crashed, or never started — is
@@ -302,18 +381,13 @@ impl App {
         app.gpuviewer_bin = cli::resolve_gpuviewer(&app.opts);
         app.tray_bin = cli::resolve_tray();
         app.child = ChildState::Starting;
+        app.tray_lock = Some(crate::trayctl::default_lock_path(app.opts.mock));
+        app.probe_tray();
         app.open_db();
         let mut tasks =
             vec![iced::system::theme().map(|m| Message::SystemDark(m == iced::theme::Mode::Dark))];
         if app.tray_owns_recording() {
-            let (bin, args) = (
-                app.tray_bin.clone(),
-                app.opts.tray_args(app.gpuviewer_bin.as_deref()),
-            );
-            tasks.push(Task::perform(
-                procs::blocking(move || Ok(procs::launch_tray(bin, args))),
-                |r| Message::TrayLaunched(r.unwrap_or_else(TrayLaunch::Failed)),
-            ));
+            tasks.push(app.launch_tray_task());
         }
         if let Some(bin) = app.tray_bin.clone() {
             let src = app.opts.source_args();
@@ -365,7 +439,43 @@ impl App {
             fixed_now: None,
             last_db_poll: 0,
             child_restart: ChildRestart::default(),
+            shown: Shown::default(),
+            rail_narrow_open: false,
+            tray_lock: None,
+            tray_state: None,
         }
+    }
+
+    /// Start the recording tray in the background (see [`procs::launch_tray`]).
+    fn launch_tray_task(&self) -> Task<Message> {
+        let (bin, args) = (
+            self.tray_bin.clone(),
+            self.opts.tray_args(self.gpuviewer_bin.as_deref()),
+        );
+        let log = self
+            .tray_lock
+            .as_deref()
+            .map(crate::trayctl::launch_log_path);
+        Task::perform(
+            procs::blocking(move || Ok(procs::launch_tray(bin, args, log))),
+            |r| Message::TrayLaunched(r.unwrap_or_else(TrayLaunch::Failed)),
+        )
+    }
+
+    /// Re-probe whether a gpuviewer-tray runs (its instance lock is held).
+    pub fn probe_tray(&mut self) {
+        if let Some(l) = &self.tray_lock {
+            self.tray_state = Some(crate::trayctl::probe(l));
+        }
+    }
+
+    /// A tray is recording in the background although this window was told to record
+    /// itself: the settings text and the rail note must say so.
+    pub fn tray_running(&self) -> bool {
+        matches!(
+            self.tray_state,
+            Some(crate::trayctl::TrayState::Running { .. })
+        )
     }
 
     pub fn now(&self) -> u64 {
@@ -516,6 +626,7 @@ impl App {
                 let now = self.now();
                 if now.saturating_sub(self.last_db_poll) >= 10_000 {
                     self.last_db_poll = now;
+                    self.probe_tray();
                     self.refresh_rec_status();
                     if self.screen == Screen::Live {
                         self.refresh_range(false);
@@ -557,6 +668,49 @@ impl App {
             Message::Range(r) => {
                 self.range = r;
                 self.refresh_range(true);
+            }
+            Message::ToggleSeries(m) => self.shown.toggle(m),
+            Message::Promote(m) => self.shown = Shown::only(m),
+            Message::ToggleRail { narrow } => {
+                if narrow {
+                    self.rail_narrow_open = !self.rail_narrow_open;
+                } else {
+                    self.settings.rail_collapsed = !self.settings.rail_collapsed;
+                    self.save_settings();
+                }
+            }
+            Message::ToggleDrawer => {
+                self.settings.drawer_open = !self.settings.drawer_open;
+                self.save_settings();
+            }
+            Message::QuitTray => {
+                let Some(lock) = self.tray_lock.clone() else {
+                    return Task::none();
+                };
+                return Task::perform(
+                    procs::blocking(move || {
+                        crate::trayctl::quit(&lock)?;
+                        // Its clean stop writes the recording's tail first: give it a
+                        // moment before the re-probe says whether it is gone.
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        Ok(())
+                    }),
+                    Message::TrayQuit,
+                );
+            }
+            Message::TrayQuit(r) => {
+                self.probe_tray();
+                let now = self.now();
+                self.toast = Some(match r {
+                    Ok(()) if self.tray_running() => (
+                        "gpuviewer-tray was asked to quit and is still finishing.".into(),
+                        false,
+                        now,
+                    ),
+                    Ok(()) => ("gpuviewer-tray quit.".into(), false, now),
+                    Err(e) => (format!("Could not quit gpuviewer-tray: {e}"), true, now),
+                });
+                self.refresh_rec_status();
             }
             Message::ProcTab(t) => self.proc_tab = t,
             Message::Filter(f) => self.filter = f,
@@ -671,15 +825,9 @@ impl App {
             Message::SetKeepTray(on) => {
                 self.settings.keep_tray = on;
                 self.save_settings();
+                self.probe_tray();
                 if self.tray_owns_recording() && !matches!(self.child, ChildState::Detached) {
-                    let (bin, args) = (
-                        self.tray_bin.clone(),
-                        self.opts.tray_args(self.gpuviewer_bin.as_deref()),
-                    );
-                    return Task::perform(
-                        procs::blocking(move || Ok(procs::launch_tray(bin, args))),
-                        |r| Message::TrayLaunched(r.unwrap_or_else(TrayLaunch::Failed)),
-                    );
+                    return self.launch_tray_task();
                 }
             }
             Message::SetAutostart(on) => {
@@ -695,7 +843,16 @@ impl App {
             }
             Message::Autostart(r) => self.autostart = Some(r),
             Message::TrayLaunched(t) => {
+                if let TrayLaunch::Failed(e) = &t {
+                    // Visible, not only in the recording pill's tooltip: nothing records.
+                    self.toast = Some((
+                        format!("The recording tray did not start: {e}"),
+                        true,
+                        self.now(),
+                    ));
+                }
                 self.tray = Some(t);
+                self.probe_tray();
                 self.refresh_rec_status();
             }
             Message::Key(k) => return self.on_key(k),

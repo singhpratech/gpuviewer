@@ -50,6 +50,8 @@ pub struct Pal {
     pub amber_border: Color,
     pub green: Color,
     pub purple: Color,
+    /// Fan (teal).
+    pub cyan: Color,
     pub link: Color,
     pub primary: Color,
 }
@@ -74,6 +76,7 @@ impl Pal {
         amber_border: hex(0x9e6a03),
         green: hex(0x3fb950),
         purple: hex(0xbc8cff),
+        cyan: hex(0x39c5cf),
         link: hex(0x58a6ff),
         primary: hex(0x1f6feb),
     };
@@ -97,6 +100,7 @@ impl Pal {
         amber_border: hex(0xbf8700),
         green: hex(0x1a7f37),
         purple: hex(0x8250df),
+        cyan: hex(0x1b7c83),
         link: hex(0x0969da),
         primary: hex(0x0969da),
     };
@@ -310,6 +314,53 @@ impl Pal {
                 color: if selected { p.util } else { p.border },
                 width: 1.0,
                 radius: 10.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A legend chip / sparkline tile: `on` = its series is in the main chart.
+    pub fn chip(&self, on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+        let p = *self;
+        move |_, status| button::Style {
+            background: Some(Background::Color(if on {
+                p.raised
+            } else if matches!(status, button::Status::Hovered) {
+                Pal::alpha(p.raised, 0.5)
+            } else {
+                p.bg
+            })),
+            text_color: p.text,
+            border: Border {
+                color: if on {
+                    if p.dark {
+                        hex(0x444c56)
+                    } else {
+                        hex(0xafb8c1)
+                    }
+                } else {
+                    p.border
+                },
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The device rail's ground (a shade off the window ground, like the mockup).
+    pub fn rail(&self) -> impl Fn(&Theme) -> container::Style {
+        let p = *self;
+        move |_| container::Style {
+            background: Some(Background::Color(if p.dark {
+                hex(0x0f141a)
+            } else {
+                hex(0xf0f3f6)
+            })),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 0.0.into(),
             },
             ..Default::default()
         }

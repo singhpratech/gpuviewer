@@ -139,17 +139,24 @@ pub enum TrayLaunch {
 }
 
 /// Start `gpuviewer-tray` detached (own process group, no inherited stdio) so it outlives
-/// this window. Its single-instance lock turns a duplicate launch into a quick exit 1,
-/// which is how "already running" is told apart from "started". Blocks ≤ ~1.5 s.
-pub fn launch_tray(bin: Option<PathBuf>, args: Vec<String>) -> TrayLaunch {
+/// this window. Its single-instance lock turns a duplicate launch into a quick exit with
+/// [`TRAY_ALREADY_RUNNING_EXIT`](crate::trayctl::TRAY_ALREADY_RUNNING_EXIT) — only that
+/// status means "already running"; any other early exit is a failure, quoted from the
+/// tray's stderr. Its stderr goes to `log` (a file: a pipe would break under the tray
+/// once this window closed). Blocks ≤ ~1.5 s.
+pub fn launch_tray(bin: Option<PathBuf>, args: Vec<String>, log: Option<PathBuf>) -> TrayLaunch {
     let Some(bin) = bin else {
         return TrayLaunch::NotFound;
     };
+    let stderr = log
+        .as_deref()
+        .and_then(|p| std::fs::File::create(p).ok())
+        .map_or_else(Stdio::null, Stdio::from);
     let mut cmd = command(&bin);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -168,8 +175,26 @@ pub fn launch_tray(bin: Option<PathBuf>, args: Vec<String>) -> TrayLaunch {
     let deadline = Instant::now() + Duration::from_millis(1500);
     loop {
         match child.try_wait() {
-            Ok(Some(s)) if s.code() == Some(1) => return TrayLaunch::AlreadyRunning,
-            Ok(Some(s)) => return TrayLaunch::Failed(format!("gpuviewer-tray exited ({s})")),
+            Ok(Some(s)) if s.code() == Some(crate::trayctl::TRAY_ALREADY_RUNNING_EXIT) => {
+                return TrayLaunch::AlreadyRunning
+            }
+            Ok(Some(s)) => {
+                let why = log
+                    .as_deref()
+                    .and_then(|p| std::fs::read(p).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .and_then(|t| {
+                        t.lines()
+                            .rev()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(|l| l.trim_start_matches("gpuviewer-tray: ").to_string())
+                    });
+                return TrayLaunch::Failed(match why {
+                    Some(w) => format!("gpuviewer-tray exited ({s}): {w}"),
+                    None => format!("gpuviewer-tray exited ({s})"),
+                });
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => break,
             Err(e) => return TrayLaunch::Failed(e.to_string()),
@@ -232,7 +257,7 @@ mod tests {
         };
         let first = iced::futures::executor::block_on(child_stream(&spec).next());
         assert!(matches!(first, Some(Feed::Failed(m)) if m.contains("not found")));
-        assert_eq!(launch_tray(None, vec![]), TrayLaunch::NotFound);
+        assert_eq!(launch_tray(None, vec![], None), TrayLaunch::NotFound);
         let bad = ChildSpec {
             bin: Some(PathBuf::from("/definitely/not/here/gpuviewer")),
             args: vec![],
@@ -301,6 +326,67 @@ mod tests {
         });
         let exit = exit.expect("exit reported");
         assert!(exit.contains("exited"), "{exit}");
+    }
+
+    /// Write an executable script through `sh` (never an fd of this process — see
+    /// `fake_child_streams_lines_then_reports_its_exit`).
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join(name);
+        let mut w = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\"", "sh"])
+            .arg(&p)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            w.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        }
+        assert!(w.wait().unwrap().success());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// Review regression: every exit 1 read as "a tray is already running" — a tray that
+    /// crashed at start (no tray host, bad flag) left the GUI claiming the tray records.
+    /// Only the tray's dedicated already-running status means that; anything else is a
+    /// failure quoting the tray's own stderr.
+    #[cfg(unix)]
+    #[test]
+    fn launch_tray_tells_already_running_from_a_failure() {
+        let dir = std::env::temp_dir().join(format!("gpuviewer-gui-tray-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("tray.log");
+        let busy = script(
+            &dir,
+            "busy-tray",
+            "#!/bin/sh\necho 'gpuviewer-tray: another gpuviewer-tray is already running' >&2\nexit 3\n",
+        );
+        assert_eq!(
+            launch_tray(Some(busy), vec![], Some(log.clone())),
+            TrayLaunch::AlreadyRunning
+        );
+        let broken = script(
+            &dir,
+            "broken-tray",
+            "#!/bin/sh\necho 'gpuviewer-tray: no StatusNotifier host on the session bus' >&2\nexit 1\n",
+        );
+        match launch_tray(Some(broken), vec![], Some(log.clone())) {
+            TrayLaunch::Failed(m) => {
+                assert!(m.contains("no StatusNotifier host"), "{m}");
+                assert!(!m.contains("gpuviewer-tray: no"), "prefix trimmed: {m}");
+            }
+            other => panic!("exit 1 is a failure, not {other:?}"),
+        }
+        let silent = script(&dir, "silent-tray", "#!/bin/sh\nexit 2\n");
+        assert!(matches!(
+            launch_tray(Some(silent), vec![], None),
+            TrayLaunch::Failed(m) if m.contains("exited")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Break-it regression: one non-UTF-8 line on the child's stdout ended the reader

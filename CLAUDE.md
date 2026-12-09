@@ -244,6 +244,19 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
   `docs/packaging/gpuviewer.desktop` (pinned by a test). Release builds on Windows are
   `windows_subsystem = "windows"`; children spawn with `CREATE_NO_WINDOW`. The iced stack
   needs no build-time system packages (X11/Wayland/xkbcommon are dlopen'd).
+  Live/replay layout (`view/dashboard.rs`): a device rail (collapsible, persisted as
+  `device_rail`; auto-collapses below 900 px), ONE hero chart whose legend chips are the
+  readings and the series toggles (each series on its own scale; a second distinct scale
+  gets the right axis), a sparkline strip that promotes a metric to the sole series, and a
+  "Processes & events" drawer (persisted as `drawer`). No display = a clear error, exit 1
+  (env precheck + catching iced's `expect("Create event loop")` panic only). The tray
+  exits **3** for "already running" (`instance::ALREADY_RUNNING_EXIT`, mirrored and
+  pinned in `trayctl.rs`); any other tray exit is a visible failure quoting the tray's
+  log line. `trayctl` probes the tray's instance lock + `.pid` note so Settings tells the
+  truth when the tray records although "Keep recording in the tray" is Off (unix offers
+  Quit = SIGTERM after a `/proc` comm check; Windows points at the tray menu). The window
+  icon is rasterized from the mark's geometry (`icon.rs`); gui and tray `build.rs` embed
+  the .exe icon like `crates/tui/build.rs`.
 - `crates/tui` — `collector.rs` (Engine = tick loop shared by TUI thread and `--json` mode,
   adaptive backoff, collector self-honesty events incl. device-lost/returned and recording
   start/stop session marks), `app.rs` (**three** modes: live, scroll-back replay with
@@ -464,9 +477,11 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   never stolen, end-to-end over a real socket), and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
   flake — any new test that execs a file it just wrote needs the same care).
-- The GUI (`crates/gui`, 83 tests on Linux/macOS, 72 on Windows — `--list` counts the
-  ignored screenshot dump): NDJSON folding, live source (hello match rules, foreign/loose
-  endpoints refused, flavor-mismatch fallback, own-child→tray handover and back), ledger, chart geometry, banner logic,
+- The GUI (`crates/gui`, 100 tests on Linux, 97 on macOS, 85 on Windows — `--list` counts
+  the ignored screenshot dump; `tests/no_display.rs` runs the real binary with no/an
+  unreachable display): NDJSON folding, live source (hello match rules, foreign/loose
+  endpoints refused, flavor-mismatch fallback, own-child→tray handover and back), ledger,
+  chart geometry, banner logic,
   settings/CLI, recording-pill holder wording, the window id vs the launcher entry, an
   iced_test snapshot of every screen, and `torture.rs` (every screen at 1×1/320×240/
   1440×980/3840×2160 with 0/1/16 hostile devices over seeded/missing/corrupt/foreign dbs;
@@ -520,8 +535,8 @@ GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
 lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 40,
 intel_fixtures 53, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
-every leg checks the tray's test count ≥ 62 and the GUI's ≥ 72 (the Windows counts;
-Linux/macOS enumerate 76 and 83); the macOS leg also runs `apple_backend_real` as its own
+every leg checks the tray's test count ≥ 62 and the GUI's ≥ 85 (the Windows counts;
+Linux enumerates 76 and 100, macOS 76 and 97); the macOS leg also runs `apple_backend_real` as its own
 `--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them
 without a recorded reason. The manual-only `macos-probe` job lives in
 its **own** workflow, `.github/workflows/macos-probe.yml` (workflow_dispatch) — it was moved

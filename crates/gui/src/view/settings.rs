@@ -44,6 +44,52 @@ fn line<'a>(app: &'a App, title: &'static str, sub: String, control: El<'a>) -> 
     .into()
 }
 
+/// What "Keep recording in the tray" says, true to what is running — and whether to offer
+/// quitting a tray that keeps recording although the setting is Off.
+pub fn tray_note(app: &App) -> (String, bool) {
+    use crate::trayctl::{TrayState, CAN_QUIT};
+    let off_why = if app.opts.no_tray {
+        "--no-tray is set for this run"
+    } else {
+        "Off"
+    };
+    if app.tray_owns_recording() {
+        return (
+            "gpuviewer-tray records in the background; closing this window does not stop recording."
+                .into(),
+            false,
+        );
+    }
+    match &app.tray_state {
+        Some(TrayState::Running { .. }) => (
+            format!(
+                "{off_why} — but gpuviewer-tray is still running and keeps recording in the \
+                 background; this window only shows live data while it holds the recording. {}",
+                if CAN_QUIT {
+                    "Quit it to record here instead."
+                } else {
+                    "Quit it from its tray icon menu to record here instead."
+                }
+            ),
+            CAN_QUIT,
+        ),
+        Some(TrayState::Unknown(e)) => (
+            format!(
+                "{off_why}: this window's collector records, and recording stops when the window \
+                 closes — unless a gpuviewer-tray is running (could not check: {e})."
+            ),
+            false,
+        ),
+        _ => (
+            format!(
+                "{off_why}: this window's collector records instead, and recording stops when the \
+                 window closes."
+            ),
+            false,
+        ),
+    }
+}
+
 pub fn view(app: &App) -> El<'_> {
     let pal = app.pal();
     let s = &app.settings;
@@ -65,16 +111,23 @@ pub fn view(app: &App) -> El<'_> {
         Some(ms) => format!("--interval {ms} overrides this for this run."),
         None => "How often the live collector samples. Changing it restarts the collector.".into(),
     };
-    let tray_note = if app.opts.no_tray {
-        "--no-tray is set for this run: this window's collector records, and stops when it closes."
-            .to_string()
-    } else if s.keep_tray {
-        "gpuviewer-tray records in the background; closing this window does not stop recording."
-            .to_string()
-    } else {
-        "Off: this window's collector records instead, and recording stops when the window closes."
-            .to_string()
-    };
+    let (tray_note, quit_offer) = tray_note(app);
+    let mut tray_control = row![seg(
+        app,
+        &[(true, "On"), (false, "Off")],
+        s.keep_tray,
+        Message::SetKeepTray
+    )]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if quit_offer {
+        tray_control = tray_control.push(
+            button(t("Quit gpuviewer-tray", 13.0, pal.text))
+                .padding([6, 12])
+                .style(pal.ghost())
+                .on_press(Message::QuitTray),
+        );
+    }
     let autostart: El<'_> = match &app.autostart {
         Some(Ok(on)) => seg(
             app,
@@ -110,7 +163,7 @@ pub fn view(app: &App) -> El<'_> {
                 app,
                 "Keep recording in the tray",
                 tray_note,
-                seg(app, &[(true, "On"), (false, "Off")], s.keep_tray, Message::SetKeepTray)
+                tray_control.into()
             ),
             line(
                 app,
