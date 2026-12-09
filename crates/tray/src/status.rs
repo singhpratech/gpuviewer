@@ -318,10 +318,29 @@ pub fn locked_out_by(line: &str) -> Option<LockedOut> {
     if !line.contains("already recording") {
         return None;
     }
-    let path = line
-        .split_once("(instance lock ")
-        .and_then(|(_, rest)| rest.rsplit_once(" is held)"))
-        .map(|(p, _)| p.trim())
+    // The message is "… already recording to <db> (instance lock <db>.lock is held) …":
+    // the db path appears twice, which pins the split even when the path itself contains
+    // " (instance lock " or " is held)" — a wrong split probes a nonexistent file, reads
+    // it as "free", and restarts the child every probe while the real lock stays held.
+    const OPEN: &str = " (instance lock ";
+    let exact = line
+        .split_once("already recording to ")
+        .and_then(|(_, rest)| {
+            rest.match_indices(OPEN).find_map(|(i, _)| {
+                let db = &rest[..i];
+                let lock = format!("{db}.lock");
+                rest[i + OPEN.len()..]
+                    .starts_with(&format!("{lock} is held)"))
+                    .then_some(lock)
+            })
+        });
+    // Older wordings without the leading db path: the outermost markers.
+    let path = exact
+        .or_else(|| {
+            line.split_once("(instance lock ")
+                .and_then(|(_, rest)| rest.rsplit_once(" is held)"))
+                .map(|(p, _)| p.trim().to_string())
+        })
         .filter(|p| !p.is_empty());
     Some(match path {
         Some(p) => LockedOut::At(PathBuf::from(p)),
@@ -728,6 +747,32 @@ mod tests {
         );
         s.push_stderr("x is already recording to /h.db (instance lock /h.db.lock is held) — y");
         assert!(matches!(&s.recording, Recording::Off(w) if w.starts_with("another gpuviewer")));
+    }
+
+    /// Break-it regression: a db path that itself contains the message's own markers
+    /// ("(instance lock ", " is held)") was split at the wrong place, so the tray probed
+    /// a lock file that does not exist — "absent = free" — and restarted its child every
+    /// LOCK_PROBE (a full collector start per second) while the real lock stayed held.
+    /// The lock path is the db path + ".lock", and the parser must use that.
+    #[test]
+    fn a_hostile_db_path_still_names_the_real_lock() {
+        for db in [
+            "/x/a (instance lock b/h.db",
+            "/x/odd is held) dir/h.db",
+            "/x/(instance lock /y.lock is held) — z/h.db",
+            "/home/ü 'q' \"dq\" %s/h.db",
+        ] {
+            let line = format!(
+                "gpuviewer: history persistence disabled (store open failed): another \
+                 gpuviewer instance is already recording to {db} (instance lock {db}.lock is \
+                 held) — close it, or use --db elsewhere / --no-persist"
+            );
+            assert_eq!(
+                locked_out_by(&line),
+                Some(LockedOut::At(PathBuf::from(format!("{db}.lock")))),
+                "{line}"
+            );
+        }
     }
 
     /// Round-1 regression: staleness was a fixed 30s, so a healthy child at a 60s cadence
