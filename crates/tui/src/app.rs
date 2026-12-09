@@ -832,14 +832,13 @@ impl App {
         // The signal confirm step consumes the very next key: only `y`/`K` act.
         if let Some(c) = self.signal_confirm.take() {
             let sig = match code {
-                KeyCode::Char('y') => Some(crate::proc_signal::Sig::Term),
-                KeyCode::Char('K') => Some(crate::proc_signal::Sig::Kill),
+                KeyCode::Char('y') => Some(gpuviewer_core::proc_signal::Sig::Term),
+                KeyCode::Char('K') => Some(gpuviewer_core::proc_signal::Sig::Kill),
                 _ => None,
             };
             self.notice = Some(match sig {
-                Some(sig) => {
-                    crate::proc_signal::send(c.pid, c.start_ms, sig).notice(sig, c.pid, &c.name)
-                }
+                Some(sig) => gpuviewer_core::proc_signal::send(c.pid, c.start_ms, sig)
+                    .notice(sig, c.pid, &c.name),
                 None => "cancelled — nothing sent".into(),
             });
             return KeyOutcome::Continue;

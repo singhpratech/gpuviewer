@@ -296,9 +296,14 @@ dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented
   device energy while attached, recently-exited list capped at 50 — fed by the collector
   beside `Shared::processes`), `proc_view.rs` (process pane state: identity-keyed
   selection, sort + `R` reverse (None still last), `T` ppid tree (`tree_order`, live only),
-  filter, exited/all-GPUs toggles, popup, row building), `proc_signal.rs` (`K` → confirm →
-  SIGTERM/SIGKILL, Linux only; refuses pid ≤1/self, a recycled pid (start time no longer
-  matches the row) and any process whose real uid ≠ our euid — even as root). The `e`
+  filter, exited/all-GPUs toggles, popup, row building), `K` → confirm → SIGTERM/SIGKILL
+  through `gpuviewer_core::proc_signal::send(pid, expected_start_ms, Sig)` (shared with the
+  GUI; refuses pid ≤1/self, a recycled pid (start time no longer matches the row) and any
+  process whose REAL owner is not us — even as root/admin; Linux pins the target with a
+  pidfd (`pidfd_open` → read `/proc` → null-signal proof → `pidfd_send_signal`), Windows
+  with the process HANDLE (creation time + token SID, `TerminateProcess` — no SIGTERM
+  there, the notice says so), macOS and pidfd-less kernels check then `kill(2)` and the
+  notice states the remaining reuse window). The `e`
   event popup (`App::event_popup`, a COPY of the event) shows kind, fact-vs-likely and raw
   evidence; story and process rows are mouse-clickable through `hit_test`, which shares
   `replay_story_rows`/`live_story_skip`/`split_exited`/`proc_row_at` with the renderer so a

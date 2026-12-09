@@ -38,9 +38,10 @@ serde.workspace = true
 # binds extra lazily-loaded symbols).
 nvml-wrapper = { version = "0.12", optional = true, features = ["legacy-functions"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# kmsg.rs: O_NONBLOCK/EPIPE for the /dev/kmsg Xid reader. The libc crate is bindings to the
-# OS C library (already in the tree via crossterm), not a vendor SDK.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# kmsg.rs: O_NONBLOCK/EPIPE for the /dev/kmsg Xid reader; proc_signal.rs: pidfd_open /
+# pidfd_send_signal (Linux), proc_pidinfo + kill (macOS). The libc crate is bindings to
+# the OS C library (already in the tree via crossterm), not a vendor SDK.
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -54,6 +55,8 @@ windows = { version = "0.62.2", optional = true, features = [
     # §3.5 process-name resolution (OpenProcess / QueryFullProcessImageNameW); needed by
     # the wddm backend's process rows — absent from the design §8 feature list by omission.
     "Win32_System_Threading",
+    # proc_signal.rs: the owner check compares the target's token-user SID with ours.
+    "Win32_Security",
 ] }
 # Win32_Graphics_DXCore deliberately NOT enabled for v1.5 (prerelease telemetry states).
 

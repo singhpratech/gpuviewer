@@ -337,7 +337,7 @@ instead of quitting.
 | `S` | sort: mem · util · cpu · pid · name · runtime |
 | `R` | reverse the sort direction (unknown values stay last) |
 | `T` | process tree by parent pid (live) |
-| `K` | end the selected live process — confirm with `y` (SIGTERM) or `K` (SIGKILL); only your own processes, and refused if the pid now belongs to a different process (Linux) |
+| `K` | end the selected live process — confirm with `y` (SIGTERM) or `K` (SIGKILL); only your own processes, and refused if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
 | `/` | filter (name, command line, user, container, pid); `Enter` keeps it, `Esc` clears it |
 | `Space` | process detail; `Enter` there rewinds to its first sighting, `Esc` closes |
 | `x` | show/hide recently exited processes (live) |

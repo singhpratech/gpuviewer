@@ -123,8 +123,10 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
     };
     if let Some(c) = &app.signal_confirm {
         let line = Line::from(format!(
-            " end {} (pid {})?  y SIGTERM · K SIGKILL · any other key cancels",
-            c.name, c.pid
+            " end {} (pid {})?  {} · any other key cancels",
+            c.name,
+            c.pid,
+            gpuviewer_core::proc_signal::confirm_choices()
         ))
         .style(
             Style::default()

@@ -23,7 +23,6 @@ mod collector;
 mod config;
 mod doctor;
 mod proc_ledger;
-mod proc_signal;
 mod proc_view;
 mod signals;
 mod snapshot;

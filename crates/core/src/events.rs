@@ -1505,6 +1505,110 @@ mod tests {
             "no maximum, no claim"
         );
     }
+
+    // ---- graphics-holder exclusion (IdleGap / HangSuspected / CpuSpillover) ----------
+    //
+    // A compositor (gnome-shell, Xorg, a browser's GPU process) holds VRAM all session and
+    // idles whenever the screen is still. Each test drives the SAME trace twice: with a
+    // Compute holder it must narrate (so the trace is a real trigger), with that holder
+    // marked Graphics it must stay silent — removing the `kind != Graphics` filter at any
+    // of the three sites fails exactly one of these.
+
+    fn holder(kind: ProcessKind, mem: u64, cpu: Option<f32>) -> Vec<ProcessSample> {
+        vec![ProcessSample {
+            kind,
+            ..proc_with(4242, "gnome-shell", mem, Some(0.0), cpu)
+        }]
+    }
+
+    fn count(out: &[Event], k: EventKind) -> usize {
+        out.iter().filter(|e| e.kind == k).count()
+    }
+
+    /// 40 s busy, 15 s idle, recovery — the IdleGap trigger, holder attached throughout.
+    fn idle_gap_trace(kind: ProcessKind) -> Vec<Event> {
+        let mut engine = EventEngine::new();
+        let dev = DeviceId("test".into());
+        engine.register_device(dev.clone(), "GPU0".into());
+        let p = holder(kind, 1 << 30, None);
+        let mut out = drive_opt(&mut engine, &dev, 0..=40_000, Some(80.0), &p);
+        out.extend(drive_opt(&mut engine, &dev, 41_000..=55_000, Some(5.0), &p));
+        out.extend(drive_opt(
+            &mut engine,
+            &dev,
+            56_000..=58_000,
+            Some(80.0),
+            &p,
+        ));
+        out
+    }
+
+    #[test]
+    fn idle_gap_never_anchors_on_a_graphics_holder() {
+        assert_eq!(
+            count(&idle_gap_trace(ProcessKind::Compute), EventKind::IdleGap),
+            1,
+            "the trace is a real IdleGap trigger for a compute holder"
+        );
+        assert_eq!(
+            count(&idle_gap_trace(ProcessKind::Graphics), EventKind::IdleGap),
+            0,
+            "a compositor idling on a still screen is not a dataloader stall"
+        );
+    }
+
+    /// 11 minutes of a flat-dead device with a ≥1 GiB quiet holder — the hang trigger.
+    fn hang_trace(kind: ProcessKind) -> Vec<Event> {
+        let mut engine = EventEngine::new();
+        let dev = DeviceId("test".into());
+        engine.register_device(dev.clone(), "GPU0".into());
+        let p = holder(kind, 4 << 30, None);
+        drive_opt(&mut engine, &dev, 0..=660_000, Some(1.0), &p)
+    }
+
+    #[test]
+    fn hang_never_anchors_on_a_graphics_holder() {
+        assert_eq!(
+            count(&hang_trace(ProcessKind::Compute), EventKind::HangSuspected),
+            1,
+            "the trace is a real hang trigger for a compute holder"
+        );
+        assert_eq!(
+            count(&hang_trace(ProcessKind::Graphics), EventKind::HangSuspected),
+            0,
+            "gnome-shell holding VRAM at 0% is not 'likely hung'"
+        );
+    }
+
+    /// A new 12 GiB holder on an idle GPU with a hot CPU — the spillover trigger.
+    fn spillover_trace(kind: ProcessKind) -> Vec<Event> {
+        let mut engine = EventEngine::new();
+        let dev = DeviceId("test".into());
+        engine.register_device(dev.clone(), "GPU0".into());
+        drive_opt(&mut engine, &dev, 0..=0, Some(3.0), &[]);
+        let p = holder(kind, 12 << 30, Some(310.0));
+        drive_opt(&mut engine, &dev, 1_000..=91_000, Some(5.0), &p)
+    }
+
+    #[test]
+    fn spillover_never_judges_a_graphics_client() {
+        assert_eq!(
+            count(
+                &spillover_trace(ProcessKind::Compute),
+                EventKind::CpuSpillover
+            ),
+            1,
+            "the trace is a real spillover trigger for a compute holder"
+        );
+        assert_eq!(
+            count(
+                &spillover_trace(ProcessKind::Graphics),
+                EventKind::CpuSpillover
+            ),
+            0,
+            "a graphics client is not a compute job that fell back to the CPU"
+        );
+    }
 }
 
 /// Break-it: the event engine under hostile streams — garbage metrics (NaN, ±inf,
