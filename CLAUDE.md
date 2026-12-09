@@ -160,7 +160,15 @@ inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundl
 - `crates/history` — `DeviceHistory` ring + `HistoryStore` (events log), plus the shipped
   SQLite tier: `SqliteStore` (`store.rs` — 10s/1m rollups, event log, WAL, retention, `.gpvr`
   export) and `Recorder` (folds frames into buckets; deliberately swallows store errors so a
-  persistence failure never kills collection). Write opens run in **load-bearing order**:
+  persistence failure never kills collection). The collector records through
+  `BackgroundRecorder` (`writer.rs`, via `Recorder::into_background`): same fold on the
+  tick, writes on a dedicated thread behind a bounded queue that NEVER blocks the producer —
+  past `WriterLimits` it sheds the OLDEST pending per-process rows first (then oldest
+  writes of any kind), reported as `WriteTransition::Behind`/`CaughtUp` edges the collector
+  narrates as `recording_degraded` (Warning). `Engine::finish` flushes, `sync`s (bounded by
+  `WRITER_DRAIN_GRACE`), then composes the stop mark (tail written / failed / writer still
+  busy). The start mark is written synchronously before the writer exists. `is_recording()`
+  — never `db_path().is_some()`, which a lock loser also has — means "this session records". Write opens run in **load-bearing order**:
   exclusive `<db>.lock` kernel lock (one recorder per file) → refuse newer-schema files
   byte-untouched (`SchemaTooNew`) → refuse an existing file this user cannot WRITE
   (`StoreError::Io`, "cannot record into …") → only then `quick_check`, quarantining
@@ -427,7 +435,8 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   and (linux) a TUI whose pty hangs up exiting 0 with its stop mark. Keep new CLI surfaces
   covered there. `src/torture.rs` (cfg(test)) renders every surface at 1×1…220×70 with
   0/1/3/16 devices and mashes 100k seeded keys and mouse events against mode invariants.
-- The tray (`crates/tray`, 58 tests on Linux/macOS, 51 on Windows): tooltip honesty,
+- The tray (`crates/tray`, 63 tests on Linux/macOS, 55 on Windows; the child's stdout/stderr
+  lines are capped at `MAX_LINE_BYTES` = 1 MiB — longer ones are discarded with a note): tooltip honesty,
   terminal order, autostart files + the AppImage `--tray` entry, single-instance lock,
   NDJSON folding, icon pixels, and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
@@ -463,11 +472,14 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   events; tray `status.rs`, gui `wire.rs`/`settings.rs` and tui `config.rs` carry their own
   inline xorshift. Invariants: never panic; utilizations `None` or finite 0..=100; garbage
   reads as `None`, never a wrapped/saturated number. Add a case when adding a parser.
-- Scale: `collector::scale` is an `#[ignore]`d measurement harness (16 GPUs × 5,000
-  processes, synthetic 1 s clock): `cargo test --release -p gpuviewer-tui --bin gpuviewer --
-  --ignored scale_ --nocapture` (`GPV_SCALE_TICKS`/`GPV_SCALE_DB`/`GPV_SCALE_NO_PERSIST`).
-  It still FAILS its interval bound with recording on — the 10 s boundary tick writes 80k
-  process rows synchronously; moving store writes off the collection thread is the open fix.
+- Scale: `collector::scale` (16 GPUs × 5,000 processes, synthetic 1 s clock) is ignored in
+  debug builds only and runs in CI's Linux leg as `cargo test --release -p gpuviewer-tui
+  --bin gpuviewer scale_ -- --nocapture` (`GPV_SCALE_TICKS`/`GPV_SCALE_DB`/
+  `GPV_SCALE_NO_PERSIST`); its 1 s per-tick bound is wall-clock, so an oversubscribed
+  machine can fail it — judge locally only on an idle box. Disk growth per day is measured
+  by `crates/history/tests/db_growth.rs` (`#[ignore]`, `--release -- --ignored`) and quoted in
+  `docs/guide.md` (~180 B per process row; decision: no compact process encoding at
+  typical counts — interning name/container/cmdline is the documented next step).
 - Real-hardware smoke tests are a manual pre-release checklist (`docs/release-checklist.md`),
   not CI.
 
@@ -484,8 +496,9 @@ GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
 lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 40,
 intel_fixtures 53, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
-every leg checks the tray's test count ≥ 51 and the GUI's ≥ 68 (the Windows counts;
-Linux/macOS enumerate 58 and 70) — **raise** the floors when adding tests; never lower them
+every leg checks the tray's test count ≥ 55 and the GUI's ≥ 68 (the Windows counts;
+Linux/macOS enumerate 63 and 70); the macOS leg also runs `apple_backend_real` as its own
+`--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them
 without a recorded reason. The manual-only `macos-probe` job lives in
 its **own** workflow, `.github/workflows/macos-probe.yml` (workflow_dispatch) — it was moved
 out of ci.yml because a conditional job reports as a SKIPPED check on every push. It dumps

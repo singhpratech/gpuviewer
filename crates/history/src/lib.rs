@@ -6,13 +6,18 @@
 //!   an append-only event log, with retention pruning. The [`Recorder`] is the bridge — it
 //!   folds the raw 1 Hz stream into bucket aggregates and flushes completed buckets to the
 //!   store. **Raw 1 Hz samples NEVER reach SQLite** (CLAUDE.md decision; netdata's dbengine
-//!   lesson): only the per-bucket min/avg/max do.
+//!   lesson): only the per-bucket min/avg/max do. The live collector records through a
+//!   [`BackgroundRecorder`] — the same fold, with the writes on a dedicated thread behind a
+//!   bounded, never-blocking queue (`writer.rs` documents the backpressure policy).
 
 use std::collections::{HashMap, VecDeque};
 
 use gpuviewer_core::{DeviceId, DynamicSample, Event, ProcessKind, ProcessSample};
 
 pub mod store;
+mod writer;
+
+pub use writer::{BackgroundRecorder, WriterLimits, WriterStats, WRITER_DRAIN_GRACE};
 
 pub use store::{
     DataSource, DeviceRow, ExportCounts, ProcessRollup, SampleRollup, SqliteStore, StoreError,
@@ -261,31 +266,34 @@ impl ProcAccum {
     }
 
     fn fold(&mut self, p: &ProcessSample) {
-        self.name = p.name.clone();
+        // `clone_from`, not `= clone()`: the labels rarely change, and reusing the
+        // existing allocation keeps this per-process, per-tick fold allocation-free
+        // (80,000 processes × 3 strings a tick at the scale ceiling).
+        self.name.clone_from(&p.name);
         self.kind = p.kind;
         if let Some(m) = p.mem_bytes {
             self.mem_max = Some(self.mem_max.map_or(m, |cur| cur.max(m)));
         }
         self.util.push(p.util_pct.map(|v| v as f64));
         self.cpu.push(p.cpu_pct.map(|v| v as f64));
-        self.container = p.container.clone();
+        self.container.clone_from(&p.container);
         if p.cmdline.is_some() {
-            self.cmdline = p.cmdline.clone();
+            self.cmdline.clone_from(&p.cmdline);
         }
     }
 
-    fn to_rollup(&self, device_id: &DeviceId, bucket_ms: u64, pid: u32) -> ProcessRollup {
+    fn into_rollup(self, device_id: &DeviceId, bucket_ms: u64, pid: u32) -> ProcessRollup {
         ProcessRollup {
             device_id: device_id.clone(),
             bucket_ms,
             pid,
-            name: self.name.clone(),
+            name: self.name,
             kind: self.kind,
             mem_max: self.mem_max,
             util_avg: self.util.avg().map(|v| v as f32),
             cpu_avg: self.cpu.avg().map(|v| v as f32),
-            container: self.container.clone(),
-            cmdline: self.cmdline.clone(),
+            container: self.container,
+            cmdline: self.cmdline,
         }
     }
 }
@@ -306,116 +314,58 @@ struct DevRecord {
     p10: ProcBucket,
 }
 
-/// Folds the live 1 Hz stream into persistent rollups. Feed it every frame via
-/// [`Recorder::observe`]; it accumulates into both tiers' current buckets and, when a frame's
-/// timestamp crosses a bucket boundary, flushes the just-completed bucket's rows to the
-/// [`SqliteStore`]. Call [`Recorder::flush`] on shutdown to persist the partial tail.
-///
-/// Cadence invariant (CLAUDE.md): the raw per-tick samples are never written to SQLite — only
-/// the per-bucket aggregates this struct computes. The store sees at most one row per device
-/// per 10s and one per 60s.
-pub struct Recorder {
-    store: SqliteStore,
+/// One write the folding produced, in the order it must reach the store. The synchronous
+/// [`Recorder`] applies each as it is produced; the [`BackgroundRecorder`] queues them to
+/// its writer thread. Same ops, same order, either way — the fold is shared code.
+pub(crate) enum WriteOp {
+    Samples(Tier, Vec<SampleRollup>),
+    Processes(Vec<ProcessRollup>),
+    Events(Vec<Event>),
+    /// Retention prune against this "now" (already bounded — see [`Fold::prune_now`]).
+    Prune(u64),
+}
+
+impl WriteOp {
+    pub(crate) fn apply(&self, store: &mut SqliteStore) -> Result<(), StoreError> {
+        match self {
+            WriteOp::Samples(tier, rows) => store.insert_sample_rollups(*tier, rows),
+            WriteOp::Processes(rows) => store.insert_process_rollups(rows),
+            WriteOp::Events(evs) => store.insert_events(evs),
+            WriteOp::Prune(now) => store.prune(*now),
+        }
+    }
+}
+
+/// The bucket-folding half of recording: per-device accumulators, the prune cadence and
+/// the clock anchor. Pure in-memory work — it never touches the store; it returns the
+/// writes a frame completed.
+#[derive(Default)]
+pub(crate) struct Fold {
     devices: HashMap<DeviceId, DevRecord>,
     /// Completed-bucket flushes since the last prune.
     flushes_since_prune: u64,
     /// The first frame's wall ts and the monotonic instant it was folded — the bound on
-    /// how far "now" may have advanced for a retention cutoff (see [`Recorder::prune_now`]).
+    /// how far "now" may have advanced for a retention cutoff (see [`Fold::prune_now`]).
     clock_anchor: Option<(u64, std::time::Instant)>,
-    /// Write failures since the last time the caller drained a transition, and the first
-    /// error of the current failing streak. The Recorder still refuses to propagate the
-    /// error (a full disk must not kill the live view), but it no longer forgets it —
-    /// see [`Recorder::take_write_transition`].
-    failing: bool,
-    fails_in_streak: u64,
-    streak_error: Option<String>,
-    pending: Option<WriteTransition>,
 }
 
-/// An edge in the recorder's ability to persist, drained by the collector and narrated as
-/// a fact. Only EDGES are reported: a full disk fails on every single write, and a
-/// per-write event would bury the story it is trying to tell.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WriteTransition {
-    /// Writes just started failing. Carries the first error of this streak.
-    Degraded { error: String },
-    /// Writes just started succeeding again, after `lost` failed writes.
-    Recovered { lost: u64 },
-}
-
-impl Recorder {
-    pub fn new(store: SqliteStore) -> Self {
-        Self {
-            store,
-            devices: HashMap::new(),
-            flushes_since_prune: 0,
-            clock_anchor: None,
-            failing: false,
-            fails_in_streak: 0,
-            streak_error: None,
-            pending: None,
-        }
-    }
-
-    /// Record the outcome of one store write, collapsing a run of them into edges.
-    fn note_write<T>(&mut self, r: Result<T, StoreError>) {
-        match r {
-            Ok(_) => {
-                if self.failing {
-                    self.failing = false;
-                    self.pending = Some(WriteTransition::Recovered {
-                        lost: self.fails_in_streak,
-                    });
-                    self.fails_in_streak = 0;
-                    self.streak_error = None;
-                }
-            }
-            Err(e) => {
-                self.fails_in_streak += 1;
-                if !self.failing {
-                    self.failing = true;
-                    let msg = e.to_string();
-                    self.streak_error = Some(msg.clone());
-                    self.pending = Some(WriteTransition::Degraded { error: msg });
-                }
-            }
-        }
-    }
-
-    /// Take the pending persistence edge, if any. The collector calls this once per tick
-    /// and narrates the result; nothing else observes it.
-    pub fn take_write_transition(&mut self) -> Option<WriteTransition> {
-        self.pending.take()
-    }
-
-    /// True while writes are failing — for a caller that wants the state rather than the
-    /// edge (the session stop mark checks it so a clean-shutdown claim stays honest).
-    pub fn is_degraded(&self) -> bool {
-        self.failing
-    }
-
-    /// Borrow the underlying store (for reads/`register_device`/replay queries).
-    pub fn store(&self) -> &SqliteStore {
-        &self.store
-    }
-
-    /// Mutable access to the store (the collector registers devices through here).
-    pub fn store_mut(&mut self) -> &mut SqliteStore {
-        &mut self.store
-    }
-
+impl Fold {
     /// Fold one frame for `dev` into both tiers. When `s.ts_ms` falls into a later bucket than
-    /// the one currently accumulating, the completed bucket is flushed first, then the new
-    /// frame starts the next bucket. The 10s process bucket flushes on the same 10s boundary.
-    pub fn observe(&mut self, dev: &DeviceId, s: &DynamicSample, procs: &[ProcessSample]) {
+    /// the one currently accumulating, the completed bucket's rows are returned first, then
+    /// the new frame starts the next bucket. The 10s process bucket closes on the same 10s
+    /// boundary.
+    pub(crate) fn observe(
+        &mut self,
+        dev: &DeviceId,
+        s: &DynamicSample,
+        procs: &[ProcessSample],
+    ) -> Vec<WriteOp> {
         self.clock_anchor
             .get_or_insert_with(|| (s.ts_ms, std::time::Instant::now()));
         let b10 = s.ts_ms - s.ts_ms % Tier::TenSec.width_ms();
         let b1m = s.ts_ms - s.ts_ms % Tier::OneMin.width_ms();
 
-        // Collect what to flush without holding the per-device borrow across the store calls.
-        let mut sample_flushes: Vec<(Tier, SampleRollup)> = Vec::new();
-        let mut proc_flush: Option<Vec<ProcessRollup>> = None;
+        let mut ops = Vec::new();
         let mut crossed_10s = false;
         {
             let rec = self.devices.entry(dev.clone()).or_default();
@@ -430,7 +380,7 @@ impl Recorder {
 
             if rec.s10.bucket_ms.is_some_and(|b| b10 > b || stepped_back) {
                 if let Some(r) = rec.s10.to_rollup(dev) {
-                    sample_flushes.push((Tier::TenSec, r));
+                    ops.push(WriteOp::Samples(Tier::TenSec, vec![r]));
                 }
                 rec.s10.reset(b10);
                 crossed_10s = true;
@@ -441,7 +391,7 @@ impl Recorder {
 
             if rec.s1m.bucket_ms.is_some_and(|b| b1m > b || stepped_back) {
                 if let Some(r) = rec.s1m.to_rollup(dev) {
-                    sample_flushes.push((Tier::OneMin, r));
+                    ops.push(WriteOp::Samples(Tier::OneMin, vec![r]));
                 }
                 rec.s1m.reset(b1m);
             } else if rec.s1m.bucket_ms.is_none() {
@@ -451,18 +401,22 @@ impl Recorder {
 
             // Process bucket aligns with the 10s tier.
             if rec.p10.bucket_ms.is_some_and(|b| b10 > b || stepped_back) {
-                let bucket = rec.p10.bucket_ms.unwrap();
-                let rows: Vec<ProcessRollup> = rec
-                    .p10
-                    .procs
-                    .iter()
-                    .map(|(pid, pa)| pa.to_rollup(dev, bucket, *pid))
-                    .collect();
-                proc_flush = Some(rows);
-                rec.p10 = ProcBucket {
-                    bucket_ms: Some(b10),
-                    procs: HashMap::new(),
-                };
+                let bucket = rec.p10.bucket_ms.unwrap_or(b10);
+                // Move the accumulators out instead of cloning them: at 16 GPUs × 5,000
+                // processes this runs 80,000 times on the boundary tick. The next bucket
+                // starts at the same capacity — the population rarely changes much, and
+                // regrowing a 5,000-entry map by doubling would rehash it a dozen times.
+                let cap = rec.p10.procs.len();
+                let rows: Vec<ProcessRollup> =
+                    std::mem::replace(&mut rec.p10.procs, HashMap::with_capacity(cap))
+                        .into_iter()
+                        .map(|(pid, pa)| pa.into_rollup(dev, bucket, pid))
+                        .collect();
+                // A bucket with no processes writes nothing — and nothing is not a success.
+                if !rows.is_empty() {
+                    ops.push(WriteOp::Processes(rows));
+                }
+                rec.p10.bucket_ms = Some(b10);
             } else if rec.p10.bucket_ms.is_none() {
                 rec.p10.bucket_ms = Some(b10);
             }
@@ -476,28 +430,14 @@ impl Recorder {
             }
         }
 
-        for (tier, rollup) in sample_flushes {
-            // A persistence failure must not crash the collector: the live view keeps
-            // working even if the disk is full. Drop the rollup and move on — but RECORD
-            // that it happened, so the collector can narrate it. Dropping data silently
-            // is the failure the flight-recorder promise cannot survive.
-            let r = self.store.insert_sample_rollups(tier, &[rollup]);
-            self.note_write(r);
-        }
-        // A bucket with no processes writes nothing — and nothing is not a success.
-        if let Some(rows) = proc_flush.filter(|rows| !rows.is_empty()) {
-            let r = self.store.insert_process_rollups(&rows);
-            self.note_write(r);
-        }
-
         if crossed_10s {
             self.flushes_since_prune += 1;
             if self.flushes_since_prune >= PRUNE_EVERY_FLUSHES {
                 self.flushes_since_prune = 0;
-                let r = self.store.prune(self.prune_now(s.ts_ms));
-                self.note_write(r);
+                ops.push(WriteOp::Prune(self.prune_now(s.ts_ms)));
             }
         }
+        ops
     }
 
     /// The "now" a retention prune cuts against: this frame's wall ts, but never further
@@ -522,6 +462,178 @@ impl Recorder {
         }
     }
 
+    /// Every device's partial buckets as writes (the shutdown tail), leaving the
+    /// accumulators empty so a later `observe` starts clean buckets.
+    pub(crate) fn flush(&mut self) -> Vec<WriteOp> {
+        let mut tens: Vec<SampleRollup> = Vec::new();
+        let mut mins: Vec<SampleRollup> = Vec::new();
+        let mut procs: Vec<ProcessRollup> = Vec::new();
+        for (dev, rec) in &mut self.devices {
+            if let Some(r) = rec.s10.to_rollup(dev) {
+                if r.n > 0 {
+                    tens.push(r);
+                }
+            }
+            if let Some(r) = rec.s1m.to_rollup(dev) {
+                if r.n > 0 {
+                    mins.push(r);
+                }
+            }
+            if let Some(bucket) = rec.p10.bucket_ms {
+                for (pid, pa) in std::mem::take(&mut rec.p10.procs) {
+                    procs.push(pa.into_rollup(dev, bucket, pid));
+                }
+            }
+            rec.s10 = SampleAccum::default();
+            rec.s1m = SampleAccum::default();
+            rec.p10 = ProcBucket::default();
+        }
+        // Empty batches are skipped, not counted as successful writes (see
+        // `Recorder::record_events`).
+        let mut ops = Vec::new();
+        if !tens.is_empty() {
+            ops.push(WriteOp::Samples(Tier::TenSec, tens));
+        }
+        if !mins.is_empty() {
+            ops.push(WriteOp::Samples(Tier::OneMin, mins));
+        }
+        if !procs.is_empty() {
+            ops.push(WriteOp::Processes(procs));
+        }
+        ops
+    }
+}
+
+/// The outcome bookkeeping of store writes, collapsed into EDGES the collector narrates.
+/// Errors are never propagated (a full disk must not kill the live view), but they are
+/// never forgotten either.
+#[derive(Default)]
+pub(crate) struct WriteHealth {
+    pub(crate) failing: bool,
+    /// Failed writes in the current failing streak.
+    fails_in_streak: u64,
+    pub(crate) pending: VecDeque<WriteTransition>,
+}
+
+impl WriteHealth {
+    /// Record the outcome of one store write, collapsing a run of them into edges.
+    pub(crate) fn note<T>(&mut self, r: &Result<T, StoreError>) {
+        match r {
+            Ok(_) => {
+                if self.failing {
+                    self.failing = false;
+                    self.pending.push_back(WriteTransition::Recovered {
+                        lost: self.fails_in_streak,
+                    });
+                    self.fails_in_streak = 0;
+                }
+            }
+            Err(e) => self.note_failure(e.to_string()),
+        }
+    }
+
+    pub(crate) fn note_failure(&mut self, error: String) {
+        self.fails_in_streak += 1;
+        if !self.failing {
+            self.failing = true;
+            self.pending.push_back(WriteTransition::Degraded { error });
+        }
+    }
+}
+
+/// Folds the live 1 Hz stream into persistent rollups and writes them SYNCHRONOUSLY on the
+/// caller's thread. Feed it every frame via [`Recorder::observe`]; it accumulates into both
+/// tiers' current buckets and, when a frame's timestamp crosses a bucket boundary, flushes
+/// the just-completed bucket's rows to the [`SqliteStore`]. Call [`Recorder::flush`] on
+/// shutdown to persist the partial tail.
+///
+/// The live collector does NOT write through this one: it hands the store to a
+/// [`BackgroundRecorder`] ([`Recorder::into_background`] — same fold, writes on a
+/// dedicated thread) so a large boundary flush can never stretch a collection tick. This
+/// synchronous form is for seeding (`demo`), tests and tools, where the caller wants each
+/// write done when the call returns.
+///
+/// Cadence invariant (CLAUDE.md): the raw per-tick samples are never written to SQLite — only
+/// the per-bucket aggregates this struct computes. The store sees at most one row per device
+/// per 10s and one per 60s.
+pub struct Recorder {
+    store: SqliteStore,
+    fold: Fold,
+    health: WriteHealth,
+}
+
+/// An edge in the recorder's ability to persist, drained by the collector and narrated as
+/// a fact. Only EDGES are reported: a full disk fails on every single write, and a
+/// per-write event would bury the story it is trying to tell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteTransition {
+    /// Writes just started failing. Carries the first error of this streak.
+    Degraded { error: String },
+    /// Writes just started succeeding again, after `lost` failed writes.
+    Recovered { lost: u64 },
+    /// The background writer fell behind and its bounded queue shed pending writes —
+    /// oldest per-process rows first — so collection never blocks on the disk. Reported
+    /// once, at the start of a shedding episode, with what that first shed dropped.
+    Behind {
+        dropped_process_rows: u64,
+        dropped_writes: u64,
+    },
+    /// The background writer drained its queue after a shedding episode. Carries the
+    /// whole episode's totals (everything shed after the `Behind` edge included).
+    CaughtUp {
+        dropped_process_rows: u64,
+        dropped_writes: u64,
+    },
+}
+
+impl Recorder {
+    pub fn new(store: SqliteStore) -> Self {
+        Self {
+            store,
+            fold: Fold::default(),
+            health: WriteHealth::default(),
+        }
+    }
+
+    fn apply(&mut self, ops: Vec<WriteOp>) {
+        for op in ops {
+            // A persistence failure must not crash the collector: the live view keeps
+            // working even if the disk is full. Drop the rows and move on — but RECORD
+            // that it happened, so the collector can narrate it. Dropping data silently
+            // is the failure the flight-recorder promise cannot survive.
+            let r = op.apply(&mut self.store);
+            self.health.note(&r);
+        }
+    }
+
+    /// Take the next pending persistence edge, if any (oldest first). The collector
+    /// drains these once per tick and narrates each; nothing else observes them.
+    pub fn take_write_transition(&mut self) -> Option<WriteTransition> {
+        self.health.pending.pop_front()
+    }
+
+    /// True while writes are failing — for a caller that wants the state rather than the
+    /// edge (the session stop mark checks it so a clean-shutdown claim stays honest).
+    pub fn is_degraded(&self) -> bool {
+        self.health.failing
+    }
+
+    /// Borrow the underlying store (for reads/`register_device`/replay queries).
+    pub fn store(&self) -> &SqliteStore {
+        &self.store
+    }
+
+    /// Mutable access to the store (the collector registers devices through here).
+    pub fn store_mut(&mut self) -> &mut SqliteStore {
+        &mut self.store
+    }
+
+    /// Fold one frame for `dev` into both tiers, writing any bucket it completed.
+    pub fn observe(&mut self, dev: &DeviceId, s: &DynamicSample, procs: &[ProcessSample]) {
+        let ops = self.fold.observe(dev, s, procs);
+        self.apply(ops);
+    }
+
     /// Append derived events to the store. Pass-through to [`SqliteStore::insert_events`].
     pub fn record_events(&mut self, events: &[Event]) {
         // Nothing to write is not a write. The collector calls this every tick, usually
@@ -531,59 +643,28 @@ impl Recorder {
         if events.is_empty() {
             return;
         }
-        let r = self.store.insert_events(events);
-        self.note_write(r);
+        self.apply(vec![WriteOp::Events(events.to_vec())]);
     }
 
     /// Force-write every device's partial buckets (call on shutdown so the last, incomplete
     /// 10s/1m window is not lost). Leaves accumulators empty so a subsequent `observe` starts
     /// clean buckets.
     pub fn flush(&mut self) {
-        let mut samples: Vec<(Tier, SampleRollup)> = Vec::new();
-        let mut procs: Vec<ProcessRollup> = Vec::new();
-        for (dev, rec) in &mut self.devices {
-            if let Some(r) = rec.s10.to_rollup(dev) {
-                if r.n > 0 {
-                    samples.push((Tier::TenSec, r));
-                }
-            }
-            if let Some(r) = rec.s1m.to_rollup(dev) {
-                if r.n > 0 {
-                    samples.push((Tier::OneMin, r));
-                }
-            }
-            if let Some(bucket) = rec.p10.bucket_ms {
-                for (pid, pa) in &rec.p10.procs {
-                    procs.push(pa.to_rollup(dev, bucket, *pid));
-                }
-            }
-            rec.s10 = SampleAccum::default();
-            rec.s1m = SampleAccum::default();
-            rec.p10 = ProcBucket::default();
-        }
-        let tens: Vec<SampleRollup> = samples
-            .iter()
-            .filter(|(t, _)| *t == Tier::TenSec)
-            .map(|(_, r)| r.clone())
-            .collect();
-        let mins: Vec<SampleRollup> = samples
-            .iter()
-            .filter(|(t, _)| *t == Tier::OneMin)
-            .map(|(_, r)| r.clone())
-            .collect();
-        // Empty batches are skipped, not counted as successful writes (see record_events).
-        if !tens.is_empty() {
-            let r = self.store.insert_sample_rollups(Tier::TenSec, &tens);
-            self.note_write(r);
-        }
-        if !mins.is_empty() {
-            let r = self.store.insert_sample_rollups(Tier::OneMin, &mins);
-            self.note_write(r);
-        }
-        if !procs.is_empty() {
-            let r = self.store.insert_process_rollups(&procs);
-            self.note_write(r);
-        }
+        let ops = self.fold.flush();
+        self.apply(ops);
+    }
+
+    /// Hand the store to a dedicated writer thread and keep folding on the caller's —
+    /// see [`BackgroundRecorder`]. Open accumulators and any undrained transition carry
+    /// over.
+    pub fn into_background(self) -> BackgroundRecorder {
+        self.into_background_with(WriterLimits::default())
+    }
+
+    /// [`Recorder::into_background`] with explicit queue bounds (tests shrink them to
+    /// drive the shedding path without 80,000-row frames).
+    pub fn into_background_with(self, limits: WriterLimits) -> BackgroundRecorder {
+        BackgroundRecorder::spawn(self.store, self.fold, self.health, limits)
     }
 }
 
@@ -647,12 +728,12 @@ mod tests {
 
     /// A unique, non-existent scratch db path; removed (with WAL/SHM/corrupt siblings) by
     /// the returned guard's Drop so a failing test still tidies up.
-    struct Scratch {
-        path: std::path::PathBuf,
+    pub(crate) struct Scratch {
+        pub(crate) path: std::path::PathBuf,
     }
 
     impl Scratch {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let name = format!("gpuviewer-hist-test-{}-{}.db", std::process::id(), n);
             Scratch {
@@ -686,13 +767,13 @@ mod tests {
         }
     }
 
-    fn dev(id: &str) -> DeviceId {
+    pub(crate) fn dev(id: &str) -> DeviceId {
         DeviceId(id.into())
     }
 
     /// A fully-populated sample at `ts_ms` with every metric present — the baseline a
     /// broken aggregate would corrupt visibly.
-    fn full_sample(
+    pub(crate) fn full_sample(
         ts_ms: u64,
         util: f32,
         mem: u64,
@@ -1322,7 +1403,7 @@ mod tests {
     }
 
     impl DataDirEnv {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             // A previous test panicking while holding the lock poisons it; the env was
             // still restored by its Drop, so the poison carries no information here.
             let lock = ENV_LOCK
@@ -1821,7 +1902,7 @@ mod tests {
         }
     }
 
-    fn event_at(d: &DeviceId, ts_ms: u64, kind: EventKind, title: &str) -> Event {
+    pub(crate) fn event_at(d: &DeviceId, ts_ms: u64, kind: EventKind, title: &str) -> Event {
         Event {
             ts_ms,
             device: d.clone(),

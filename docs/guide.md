@@ -344,6 +344,31 @@ instead of quitting.
 Raw 1 Hz samples never touch disk; the live window rides in RAM rings. The recorder
 prunes roughly hourly.
 
+**Disk use.** Measured by recording one synthetic day through the real recorder (one
+frame per 10 s per GPU, ~60–110-character command lines, SQLite's own page accounting —
+`crates/history/tests/db_growth.rs`; your numbers move with process count and command-line
+length):
+
+| setup | written per day | steady state (48 h detail + 30 d long tail) |
+|---|---|---|
+| 1 GPU, 6 processes | ~10 MiB | ~26 MiB |
+| 4 GPUs, 4 processes each | ~29 MiB | ~79 MiB |
+| 16 GPUs, 4 processes each | ~116 MiB | ~315 MiB |
+
+About 85% of that is the 10 s per-process rows, at ~180 bytes per process per 10 s
+(indexes included), so the file grows linearly with how many processes hold a GPU:
+16 GPUs with 50 processes each would hold ~2.4 GiB at steady state. That is the scale
+at which a compact process encoding (interning the repeated name/container/command line,
+roughly halving a row) would pay for itself — a schema change deliberately not made
+for typical setups, where the cost above is modest.
+
+**Writes never stall collection.** SQLite writes run on a dedicated writer thread fed by a
+bounded queue. If the disk cannot keep up, the queue sheds its OLDEST pending per-process
+rows first (device rollups and events are kept), and the recording says so: a
+`recording_degraded` event when the writer falls behind and another when it catches up,
+each with the number of rows dropped. On shutdown the writer is drained before the
+`recording_stopped` mark is written, and the mark states whether the tail landed.
+
 | | default `history.db` location |
 |---|---|
 | Linux | `$XDG_DATA_HOME/gpuviewer` → `~/.local/share/gpuviewer` |

@@ -344,13 +344,21 @@ fn spawn_child(
             let mut r = BufReader::new(out);
             let mut line = Vec::new();
             loop {
-                line.clear();
                 // Bytes, not `read_line`: a non-UTF-8 line made `read_line` fail, which
                 // ended this reader, closed the pipe and killed the child on its next
-                // write. Junk is just another line that does not parse.
-                match r.read_until(b'\n', &mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => set(&status, |s| s.apply_line(&String::from_utf8_lossy(&line))),
+                // write. Junk is just another line that does not parse. Bounded, not
+                // `read_until`: a child (or anything posing as one) that never writes a
+                // newline would otherwise grow this buffer without limit.
+                match read_line_bounded(&mut r, &mut line, MAX_LINE_BYTES) {
+                    Ok(LineRead::Eof) | Err(_) => break,
+                    Ok(LineRead::Line) => {
+                        set(&status, |s| s.apply_line(&String::from_utf8_lossy(&line)))
+                    }
+                    Ok(LineRead::TooLong(n)) => {
+                        let note = too_long_note("stdout", n);
+                        log!("{note}");
+                        set(&status, |s| s.notice = Some(note));
+                    }
                 }
                 if cfg!(not(unix)) && stop.load(Ordering::SeqCst) {
                     break; // dropping `r` closes the pipe: the child's next write ends it
@@ -361,14 +369,25 @@ fn spawn_child(
     if let Some(err) = child.stderr.take() {
         let status = Arc::clone(status);
         readers.push(std::thread::spawn(move || {
-            // Split on bytes for the same reason as stdout: a non-UTF-8 stderr line must
-            // not close the pipe under the child.
-            for line in BufReader::new(err).split(b'\n') {
-                let Ok(line) = line else { break };
-                let line = String::from_utf8_lossy(&line);
-                let line = line.trim_end_matches('\r');
-                log!("{line}");
-                set(&status, |s| s.push_stderr(line));
+            // Bytes for the same reason as stdout (a non-UTF-8 stderr line must not close
+            // the pipe under the child), and bounded for the same reason too.
+            let mut r = BufReader::new(err);
+            let mut line = Vec::new();
+            loop {
+                match read_line_bounded(&mut r, &mut line, MAX_LINE_BYTES) {
+                    Ok(LineRead::Eof) | Err(_) => break,
+                    Ok(LineRead::Line) => {
+                        let line = String::from_utf8_lossy(&line);
+                        let line = line.trim_end_matches(['\n', '\r']);
+                        log!("{line}");
+                        set(&status, |s| s.push_stderr(line));
+                    }
+                    Ok(LineRead::TooLong(n)) => {
+                        let note = too_long_note("stderr", n);
+                        log!("{note}");
+                        set(&status, |s| s.push_stderr(&note));
+                    }
+                }
             }
         }));
     }
@@ -377,6 +396,166 @@ fn spawn_child(
         stop,
         readers,
     })
+}
+
+/// The longest line the tray holds from its child (stdout or stderr). A real NDJSON
+/// frame is a few KiB even at 16 GPUs with long process lists; 1 MiB is far past any
+/// honest line, and the cap keeps a child that never writes a newline (a bug, a hostile
+/// `--gpuviewer` binary) from growing the reader's buffer without bound.
+pub const MAX_LINE_BYTES: usize = 1 << 20;
+
+/// What [`read_line_bounded`] read.
+#[derive(Debug, PartialEq, Eq)]
+enum LineRead {
+    /// End of stream, nothing pending.
+    Eof,
+    /// One line (newline included when present) is in the buffer.
+    Line,
+    /// A line longer than the cap went by; it was DISCARDED (the buffer is empty) and
+    /// this many bytes were skipped, newline included.
+    TooLong(u64),
+}
+
+/// Read one `\n`-terminated line into `buf` (cleared first), keeping at most `max` bytes.
+/// An over-long line is consumed through its newline and dropped whole — never truncated
+/// into a prefix that might still parse — so the next read starts on a fresh line. A
+/// final line without a newline at EOF still counts as a line.
+fn read_line_bounded(
+    r: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<LineRead> {
+    buf.clear();
+    let mut seen: u64 = 0;
+    let mut too_long = false;
+    loop {
+        let available = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok(match (seen, too_long) {
+                (0, _) => LineRead::Eof,
+                (_, true) => LineRead::TooLong(seen),
+                (_, false) => LineRead::Line,
+            });
+        }
+        let (n, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (available.len(), false),
+        };
+        if !too_long {
+            if buf.len() + n > max {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&available[..n]);
+            }
+        }
+        seen += n as u64;
+        r.consume(n);
+        if done {
+            return Ok(if too_long {
+                LineRead::TooLong(seen)
+            } else {
+                LineRead::Line
+            });
+        }
+    }
+}
+
+/// The status/stderr note for a discarded over-long line.
+fn too_long_note(stream: &str, bytes: u64) -> String {
+    format!(
+        "gpuviewer-tray: discarded a {bytes}-byte line from gpuviewer's {stream} (over the \
+         {} MiB line limit)",
+        MAX_LINE_BYTES >> 20
+    )
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+    use std::io::{BufReader, Cursor};
+
+    fn read_all(input: &[u8], max: usize, cap: usize) -> Vec<(LineRead, Vec<u8>)> {
+        // A tiny BufReader capacity forces lines to span many fill_buf chunks.
+        let mut r = BufReader::with_capacity(cap, Cursor::new(input.to_vec()));
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        loop {
+            let got = read_line_bounded(&mut r, &mut buf, max).unwrap();
+            if got == LineRead::Eof {
+                return out;
+            }
+            out.push((got, buf.clone()));
+        }
+    }
+
+    #[test]
+    fn lines_within_the_cap_pass_through_byte_exact() {
+        let got = read_all(b"a\n\xff\xfe junk\nlast", 64, 3);
+        assert_eq!(
+            got,
+            vec![
+                (LineRead::Line, b"a\n".to_vec()),
+                (LineRead::Line, b"\xff\xfe junk\n".to_vec()),
+                (LineRead::Line, b"last".to_vec()),
+            ]
+        );
+    }
+
+    /// The defect: `read_until` grew without bound on a line with no newline. Now an
+    /// over-long line is skipped whole (never kept as a prefix), reported with its
+    /// size, the buffer never holds more than the cap, and the NEXT line reads clean.
+    #[test]
+    fn an_over_long_line_is_discarded_whole_and_the_stream_recovers() {
+        let mut input = vec![b'x'; 5_000];
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"v\":1}\n");
+        let mut r = BufReader::with_capacity(7, Cursor::new(input));
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line_bounded(&mut r, &mut buf, 100).unwrap(),
+            LineRead::TooLong(5_001)
+        );
+        assert!(buf.is_empty(), "no prefix of the junk line survives");
+        assert!(
+            buf.capacity() <= 200,
+            "the buffer stayed bounded: {}",
+            buf.capacity()
+        );
+        assert_eq!(
+            read_line_bounded(&mut r, &mut buf, 100).unwrap(),
+            LineRead::Line
+        );
+        assert_eq!(buf, b"{\"v\":1}\n");
+        assert_eq!(
+            read_line_bounded(&mut r, &mut buf, 100).unwrap(),
+            LineRead::Eof
+        );
+    }
+
+    #[test]
+    fn a_newline_free_stream_past_the_cap_ends_as_too_long_at_eof() {
+        let got = read_all(&vec![b'y'; 3_000], 1_000, 64);
+        assert_eq!(got, vec![(LineRead::TooLong(3_000), Vec::new())]);
+    }
+
+    #[test]
+    fn the_cap_counts_the_newline_and_the_note_names_the_stream() {
+        assert_eq!(
+            read_all(b"abc\n", 4, 2),
+            vec![(LineRead::Line, b"abc\n".to_vec())]
+        );
+        assert_eq!(
+            read_all(b"abcd\n", 4, 2),
+            vec![(LineRead::TooLong(5), Vec::new())]
+        );
+        let note = too_long_note("stdout", 2_000_000);
+        assert!(note.contains("2000000-byte") && note.contains("stdout") && note.contains("1 MiB"));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -571,6 +750,42 @@ while :; do sleep 0.05; done
             1,
             "the child was never restarted"
         );
+        sup.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End to end: a child line past [`MAX_LINE_BYTES`] is dropped with a status note,
+    /// the frames around it still fold, and the child keeps running.
+    #[test]
+    fn an_over_long_child_line_is_dropped_with_a_note() {
+        let _serial = serial();
+        let dir = scratch("sup-longline");
+        let bin = fake_gpuviewer(
+            &dir,
+            &format!(
+                "trap 'exit 0' TERM\necho '{FRAME}'\n\
+                 head -c {n} /dev/zero | tr '\\0' 'x'\necho\necho '{FRAME}'\n\
+                 while :; do sleep 0.05; done\n",
+                n = MAX_LINE_BYTES + 4096
+            ),
+        );
+        let status = Arc::new(Mutex::new(Status::default()));
+        let b = bin.clone();
+        let sup = Supervisor::start(Options::default(), Arc::clone(&status), move || {
+            Some(b.clone())
+        });
+        wait_for(&status, "both frames around the long line", |s| {
+            s.frames >= 2
+        });
+        {
+            let s = status.lock().unwrap();
+            let note = s.notice.as_deref().unwrap_or_default();
+            assert!(
+                note.contains("discarded") && note.contains("stdout"),
+                "the drop is stated: {note:?}"
+            );
+            assert_eq!(s.collector, Collector::Running);
+        }
         sup.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
