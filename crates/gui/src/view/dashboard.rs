@@ -13,7 +13,8 @@ use iced::{Alignment, Color, Length, Size};
 use super::widgets::*;
 use crate::app::{App, Message, Metric, Range, Screen};
 use crate::chart::{
-    self, auto_range, Dash as LineDash, Fmt, Marker, Pt, RefLine, Series, TimeChart, GAP_BRIDGE_MS,
+    self, auto_range, Dash as LineDash, Fmt, Gesture, Marker, Pt, RefLine, Series, TimeChart,
+    GAP_BRIDGE_MS,
 };
 use crate::fmt::{self, Units, NA};
 use crate::history;
@@ -27,6 +28,16 @@ pub const RAIL_W: f32 = 244.0;
 pub const RAIL_W_COLLAPSED: f32 = 64.0;
 /// The hero takes about this share of the window's height.
 pub const HERO_SHARE: f32 = 0.55;
+/// Below this body width or height the dashboard switches to its compact layout: the
+/// chart right under the device line, the readings and ranges below it, no sparkline
+/// strip, tighter padding — so the chart is on screen without scrolling.
+pub const COMPACT_W: f32 = 600.0;
+pub const COMPACT_H: f32 = 420.0;
+/// Below this body height the drawer starts collapsed to its summary line (the chart
+/// needs the room; the toggle opens it for the session).
+pub const DRAWER_AUTO_COLLAPSE_H: f32 = 420.0;
+/// The hero chart's widget id (tests find it to check it is on screen).
+pub const HERO_CHART_ID: &str = "hero-chart";
 
 /// One device-rail card.
 #[derive(Clone, Debug)]
@@ -419,12 +430,11 @@ pub fn live(app: &App) -> Dash {
     let readings = live_readings(d, &s, has, units, pal);
 
     // ---- window: live samples, with the recording filling anything older ----
-    let t1 = m.last_frame_ms.unwrap_or_else(|| app.now());
-    let t0 = t1.saturating_sub(app.range.ms());
+    let (t0, t1) = app.live_window();
     let live_first = d.series.front().map_or(u64::MAX, |s| s.ts_ms);
     let cache = &app.range_cache;
     let rolled: (Option<Tier>, Vec<&SampleRollup>) =
-        if cache.dev.as_ref() == Some(&d.id) && cache.range == Some(app.range) {
+        if cache.dev.as_ref() == Some(&d.id) && cache.key.map(|k| k.0) == Some(app.live_key().0) {
             (
                 cache.tier,
                 cache
@@ -438,7 +448,7 @@ pub fn live(app: &App) -> Dash {
         };
     let tier = rolled.0.unwrap_or(Tier::TenSec);
     let rmid = |r: &SampleRollup| history::mid(r, tier);
-    let lv: Vec<&DynamicSample> = d.since(t0).collect();
+    let lv: Vec<&DynamicSample> = d.since(t0).filter(|s| s.ts_ms <= t1).collect();
     let merge = |fr: &dyn Fn(&SampleRollup) -> Option<f64>,
                  fl: &dyn Fn(&DynamicSample) -> Option<f64>|
      -> Vec<Pt> {
@@ -542,21 +552,22 @@ pub fn live(app: &App) -> Dash {
     // Events: this session's, plus the recording's for the older part.
     let mut evs: Vec<&Event> = m
         .events_for(Some(&d.id))
-        .filter(|e| e.ts_ms >= t0)
+        .filter(|e| e.ts_ms >= t0 && e.ts_ms <= t1)
         .collect();
     if cache.dev.as_ref() == Some(&d.id) {
         for e in &cache.events {
             if e.device == d.id
                 && e.ts_ms >= t0
+                && e.ts_ms <= t1
                 && !evs.iter().any(|x| x.ts_ms == e.ts_ms && x.title == e.title)
             {
                 evs.push(e);
             }
         }
     }
-    let events_in_range = evs.iter().filter(|e| e.ts_ms <= t1).count();
+    let events_in_range = evs.len();
     let markers = markers_of(evs.into_iter(), pal);
-    let source_note = if rolled.1.is_empty() {
+    let mut source_note = if rolled.1.is_empty() {
         "live".to_string()
     } else {
         format!(
@@ -564,6 +575,10 @@ pub fn live(app: &App) -> Dash {
             if tier == Tier::TenSec { "10s" } else { "1m" }
         )
     };
+    if app.paced {
+        // The pacer is holding quiet frames: say the picture refreshes less often.
+        source_note.push_str(" · quiet: redrawn every few seconds");
+    }
     Dash {
         replay_at: None,
         cards,
@@ -1072,15 +1087,24 @@ pub fn hero_chart_height(body_h: f32) -> f32 {
     (window_h * HERO_SHARE - 130.0).clamp(160.0, 1400.0)
 }
 
+/// The compact layout's chart height: what is left of the body under the device line
+/// (and the padding), never below 72 px.
+pub fn compact_chart_height(body_h: f32) -> f32 {
+    (body_h - 62.0).clamp(72.0, 400.0)
+}
+
 fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
     let narrow = size.width < RAIL_AUTO_COLLAPSE_W;
+    let compact = size.width < COMPACT_W || size.height < COMPACT_H;
     let collapsed = rail_collapsed(
         app.settings.rail_collapsed,
         size.width,
         app.rail_narrow_open,
     );
     let side = rail(app, d, collapsed, narrow);
-    let mut main = column![].spacing(12).width(Length::Fill);
+    let mut main = column![]
+        .spacing(if compact { 8 } else { 12 })
+        .width(Length::Fill);
     if let Some(at) = d.replay_at {
         main = main.push(super::replay_bar(app, at));
     }
@@ -1091,21 +1115,122 @@ fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
         }
     }
     if has_device {
-        main = main.push(hero(
-            app,
-            d,
-            hero_chart_height(size.height),
-            size.width < 1280.0,
-        ));
+        main = main.push(if compact {
+            hero_compact(app, d, compact_chart_height(size.height))
+        } else {
+            hero(app, d, hero_chart_height(size.height), size.width < 1280.0)
+        });
     } else if d.replay_at.is_none() {
         main = main.push(waiting(app));
     }
-    main = main.push(drawer(app, d, size.width < 1100.0));
+    let small = size.height < DRAWER_AUTO_COLLAPSE_H;
+    main = main.push(drawer(app, d, size.width < 1100.0, small));
     row![
         side,
-        scrollable(container(main).padding([14, 16])).height(Length::Fill),
+        scrollable(container(main).padding(if compact { [8, 6] } else { [14, 16] }))
+            .height(Length::Fill),
     ]
     .height(Length::Fill)
+    .into()
+}
+
+/// The "zoomed" chip and its reset, when the chart shows a custom window.
+fn zoom_chip<'a>(app: &'a App, d: &Dash) -> Option<El<'a>> {
+    let pal = app.pal();
+    let zoomed = match d.replay_at {
+        None => app.live_zoom.is_some(),
+        Some(_) => app.replay.zoom.is_some(),
+    };
+    zoomed.then(|| {
+        tip(
+            button(t(
+                format!("{} · reset", fmt::dur(d.t1.saturating_sub(d.t0))),
+                12.0,
+                pal.link,
+            ))
+            .padding([5, 8])
+            .style(pal.ghost())
+            .on_press(Message::Chart(Gesture::Reset)),
+            "Zoomed: wheel or +/− to zoom, drag to select, shift- or middle-drag to pan. \
+             Double-click the chart or Ctrl+0 resets."
+                .into(),
+            pal,
+        )
+    })
+}
+
+/// The range presets (live), or the source note (replay), plus the zoom chip.
+fn range_row<'a>(app: &'a App, d: &Dash) -> El<'a> {
+    let pal = app.pal();
+    let mut tail = row![].spacing(8).align_y(Alignment::Center);
+    if d.replay_at.is_none() {
+        let preset = app.live_zoom.is_none();
+        let ranges = row(Range::ALL.iter().map(|&r| {
+            let on = preset && r == app.range;
+            button(
+                text(r.label())
+                    .size(12)
+                    .font(if on { SANS_SEMI } else { SANS }),
+            )
+            .padding([5, 8])
+            .style(pal.seg(on))
+            .on_press(Message::Range(r))
+            .into()
+        }))
+        .spacing(2);
+        tail = tail.push(container(ranges).padding(2).style(pal.sunken()));
+    } else {
+        tail = tail.push(t(d.source_note.clone(), 12.0, pal.muted));
+    }
+    if let Some(z) = zoom_chip(app, d) {
+        tail = tail.push(z);
+    }
+    tail.wrap().vertical_spacing(6).into()
+}
+
+/// The hero for a small window: device line, chart, then the ranges and readings.
+fn hero_compact<'a>(app: &'a App, d: &Dash, chart_h: f32) -> El<'a> {
+    let pal = app.pal();
+    let mut head = row![].spacing(8).align_y(Alignment::Center);
+    if let Some(c) = d.cards.get(d.sel) {
+        head = head.push(idx_badge(c.idx, vendor_color(c.vendor, pal), pal));
+        head = head.push(semi(fmt::ellipsize(&c.name, 18), 13.0, pal.text));
+    }
+    // The "why" banner goes right under the chart here: on one line with the device it
+    // would wrap and push the chart off a 240 px window.
+    let why = d.why.as_ref().map(|w| why_pill(w, pal));
+    let chips = d.readings.iter().map(|r| {
+        let on = r.metric.is_some_and(|m| app.shown.has(m));
+        let value: El<'a> = match &r.value {
+            Some(v) => mono_b(v.clone(), 13.0, if r.hot { pal.red_text } else { pal.text }).into(),
+            None => tip(mono_b(NA, 13.0, pal.muted), r.why.clone(), pal),
+        };
+        let body = row![
+            swatch(r.color, r.area, on || r.metric.is_none()),
+            t(r.label, 11.0, pal.muted),
+            value
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+        match r.metric {
+            Some(m) => button(body)
+                .padding([4, 7])
+                .style(pal.chip(on))
+                .on_press(Message::ToggleSeries(m))
+                .into(),
+            None => container(body).padding([4, 7]).style(pal.sunken()).into(),
+        }
+    });
+    container(
+        column![head.wrap().vertical_spacing(4), main_chart(app, d, chart_h)]
+            .push(why)
+            .push(range_row(app, d))
+            .push(row(chips).spacing(6).wrap().vertical_spacing(6))
+            .spacing(8),
+    )
+    .padding(8)
+    .width(Length::Fill)
+    .style(pal.panel())
     .into()
 }
 
@@ -1388,24 +1513,7 @@ fn hero<'a>(app: &'a App, d: &Dash, chart_h: f32, compact: bool) -> El<'a> {
     }
     head = head.push(Space::new().width(Length::Fill));
     // On a narrow window the ranges get their own line under the header.
-    let mut tail = row![].spacing(10).align_y(Alignment::Center);
-    if d.replay_at.is_none() {
-        let ranges = row(Range::ALL.iter().map(|&r| {
-            button(
-                text(r.label())
-                    .size(12)
-                    .font(if r == app.range { SANS_SEMI } else { SANS }),
-            )
-            .padding([5, 10])
-            .style(pal.seg(r == app.range))
-            .on_press(Message::Range(r))
-            .into()
-        }))
-        .spacing(2);
-        tail = tail.push(container(ranges).padding(2).style(pal.sunken()));
-    } else {
-        tail = tail.push(t(d.source_note.clone(), 12.0, pal.muted));
-    }
+    let tail = range_row(app, d);
     let mut col = if compact {
         column![head, tail].spacing(10)
     } else {
@@ -1428,9 +1536,9 @@ fn hero<'a>(app: &'a App, d: &Dash, chart_h: f32, compact: bool) -> El<'a> {
             Space::new().width(Length::Fill),
             t(
                 if d.replay_at.is_none() {
-                    d.source_note.clone()
+                    format!("{} · wheel zooms, drag selects", d.source_note)
                 } else {
-                    "click the chart to move the replay cursor".into()
+                    "click to move the cursor · wheel zooms, drag selects".into()
                 },
                 11.0,
                 pal.muted
@@ -1512,7 +1620,11 @@ fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
     if d.replay_at.is_some() {
         c.on_click = Some(Box::new(Message::ReplayAt));
     }
-    canvas(c).width(Length::Fill).height(h).into()
+    c.on_gesture = Some(Box::new(Message::Chart));
+    container(canvas(c).width(Length::Fill).height(h))
+        .id(HERO_CHART_ID)
+        .width(Length::Fill)
+        .into()
 }
 
 /// The sparkline strip: power vs limit, temperature, SM clock, fan. Clicking one
@@ -1599,9 +1711,19 @@ pub fn drawer_summary(app: &App, d: &Dash) -> String {
     }
 }
 
-fn drawer<'a>(app: &'a App, d: &Dash, stack: bool) -> El<'a> {
+/// Whether the drawer renders open: the saved choice, except on a short window, where
+/// it starts collapsed unless opened this session (like the rail).
+pub fn drawer_open(saved: bool, small: bool, small_open: bool) -> bool {
+    if small {
+        small_open
+    } else {
+        saved
+    }
+}
+
+fn drawer<'a>(app: &'a App, d: &Dash, stack: bool, small: bool) -> El<'a> {
     let pal = app.pal();
-    let open = app.settings.drawer_open;
+    let open = drawer_open(app.settings.drawer_open, small, app.drawer_small_open);
     let toggle = row![
         button(
             row![
@@ -1617,11 +1739,13 @@ fn drawer<'a>(app: &'a App, d: &Dash, stack: bool) -> El<'a> {
         )
         .padding([7, 12])
         .style(pal.ghost())
-        .on_press(Message::ToggleDrawer),
+        .on_press(Message::ToggleDrawer { small }),
         t(drawer_summary(app, d), 12.0, pal.muted),
     ]
     .spacing(10)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(4);
     let mut col = column![toggle].spacing(12);
     if open {
         let procs = super::procs::panel(app, d.replay_at);

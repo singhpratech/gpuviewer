@@ -6,9 +6,11 @@
 //! across a gap longer than [`GAP_BRIDGE_MS`] or across a `None` — unrecorded or
 //! unreported time is a hole, never a zero, never an interpolation.
 
-use iced::mouse;
+use std::cell::Cell;
+
 use iced::widget::canvas::{self, Event, Frame, Geometry, LineDash, Path, Stroke, Text};
 use iced::{alignment, Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::{keyboard, mouse};
 
 use crate::fmt::{self, Units};
 use crate::theme::Pal;
@@ -16,6 +18,93 @@ use crate::theme::Pal;
 /// Charts never bridge a gap longer than this (the TUI's `GAP_BRIDGE_S`, derived from
 /// the collector's 10s backoff cap).
 pub const GAP_BRIDGE_MS: u64 = 15_000;
+
+/// A zoom/pan gesture on the main chart, in chart time (see [`apply_gesture`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gesture {
+    /// The wheel or `+`/`-`: scale the window by `factor` (below 1 zooms in), keeping the
+    /// time `at` (under the cursor) where it is.
+    Zoom { at: u64, factor: f64 },
+    /// Drag-select: show exactly this range.
+    Select(u64, u64),
+    /// Shift-drag or middle-drag: move the window by this much (negative = earlier).
+    Pan(i64),
+    /// Double-click or Ctrl+0: back to the default window.
+    Reset,
+}
+
+/// The narrowest window a zoom reaches (a few 1 s samples still make a line).
+pub const MIN_SPAN_MS: u64 = 20_000;
+/// The widest: the 1m rollups' retention.
+pub const MAX_SPAN_MS: u64 = 30 * 86_400_000;
+
+/// Width of one character of the 11 px monospace axis labels (a slight overestimate).
+const MONO_11_ADVANCE: f32 = 7.0;
+/// The least gap between two time labels.
+const LABEL_GAP: f32 = 8.0;
+
+/// Which time labels to draw, given each one's `(left, right)` extent: the first and
+/// last always (when they collide only the last, which carries "now"), an inner one only
+/// where it clears its kept neighbour and the last — never two labels printed over each
+/// other on a narrow chart.
+pub fn keep_labels(extents: &[(f32, f32)]) -> Vec<bool> {
+    let n = extents.len();
+    let mut keep = vec![false; n];
+    let Some(&(last_l, _)) = extents.last() else {
+        return keep;
+    };
+    keep[n - 1] = true;
+    let mut prev_r = f32::NEG_INFINITY;
+    for (i, &(l, r)) in extents.iter().enumerate().take(n - 1) {
+        if l >= prev_r + LABEL_GAP && r + LABEL_GAP <= last_l {
+            keep[i] = true;
+            prev_r = r;
+        }
+    }
+    keep
+}
+
+/// The window `(t0, t1)` after `g`. `edge` is the newest time there can be data for
+/// (now): a window never reaches past it — it slides back, keeping its span. `None` =
+/// back to the default window.
+pub fn apply_gesture(win: (u64, u64), g: Gesture, edge: u64) -> Option<(u64, u64)> {
+    let (t0, t1) = (win.0.min(win.1), win.0.max(win.1));
+    let span = t1 - t0;
+    let (a, b) = match g {
+        Gesture::Reset => return None,
+        Gesture::Zoom { at, factor } => {
+            let f = if factor.is_finite() && factor > 0.0 {
+                factor
+            } else {
+                1.0
+            };
+            let new = ((span as f64 * f).round() as u64).clamp(MIN_SPAN_MS, MAX_SPAN_MS);
+            let at = at.clamp(t0, t1);
+            let frac = (at - t0) as f64 / span.max(1) as f64;
+            let a = (at as f64 - frac * new as f64).max(0.0) as u64;
+            (a, a.saturating_add(new))
+        }
+        Gesture::Select(x, y) => {
+            let (x, y) = (x.min(y), x.max(y));
+            if y - x < MIN_SPAN_MS {
+                let a = (x + (y - x) / 2).saturating_sub(MIN_SPAN_MS / 2);
+                (a, a + MIN_SPAN_MS)
+            } else {
+                (x, y.min(x.saturating_add(MAX_SPAN_MS)))
+            }
+        }
+        Gesture::Pan(ms) => {
+            let a = (t0 as i64).saturating_add(ms).max(0) as u64;
+            (a, a.saturating_add(span))
+        }
+    };
+    if b > edge {
+        let span = b - a;
+        Some((edge.saturating_sub(span), edge.max(span)))
+    } else {
+        Some((a, b))
+    }
+}
 
 /// One plotted reading: `v: None` means "not reported at t" — it breaks the line.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -373,6 +462,9 @@ pub struct TimeChart<Message> {
     pub empty_note: Option<String>,
     /// Hover tooltips (off for tiny sparklines inside clickable rows).
     pub hover: bool,
+    /// Zoom/pan/select gestures (the main chart): wheel, drag, shift/middle drag,
+    /// double-click.
+    pub on_gesture: Option<Box<dyn Fn(Gesture) -> Message>>,
 }
 
 impl<Message> TimeChart<Message> {
@@ -397,7 +489,60 @@ impl<Message> TimeChart<Message> {
             on_click: None,
             empty_note: None,
             hover: true,
+            on_gesture: None,
         }
+    }
+
+    /// A fingerprint of everything the static layer draws: the cached geometry is reused
+    /// until it changes (hover, gestures and unrelated redraws never re-tessellate).
+    pub fn content_key(&self, size: Size) -> u64 {
+        let mut h = Fnv::default();
+        h.u(self.t0);
+        h.u(self.t1);
+        h.f(size.width);
+        h.f(size.height);
+        h.u(u64::from(self.pal.dark));
+        h.u(u64::from(self.axis) | u64::from(self.y_labels) << 1 | u64::from(self.now_label) << 2);
+        h.u(self.cursor.map_or(u64::MAX, |c| c ^ 0x5a5a));
+        h.s(&format!("{:?}", self.units));
+        for s in &self.series {
+            h.s(&s.label);
+            h.c(s.color);
+            h.u(s.lo.to_bits());
+            h.u(s.hi.to_bits());
+            h.u(u64::from(s.fill) | (s.dash as u64) << 1);
+            h.f(s.width);
+            h.u(s.gap_ms);
+            h.u(s.pts.len() as u64);
+            for p in &s.pts {
+                h.u(p.t);
+                h.u(p.v.map_or(u64::MAX, f64::to_bits));
+            }
+        }
+        for &(a, b) in self.holes.iter().chain(&self.throttle) {
+            h.u(a);
+            h.u(b);
+        }
+        h.u(self.holes.len() as u64);
+        for r in &self.refs {
+            h.u(r.v.to_bits());
+            h.c(r.color);
+            h.s(&r.label);
+            h.u(r.dash as u64);
+            if let Some((lo, hi)) = r.scale {
+                h.u(lo.to_bits());
+                h.u(hi.to_bits());
+            }
+        }
+        for m in &self.markers {
+            h.u(m.t);
+            h.c(m.color);
+        }
+        h.u(self.markers.len() as u64);
+        if let Some(n) = &self.empty_note {
+            h.s(n);
+        }
+        h.0
     }
 
     /// The series whose scale labels the right axis: the second one, when its scale or
@@ -657,11 +802,33 @@ impl<Message> TimeChart<Message> {
                 }
             };
             let y = size_bottom(frame) - 1.0;
-            for i in 0..=n {
-                let t = self.t0 + span * i as u64 / n as u64;
-                let mut s = label(t);
-                if i == n && self.now_label {
-                    s.push_str(" now");
+            let labels: Vec<(u64, String)> = (0..=n)
+                .map(|i| {
+                    let t = self.t0 + span * i as u64 / n as u64;
+                    let mut s = label(t);
+                    if i == n && self.now_label {
+                        s.push_str(" now");
+                    }
+                    (t, s)
+                })
+                .collect();
+            let extents: Vec<(f32, f32)> = labels
+                .iter()
+                .enumerate()
+                .map(|(i, (t, s))| {
+                    let w = s.chars().count() as f32 * MONO_11_ADVANCE;
+                    let x = map.x(*t);
+                    match i {
+                        0 => (x, x + w),
+                        i if i == n => (x - w, x),
+                        _ => (x - w / 2.0, x + w / 2.0),
+                    }
+                })
+                .collect();
+            let keep = keep_labels(&extents);
+            for (i, (t, s)) in labels.into_iter().enumerate() {
+                if !keep[i] {
+                    continue;
                 }
                 let align = if i == 0 {
                     iced::alignment::Horizontal::Left.into()
@@ -753,59 +920,261 @@ fn axis_value(f: Fmt, v: f64, u: Units) -> String {
     }
 }
 
-/// Hover state: the cursor position inside the chart, if any.
-#[derive(Default)]
-pub struct Hover {
-    at: Option<Point>,
+/// FNV-1a over bytes (the cache key; not a security boundary).
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
 }
 
-impl<Message> canvas::Program<Message> for TimeChart<Message> {
-    type State = Hover;
+impl Fnv {
+    fn bytes(&mut self, b: impl IntoIterator<Item = u8>) {
+        for b in b {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    fn u(&mut self, v: u64) {
+        self.bytes(v.to_le_bytes());
+    }
+    fn f(&mut self, v: f32) {
+        self.u(u64::from(v.to_bits()));
+    }
+    fn c(&mut self, c: Color) {
+        self.bytes(c.into_rgba8());
+    }
+    fn s(&mut self, s: &str) {
+        self.u(s.len() as u64);
+        self.bytes(s.bytes());
+    }
+}
 
-    fn update(
+/// A button held on the chart: a selection drag, or a pan.
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    x0: f32,
+    last_x: f32,
+    pan: bool,
+    moved: bool,
+}
+
+/// Two presses this close in time (and within 6 px) are a double-click.
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Drags shorter than this (px) are clicks.
+const DRAG_PX: f32 = 4.0;
+
+/// Per-chart widget state: hover, an active drag, the click history (double-click), the
+/// held modifiers (shift-drag pans), and the cached static layer with its content key.
+#[derive(Default)]
+pub struct ChartState {
+    at: Option<Point>,
+    press: Option<Press>,
+    /// The last left press (time, x): a second one close by is a double-click.
+    last_click: Option<(std::time::Instant, Point)>,
+    modifiers: keyboard::Modifiers,
+    cache: canvas::Cache,
+    key: Cell<Option<u64>>,
+}
+
+impl<Message> TimeChart<Message> {
+    fn local(cursor: mouse::Cursor, bounds: Rectangle) -> Option<Point> {
+        cursor
+            .position()
+            .map(|p| Point::new(p.x - bounds.x, p.y - bounds.y))
+    }
+
+    /// Whether the cached static layer must be rebuilt for `size` (and remember the
+    /// new key). Hover, drags and redraws that change nothing the layer draws reuse it.
+    fn stale_cache(&self, state: &ChartState, size: Size) -> bool {
+        let key = self.content_key(size);
+        let stale = state.key.get() != Some(key);
+        state.key.set(Some(key));
+        stale
+    }
+
+    /// The input handling of [`canvas::Program::update`], callable without a renderer.
+    pub fn handle(
         &self,
-        state: &mut Hover,
+        state: &mut ChartState,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        let map = self.layout(bounds.size());
         match event {
-            Event::Mouse(mouse::Event::CursorMoved { .. }) if self.hover => {
-                let at = cursor.position_in(bounds);
-                if at != state.at {
-                    state.at = at;
-                    return Some(canvas::Action::request_redraw());
-                }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                state.modifiers = *m;
                 None
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let mut out = None;
+                if let (Some(p), Some(pos)) = (state.press.as_mut(), Self::local(cursor, bounds)) {
+                    if (pos.x - p.x0).abs() > DRAG_PX {
+                        p.moved = true;
+                    }
+                    if p.pan {
+                        let dx = pos.x - p.last_x;
+                        p.last_x = pos.x;
+                        let per_px = self.t1.saturating_sub(self.t0) as f64
+                            / f64::from(map.plot.width.max(1.0));
+                        // Dragging right brings earlier time into view.
+                        let ms = -(f64::from(dx) * per_px) as i64;
+                        if let (Some(f), true) = (&self.on_gesture, ms != 0) {
+                            out = Some(canvas::Action::publish(f(Gesture::Pan(ms))).and_capture());
+                        }
+                    } else {
+                        p.last_x = pos.x;
+                        out = Some(canvas::Action::request_redraw().and_capture());
+                    }
+                }
+                if self.hover {
+                    let at = cursor.position_in(bounds);
+                    if at != state.at {
+                        state.at = at;
+                        out = out.or(Some(canvas::Action::request_redraw()));
+                    }
+                }
+                out
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
                 state.at.take().map(|_| canvas::Action::request_redraw())
             }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+            Event::Mouse(mouse::Event::ButtonPressed(
+                b @ (mouse::Button::Left | mouse::Button::Middle),
+            )) => {
+                let pos = cursor.position_in(bounds)?;
+                let gestures = self.on_gesture.is_some();
+                if *b == mouse::Button::Middle {
+                    if !gestures {
+                        return None;
+                    }
+                    state.press = Some(Press {
+                        x0: pos.x,
+                        last_x: pos.x,
+                        pan: true,
+                        moved: false,
+                    });
+                    return Some(canvas::Action::capture());
+                }
+                let now = std::time::Instant::now();
+                let double = state.last_click.is_some_and(|(t, p)| {
+                    now.duration_since(t) <= DOUBLE_CLICK && p.distance(pos) < 6.0
+                });
+                state.last_click = (!double).then_some((now, pos));
+                if let (Some(f), true) = (&self.on_gesture, double) {
+                    state.press = None;
+                    return Some(canvas::Action::publish(f(Gesture::Reset)).and_capture());
+                }
+                if !gestures && self.on_click.is_none() {
+                    return None;
+                }
+                state.press = Some(Press {
+                    x0: pos.x,
+                    last_x: pos.x,
+                    pan: gestures && state.modifiers.shift(),
+                    moved: false,
+                });
+                Some(canvas::Action::capture())
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Left | mouse::Button::Middle,
+            )) => {
+                let p = state.press.take()?;
+                if p.pan {
+                    return Some(canvas::Action::request_redraw().and_capture());
+                }
+                if p.moved {
+                    if let Some(f) = &self.on_gesture {
+                        let (a, b) = (map.t_at(p.x0), map.t_at(p.last_x));
+                        return Some(
+                            canvas::Action::publish(f(Gesture::Select(a, b))).and_capture(),
+                        );
+                    }
+                    return Some(canvas::Action::request_redraw());
+                }
                 let f = self.on_click.as_ref()?;
-                let at = cursor.position_in(bounds)?;
-                let map = self.layout(bounds.size());
-                Some(canvas::Action::publish(f(map.t_at(at.x))).and_capture())
+                Some(canvas::Action::publish(f(map.t_at(p.x0))).and_capture())
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let f = self.on_gesture.as_ref()?;
+                let pos = cursor.position_in(bounds)?;
+                let lines = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => *y,
+                    mouse::ScrollDelta::Pixels { y, .. } => *y / 40.0,
+                };
+                if lines == 0.0 || !lines.is_finite() {
+                    return None;
+                }
+                // Wheel up (away from the user) zooms in, as in maps and browsers.
+                let factor = 0.8f64.powf(f64::from(lines));
+                Some(
+                    canvas::Action::publish(f(Gesture::Zoom {
+                        at: map.t_at(pos.x),
+                        factor,
+                    }))
+                    .and_capture(),
+                )
             }
             _ => None,
         }
     }
+}
+
+impl<Message> canvas::Program<Message> for TimeChart<Message> {
+    type State = ChartState;
+
+    fn update(
+        &self,
+        state: &mut ChartState,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        self.handle(state, event, bounds, cursor)
+    }
 
     fn draw(
         &self,
-        state: &Hover,
+        state: &ChartState,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
         let map = self.layout(bounds.size());
-        self.draw_static(&mut frame, &map);
-        if let Some(at) = state.at.filter(|a| a.x >= map.plot.x) {
+        // The static layer (grid, holes, series, axes) is rebuilt only when what it
+        // draws changed; hover and drags redraw just the overlay.
+        if self.stale_cache(state, bounds.size()) {
+            state.cache.clear();
+        }
+        let base = state.cache.draw(renderer, bounds.size(), |frame| {
+            self.draw_static(frame, &map)
+        });
+        let mut frame = Frame::new(renderer, bounds.size());
+        let p = &self.pal;
+        // A selection drag in progress: the range it will zoom to.
+        if let Some(pr) = state
+            .press
+            .filter(|pr| !pr.pan && pr.moved && self.on_gesture.is_some())
+        {
+            let a = pr.x0.min(pr.last_x).max(map.plot.x);
+            let b = pr.x0.max(pr.last_x).min(map.plot.x + map.plot.width);
+            if b > a {
+                frame.fill_rectangle(
+                    Point::new(a, map.plot.y),
+                    Size::new(b - a, map.plot.height),
+                    Pal::alpha(p.util, 0.18),
+                );
+            }
+        }
+        if let Some(at) = state
+            .at
+            .filter(|a| a.x >= map.plot.x && state.press.is_none())
+        {
             let t = map.t_at(at.x);
             let x = map.x(t);
-            let p = &self.pal;
             frame.stroke(
                 &Path::line(
                     Point::new(x, map.plot.y),
@@ -856,18 +1225,26 @@ impl<Message> canvas::Program<Message> for TimeChart<Message> {
                 });
             }
         }
-        vec![frame.into_geometry()]
+        vec![base, frame.into_geometry()]
     }
 
     fn mouse_interaction(
         &self,
-        _state: &Hover,
+        state: &ChartState,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if self.on_click.is_some() && cursor.is_over(bounds) {
+        if state.press.is_some_and(|p| p.pan) {
+            return mouse::Interaction::Grabbing;
+        }
+        if !cursor.is_over(bounds) {
+            return mouse::Interaction::default();
+        }
+        if self.on_gesture.is_some() && state.modifiers.shift() {
+            mouse::Interaction::Grab
+        } else if self.on_click.is_some() {
             mouse::Interaction::Pointer
-        } else if self.hover && cursor.is_over(bounds) {
+        } else if self.hover || self.on_gesture.is_some() {
             mouse::Interaction::Crosshair
         } else {
             mouse::Interaction::default()
@@ -1066,5 +1443,273 @@ mod tests {
         let hole = c.tooltip_lines(70_000, None);
         assert!(hole[1].0.contains("not recorded"), "{hole:?}");
         assert_eq!(nearest(&c.series[0].pts, 30_000, 5000), None);
+    }
+
+    /// Review regression: at 320×240 the middle tick's "09:17" ran into "09:25 now".
+    #[test]
+    fn time_labels_never_overlap() {
+        // The 320×240 chart (plot 112..265): "09:10", "09:17", "09:25 now" (63 px).
+        let narrow = [(112.0, 147.0), (170.5, 205.5), (202.0, 265.0)];
+        assert_eq!(keep_labels(&narrow), vec![true, false, true]);
+        // Room for all of them.
+        let wide = [(0.0, 35.0), (282.5, 317.5), (537.0, 600.0)];
+        assert_eq!(keep_labels(&wide), vec![true, true, true]);
+        // So narrow even the first collides with the last: the last ("now") wins.
+        assert_eq!(keep_labels(&[(0.0, 35.0), (-3.0, 60.0)]), vec![false, true]);
+        assert!(keep_labels(&[]).is_empty());
+        // Kept labels never overlap, whatever the layout.
+        let mut x: u64 = 0x9e37_79b9;
+        for _ in 0..500 {
+            let mut ext = Vec::new();
+            for _ in 0..(x % 7 + 1) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let l = (x % 600) as f32;
+                ext.push((l, l + 20.0 + (x % 50) as f32));
+            }
+            let keep = keep_labels(&ext);
+            let kept: Vec<_> = ext.iter().zip(&keep).filter(|(_, k)| **k).collect();
+            for (i, a) in kept.iter().enumerate() {
+                for b in &kept[i + 1..] {
+                    assert!(a.0 .1 <= b.0 .0 || b.0 .1 <= a.0 .0, "{ext:?} {keep:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gesture_math_zooms_at_the_cursor_and_never_past_now() {
+        let h = 3_600_000;
+        // Zoom in 2x with the cursor at 3/4 of the window: that moment stays at 3/4.
+        let (a, b) = apply_gesture(
+            (h, 2 * h),
+            Gesture::Zoom {
+                at: h + 3 * h / 4,
+                factor: 0.5,
+            },
+            10 * h,
+        )
+        .unwrap();
+        assert_eq!(b - a, h / 2);
+        assert_eq!((h + 3 * h / 4 - a) * 4, 3 * (b - a));
+        // Never narrower than MIN_SPAN_MS, never wider than MAX_SPAN_MS.
+        let (a, b) = apply_gesture(
+            (0, h),
+            Gesture::Zoom {
+                at: 0,
+                factor: 1e-9,
+            },
+            h,
+        )
+        .unwrap();
+        assert_eq!(b - a, MIN_SPAN_MS);
+        let (a, b) = apply_gesture((0, h), Gesture::Zoom { at: 0, factor: 1e9 }, u64::MAX).unwrap();
+        assert_eq!(b - a, MAX_SPAN_MS);
+        // NaN/negative factors are ignored, not propagated.
+        assert_eq!(
+            apply_gesture(
+                (h, 2 * h),
+                Gesture::Zoom {
+                    at: h,
+                    factor: f64::NAN
+                },
+                3 * h
+            ),
+            Some((h, 2 * h))
+        );
+        // Zooming out at the right edge slides back instead of showing the future.
+        let (a, b) = apply_gesture(
+            (h, 2 * h),
+            Gesture::Zoom {
+                at: 2 * h,
+                factor: 2.0,
+            },
+            2 * h,
+        )
+        .unwrap();
+        assert_eq!((a, b), (0, 2 * h));
+        // Select in either direction; a sliver widens to MIN_SPAN_MS around its middle.
+        assert_eq!(
+            apply_gesture((0, 4 * h), Gesture::Select(3 * h, h), 4 * h),
+            Some((h, 3 * h))
+        );
+        let (a, b) = apply_gesture((0, 4 * h), Gesture::Select(h, h + 2), 4 * h).unwrap();
+        assert_eq!(b - a, MIN_SPAN_MS);
+        assert!(a <= h && b >= h + 2);
+        // Pan keeps the span; it stops at 0 and at the edge.
+        assert_eq!(
+            apply_gesture((h, 2 * h), Gesture::Pan(-(h as i64) / 2), 3 * h),
+            Some((h / 2, 3 * h / 2))
+        );
+        assert_eq!(
+            apply_gesture((h, 2 * h), Gesture::Pan(-10 * h as i64), 3 * h),
+            Some((0, h))
+        );
+        assert_eq!(
+            apply_gesture((h, 2 * h), Gesture::Pan(10 * h as i64), 3 * h),
+            Some((2 * h, 3 * h))
+        );
+        assert_eq!(apply_gesture((h, 2 * h), Gesture::Reset, 3 * h), None);
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum M {
+        G(Gesture),
+        Click(u64),
+    }
+
+    fn gesture_chart() -> TimeChart<M> {
+        let mut c: TimeChart<M> = TimeChart::new(0, 100_000, Pal::DARK, Units::default());
+        c.on_gesture = Some(Box::new(M::G));
+        c
+    }
+
+    fn msg(a: Option<canvas::Action<M>>) -> Option<M> {
+        a.and_then(|a| a.into_inner().0)
+    }
+
+    const B: Rectangle = Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 102.0,
+        height: 60.0,
+    };
+
+    fn at(x: f32) -> mouse::Cursor {
+        mouse::Cursor::Available(Point::new(x, 20.0))
+    }
+
+    fn moved(x: f32) -> Event {
+        Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(x, 20.0),
+        })
+    }
+
+    const PRESS: Event = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    const RELEASE: Event = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+    /// The main chart's mouse model: the wheel zooms at the cursor, a drag selects the
+    /// range to zoom to, shift-drag and middle-drag pan, double-click resets — and on the
+    /// replay chart a plain click still moves the cursor.
+    #[test]
+    fn mouse_gestures_publish_zoom_select_pan_and_reset() {
+        let c = gesture_chart();
+        let mut s = ChartState::default();
+        // The plot is 100 px wide (2 px right gutter): x=50 is t=50 s.
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        });
+        assert_eq!(
+            msg(c.handle(&mut s, &wheel, B, at(50.0))),
+            Some(M::G(Gesture::Zoom {
+                at: 50_000,
+                factor: 0.8
+            }))
+        );
+        assert_eq!(msg(c.handle(&mut s, &wheel, B, at(500.0))), None, "outside");
+        // Drag-select 20 → 60 px.
+        assert!(msg(c.handle(&mut s, &PRESS, B, at(20.0))).is_none());
+        let _ = c.handle(&mut s, &moved(40.0), B, at(40.0));
+        let _ = c.handle(&mut s, &moved(60.0), B, at(60.0));
+        assert_eq!(
+            msg(c.handle(&mut s, &RELEASE, B, at(60.0))),
+            Some(M::G(Gesture::Select(20_000, 60_000)))
+        );
+        // Shift-drag pans: dragging right by 10 px shows 10 s earlier.
+        let _ = c.handle(
+            &mut s,
+            &Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::SHIFT,
+            )),
+            B,
+            at(50.0),
+        );
+        assert!(msg(c.handle(&mut s, &PRESS, B, at(50.0))).is_none());
+        assert_eq!(
+            msg(c.handle(&mut s, &moved(60.0), B, at(60.0))),
+            Some(M::G(Gesture::Pan(-10_000)))
+        );
+        assert_eq!(msg(c.handle(&mut s, &RELEASE, B, at(60.0))), None);
+        let _ = c.handle(
+            &mut s,
+            &Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::empty(),
+            )),
+            B,
+            at(50.0),
+        );
+        // Middle-drag pans too.
+        let mid = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle));
+        let _ = c.handle(&mut s, &mid, B, at(50.0));
+        assert_eq!(
+            msg(c.handle(&mut s, &moved(45.0), B, at(45.0))),
+            Some(M::G(Gesture::Pan(5_000)))
+        );
+        let _ = c.handle(
+            &mut s,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle)),
+            B,
+            at(45.0),
+        );
+        // Double-click resets.
+        let mut s = ChartState::default();
+        let _ = c.handle(&mut s, &PRESS, B, at(30.0));
+        let _ = c.handle(&mut s, &RELEASE, B, at(30.0));
+        assert_eq!(
+            msg(c.handle(&mut s, &PRESS, B, at(30.0))),
+            Some(M::G(Gesture::Reset))
+        );
+        // Replay: a click (no drag) moves the cursor, on release.
+        let mut r = gesture_chart();
+        r.on_click = Some(Box::new(M::Click));
+        let mut s = ChartState::default();
+        assert!(msg(r.handle(&mut s, &PRESS, B, at(25.0))).is_none());
+        assert_eq!(
+            msg(r.handle(&mut s, &RELEASE, B, at(25.0))),
+            Some(M::Click(25_000))
+        );
+        // A chart without gestures ignores the wheel (the page scrolls instead).
+        let plain: TimeChart<M> = TimeChart::new(0, 100_000, Pal::DARK, Units::default());
+        assert!(plain
+            .handle(&mut ChartState::default(), &wheel, B, at(50.0))
+            .is_none());
+    }
+
+    /// The static layer is cached: the same content is never re-tessellated (hover only
+    /// redraws the overlay), and any change to what it draws invalidates it.
+    #[test]
+    fn the_static_layer_is_rebuilt_only_when_its_content_changes() {
+        let mk = |last: f64| {
+            let mut c: TimeChart<()> = TimeChart::new(0, 100_000, Pal::DARK, Units::default());
+            c.series.push(Series::line(
+                "util",
+                Pal::DARK.util,
+                pts(&[(10_000, Some(1.0)), (20_000, Some(last))]),
+                0.0,
+                100.0,
+                Fmt::Pct,
+            ));
+            c
+        };
+        let s = ChartState::default();
+        let size = Size::new(300.0, 80.0);
+        assert!(mk(5.0).stale_cache(&s, size), "first draw builds");
+        assert!(
+            !mk(5.0).stale_cache(&s, size),
+            "a rebuilt view with the same data reuses it"
+        );
+        assert!(mk(6.0).stale_cache(&s, size), "a new value invalidates");
+        assert!(!mk(6.0).stale_cache(&s, size));
+        assert!(
+            mk(6.0).stale_cache(&s, Size::new(301.0, 80.0)),
+            "a resize too"
+        );
+        let mut light = mk(6.0);
+        light.pal = Pal::LIGHT;
+        assert!(
+            light.stale_cache(&s, Size::new(301.0, 80.0)),
+            "a theme switch too"
+        );
     }
 }

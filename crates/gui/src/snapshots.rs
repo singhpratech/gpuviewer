@@ -51,15 +51,15 @@ fn info_of(s: &StaticInfo) -> DeviceInfo {
     }
 }
 
-struct Fixture {
-    db: PathBuf,
+pub(crate) struct Fixture {
+    pub(crate) db: PathBuf,
     /// Live frames + events, as the child would deliver them.
-    lines: Vec<Message>,
-    t_end: u64,
+    pub(crate) lines: Vec<Message>,
+    pub(crate) t_end: u64,
 }
 
 /// Build once per test binary: seeding hours of 1s ticks is the slow part.
-fn fixture() -> &'static Fixture {
+pub(crate) fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
         // Live: a fresh sim run for >=20 minutes, stopped on a throttled tick of GPU0 (the
@@ -138,7 +138,7 @@ fn fixture() -> &'static Fixture {
 }
 
 /// The fixture app on `screen`, dark theme unless `light`.
-fn app_on(screen: Screen, light: bool) -> App {
+pub(crate) fn app_on(screen: Screen, light: bool) -> App {
     let f = fixture();
     let opts = Options {
         mock: true,
@@ -223,6 +223,8 @@ pub(crate) fn simulator<'a>(
     Simulator::with_size(settings(), size, element)
 }
 
+pub(crate) const SNAP_SIZE: (f32, f32) = SIZE;
+
 pub(crate) fn has_text(sim: &mut Simulator<'_, Message>, needle: &str) -> bool {
     let n = needle.to_string();
     sim.find(move |c: Candidate<'_>| match c {
@@ -248,7 +250,12 @@ fn render(app: &App, needles: &[&str]) -> iced_test::simulator::Snapshot {
 
 /// Whether text exactly `needle` is drawn wholly inside a `w`×`h` viewport and not
 /// clipped by any container — on screen, readable, not just present in the tree.
-fn fully_visible(sim: &mut Simulator<'_, Message>, needle: &str, w: f32, h: f32) -> bool {
+pub(crate) fn fully_visible(
+    sim: &mut Simulator<'_, Message>,
+    needle: &str,
+    w: f32,
+    h: f32,
+) -> bool {
     let n = needle.to_string();
     sim.find(move |c: Candidate<'_>| match c {
         Candidate::Text {
@@ -290,19 +297,31 @@ fn header_fits_small_windows_and_4k() {
     }
 }
 
-/// Keyboard: 1-4 switch screens, `o` the overview, Ctrl+, Settings; `?` opens the
-/// shortcut list (rendered from the same table the handlers use) and Esc closes it.
+/// Keyboard: Ctrl+1-4 switch screens (bare digits pick a GPU, as in the TUI), `t` the
+/// timeline, `o` the overview, Ctrl+, Settings; `?` opens the shortcut list (rendered
+/// from the same table the handlers use) and Esc closes it.
 #[test]
 fn keyboard_shortcuts_navigate_and_list_themselves() {
     use iced::keyboard::{key::Named, Key, Modifiers};
     let mut app = app_on(Screen::Live, false);
     let ch = |c: &str| Message::Key(Key::Character(c.into()));
-    let _ = app.update(ch("2"));
+    let ctrl = |c: &str| crate::app::shortcut(Key::Character(c.into()), Modifiers::CTRL);
+    let _ = app.update(ctrl("2"));
     assert_eq!(app.screen, Screen::Timeline);
-    let _ = app.update(ch("4"));
+    let _ = app.update(ctrl("4"));
     assert_eq!(app.screen, Screen::Report);
-    let _ = app.update(ch("1"));
+    let _ = app.update(ctrl("1"));
     assert_eq!(app.screen, Screen::Live);
+    // A bare digit selects that GPU and stays on the dashboard.
+    let _ = app.update(ch("2"));
+    assert_eq!((app.screen, app.sel), (Screen::Live, 2));
+    let _ = app.update(ch("9"));
+    assert_eq!(app.sel, 2, "no GPU 9: nothing changes");
+    let _ = app.update(ch("0"));
+    assert_eq!(app.sel, 0);
+    let _ = app.update(ch("t"));
+    assert_eq!(app.screen, Screen::Timeline);
+    let _ = app.update(Message::Key(Key::Named(Named::Escape)));
     let _ = app.update(crate::app::shortcut(
         Key::Character(",".into()),
         Modifiers::CTRL,
@@ -312,7 +331,7 @@ fn keyboard_shortcuts_navigate_and_list_themselves() {
     let _ = app.update(ch("?"));
     assert!(app.shortcuts_open);
     // Modal: a screen key does nothing while the list is open.
-    let _ = app.update(ch("2"));
+    let _ = app.update(ctrl("2"));
     assert_ne!(app.screen, Screen::Timeline);
     render(
         &app,
@@ -327,7 +346,7 @@ fn keyboard_shortcuts_navigate_and_list_themselves() {
 }
 
 /// The fixture's last live frame, cloned for a test to vary.
-fn last_frame() -> Frame {
+pub(crate) fn last_frame() -> Frame {
     fixture()
         .lines
         .iter()
@@ -507,7 +526,7 @@ fn the_device_rail_collapses() {
 #[test]
 fn the_drawer_collapses_to_a_summary() {
     let mut app = app_on(Screen::Live, false);
-    let _ = app.update(Message::ToggleDrawer);
+    let _ = app.update(Message::ToggleDrawer { small: false });
     assert!(!app.settings.drawer_open);
     let mut sim = simulator(SIZE, view::view(&app));
     assert!(has_text(&mut sim, "Processes & events"));

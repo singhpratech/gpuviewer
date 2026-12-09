@@ -20,6 +20,27 @@ fn scale_label(p: u16) -> &'static str {
     }
 }
 
+/// What automatic scaling is doing on this display, in plain words.
+pub fn auto_dpi_note(app: &App) -> String {
+    let d = app.display;
+    let auto = crate::settings::auto_factor(d.os_scale, d.monitor_px_w);
+    match (d.os_scale, d.monitor_px_w) {
+        _ if !app.settings.auto_dpi => {
+            "Off: only the system's scaling and the Interface scale apply.".into()
+        }
+        (Some(os), _) if (os - 1.0).abs() > 0.01 => {
+            format!("The system already scales this display ×{os:.2}; nothing is added.")
+        }
+        (Some(_), Some(w)) if auto > 1.0 => format!(
+            "The system reports no scaling for this {w:.0} px-wide monitor: scaled ×{auto:.2}."
+        ),
+        (Some(_), Some(w)) => {
+            format!("This {w:.0} px-wide monitor needs no extra scaling.")
+        }
+        _ => "Scales up a high-density monitor that the system reports at 100%.".into(),
+    }
+}
+
 fn seg<'a, T: PartialEq + Copy>(
     app: &'a App,
     opts: &[(T, &'static str)],
@@ -180,6 +201,12 @@ pub fn view(app: &App) -> El<'_> {
                     s.ui_scale_pct,
                     Message::SetUiScale
                 )
+            ),
+            line(
+                app,
+                "Automatic scaling",
+                auto_dpi_note(app),
+                seg(app, &[(true, "On"), (false, "Off")], s.auto_dpi, Message::SetAutoDpi)
             ),
             line(
                 app,

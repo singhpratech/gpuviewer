@@ -105,8 +105,9 @@ jobs:
       # gpuviewer-gui (crates/gui, iced) is likewise a non-default workspace member built,
       # linted and tested by the --workspace steps on every leg; its tests include the
       # headless iced_test snapshot of every screen. Same lying-green guard as the tray.
-      # Floor = the smallest per-OS count on 2026-12-09 after the live-stream source and
-      # the hero-chart layout (Windows: 86; macOS: 98; Linux: 101 — the two fake-child
+      # Floor = the smallest per-OS count on 2026-12-09 after the live-stream source, the
+      # hero-chart layout and round 4's 18 all-OS tests (zoom, pacing, process actions,
+      # small windows, auto DPI) (Windows: 104; macOS: 116; Linux: 121 — the two fake-child
       # stream tests and the nine socket live-source tests are unix-only; the no-display
       # and X11/Wayland checks are Linux-only). `--list`
       # includes the ignored screenshot dump. The iced build needs no apt packages: winit/wayland/x11/xkbcommon
@@ -116,9 +117,9 @@ jobs:
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-gui -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-gui enumerates $n tests (floor: 86)"
-          if [ "$n" -lt 86 ]; then
-            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 86"
+          echo "gpuviewer-gui enumerates $n tests (floor: 104)"
+          if [ "$n" -lt 104 ]; then
+            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 104"
             exit 1
           fi
 

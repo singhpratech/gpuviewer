@@ -250,8 +250,14 @@ dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented
   into `App` in `update` — views never query. Report/export shell out to `gpuviewer
   report --json` / `gpuviewer export`. Pure modules (`why.rs` banner logic, `ledger.rs`,
   `chart.rs` geometry, `live.rs` folding) carry the unit tests; `snapshots.rs` renders every
-  screen with iced_test over the seeded mock sims (CI pins `ICED_TEST_BACKEND=tiny-skia`).
-  Fonts: bundled Fira Sans SemiBold + Fira Mono (OFL, `crates/gui/fonts/`).
+  screen with iced_test over the seeded mock sims (CI pins `ICED_TEST_BACKEND=tiny-skia`);
+  `ux_tests.rs` pins the round-4 contract (keyboard/focus model shared with the TUI —
+  Ctrl+1–4 screens, bare digits = GPU; chart zoom/pan; the end-process confirm through
+  `gpuviewer_core::proc_signal::send`; 320×240 usable; every "+N more"; auto DPI).
+  `pace.rs` batches quiet live frames (≥3 s apart while every device is <5% util with an
+  unchanged process set, or always off the dashboards) and doubles as the heartbeat —
+  every frame is still folded, only redraws are coalesced (idle CPU). The chart caches
+  its static layer in a `canvas::Cache` keyed by `TimeChart::content_key`. Fonts: bundled Fira Sans SemiBold + Fira Mono (OFL, `crates/gui/fonts/`).
   The header's recording pill derives from the db itself (fresh 10s rows within ~90s) plus
   the lock holder note: it credits `gpuviewer-tray` only when the note says so (a TUI that
   won the lock first is named, and the tray's child waits on the held lock); with
@@ -545,7 +551,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   never stolen, end-to-end over a real socket), and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
   flake — any new test that execs a file it just wrote needs the same care).
-- The GUI (`crates/gui`, 103 tests on Linux; CI floor 86 = Windows — `--list` counts
+- The GUI (`crates/gui`, 121 tests on Linux; CI floor 104 = Windows — `--list` counts
   the ignored screenshot dump; `tests/no_display.rs` runs the real binary with no/an
   unreachable display): NDJSON folding, live source (hello match rules, foreign/loose
   endpoints refused, flavor-mismatch fallback, own-child→tray handover and back), ledger,
@@ -610,8 +616,8 @@ GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
 lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 40,
 intel_fixtures 53, nvml_stub_loader 3, enumerated via `cargo test --test <t> -- --list`), and
-every leg checks the tray's test count ≥ 62, the GUI's ≥ 86 and the ipc crate's ≥ 3 (the
-Windows counts; Linux enumerates 76, 103 and 5); the Linux leg mounts a 4 MiB tmpfs and runs
+every leg checks the tray's test count ≥ 62, the GUI's ≥ 104 and the ipc crate's ≥ 3 (the
+Windows counts; Linux enumerates 76, 121 and 5); the Linux leg mounts a 4 MiB tmpfs and runs
 the ignored `real_enospc` test (a REAL full disk: Degraded → Recovered, file intact); the macOS leg also runs `apple_backend_real` as its own
 `--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them
 without a recorded reason. Two more jobs: `msrv` (`cargo +1.95.0 check --workspace
