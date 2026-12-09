@@ -1870,6 +1870,7 @@ dependencies = [
  "chrono",
  "gpuviewer-core",
  "gpuviewer-history",
+ "libc",
  "ratatui",
  "serde",
  "serde_json",

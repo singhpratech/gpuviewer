@@ -960,6 +960,42 @@ mod tests {
         assert_eq!(rec.store().events_between(0, 2_000).unwrap().len(), 1);
     }
 
+    /// Break-it regression: a window end past `i64::MAX` ("everything from here on":
+    /// `u64::MAX`, or a `saturating_add` that hit the ceiling) was bound as `to as i64`,
+    /// wrapping to a negative number — every query silently returned NOTHING. An
+    /// open-ended window must return what is there.
+    #[test]
+    fn an_open_ended_window_is_not_an_empty_one() {
+        let scratch = Scratch::new();
+        let (store, _) = SqliteStore::open(&scratch.path).unwrap();
+        let mut rec = Recorder::new(store);
+        let d = dev("0000:01:00.0");
+        for ts in [1_000, 2_000, 11_000] {
+            rec.observe(&d, &full_sample(ts, 10.0, 1 << 30, Default::default()), &[]);
+        }
+        rec.record_events(&[Event {
+            ts_ms: 1_000,
+            device: d.clone(),
+            kind: EventKind::ProcessExited,
+            severity: Severity::Info,
+            confidence: Confidence::Fact,
+            title: "left".into(),
+            evidence: "gone".into(),
+        }]);
+        let s = rec.store();
+        for end in [u64::MAX, i64::MAX as u64 + 1] {
+            assert_eq!(s.events_between(0, end).unwrap().len(), 1, "end {end}");
+            assert_eq!(
+                s.samples_between(&d, 0, end, Tier::TenSec).unwrap().len(),
+                1,
+                "end {end}"
+            );
+        }
+        // A start past the ceiling is simply after everything — still no panic.
+        assert!(s.events_between(u64::MAX, u64::MAX).unwrap().is_empty());
+        assert!(s.processes_at(&d, u64::MAX).unwrap().is_empty());
+    }
+
     /// Corruption recovery: garbage bytes at the path -> open renames it aside to
     /// *.corrupt-* and returns a usable, fresh store with was_reset=true.
     #[test]

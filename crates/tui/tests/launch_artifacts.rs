@@ -1198,3 +1198,132 @@ fn tui_without_a_terminal_fails_with_a_clear_error() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Break-it regression: closing the terminal under a running TUI (the window closed, an
+/// SSH session dropped) left it spinning at 100% CPU forever — crossterm 0.29's tty
+/// read loop never breaks on EOF, so the event loop never got back to the SIGHUP flag.
+/// It must leave cleanly, with or without the SIGHUP (a ctty hangup sends one, a
+/// non-controlling pty does not).
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_exits_cleanly_when_its_terminal_closes() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    for controlling in [true, false] {
+        let dir = scratch_dir(&format!("hup-{controlling}"));
+        let (mut master, mut slave) = (-1, -1);
+        let ws = libc::winsize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: openpty writes two fresh fds; null name/termios are allowed.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &ws,
+            )
+        };
+        assert_eq!(rc, 0, "openpty");
+        // openpty's fds are inheritable: a master leaked into the child (or into any
+        // other test's child) would keep the terminal open forever.
+        for fd in [master, slave] {
+            // SAFETY: plain fcntl on fds this test owns.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        // SAFETY: both fds were just returned by openpty and are owned only here.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let mut cmd = bin_hermetic(&dir);
+        // Recording on: the hangup exit must still land the session's stop mark.
+        cmd.args(["--mock", "--interval", "200"])
+            .env("TERM", "xterm-256color")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if controlling && libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn gpuviewer");
+        // Every slave fd on this side must close, or the pty never hangs up.
+        drop(cmd);
+        drop(slave);
+        // Drain the screen for a while (a full pty buffer would block its draws) through
+        // the ONE master fd — a dup kept open anywhere would keep the terminal alive.
+        let mut term = std::fs::File::from(master);
+        // SAFETY: plain fcntl on an fd this test owns.
+        unsafe {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&term);
+            libc::fcntl(
+                fd,
+                libc::F_SETFL,
+                libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
+            );
+        }
+        let mut seen = 0usize;
+        let mut buf = [0u8; 65536];
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            match std::io::Read::read(&mut term, &mut buf) {
+                Ok(n) => seen += n,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "TUI died before the hangup"
+        );
+        // The terminal is gone.
+        drop(term);
+        let t = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break Some(s);
+            }
+            if t.elapsed() > Duration::from_secs(6) {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(seen > 0, "the TUI drew something before the hangup");
+        let status = status.unwrap_or_else(|| {
+            panic!("controlling={controlling}: TUI still running 6 s after its terminal closed")
+        });
+        assert!(
+            status.success(),
+            "controlling={controlling}: a closed terminal is a clean exit, got {status}"
+        );
+        let db = walk(&dir)
+            .into_iter()
+            .find(|p| p.file_name().is_some_and(|n| n == "history-mock.db"))
+            .expect("the session recorded");
+        let evs = SqliteStore::open_readonly(&db)
+            .unwrap()
+            .events_between(0, i64::MAX as u64)
+            .unwrap();
+        assert_eq!(
+            evs.last().map(|e| e.kind),
+            Some(EventKind::RecordingStopped),
+            "controlling={controlling}: the stop mark must land: {evs:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

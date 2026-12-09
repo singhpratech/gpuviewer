@@ -401,6 +401,13 @@ pub struct SqliteStore {
     instance_lock: Option<File>,
 }
 
+/// A millisecond window bound as SQLite's signed integer. `as i64` wrapped anything past
+/// `i64::MAX` negative, so an open-ended window (`u64::MAX`) matched nothing at all;
+/// clamping keeps "until the end of time" meaning exactly that.
+fn sql_ms(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
 impl SqliteStore {
     /// Open (creating if absent) the history database at `path`.
     ///
@@ -1063,7 +1070,7 @@ impl SqliteStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(
-                params![device.0, from_ms as i64, to_ms as i64],
+                params![device.0, sql_ms(from_ms), sql_ms(to_ms)],
                 sample_rollup_from_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1079,7 +1086,7 @@ impl SqliteStore {
             "SELECT {EVENT_COLS} FROM events \
              WHERE ts_ms >= ?1 AND ts_ms <= ?2 ORDER BY ts_ms ASC, id ASC"
         ))?;
-        let rows = stmt.query_map(params![from_ms as i64, to_ms as i64], |row| {
+        let rows = stmt.query_map(params![sql_ms(from_ms), sql_ms(to_ms)], |row| {
             Ok((
                 row.get::<_, i64>(0)? as u64,
                 row.get::<_, String>(1)?,
@@ -1130,7 +1137,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT MAX(bucket_ms) FROM processes_10s WHERE device_id = ?1 \
                  AND bucket_ms <= ?2 AND bucket_ms >= ?3",
-                params![device.0, bucket as i64, floor as i64],
+                params![device.0, sql_ms(bucket), sql_ms(floor)],
                 |r| r.get(0),
             )
             .ok()
@@ -1167,7 +1174,7 @@ impl SqliteStore {
         ))?;
         let rows = stmt
             .query_map(
-                params![device.0, pid as i64, from_ms as i64, to_ms as i64],
+                params![device.0, pid as i64, sql_ms(from_ms), sql_ms(to_ms)],
                 process_rollup_from_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1189,7 +1196,7 @@ impl SqliteStore {
              ON o.device_id = s.device_id AND o.bucket_ms = s.bucket_ms \
              WHERE s.device_id = ?1 AND s.pid = ?2 AND o.pid != ?2 \
              AND s.bucket_ms >= ?3 AND s.bucket_ms <= ?4",
-            params![device.0, pid as i64, from_ms as i64, to_ms as i64],
+            params![device.0, pid as i64, sql_ms(from_ms), sql_ms(to_ms)],
             |r| r.get(0),
         )?;
         Ok(n as usize)
@@ -1330,7 +1337,7 @@ impl SqliteStore {
             "ATTACH DATABASE ?1 AS src",
             params![format!("file:{}?mode=ro", uri_path(&self.path))],
         )?;
-        let (from, to) = (from_ms as i64, to_ms as i64);
+        let (from, to) = (sql_ms(from_ms), sql_ms(to_ms));
         let proc_cols = proc_select_cols(&dest.conn, "src", keep_cmdline);
         let tx = dest.conn.transaction()?;
         // Source meta wins over the fresh file's own stamps: created_ms etc. describe the
