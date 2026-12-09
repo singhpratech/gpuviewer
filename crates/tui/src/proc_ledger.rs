@@ -1,0 +1,467 @@
+//! The process ledger: this session's memory of every process seen on a GPU — the
+//! "task manager that remembers" half of the process pane.
+//!
+//! Fed once per collected frame (per device, only alongside a good process probe — the
+//! same rule that keeps `Shared::processes` honest), it keeps for each process:
+//! - a bounded per-pid series of its VRAM and util (the popup's sparklines),
+//! - its observed lifetime (first/last frame it was in the list) and peak VRAM,
+//! - the DEVICE energy integrated over the intervals it was attached — per-process
+//!   energy is not measurable, so this is only ever presented as "device energy while it
+//!   ran", with the other processes that shared the device counted alongside,
+//!
+//! and moves a process to the recently-exited list (newest first, capped) the frame it
+//! is no longer in the list. Everything here is what THIS session observed: a process
+//! already attached at the first observation is flagged `before_session`, so nothing
+//! downstream may present its first sighting as its start.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use gpuviewer_core::{DynamicSample, ProcessSample};
+
+/// How much per-pid VRAM/util history the ledger keeps: the popup's sparkline window.
+pub const SERIES_WINDOW_MS: u64 = 10 * 60_000;
+/// Most exited processes remembered; older ones are counted, never silently lost.
+pub const EXITED_CAP: usize = 50;
+/// An exited process keeps its sparkline series this long after it left; afterwards only
+/// its summary row (exit time, seen-for, peak VRAM, energy) is kept.
+pub const EXITED_DETAIL_KEEP_MS: u64 = 10 * 60_000;
+/// A frame-to-frame interval longer than this is never integrated: the collector backs
+/// off to at most 10s, so a longer gap is a pause, a suspend, or a stalled probe —
+/// unobserved time, counted as such rather than bridged with an invented power level.
+pub const ENERGY_MAX_INTERVAL_MS: u64 = 15_000;
+/// Distinct co-resident pids remembered per process (the count saturates beyond this).
+const OTHERS_CAP: usize = 256;
+
+const MJ_PER_WH: f64 = 3_600_000.0;
+
+/// One observation of a process: the popup's sparkline points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProcPoint {
+    pub ts_ms: u64,
+    pub mem: Option<u64>,
+    pub util: Option<f32>,
+}
+
+/// The device's power state at one frame — all the energy integration needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerPoint {
+    pub ts_ms: u64,
+    pub power_mw: Option<u32>,
+    pub energy_mj: Option<u64>,
+}
+
+impl PowerPoint {
+    pub fn of(s: &DynamicSample) -> Self {
+        Self {
+            ts_ms: s.ts_ms,
+            power_mw: s.power_mw,
+            energy_mj: s.energy_mj,
+        }
+    }
+}
+
+/// Device energy over one frame-to-frame interval.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IntervalEnergy {
+    /// Millijoules the DEVICE drew over the interval.
+    Measured(f64),
+    /// Power was not observable at both ends (or the interval was too long to bridge).
+    Unobserved,
+}
+
+/// Device energy between two frames: the cumulative energy counter's delta when both
+/// frames carry it (and it did not reset), else the trapezoid of the two power readings.
+/// Anything else — a missing reading at either end, a zero or over-long interval — is
+/// [`IntervalEnergy::Unobserved`], never zero.
+pub fn interval_energy(prev: &PowerPoint, cur: &PowerPoint) -> IntervalEnergy {
+    let dt = cur.ts_ms.saturating_sub(prev.ts_ms);
+    if dt == 0 || dt > ENERGY_MAX_INTERVAL_MS {
+        return IntervalEnergy::Unobserved;
+    }
+    if let (Some(a), Some(b)) = (prev.energy_mj, cur.energy_mj) {
+        // A counter that went backwards was reset (driver reload): fall back to power.
+        if b >= a {
+            return IntervalEnergy::Measured((b - a) as f64);
+        }
+    }
+    match (prev.power_mw, cur.power_mw) {
+        // mW × ms = µJ; /1000 → mJ.
+        (Some(a), Some(b)) => {
+            IntervalEnergy::Measured((a as f64 + b as f64) / 2.0 * dt as f64 / 1000.0)
+        }
+        _ => IntervalEnergy::Unobserved,
+    }
+}
+
+/// Device energy accumulated over the intervals a process was attached.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EnergyTally {
+    /// Integrated DEVICE energy in millijoules; `None` until at least one interval had
+    /// observable power — an unobservable device reads "—", never "0 Wh".
+    pub mj: Option<f64>,
+    /// Attached time whose device power could not be observed (or bridged).
+    pub unobserved_ms: u64,
+    /// Other pids seen on the same device while this process was there.
+    pub others: BTreeSet<u32>,
+    /// More than [`OTHERS_CAP`] distinct co-residents: the count is a floor.
+    pub others_saturated: bool,
+}
+
+impl EnergyTally {
+    pub fn add(&mut self, e: IntervalEnergy, dt_ms: u64) {
+        match e {
+            IntervalEnergy::Measured(mj) => self.mj = Some(self.mj.unwrap_or(0.0) + mj),
+            IntervalEnergy::Unobserved => self.unobserved_ms += dt_ms,
+        }
+    }
+
+    pub fn wh(&self) -> Option<f64> {
+        self.mj.map(|mj| mj / MJ_PER_WH)
+    }
+}
+
+/// Everything the session knows about one process on one device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcRecord {
+    /// Index into `Shared::infos`.
+    pub dev: usize,
+    /// The latest observation (identity, cmdline, user, current metrics).
+    pub sample: ProcessSample,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+    /// Already attached at this device's FIRST observed process list: it was running
+    /// before gpuviewer looked, so `first_seen_ms` is not when it started.
+    pub before_session: bool,
+    pub peak_mem: Option<u64>,
+    /// Last [`SERIES_WINDOW_MS`] of observations, oldest first.
+    pub series: VecDeque<ProcPoint>,
+    pub energy: EnergyTally,
+}
+
+impl ProcRecord {
+    /// How long the process was SEEN on the GPU — first to last observation. Not its
+    /// lifetime: we only know attach→exit as observed.
+    pub fn seen_for_ms(&self) -> u64 {
+        self.last_seen_ms.saturating_sub(self.first_seen_ms)
+    }
+}
+
+/// A process that left the GPU this session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExitedRecord {
+    pub rec: ProcRecord,
+    /// The frame at which it was first observed GONE — it left somewhere between
+    /// `rec.last_seen_ms` and this.
+    pub gone_ms: u64,
+}
+
+/// See the module docs.
+#[derive(Clone, Debug, Default)]
+pub struct ProcLedger {
+    live: Vec<BTreeMap<u32, ProcRecord>>,
+    /// Newest first, at most [`EXITED_CAP`].
+    exited: VecDeque<ExitedRecord>,
+    /// Per device: exited records pushed past the cap.
+    exited_dropped: Vec<usize>,
+    seen_first: Vec<bool>,
+    prev: Vec<Option<PowerPoint>>,
+}
+
+impl ProcLedger {
+    pub fn new(devices: usize) -> Self {
+        let mut l = Self::default();
+        l.grow(devices);
+        l
+    }
+
+    fn grow(&mut self, devices: usize) {
+        if self.live.len() < devices {
+            self.live.resize_with(devices, BTreeMap::new);
+            self.exited_dropped.resize(devices, 0);
+            self.seen_first.resize(devices, false);
+            self.prev.resize(devices, None);
+        }
+    }
+
+    /// Fold one device's frame: its sample and the process list collected with it.
+    pub fn observe(&mut self, dev: usize, sample: &DynamicSample, procs: &[ProcessSample]) {
+        self.grow(dev + 1);
+        let ts = sample.ts_ms;
+        let point = PowerPoint::of(sample);
+        // Energy for the interval since this device's previous frame; credited only to
+        // processes present at BOTH ends of it.
+        let interval = self.prev[dev]
+            .filter(|p| p.ts_ms < ts)
+            .map(|p| (interval_energy(&p, &point), ts - p.ts_ms));
+        let first_obs = !self.seen_first[dev];
+        let pids: BTreeSet<u32> = procs.iter().map(|p| p.pid).collect();
+
+        let live = &mut self.live[dev];
+        let gone: Vec<u32> = live
+            .keys()
+            .filter(|pid| !pids.contains(pid))
+            .copied()
+            .collect();
+        for pid in gone {
+            if let Some(rec) = live.remove(&pid) {
+                self.exited.push_front(ExitedRecord { rec, gone_ms: ts });
+                if self.exited.len() > EXITED_CAP {
+                    if let Some(old) = self.exited.pop_back() {
+                        if let Some(n) = self.exited_dropped.get_mut(old.rec.dev) {
+                            *n += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        for p in procs {
+            let rec = live.entry(p.pid).or_insert_with(|| ProcRecord {
+                dev,
+                sample: p.clone(),
+                first_seen_ms: ts,
+                last_seen_ms: ts,
+                before_session: first_obs,
+                peak_mem: None,
+                series: VecDeque::new(),
+                energy: EnergyTally::default(),
+            });
+            if rec.last_seen_ms < ts {
+                // Present at the previous frame too: the interval was spent attached.
+                if let Some((e, dt)) = interval {
+                    rec.energy.add(e, dt);
+                }
+            }
+            rec.sample = p.clone();
+            rec.last_seen_ms = ts;
+            if let Some(m) = p.mem_bytes {
+                rec.peak_mem = Some(rec.peak_mem.map_or(m, |pk| pk.max(m)));
+            }
+            // One point per frame even if a backend lists a pid twice in one frame.
+            if rec.series.back().is_none_or(|b| b.ts_ms != ts) {
+                rec.series.push_back(ProcPoint {
+                    ts_ms: ts,
+                    mem: p.mem_bytes,
+                    util: p.util_pct,
+                });
+            }
+            while rec
+                .series
+                .front()
+                .is_some_and(|f| ts.saturating_sub(f.ts_ms) > SERIES_WINDOW_MS)
+            {
+                rec.series.pop_front();
+            }
+            for &other in pids.iter().filter(|&&o| o != p.pid) {
+                if rec.energy.others.len() < OTHERS_CAP {
+                    rec.energy.others.insert(other);
+                } else if !rec.energy.others.contains(&other) {
+                    rec.energy.others_saturated = true;
+                }
+            }
+        }
+
+        for e in self.exited.iter_mut() {
+            if ts.saturating_sub(e.gone_ms) > EXITED_DETAIL_KEEP_MS && !e.rec.series.is_empty() {
+                e.rec.series = VecDeque::new();
+            }
+        }
+        self.seen_first[dev] = true;
+        self.prev[dev] = Some(point);
+    }
+
+    /// The process currently attached to `dev` under `pid`.
+    pub fn live(&self, dev: usize, pid: u32) -> Option<&ProcRecord> {
+        self.live.get(dev)?.get(&pid)
+    }
+
+    /// Exited processes, newest first (all devices).
+    pub fn exited(&self) -> impl Iterator<Item = &ExitedRecord> {
+        self.exited.iter()
+    }
+
+    /// The exit of `pid` on `dev` at `gone_ms` — or, with `gone_ms` `None`, its most
+    /// recent exit (a selected/popped-up live process that just left is followed here).
+    pub fn exited_one(&self, dev: usize, pid: u32, gone_ms: Option<u64>) -> Option<&ExitedRecord> {
+        self.exited.iter().find(|e| {
+            e.rec.dev == dev && e.rec.sample.pid == pid && gone_ms.is_none_or(|g| g == e.gone_ms)
+        })
+    }
+
+    /// Exits pushed past [`EXITED_CAP`] — for one device, or all with `None`.
+    pub fn exited_dropped(&self, dev: Option<usize>) -> usize {
+        match dev {
+            Some(d) => self.exited_dropped.get(d).copied().unwrap_or(0),
+            None => self.exited_dropped.iter().sum(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(ts_ms: u64, power_mw: Option<u32>) -> DynamicSample {
+        DynamicSample {
+            ts_ms,
+            power_mw,
+            ..Default::default()
+        }
+    }
+
+    fn proc(pid: u32, mem: u64) -> ProcessSample {
+        ProcessSample {
+            pid,
+            name: format!("p{pid}"),
+            mem_bytes: Some(mem),
+            util_pct: Some(50.0),
+            ..Default::default()
+        }
+    }
+
+    fn pp(ts_ms: u64, power_mw: Option<u32>, energy_mj: Option<u64>) -> PowerPoint {
+        PowerPoint {
+            ts_ms,
+            power_mw,
+            energy_mj,
+        }
+    }
+
+    #[test]
+    fn interval_energy_trapezoid_counter_and_blind_spots() {
+        // 100 W → 300 W over 1 s: mean 200 W × 1 s = 200 J = 200_000 mJ.
+        assert_eq!(
+            interval_energy(&pp(0, Some(100_000), None), &pp(1_000, Some(300_000), None)),
+            IntervalEnergy::Measured(200_000.0)
+        );
+        // The counter wins when both ends carry it.
+        assert_eq!(
+            interval_energy(
+                &pp(0, Some(100_000), Some(5_000)),
+                &pp(1_000, Some(300_000), Some(155_000))
+            ),
+            IntervalEnergy::Measured(150_000.0)
+        );
+        // A reset counter falls back to power.
+        assert_eq!(
+            interval_energy(
+                &pp(0, Some(100_000), Some(9_000_000)),
+                &pp(1_000, Some(100_000), Some(10))
+            ),
+            IntervalEnergy::Measured(100_000.0)
+        );
+        // Power missing at either end: unobserved, never zero.
+        assert_eq!(
+            interval_energy(&pp(0, None, None), &pp(1_000, Some(1), None)),
+            IntervalEnergy::Unobserved
+        );
+        // A gap longer than the backoff cap is not bridged.
+        assert_eq!(
+            interval_energy(&pp(0, Some(1), None), &pp(60_000, Some(1), None)),
+            IntervalEnergy::Unobserved
+        );
+    }
+
+    /// A process alone on a device at a constant 360 W for 10 s (11 frames, 1 s apart)
+    /// gets 360 W × 10 s = 1 Wh — the first frame opens no interval, it is the sighting.
+    #[test]
+    fn energy_integrates_over_attached_intervals_only() {
+        let mut l = ProcLedger::new(1);
+        for i in 0..=10u64 {
+            l.observe(0, &sample(i * 1000, Some(360_000)), &[proc(1, 1 << 30)]);
+        }
+        let r = l.live(0, 1).unwrap();
+        assert!(
+            (r.energy.wh().unwrap() - 1.0).abs() < 1e-9,
+            "{:?}",
+            r.energy
+        );
+        assert_eq!(r.energy.unobserved_ms, 0);
+        assert!(r.energy.others.is_empty());
+        assert_eq!(r.seen_for_ms(), 10_000);
+        // The ledger's own first observation: it was running before we looked.
+        assert!(r.before_session);
+    }
+
+    #[test]
+    fn unobservable_power_stays_none_and_counts_the_blind_time() {
+        let mut l = ProcLedger::new(1);
+        for i in 0..=3u64 {
+            l.observe(0, &sample(i * 1000, None), &[proc(1, 1)]);
+        }
+        let r = l.live(0, 1).unwrap();
+        assert_eq!(
+            r.energy.mj, None,
+            "unobservable power must not read as 0 Wh"
+        );
+        assert_eq!(r.energy.unobserved_ms, 3_000);
+    }
+
+    #[test]
+    fn shared_device_counts_co_resident_processes() {
+        let mut l = ProcLedger::new(1);
+        l.observe(0, &sample(0, Some(100_000)), &[proc(1, 1)]);
+        l.observe(0, &sample(1000, Some(100_000)), &[proc(1, 1), proc(2, 1)]);
+        l.observe(0, &sample(2000, Some(100_000)), &[proc(1, 1), proc(3, 1)]);
+        let r = l.live(0, 1).unwrap();
+        assert_eq!(r.energy.others.len(), 2);
+        let r2 = l.live(0, 3).unwrap();
+        assert!(
+            !r2.before_session,
+            "attached after the first observation: its first sighting is real"
+        );
+    }
+
+    #[test]
+    fn exits_move_to_the_exited_list_newest_first_with_peak_and_seen_for() {
+        let mut l = ProcLedger::new(1);
+        l.observe(0, &sample(0, None), &[proc(1, 4 << 30), proc(2, 1)]);
+        l.observe(0, &sample(1000, None), &[proc(1, 6 << 30), proc(2, 1)]);
+        l.observe(0, &sample(2000, None), &[proc(2, 1)]);
+        l.observe(0, &sample(3000, None), &[]);
+        let ex: Vec<_> = l.exited().collect();
+        assert_eq!(ex.len(), 2);
+        assert_eq!(ex[0].rec.sample.pid, 2, "newest exit first");
+        assert_eq!(ex[0].gone_ms, 3000);
+        assert_eq!(ex[1].rec.sample.pid, 1);
+        assert_eq!(ex[1].rec.peak_mem, Some(6 << 30));
+        assert_eq!(ex[1].rec.seen_for_ms(), 1000);
+        assert!(l.live(0, 1).is_none());
+        assert!(l.exited_one(0, 1, None).is_some());
+        assert!(l.exited_one(0, 1, Some(999)).is_none());
+    }
+
+    #[test]
+    fn exited_list_is_capped_and_counts_the_overflow() {
+        let mut l = ProcLedger::new(1);
+        let n = EXITED_CAP as u32 + 7;
+        for pid in 0..n {
+            let ts = pid as u64 * 2000;
+            l.observe(0, &sample(ts, None), &[proc(pid, 1)]);
+            l.observe(0, &sample(ts + 1000, None), &[]);
+        }
+        assert_eq!(l.exited().count(), EXITED_CAP);
+        assert_eq!(l.exited_dropped(Some(0)), 7);
+        assert_eq!(l.exited_dropped(None), 7);
+        assert_eq!(l.exited().next().unwrap().rec.sample.pid, n - 1);
+    }
+
+    #[test]
+    fn series_is_bounded_and_dropped_after_the_exit_window() {
+        let mut l = ProcLedger::new(1);
+        let step = 10_000;
+        let frames = SERIES_WINDOW_MS / step + 20;
+        for i in 0..frames {
+            l.observe(0, &sample(i * step, None), &[proc(1, 1)]);
+        }
+        let r = l.live(0, 1).unwrap();
+        assert!(r.series.len() as u64 <= SERIES_WINDOW_MS / step + 1);
+        let t = frames * step;
+        l.observe(0, &sample(t, None), &[]);
+        assert!(!l.exited_one(0, 1, None).unwrap().rec.series.is_empty());
+        l.observe(0, &sample(t + EXITED_DETAIL_KEEP_MS + 1, None), &[]);
+        let e = l.exited_one(0, 1, None).unwrap();
+        assert!(e.rec.series.is_empty(), "detail evicted after the window");
+        assert_eq!(e.rec.peak_mem, Some(1), "the summary row stays");
+    }
+}

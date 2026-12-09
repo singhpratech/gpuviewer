@@ -1072,6 +1072,52 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    /// Every 10s rollup of ONE pid on one device in `[from_ms, to_ms]`, oldest first — the
+    /// recorded lifetime the replay process-detail popup reads (sparklines, first/last
+    /// recorded bucket). A recycled pid shows up as a separate run of buckets; splitting
+    /// runs is the caller's job. Read-only; no schema change.
+    pub fn process_buckets(
+        &self,
+        device: &DeviceId,
+        pid: u32,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<ProcessRollup>, StoreError> {
+        let cols = proc_select_cols(&self.conn, "main", true);
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {cols} FROM processes_10s WHERE device_id = ?1 AND pid = ?2 \
+             AND bucket_ms >= ?3 AND bucket_ms <= ?4 ORDER BY bucket_ms ASC"
+        ))?;
+        let rows = stmt
+            .query_map(
+                params![device.0, pid as i64, from_ms as i64, to_ms as i64],
+                process_rollup_from_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// How many OTHER pids shared at least one 10s bucket with `pid` on `device` within
+    /// `[from_ms, to_ms]` — the "(shared with N other processes)" qualifier on a replayed
+    /// "device energy while it ran".
+    pub fn coresident_pids(
+        &self,
+        device: &DeviceId,
+        pid: u32,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<usize, StoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT o.pid) FROM processes_10s s JOIN processes_10s o \
+             ON o.device_id = s.device_id AND o.bucket_ms = s.bucket_ms \
+             WHERE s.device_id = ?1 AND s.pid = ?2 AND o.pid != ?2 \
+             AND s.bucket_ms >= ?3 AND s.bucket_ms <= ?4",
+            params![device.0, pid as i64, from_ms as i64, to_ms as i64],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
     /// All registered devices, ordered by id for stable UI.
     pub fn devices(&self) -> Result<Vec<DeviceRow>, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -1830,5 +1876,54 @@ mod tests {
             "a same-version reopen must not look like a reset"
         );
         assert_eq!(store.devices().unwrap().len(), 1);
+    }
+
+    /// The replay process-detail queries: one pid's buckets in order (other pids and
+    /// other devices excluded), and the count of DISTINCT other pids that shared a bucket
+    /// with it — a pid on the device only outside its buckets does not count.
+    #[test]
+    fn process_buckets_and_coresident_pids() {
+        let scratch = Scratch::new();
+        let (mut store, _) = SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
+        let dev = DeviceId("gpu0".into());
+        let other_dev = DeviceId("gpu1".into());
+        let row = |device: &DeviceId, bucket_ms: u64, pid: u32| ProcessRollup {
+            device_id: device.clone(),
+            bucket_ms,
+            pid,
+            name: format!("p{pid}"),
+            kind: ProcessKind::Compute,
+            mem_max: Some(pid as u64),
+            util_avg: None,
+            cpu_avg: None,
+            container: None,
+            cmdline: Some("python train.py".into()),
+        };
+        store
+            .insert_process_rollups(&[
+                row(&dev, 10_000, 7),
+                row(&dev, 20_000, 7),
+                row(&dev, 30_000, 7),
+                row(&dev, 20_000, 8),
+                row(&dev, 30_000, 9),
+                row(&dev, 30_000, 8),
+                // Outside pid 7's buckets: must not count as a co-resident.
+                row(&dev, 90_000, 10),
+                // Another device's pid 7 must not leak in.
+                row(&other_dev, 20_000, 7),
+            ])
+            .unwrap();
+        let b = store.process_buckets(&dev, 7, 0, 100_000).unwrap();
+        assert_eq!(
+            b.iter().map(|r| r.bucket_ms).collect::<Vec<_>>(),
+            vec![10_000, 20_000, 30_000]
+        );
+        assert_eq!(b[0].cmdline.as_deref(), Some("python train.py"));
+        assert_eq!(store.coresident_pids(&dev, 7, 0, 100_000).unwrap(), 2);
+        assert_eq!(store.coresident_pids(&dev, 7, 0, 15_000).unwrap(), 0);
+        assert!(store
+            .process_buckets(&dev, 7, 40_000, 100_000)
+            .unwrap()
+            .is_empty());
     }
 }

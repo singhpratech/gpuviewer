@@ -1727,6 +1727,10 @@ pub struct Shared {
     /// [`Collector::stationary`] sessions — a recording carries no host data). Not kept
     /// across a failed read, so a frozen host value can never pass for current.
     pub host: Option<HostSample>,
+    /// This session's process memory (per-pid series, observed lifetimes, device energy
+    /// while each ran, the recently-exited list), folded alongside `processes` — see
+    /// [`crate::proc_ledger`]. Empty in [`Collector::stationary`] sessions.
+    pub ledger: crate::proc_ledger::ProcLedger,
 }
 
 pub struct Collector {
@@ -1776,6 +1780,7 @@ impl Collector {
             stopped: None,
             lost: vec![None; n],
             host: None,
+            ledger: crate::proc_ledger::ProcLedger::new(n),
         }));
         let paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1822,6 +1827,7 @@ impl Collector {
                                     // Same lie, same rule — keep the last good list.
                                     if let Some(procs) = &fd.processes {
                                         sh.processes[i] = procs.clone();
+                                        sh.ledger.observe(i, sample, procs);
                                     }
                                 }
                             }
@@ -1957,6 +1963,7 @@ impl Collector {
                 stopped: None,
                 lost: vec![None; n],
                 host: None,
+                ledger: crate::proc_ledger::ProcLedger::new(n),
             })),
             paused: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),

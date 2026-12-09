@@ -88,6 +88,8 @@ pub fn render(f: &mut Frame, app: &App, shared: &Shared) {
         None => render_story(f, story_a, app, shared),
     }
     render_footer(f, footer_a, app, shared);
+    // The process detail popup (Space) draws over everything else.
+    procs::render_proc_popup(f, app, shared);
 }
 
 /// Compact duration label: "45s", "2m", "1h30m", "7d". Sub-second spans (a very narrow
