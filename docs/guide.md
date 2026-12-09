@@ -84,7 +84,8 @@ and its history behind it.
   util now and at peak with sparklines (their scale stated), and the **device energy
   while it ran**. `Enter` there jumps to replay at the moment the process was first seen.
 - **Multi-GPU overview.** `o` shows one card per GPU — util, VRAM, temperature,
-  power/limit, fan, clock, process count, LOST/STALE status — plus host CPU and RAM. `0`-`9`
+  power/limit, fan, clock, process count, LOST/STALE status, and util + VRAM sparklines of
+  the last 5 minutes (a collection gap is a blank, never a zero) — plus host CPU and RAM. `0`-`9`
   jump straight to a GPU in any mode.
 - **The "why" badge.** The selected GPU's tab says why it is where it is: `THERMAL
   THROTTLE`, `POWER CAP`, `HW SLOWDOWN` (driver facts, shown plainly), or a recent

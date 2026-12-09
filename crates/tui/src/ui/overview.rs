@@ -1,7 +1,8 @@
 //! The multi-GPU overview ('o', live only): one card per device — vendor-colored name,
 //! util and VRAM bars, temp, power/limit, fan, SM clock, process count, LOST/STALE status
-//! and the inline "why" badge — under a host line (CPU %, RAM used/total). Enter opens the
-//! highlighted GPU on the dashboard.
+//! and the inline "why" badge, then a history line of util and VRAM sparklines over the
+//! last 5 minutes (time-bucketed: a gap is a hole, never a zero) — under a host line (CPU
+//! %, RAM used/total). Enter opens the highlighted GPU on the dashboard.
 //!
 //! Also home of [`why_badge`], the short cause shown next to a device's numbers (here, and
 //! beside the selected tab). Its rules follow the two-tier event contract: an observed
@@ -34,8 +35,10 @@ use crate::collector::Shared;
 const WHY_EVENT_WINDOW_MS: u64 = 600_000;
 /// Width of the text bars in the overview cards.
 const BAR_W: usize = 10;
-/// Inner width at which a card fits on two lines; narrower terminals get three.
+/// Inner width at which a card's metrics fit on one line; narrower terminals get two.
 const TWO_LINE_CARD_MIN_W: u16 = 112;
+/// The history line's window: the last 5 minutes of the RAM ring, time-bucketed.
+const HISTORY_SPAN_MS: u64 = 300_000;
 
 /// How a "why" badge is painted — the label's own confidence tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +211,76 @@ fn bar(ratio: Option<f64>, color: Color) -> Vec<Span<'static>> {
     }
 }
 
+/// Time-bucket `samples` into `cols` columns over `[now - span, now)`: each column is
+/// the mean of the values `f` observed in it, `None` where nothing was observed — so a
+/// collection gap or an unreadable metric renders as a hole, never as a zero bar.
+pub(super) fn history_columns(
+    samples: &[&DynamicSample],
+    now_ms: u64,
+    span_ms: u64,
+    cols: usize,
+    f: impl Fn(&DynamicSample) -> Option<f64>,
+) -> Vec<Option<f64>> {
+    let mut sum = vec![0.0; cols];
+    let mut n = vec![0u32; cols];
+    let from = now_ms.saturating_sub(span_ms);
+    if cols == 0 || span_ms == 0 {
+        return Vec::new();
+    }
+    for s in samples {
+        if s.ts_ms < from || s.ts_ms >= now_ms.saturating_add(1) {
+            continue;
+        }
+        let c = (((s.ts_ms - from) as u128 * cols as u128) / span_ms as u128) as usize;
+        let c = c.min(cols - 1);
+        if let Some(v) = f(s).filter(|v| v.is_finite()) {
+            sum[c] += v;
+            n[c] += 1;
+        }
+    }
+    (0..cols)
+        .map(|c| (n[c] > 0).then(|| sum[c] / n[c] as f64))
+        .collect()
+}
+
+/// The card's history line: util and VRAM sparklines over the last 5 minutes. VRAM
+/// draws only against a reported total (no fabricated scale), like its bar.
+fn history_line(
+    info: &StaticInfo,
+    samples: &[&DynamicSample],
+    now_ms: u64,
+    width: u16,
+) -> Vec<Span<'static>> {
+    // indent 5 + "util " 5 + "   vram " 8 + "   last 5m" 10 = 28 cells of labels.
+    let w = (usize::from(width).saturating_sub(28) / 2).clamp(4, 60);
+    let util = history_columns(samples, now_ms, HISTORY_SPAN_MS, w, |s| {
+        s.util_pct.map(f64::from)
+    });
+    let mut v = vec![
+        Span::raw("     "),
+        dim("util "),
+        Span::styled(
+            format!("{:<w$}", super::procs::sparkline(&util, w, 100.0)),
+            Style::default().fg(Color::Cyan),
+        ),
+        dim("   vram "),
+    ];
+    match info.mem_total_bytes.filter(|t| *t > 0) {
+        Some(total) => {
+            let vram = history_columns(samples, now_ms, HISTORY_SPAN_MS, w, |s| {
+                s.mem_used_bytes.map(|b| b as f64)
+            });
+            v.push(Span::styled(
+                format!("{:<w$}", super::procs::sparkline(&vram, w, total as f64)),
+                Style::default().fg(Color::Magenta),
+            ));
+        }
+        None => v.push(dim(format!("{:<w$}", "— no total reported"))),
+    }
+    v.push(dim("   last 5m"));
+    v
+}
+
 fn dim(s: impl Into<String>) -> Span<'static> {
     Span::styled(s.into(), Style::default().fg(Color::DarkGray))
 }
@@ -334,10 +407,11 @@ pub(super) fn render_overview(f: &mut Frame, app: &App, shared: &Shared) {
     let inner = block.inner(list_a);
     f.render_widget(block, list_a);
 
+    // Head, metrics (one line when wide, two when narrow), then the history line.
     let card_h = if inner.width >= TWO_LINE_CARD_MIN_W {
-        2
-    } else {
         3
+    } else {
+        4
     };
     let (start, end) = visible_cards(n, app.selected, inner.height as usize, card_h);
     let scrolling = start > 0 || end < n;
@@ -394,7 +468,7 @@ pub(super) fn render_overview(f: &mut Frame, app: &App, shared: &Shared) {
         let procs = shared.processes.get(i).map_or(0, Vec::len);
         let (mut a, b) = card_metrics(info, s, procs);
         let indent = Span::raw("     ");
-        if card_h == 2 {
+        if card_h == 3 {
             a.insert(0, indent);
             a.push(Span::raw("   "));
             a.extend(b);
@@ -406,6 +480,12 @@ pub(super) fn render_overview(f: &mut Frame, app: &App, shared: &Shared) {
             b.insert(0, indent);
             lines.push(Line::from(b));
         }
+        let ring: Vec<&DynamicSample> = shared
+            .history
+            .device(&info.id)
+            .map(|h| h.iter().collect())
+            .unwrap_or_default();
+        lines.push(Line::from(history_line(info, &ring, now, inner.width)));
     }
     if scrolling && end < n {
         // Pad to the bottom row so the marker sits on the frame's last inner line.
@@ -437,9 +517,9 @@ pub(super) fn render_overview(f: &mut Frame, app: &App, shared: &Shared) {
 #[cfg(test)]
 fn card_height(width: u16) -> usize {
     if width.saturating_sub(2) >= TWO_LINE_CARD_MIN_W {
-        2
-    } else {
         3
+    } else {
+        4
     }
 }
 
@@ -784,10 +864,61 @@ mod tests {
         assert!(screen.contains("LOST since"), "{screen}");
         assert!(screen.contains("cpu 37%"), "{screen}");
         assert!(screen.contains("12.0 GiB / 64.0 GiB"), "{screen}");
-        // Narrow terminal: three-line cards, nothing hidden for two GPUs.
+        // Narrow terminal: four-line cards, nothing hidden for two GPUs.
         let narrow = draw_at(&app, &shared, 80, 24);
-        assert_eq!(card_height(80), 3);
+        assert_eq!(card_height(80), 4);
         assert!(narrow.contains("Test GPU 1") && !narrow.contains("more below"));
+    }
+
+    /// Each card carries the device's recent history, not only bars: util and VRAM
+    /// sparklines over the last 5 minutes of the ring.
+    #[test]
+    fn overview_cards_show_per_gpu_history_sparklines() {
+        let (app, shared) = open_overview(2);
+        let now = gpuviewer_core::now_ms();
+        {
+            let mut sh = shared.lock().unwrap();
+            let id = sh.infos[0].id.clone();
+            for k in 0..120u64 {
+                let util = if k < 60 { 5.0 } else { 95.0 };
+                let s = DynamicSample {
+                    ts_ms: now - (119 - k) * 1000,
+                    mem_used_bytes: Some(12 << 30),
+                    ..sample(util)
+                };
+                sh.history.push_sample(&id, s.clone());
+                sh.latest[0] = Some(s);
+            }
+        }
+        let screen = draw_at(&app, &shared, 200, 40);
+        assert!(screen.contains("last 5m"), "{screen}");
+        let line = screen
+            .lines()
+            .find(|l| l.contains("last 5m") && l.contains('█'))
+            .unwrap_or_else(|| panic!("GPU 0's history line shows the busy minute: {screen}"));
+        assert!(line.contains('▁'), "…and the quiet one before it: {line}");
+    }
+
+    /// Time-bucketing: a stretch with no samples (or an unreadable metric) is a hole —
+    /// `None` — never a zero; values average within a column.
+    #[test]
+    fn history_columns_leave_unobserved_time_blank() {
+        let mk = |ts: u64, util: Option<f32>| DynamicSample {
+            ts_ms: ts,
+            util_pct: util,
+            ..Default::default()
+        };
+        let samples = [
+            mk(1_000, Some(10.0)),
+            mk(1_500, Some(30.0)),
+            mk(2_500, None),
+            mk(3_500, Some(80.0)),
+            mk(99_000, Some(1.0)), // outside the window: ignored
+        ];
+        let refs: Vec<&DynamicSample> = samples.iter().collect();
+        let cols = super::history_columns(&refs, 4_000, 4_000, 4, |s| s.util_pct.map(f64::from));
+        assert_eq!(cols, vec![None, Some(20.0), None, Some(80.0)]);
+        assert!(super::history_columns(&refs, 4_000, 4_000, 0, |_| Some(1.0)).is_empty());
     }
 
     #[test]
