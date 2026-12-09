@@ -125,6 +125,101 @@ impl ChartStyle {
     }
 }
 
+/// Which set of charts fills the charts area; `v` cycles it in live and replay. Each set
+/// is two stacked charts over the same window; the gauge row below them never changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartPanel {
+    /// Utilization + VRAM — the shipped default.
+    UtilVram,
+    /// Power vs. the enforced limit + temperatures against the slowdown threshold.
+    PowerTemp,
+    /// SM and memory clocks + fan duty.
+    ClocksFan,
+    /// Encoder/decoder/memory-controller busy % + the per-engine breakdown.
+    Engines,
+}
+
+impl ChartPanel {
+    pub const ALL: [ChartPanel; 4] = [
+        ChartPanel::UtilVram,
+        ChartPanel::PowerTemp,
+        ChartPanel::ClocksFan,
+        ChartPanel::Engines,
+    ];
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    /// The set's name, shown in the chart titles so the active set is never a guess.
+    pub fn label(self) -> &'static str {
+        match self {
+            ChartPanel::UtilVram => "util·vram",
+            ChartPanel::PowerTemp => "power·temp",
+            ChartPanel::ClocksFan => "clocks·fan",
+            ChartPanel::Engines => "engines",
+        }
+    }
+
+    /// 1-based position in the `v` cycle, for the "2/4" title hint.
+    pub fn ordinal(self) -> usize {
+        Self::ALL.iter().position(|p| *p == self).unwrap_or(0) + 1
+    }
+}
+
+/// One rung of the live chart window ladder (`[` wider, `]` narrower).
+pub struct ChartZoom {
+    pub label: &'static str,
+    pub span_ms: u64,
+}
+
+/// The live chart windows. The RAM ring holds 1800 samples (30 min at the default 1s
+/// cadence, less at a faster `--interval`), so the widest rung reads its older part from
+/// the 10s rollups when a store is available ([`LiveBackfill`]) and otherwise clamps to
+/// what the ring actually holds, saying so in the title.
+pub const CHART_ZOOMS: [ChartZoom; 4] = [
+    ChartZoom {
+        label: "1m",
+        span_ms: 60_000,
+    },
+    ChartZoom {
+        label: "5m",
+        span_ms: 300_000,
+    },
+    ChartZoom {
+        label: "15m",
+        span_ms: 900_000,
+    },
+    ChartZoom {
+        label: "1h",
+        span_ms: HOUR_MS,
+    },
+];
+
+/// The live window the charts open at: 5m, the shipped window.
+pub const CHART_DEFAULT_ZOOM: usize = 1;
+
+/// The live backfill re-queries the rollups at most this often: the 10s tier gains at
+/// most one bucket per device in that time, and rendering must stay off SQLite.
+const BACKFILL_REFRESH_MS: u64 = 10_000;
+
+/// A ring whose oldest sample is within this of the window start covers the window —
+/// one backed-off cadence (10s cap) plus margin, the same tolerance as the chart's gap
+/// bridge, so a ring that starts a tick late does not trigger a query.
+const BACKFILL_RING_SLACK_MS: u64 = 15_000;
+
+/// 10s rollups for the live window's span, cached so rendering never touches SQLite.
+/// Only rows OLDER than a device's RAM ring are drawn (the ring is the finer source for
+/// everything it still holds); the rest of the cache is ignored at render time.
+pub struct LiveBackfill {
+    /// 10s rollups per device across the window as queried (`now - span ..= now`),
+    /// oldest first; indexed like `Shared::infos`.
+    pub samples: Vec<Vec<SampleRollup>>,
+    /// The [`CHART_ZOOMS`] rung this was queried for.
+    zoom: usize,
+}
+
 /// Which events the story feed shows; `f` cycles it in live and replay. Filtering is
 /// presentation only — every event is still recorded, streamed, and on the timeline lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +316,11 @@ pub struct App {
     pub replay_hint: Option<ReplayBlock>,
     /// How the live/replay charts are painted; 'c' cycles it.
     pub chart_style: ChartStyle,
+    /// Which chart set the charts area shows; 'v' cycles it (live and replay).
+    pub chart_panel: ChartPanel,
+    /// Current rung on [`CHART_ZOOMS`] — the LIVE chart window; '[' / ']' step it.
+    /// Replay keeps its fixed ±5 min window around the cursor.
+    pub chart_zoom: usize,
     /// Which events the story feed lists; 'f' cycles it. In Live, `story_selected`
     /// indexes the FILTERED newest-first feed; in Replay it stays an index into the
     /// window's full event list (selection just skips hidden rows).
@@ -245,6 +345,11 @@ pub struct App {
     /// overview's right edge keeps tracking "now" instead of silently freezing at the
     /// instant 't' was pressed.
     timeline_built_seq: u64,
+    /// Cached rollups backing the live chart window where it reaches past the RAM ring.
+    live_backfill: Option<LiveBackfill>,
+    /// When the backfill was last (re)queried or attempted — rate limit, see
+    /// [`BACKFILL_REFRESH_MS`].
+    backfill_tried_ms: Option<u64>,
     /// Second, read-only store connection (WAL lets it read while the collector's writer
     /// keeps appending). Opened lazily on the first replay entry; stays `None` when
     /// persistence is off or the store cannot be opened.
@@ -267,6 +372,8 @@ impl App {
             story_selected: None,
             replay_hint: None,
             chart_style: ChartStyle::Braille,
+            chart_panel: ChartPanel::UtilVram,
+            chart_zoom: CHART_DEFAULT_ZOOM,
             story_filter: StoryFilter::All,
             timeline_cursor_ms: 0,
             timeline_zoom: TIMELINE_DEFAULT_ZOOM,
@@ -275,6 +382,8 @@ impl App {
             replay: None,
             timeline: None,
             timeline_built_seq: 0,
+            live_backfill: None,
+            backfill_tried_ms: None,
             store: None,
             collector,
         }
@@ -320,6 +429,19 @@ impl App {
         }
     }
 
+    /// The cached rollup backfill for the live chart window, in live mode and only when
+    /// it was queried for the CURRENT zoom — a narrower rung's cache would leave the
+    /// window's older part looking unrecorded while claiming a store backs it.
+    pub fn live_backfill(&self) -> Option<&LiveBackfill> {
+        match self.mode {
+            Mode::Live => self
+                .live_backfill
+                .as_ref()
+                .filter(|b| b.zoom == self.chart_zoom),
+            Mode::Replay | Mode::Timeline => None,
+        }
+    }
+
     pub fn run(mut self) -> Result<()> {
         // A bare pty (e.g. `script` captures) reports a 0×0 size; the fullscreen viewport
         // would autoresize to an empty buffer and draw nothing. Pin a fixed 80×24 viewport
@@ -353,6 +475,8 @@ impl App {
             // Re-query the timeline overview if the collector ticked since it was built
             // — a stale window presented as "ending now" would be a quiet lie.
             self.timeline_tick();
+            // Same rule for the live chart window where it reaches past the RAM ring.
+            self.chart_backfill_tick(false);
             let width = {
                 let shared = self.collector.shared.lock().unwrap();
                 let n = shared.infos.len();
@@ -449,9 +573,76 @@ impl App {
             KeyCode::Char('t') => self.enter_timeline(),
             KeyCode::Char('c') => self.chart_style = self.chart_style.toggled(),
             KeyCode::Char('f') => self.cycle_story_filter(),
+            KeyCode::Char('v') => self.chart_panel = self.chart_panel.next(),
+            KeyCode::Char('[') => self.chart_rezoom(1),
+            KeyCode::Char(']') => self.chart_rezoom(-1),
             _ => {}
         }
         KeyOutcome::Continue
+    }
+
+    /// Step the live chart window by `delta` rungs ('[' wider, ']' narrower), clamped at
+    /// both ends, and re-query the rollup backfill at once for the new span.
+    fn chart_rezoom(&mut self, delta: isize) {
+        self.chart_zoom = self
+            .chart_zoom
+            .saturating_add_signed(delta)
+            .min(CHART_ZOOMS.len() - 1);
+        self.chart_backfill_tick(true);
+    }
+
+    /// (Re)query the 10s rollups behind the live chart window when the window reaches
+    /// past some device's RAM ring — older than its oldest sample, or the ring is empty.
+    /// Rate-limited to [`BACKFILL_REFRESH_MS`] unless `force` (a zoom change). With no
+    /// usable store (`--no-persist`, unreadable db) the cache is cleared and the charts
+    /// clamp to what the ring holds — silently here: the footer's replay hint is for
+    /// keys the user pressed, not for a background read.
+    fn chart_backfill_tick(&mut self, force: bool) {
+        if self.mode != Mode::Live || self.view_file.is_some() {
+            return;
+        }
+        let now = now_ms();
+        let span = CHART_ZOOMS[self.chart_zoom].span_ms;
+        let from_ms = now.saturating_sub(span);
+        let (ids, need) = {
+            let sh = self.collector.shared.lock().unwrap();
+            let need = sh.infos.iter().any(|i| {
+                match sh.history.device(&i.id).and_then(|h| h.iter().next()) {
+                    Some(oldest) => oldest.ts_ms > from_ms + BACKFILL_RING_SLACK_MS,
+                    None => true,
+                }
+            });
+            let ids: Vec<_> = sh.infos.iter().map(|i| i.id.clone()).collect();
+            (ids, need)
+        };
+        if !need {
+            return;
+        }
+        if !force
+            && self
+                .backfill_tried_ms
+                .is_some_and(|t| now.saturating_sub(t) < BACKFILL_REFRESH_MS)
+        {
+            return;
+        }
+        self.backfill_tried_ms = Some(now);
+        if self.open_store().is_err() {
+            self.live_backfill = None;
+            return;
+        }
+        let Some(store) = &self.store else { return };
+        let samples = ids
+            .iter()
+            .map(|id| {
+                store
+                    .samples_between(id, from_ms, now, Tier::TenSec)
+                    .unwrap_or_default()
+            })
+            .collect();
+        self.live_backfill = Some(LiveBackfill {
+            samples,
+            zoom: self.chart_zoom,
+        });
     }
 
     fn handle_key_replay(&mut self, code: KeyCode) -> KeyOutcome {
@@ -503,6 +694,7 @@ impl App {
             KeyCode::Char('t') => self.enter_timeline(),
             KeyCode::Char('c') => self.chart_style = self.chart_style.toggled(),
             KeyCode::Char('f') => self.cycle_story_filter(),
+            KeyCode::Char('v') => self.chart_panel = self.chart_panel.next(),
             _ => {}
         }
         KeyOutcome::Continue
@@ -598,26 +790,34 @@ impl App {
     /// hint set) when persistence is off or the database is unreadable — the two are
     /// recorded separately so the footer can name the real cause.
     fn ensure_store(&mut self) -> bool {
+        match self.open_store() {
+            Ok(()) => true,
+            Err(block) => {
+                self.replay_hint = Some(block);
+                false
+            }
+        }
+    }
+
+    /// [`Self::ensure_store`] without the footer hint, for background reads (the live
+    /// chart backfill) where no key press is waiting on an explanation.
+    fn open_store(&mut self) -> Result<(), ReplayBlock> {
         if self.store.is_some() {
-            return true;
+            return Ok(());
         }
         let db_path = self.collector.shared.lock().unwrap().db_path.clone();
+        // No path at all: recording is genuinely off.
         let Some(path) = db_path else {
-            // No path at all: recording is genuinely off.
-            self.replay_hint = Some(ReplayBlock::NoPersistence);
-            return false;
+            return Err(ReplayBlock::NoPersistence);
         };
         match SqliteStore::open_readonly(path) {
             Ok(s) => {
                 self.store = Some(s);
-                true
+                Ok(())
             }
             // A path exists but will not open — corrupt, mid-quarantine, or unreadable.
             // Recording may be perfectly enabled, so the footer must not blame a flag.
-            Err(_) => {
-                self.replay_hint = Some(ReplayBlock::Unreadable);
-                false
-            }
+            Err(_) => Err(ReplayBlock::Unreadable),
         }
     }
 
