@@ -1,5 +1,6 @@
 //! The process pane's keys and popups: selection, sort/filter keys, the detail popup
-//! (live ledger or replayed rows) and the `K` end-process confirm.
+//! (live ledger or replayed rows), the `K` end-process confirm and the `!` send-a-signal
+//! prompt.
 
 use super::*;
 use crate::proc_view::{EnvView, Mark};
@@ -78,7 +79,8 @@ impl App {
             KeyCode::Char('k') => self.move_proc_selection(-1),
             KeyCode::Char('S') => self.cycle_sort(),
             KeyCode::Char('R') => self.procs.reverse = !self.procs.reverse,
-            KeyCode::Char('K') if self.mode == Mode::Live => self.open_signal_confirm(),
+            KeyCode::Char('K') if self.mode == Mode::Live => self.open_signal_confirm(false),
+            KeyCode::Char('!') if self.mode == Mode::Live => self.open_signal_confirm(true),
             KeyCode::Char('m') if self.mode == Mode::Live => self.toggle_mark(),
             KeyCode::Char('T') if self.mode != Mode::Replay => self.procs.tree = !self.procs.tree,
             KeyCode::Char('/') => {
@@ -135,13 +137,19 @@ impl App {
         self.move_proc_selection(1);
     }
 
-    /// `K`: arm the confirm step for every `m`-marked process, else the selected LIVE
-    /// row (exited rows and replay have nothing left to signal). Each identity — pid and
-    /// start time — was captured when the row was marked or is captured now, so the
-    /// confirm acts on the processes the user saw, or refuses them one by one.
-    pub(super) fn open_signal_confirm(&mut self) {
+    /// `K` (`more == false`: end it) or `!` (`more == true`: send one of the other
+    /// signals): arm the confirm step for every `m`-marked process, else the selected
+    /// LIVE row (exited rows and replay have nothing left to signal). Each identity —
+    /// pid and start time — was captured when the row was marked or is captured now, so
+    /// the confirm acts on the processes the user saw, or refuses them one by one.
+    pub(super) fn open_signal_confirm(&mut self, more: bool) {
+        if more && proc_signal::more_signals().is_empty() {
+            self.notice =
+                Some("this OS has no other signals — K ends a process (TerminateProcess)".into());
+            return;
+        }
         if !self.procs.marks.is_empty() {
-            return self.open_marked_confirm();
+            return self.open_marked_confirm(more);
         }
         let rows = self.proc_rows();
         let Some(row) = rows.position(self.procs.selected).and_then(|i| rows.get(i)) else {
@@ -165,7 +173,7 @@ impl App {
         self.signal_confirm = Some(SignalConfirm {
             targets: vec![Mark::of(row)],
             marked: false,
-            more: false,
+            more,
         });
     }
 
@@ -179,7 +187,7 @@ impl App {
 
     /// `K` with marks: marks whose process has left the GPU are dropped (and counted),
     /// simulated ones refused; the rest are armed together.
-    fn open_marked_confirm(&mut self) {
+    fn open_marked_confirm(&mut self, more: bool) {
         let live = |m: &Mark| {
             let sh = self.collector.shared.lock().unwrap();
             sh.processes
@@ -218,7 +226,7 @@ impl App {
         self.signal_confirm = Some(SignalConfirm {
             targets: real,
             marked: true,
-            more: false,
+            more,
         });
     }
 

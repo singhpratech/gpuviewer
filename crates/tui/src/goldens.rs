@@ -135,8 +135,44 @@ fn live_app() -> App {
     app
 }
 
+/// The sizes every surface is pinned at (checklist 1.5): the smallest common terminal and
+/// a large one. Each surface also keeps its original golden size where it had one.
+const BAR_SIZES: [(u16, u16); 2] = [(80, 24), (220, 70)];
+
+/// The surfaces checklist 1.5 names: live charts, both zoom ends, every other `v` panel
+/// set, the overview (per-GPU history), the info panel, the story feed (selected), the
+/// `e` event popup, replay, the timeline and `?` help.
+const BAR_SURFACES: [&str; 13] = [
+    "live",
+    "live-zoom-1m",
+    "live-zoom-1h",
+    "live-panels-powertemp",
+    "live-panels-clocksfan",
+    "live-panels-engines",
+    "overview",
+    "info-panel",
+    "replay-story-select",
+    "event-popup",
+    "replay",
+    "timeline",
+    "help",
+];
+
+/// Render `app` at both [`BAR_SIZES`] as `<name>-<w>x<h>`, then — when given — at `main`
+/// as `<name>`. The main size goes LAST: a render records the layout later keys
+/// hit-test against (`last_area`, the timeline columns), so the key sequence after it
+/// runs exactly as it did when `<name>` was the only render.
+fn shot(out: &mut Vec<(String, String)>, app: &mut App, name: &str, main: Option<(u16, u16)>) {
+    for (w, h) in BAR_SIZES {
+        out.push((format!("{name}-{w}x{h}"), render(app, w, h)));
+    }
+    if let Some((w, h)) = main {
+        out.push((name.to_string(), render(app, w, h)));
+    }
+}
+
 /// Every golden screen as (name, rendered text).
-fn screens() -> Vec<(&'static str, String)> {
+fn screens() -> Vec<(String, String)> {
     let dir = std::env::temp_dir().join(format!("gpuviewer-goldens-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -146,24 +182,31 @@ fn screens() -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let mut app = viewer(&db);
     // Replay pinned on the recording's last event, as `gpuviewer view` opens.
-    out.push(("replay", render(&mut app, 144, 32)));
-    out.push(("replay-80x24", render(&mut app, 80, 24)));
+    shot(&mut out, &mut app, "replay", Some((144, 32)));
     // Step back three story rows: the selection highlight and the seek both move.
     for _ in 0..3 {
         app.handle_key(KeyCode::Up);
     }
-    out.push(("replay-story-select", render(&mut app, 144, 32)));
+    shot(&mut out, &mut app, "replay-story-select", Some((144, 32)));
+    // The selected story event in full: kind, fact vs likely, raw evidence. `e` also
+    // focuses the story; the focus goes back so the screens after it are unchanged.
+    let focus = app.focus;
+    app.handle_key(KeyCode::Char('e'));
+    assert!(app.event_popup.is_some(), "e opened the event popup");
+    shot(&mut out, &mut app, "event-popup", None);
+    app.handle_key(KeyCode::Esc);
+    app.focus = focus;
     app.handle_key(KeyCode::Char(' '));
-    out.push(("process-popup", render(&mut app, 144, 32)));
+    shot(&mut out, &mut app, "process-popup", Some((144, 32)));
     app.handle_key(KeyCode::Esc);
     app.handle_key(KeyCode::Char('i'));
-    out.push(("info-panel", render(&mut app, 144, 32)));
+    shot(&mut out, &mut app, "info-panel", Some((144, 32)));
     app.handle_key(KeyCode::Esc);
     app.handle_key(KeyCode::Char('?'));
-    out.push(("help", render(&mut app, 144, 40)));
+    shot(&mut out, &mut app, "help", Some((144, 40)));
     app.handle_key(KeyCode::Esc);
     app.handle_key(KeyCode::Char('t'));
-    out.push(("timeline", render(&mut app, 144, 32)));
+    shot(&mut out, &mut app, "timeline", Some((144, 32)));
 
     // A brand-new recording (90 s old): replay and the timeline say when history starts
     // and point at `gpuviewer demo` — the first-run note, pinned at a fixed "now".
@@ -172,9 +215,9 @@ fn screens() -> Vec<(&'static str, String)> {
     let mut app = viewer(&young);
     app.history_hint = true;
     app.fixed_now = Some(T0 + 90_000);
-    out.push(("replay-young", render(&mut app, 144, 32)));
+    out.push(("replay-young".into(), render(&mut app, 144, 32)));
     app.handle_key(KeyCode::Char('t'));
-    out.push(("timeline-young", render(&mut app, 144, 32)));
+    out.push(("timeline-young".into(), render(&mut app, 144, 32)));
 
     // Live: the dashboard and the 'o' overview over a pinned clock.
     let mut app = live_app();
@@ -186,9 +229,28 @@ fn screens() -> Vec<(&'static str, String)> {
         live,
         "the live golden read the wall clock"
     );
-    out.push(("live", live));
+    shot(&mut out, &mut app, "live", None);
+    out.push(("live".into(), live));
+    // Every other `v` chart panel set, then back to the first.
+    let first = app.chart_panel;
+    for _ in 1..crate::app::ChartPanel::ALL.len() {
+        app.handle_key(KeyCode::Char('v'));
+        let name = format!("live-panels-{:?}", app.chart_panel).to_lowercase();
+        shot(&mut out, &mut app, &name, None);
+    }
+    app.handle_key(KeyCode::Char('v'));
+    assert_eq!(app.chart_panel, first, "v cycled through every panel set");
+    // `+` / `-`: the narrowest and the widest live window (the 10-minute ring clamps the
+    // 1h window, and the title says so), then back to the default.
+    app.handle_key(KeyCode::Char('+'));
+    shot(&mut out, &mut app, "live-zoom-1m", None);
+    for _ in 0..3 {
+        app.handle_key(KeyCode::Char('-'));
+    }
+    shot(&mut out, &mut app, "live-zoom-1h", None);
+    app.chart_zoom = crate::app::CHART_DEFAULT_ZOOM;
     app.handle_key(KeyCode::Char('o'));
-    out.push(("overview", render(&mut app, 144, 32)));
+    shot(&mut out, &mut app, "overview", Some((144, 32)));
     let _ = std::fs::remove_dir_all(&dir);
     out
 }
@@ -231,7 +293,15 @@ fn goldens_child() {
     let update = std::env::var_os("UPDATE_GOLDENS").is_some();
     std::fs::create_dir_all(golden_dir()).unwrap();
     let mut failures = Vec::new();
-    for (name, got) in screens() {
+    let screens = screens();
+    // Checklist 1.5: every surface the bar names is pinned at both sizes.
+    for s in BAR_SURFACES {
+        for (w, h) in BAR_SIZES {
+            let want = format!("{s}-{w}x{h}");
+            assert!(screens.iter().any(|(n, _)| *n == want), "no golden {want}");
+        }
+    }
+    for (name, got) in screens {
         let path = golden_dir().join(format!("{name}.txt"));
         if update {
             std::fs::write(&path, &got).unwrap();

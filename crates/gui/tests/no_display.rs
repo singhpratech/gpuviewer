@@ -100,3 +100,45 @@ fn a_second_launch_raises_the_open_window_and_exits_0() {
     );
     let _ = std::fs::remove_dir_all(scratch);
 }
+
+/// The "already open" line into a reader that went away (`gpuviewer-gui | true` from a
+/// launcher script): the raise request is still left and the launch exits 0 — the
+/// `println!` there panicked (exit 101) on a closed stdout.
+#[test]
+fn a_second_launch_into_a_closed_stdout_still_raises_and_exits_0() {
+    use gpuviewer_ipc::gui_instance::{claim, lock_path, raise_path, Claim};
+    let scratch = std::env::temp_dir().join(format!(
+        "gpuviewer-gui-second-closed-{}",
+        std::process::id()
+    ));
+    let state = scratch.join("gpuviewer");
+    gpuviewer_ipc::prepare_private_dir(&state).unwrap();
+    let lock = lock_path(&state, true);
+    let Claim::First(_held) = claim(&lock).unwrap() else {
+        panic!("the test holds the window lock");
+    };
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_gpuviewer-gui"))
+        .args(["--mock", "--no-tray"])
+        .stdout(writer)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("HOME", &scratch)
+        .env("XDG_DATA_HOME", &scratch)
+        .env("XDG_CONFIG_HOME", &scratch)
+        .env("XDG_RUNTIME_DIR", &scratch)
+        .env("GPUVIEWER_BIN", scratch.join("no-such-gpuviewer"))
+        .env("GPUVIEWER_TRAY_BIN", scratch.join("no-such-tray"))
+        .output()
+        .expect("run gpuviewer-gui");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(
+        raise_path(&lock).exists(),
+        "the request is left for the window"
+    );
+    let _ = std::fs::remove_dir_all(scratch);
+}

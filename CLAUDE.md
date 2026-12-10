@@ -464,8 +464,8 @@ filter · `?` help. Processes (live+replay, never timeline): `S` sort (skips col
 width hides) · `/` filter input · `Space` detail popup (Enter = replay at first sighting,
 `e` = its environment: live, own uid, redacted via `core::proc_env`) · `x` exited section ·
 `u` all GPUs · `z` table full width (charts' column too; an enabled column the width drops
-is counted in the title) · `m` mark (live; one `K` signals every mark) · `K` confirm (`m` there = more
-signals: HUP/USR1/USR2/STOP/CONT); `gpuviewer about` prints the credits (also the end of
+is counted in the title) · `m` mark (live; one `K` signals every mark) · `K` confirm (ending signals ONLY: `i`/`y`/`K`) · `!` the other
+signals, a separate prompt (HUP/USR1/USR2/STOP/CONT); `gpuviewer about` prints the credits (also the end of
 `?`);
 Esc with an active filter clears it before quitting/leaving replay. Replay: ←→ scrub, adds
 `A`/`D`/`g`/`G`, Tab focus, `[``]`/`0`-`9` GPU, `i`, `v`; timeline `+`/`-`, Tab/`[``]`/`0`-`9`
@@ -483,7 +483,7 @@ chart zoom (the range presets are buttons, no key), `t`/`r`/`o`, Ctrl+1-4 screen
 settings (Cmd on macOS), Esc, `?`; Shift+←→ pans the chart (and the timeline) a quarter
 window; TUI-parity keys `/ S R x u Space a d f e i p q` (`i` GPU facts dialog, `e` the
 event in full, `p` freezes the live chart — the caption says "held at"); the `?` list
-names the TUI-only keys (`T`, `m`, `K then m`, `c`/`v`, `F2`/`C`, `z`, Ctrl-C) with a reason
+names the TUI-only keys (`T`, `m`, `!`, `c`/`v`, `F2`/`C`, `z`, Ctrl-C) with a reason
 — the parity test derives the TUI's keys from `gpuviewer_ipc::tui_keys` (the table the
 TUI's `?` renders), so a new TUI key fails it until bound or named. Characters match on
 iced's `modified_key` (`shortcuts::typed_key`: Shift+/ is `?`, Shift+s is `S`) unless the

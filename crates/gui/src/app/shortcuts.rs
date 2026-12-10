@@ -29,8 +29,8 @@ pub const TUI_ONLY: &[(&str, &str)] = &[
         "multi-select for one K: the GUI acts on one process at a time",
     ),
     (
-        "K then m",
-        "more signals: the GUI offers them on a process's right-click menu",
+        "!",
+        "send a signal (HUP, USR1, USR2, STOP, CONT): the GUI offers them on a process's right-click menu",
     ),
     (
         "c · v",

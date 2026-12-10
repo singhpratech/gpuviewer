@@ -59,23 +59,23 @@ fn main() {
     let opts = match cli::parse(std::env::args().skip(1)) {
         Ok(cli::Parsed::Run(o)) => o,
         Ok(cli::Parsed::Help) => {
-            println!("{}", cli::help_text());
+            say(&cli::help_text());
             return;
         }
         Ok(cli::Parsed::Version) => {
-            println!("gpuviewer-gui {}", env!("CARGO_PKG_VERSION"));
+            say(concat!("gpuviewer-gui ", env!("CARGO_PKG_VERSION")));
             return;
         }
         Err(e) => {
-            eprintln!("gpuviewer-gui: {e}");
+            warn(&format!("gpuviewer-gui: {e}"));
             std::process::exit(2);
         }
     };
     if let Some(ms) = opts.interval_ms {
         if ms < 100 {
-            eprintln!(
+            warn(&format!(
                 "gpuviewer-gui: --interval {ms} is below 100 ms; the collector will clamp it"
-            );
+            ));
         }
     }
     // One window per user and flavor: a second launch (a menu click, the tray's "Open
@@ -95,11 +95,15 @@ fn main() {
                 (Some(p), _) | (None, Some(p)) => format!(" on {}", p.display()),
                 _ => String::new(),
             };
-            println!("gpuviewer-gui is already open{on}: asked it to come to the front{what}.");
+            say(&format!(
+                "gpuviewer-gui is already open{on}: asked it to come to the front{what}."
+            ));
             return;
         }
         Single::Unchecked(e) => {
-            eprintln!("gpuviewer-gui: single-window check unavailable ({e}); opening anyway");
+            warn(&format!(
+                "gpuviewer-gui: single-window check unavailable ({e}); opening anyway"
+            ));
             None
         }
     };
@@ -146,7 +150,7 @@ fn main() {
             }
         }
         Ok(Err(e)) => {
-            eprintln!("gpuviewer-gui: {e}");
+            warn(&format!("gpuviewer-gui: {e}"));
             std::process::exit(1);
         }
         Err(payload) => {
@@ -185,6 +189,22 @@ fn single_window(mock: bool, db: Option<&std::path::Path>, about: bool) -> Singl
         },
         Err(e) => Single::Unchecked(e),
     }
+}
+
+/// One line to stdout. A reader that went away (`gpuviewer-gui --help | head -1`,
+/// `--version | true`) is not an error: `println!` panicked there (exit 101), while
+/// gpuviewer and gpuviewer-tray end quietly with 0 — Rust ignores SIGPIPE, so the write
+/// just fails with EPIPE, and that failure is ignored here.
+fn say(text: &str) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{text}").and_then(|()| out.flush());
+}
+
+/// [`say`] for stderr: a closed stderr never turns a message into a panic either.
+fn warn(text: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 /// Exit 1 with a clear "no window possible" message (and the terminal alternative).

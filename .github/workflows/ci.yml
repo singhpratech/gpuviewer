@@ -124,6 +124,9 @@ jobs:
       # Windows 274, macOS 275 = Linux 290 minus 15 Linux-only tests: pidfd signalling,
       # sysfs capture, XDG paths, the Wayland/X11 probe, /proc CPU) — lowered to the real
       # counts for that recorded reason. Windows core lib raised to its real 205.
+      # Checklist cycle 1 (tui lane): TUI bin +5 on every OS (sort keys for every
+      # column, exited-section order, K vs ! signal prompts, overview footer), GUI
+      # no_display +1 (Linux) and the new closed_stdout target (2, every OS).
       - name: Test-count floors (every target, every OS)
         shell: bash
         run: |
@@ -155,7 +158,7 @@ jobs:
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
-          floor 290   274  275  -p gpuviewer-tui --bin gpuviewer
+          floor 295   279  280  -p gpuviewer-tui --bin gpuviewer
           floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
           floor  28    23   25  -p gpuviewer-tui --test launch_artifacts
           floor  33    22   32  -p gpuviewer-tui --test packaging
@@ -165,7 +168,8 @@ jobs:
           floor  21    15   21  -p gpuviewer-ipc
           floor  84    68   84  -p gpuviewer-tray
           floor 194   180  192  -p gpuviewer-gui --bin gpuviewer-gui
-          floor   3     -    -  -p gpuviewer-gui --test no_display
+          floor   4     -    -  -p gpuviewer-gui --test no_display
+          floor   2     2    2  -p gpuviewer-gui --test closed_stdout
 
       # The Homebrew tap's bump script (staged in packaging/homebrew-tap until the owner
       # copies it into singhpratech/homebrew-tap): its unit tests run here too, so the

@@ -317,3 +317,22 @@ fn popup_says_why_each_dash_and_shows_system_ram_apart_from_vram() {
 fn names_of(cols: &[(Col, u16, u16)]) -> Vec<Col> {
     cols.iter().map(|c| c.0).collect()
 }
+
+/// Checklist 1.1: every process-table column sorts. The setup screen offers 14 columns
+/// (`ProcCol::ALL`); `type`, `gpu (RAM)` and `mem bw` once had no sort key, so `S` could
+/// never order by them. Each column maps from exactly one key, and the name — always
+/// shown — is the one key without a hideable column.
+#[test]
+fn every_table_column_has_a_sort_key() {
+    for pc in ProcCol::ALL {
+        let keys: Vec<ProcSort> = ProcSort::ALL
+            .into_iter()
+            .filter(|&s| match sort_col(s) {
+                Some(c) => proc_col(c) == Some(pc),
+                None => pc == ProcCol::Name,
+            })
+            .collect();
+        assert_eq!(keys.len(), 1, "{pc:?} sorted by {keys:?}");
+    }
+    assert_eq!(ProcSort::ALL.len(), ProcCol::ALL.len());
+}

@@ -79,7 +79,7 @@ and its history behind it.
 
 - **Process table that remembers.** `j`/`k` select a row (the selection follows the
   process, not the row number, across re-sorts and ticks; a mouse click selects the row
-  under the pointer), `S` cycles the sort (mem · util · cpu · host mem · enc · dec · pid · user · name · runtime · gpu), `R`
+  under the pointer), `S` cycles the sort through every column (mem · gpu (RAM) · util · cpu · host mem · enc · dec · mem bw · pid · user · name · type · runtime · gpu), `R`
   reverses it (unknown values still sort last), `T` nests GPU processes under a GPU-using
   parent (by `ppid`, live), `/` filters by name, command line, user, container or pid, `u`
   merges every GPU's processes into one list. Columns join as the pane widens: `host mem`
@@ -112,11 +112,13 @@ and its history behind it.
   read only when you press `e`: it is never recorded, streamed or exported. It is the
   environment the process started with (`/proc/<pid>/environ`), Linux only. The redaction
   is pattern matching, like the command line's — look before you screenshot it.
-- **Signals and multi-select.** `K` asks before it sends anything: `i` SIGINT, `y`
-  SIGTERM, `K` SIGKILL, or `m` for more — SIGHUP, SIGUSR1, SIGUSR2, SIGSTOP (pause) and
-  SIGCONT (resume), all behind the same guards (your own process, still the same
-  process; Linux through a pidfd). `m` in the list marks rows (a `●` in the gutter); with
-  marks, one `K` signals every marked process, each checked on its own, and the notice
+- **Signals and multi-select.** `K` ends a process and asks before it sends anything;
+  its confirm offers only the signals that end one: `i` SIGINT, `y` SIGTERM, `K` SIGKILL.
+  The other signals are a separate action, `!` (send a signal…): `h` SIGHUP, `1`
+  SIGUSR1, `2` SIGUSR2 (checkpoint), `s` SIGSTOP (pause) and `c` SIGCONT (resume). Both
+  go through the same guards (your own process, still the same process; Linux through a
+  pidfd). `m` in the list marks rows (a `●` in the gutter); with
+  marks, one `K` (or `!`) signals every marked process, each checked on its own, and the notice
   says how many were reached and why any were refused. A pause or resume is noted in
   the process's detail; the "after you sent X" exit narration is kept for signals that
   end a process. Windows offers `TerminateProcess` only.
@@ -323,7 +325,7 @@ oldest/newest recorded moment; on the timeline ←/→ (`a`/`d`) move a cursor, 
 steps, Home/End to the window edges, and Enter replays there. On a process record Enter
 rewinds to its first sighting and `e` shows its environment (your own running process,
 secrets redacted). `?` lists them all, plus the TUI keys the window does not bind and why
-(`T` tree, `m` marks, `c`/`v` chart style, `F2`/`C` column setup, `z` full-width table) —
+(`T` tree, `m` marks, `!` other signals — the window has them on a process's right-click menu, `c`/`v` chart style, `F2`/`C` column setup, `z` full-width table) —
 derived from the TUI's own key map, so a new TUI key without an answer fails a test.
 `gpuviewer-gui --about` opens on the About box. The main chart
 zooms with Ctrl+wheel (⌘+wheel on macOS; at the cursor) or `+`/`-` — a plain wheel
@@ -492,7 +494,8 @@ instead of quitting.
 | `R` | reverse the sort direction (unknown values stay last) |
 | `T` | process tree by parent pid (live) |
 | `m` | mark / unmark the selected live process for one `K` (a `●` in the gutter; `Esc` clears the marks) |
-| `K` | end the selected (or every marked) live process — confirm with `i` (SIGINT, what Ctrl-C sends: Python raises `KeyboardInterrupt`), `y` (SIGTERM) or `K` (SIGKILL), or `m` for SIGHUP · SIGUSR1 · SIGUSR2 · SIGSTOP · SIGCONT; any other key cancels. Only your own processes; refused for a simulated `--mock` row (its pid is invented) and if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
+| `!` | send a signal… to the selected (or every marked) live process — a separate prompt from `K`'s, with `h` (SIGHUP) · `1` (SIGUSR1) · `2` (SIGUSR2) · `s` (SIGSTOP, pause: it keeps its GPU memory) · `c` (SIGCONT, resume); any other key cancels. The same guards as `K`; unix only (Windows has no signals) |
+| `K` | end the selected (or every marked) live process — confirm with `i` (SIGINT, what Ctrl-C sends: Python raises `KeyboardInterrupt`), `y` (SIGTERM) or `K` (SIGKILL); the confirm offers nothing that does not end it, and any other key cancels. Only your own processes; refused for a simulated `--mock` row (its pid is invented) and if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
 | `/` | filter (name, command line, user, container, pid); `Enter` keeps it (and selects the first match when the selection was filtered away), `Esc` clears it. Re-opening `/` shows the old text selected: typing replaces it, `Backspace` clears it, `→` keeps it |
 | `z` | process table full width (the charts' column too) — every enabled column; `z` again restores |
 | `Space` | process detail; `Enter` there rewinds to its first sighting, `e` shows its environment (live, your own processes, redacted), `Esc` closes |

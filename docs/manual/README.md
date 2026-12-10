@@ -291,8 +291,8 @@ reverses it, `/` starts a filter (`Enter` keeps it, `Esc` clears it). `Space` op
 the detail: seen for, peak VRAM, device energy while it ran. `x` shows processes
 that left the GPU (and whether each is still running), `u` lists every GPU's processes together, `T` shows the parent
 tree. `m` marks rows for one `K`. `K` ends **your** selected (or marked) process after a
-confirm in the footer: `i` SIGINT, `y` SIGTERM, `K` SIGKILL, `m` for more signals
-(SIGHUP, SIGUSR1/2, SIGSTOP, SIGCONT), any other key cancels. On simulated data `K` is refused;
+confirm in the footer: `i` SIGINT, `y` SIGTERM, `K` SIGKILL, any other key cancels. The
+other signals (SIGHUP, SIGUSR1/2, SIGSTOP, SIGCONT) are a separate action, `!`. On simulated data `K` is refused;
 the confirm frame shows the footer as a real process gets it, and the only key sent
 is `Esc`, which sends nothing.
 
