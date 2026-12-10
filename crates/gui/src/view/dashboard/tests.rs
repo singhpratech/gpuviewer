@@ -71,17 +71,11 @@ fn a_dot_is_green_only_for_an_observed_all_clear() {
 fn dash_tooltips_use_the_observed_cause() {
     let mut s = DynamicSample::default();
     s.note_absent("sm_clock_mhz", gpuviewer_core::absence::cause::GT_ASLEEP);
-    let observed = na_why(
-        Some("intel"),
-        "the shader clock",
-        "sm clock",
-        None,
-        Some(&s),
-    );
+    let observed = na_why(Some("intel"), "shader clock", "sm clock", None, Some(&s));
     assert!(observed.contains("RC6"), "{observed}");
     let structural = na_why(
         Some("intel"),
-        "the shader clock",
+        "shader clock",
         "sm clock",
         None,
         Some(&DynamicSample::default()),

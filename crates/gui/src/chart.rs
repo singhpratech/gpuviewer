@@ -43,8 +43,13 @@ pub const MAX_SPAN_MS: u64 = 30 * 86_400_000;
 
 /// Width of one character of the 11 px monospace axis labels (a slight overestimate).
 const MONO_11_ADVANCE: f32 = 7.0;
+/// A click this close (px, horizontally) to an event marker hits it.
+pub const MARKER_HIT_PX: f32 = 6.0;
 /// The least gap between two time labels.
 const LABEL_GAP: f32 = 8.0;
+/// Half the height of a 10 px axis label: the top label (centred on the plot's top
+/// edge) is moved down this far so it is never cut by the canvas edge.
+const LABEL_HALF_H: f32 = 7.0;
 
 /// Which time labels to draw, given each one's `(left, right)` extent: the first and
 /// last always (when they collide only the last, which carries "now"), an inner one only
@@ -300,6 +305,39 @@ pub fn hatch_lines(r: Rectangle, step: f32) -> Vec<(Point, Point)> {
     out
 }
 
+/// Clip a left-to-right polyline to the vertical band `x_lo..=x_hi`: points outside are
+/// dropped and each segment that crosses an edge is cut at it (linear interpolation), so a
+/// line enters the plot at its edge with the slope it has there. `pts` must have
+/// non-decreasing x (time-ordered); y is left alone ([`Map::y`] already clamps it).
+pub fn clip_x(pts: &[Point], x_lo: f32, x_hi: f32) -> Vec<Point> {
+    let mut out = Vec::with_capacity(pts.len());
+    let lerp = |a: Point, b: Point, x: f32| {
+        let f = if b.x == a.x {
+            0.0
+        } else {
+            (x - a.x) / (b.x - a.x)
+        };
+        Point::new(x, a.y + (b.y - a.y) * f)
+    };
+    for (i, &p) in pts.iter().enumerate() {
+        let inside = p.x >= x_lo && p.x <= x_hi;
+        if let Some(&prev) = i.checked_sub(1).and_then(|j| pts.get(j)) {
+            // Entering from the left, or crossing the whole band in one step.
+            if prev.x < x_lo && p.x > x_lo {
+                out.push(lerp(prev, p, x_lo));
+            }
+            if prev.x < x_hi && p.x > x_hi {
+                out.push(lerp(prev, p, x_hi));
+            }
+        }
+        if inside {
+            out.push(p);
+        }
+    }
+    out.dedup_by(|a, b| a.x == b.x && a.y == b.y);
+    out
+}
+
 /// The point nearest `t` within `max_dist` (a hole under the cursor yields `None`).
 pub fn nearest(pts: &[Pt], t: u64, max_dist: u64) -> Option<Pt> {
     let i = pts.partition_point(|p| p.t < t);
@@ -461,6 +499,8 @@ pub struct TimeChart<Message> {
     pub now_label: bool,
     /// What a click at time t means (drill into replay, move the replay cursor).
     pub on_click: Option<Box<dyn Fn(u64) -> Message>>,
+    /// What a click on an event marker means (its time): checked before `on_click`.
+    pub on_marker: Option<Box<dyn Fn(u64) -> Message>>,
     /// Shown centered when no series has a single value in view.
     pub empty_note: Option<String>,
     /// Hover tooltips (off for tiny sparklines inside clickable rows).
@@ -490,6 +530,7 @@ impl<Message> TimeChart<Message> {
             y_labels: false,
             now_label: false,
             on_click: None,
+            on_marker: None,
             empty_note: None,
             hover: true,
             on_gesture: None,
@@ -548,13 +589,29 @@ impl<Message> TimeChart<Message> {
         h.0
     }
 
-    /// The series whose scale labels the right axis: the second one, when its scale or
-    /// unit differs from the first's.
-    pub fn right_axis(&self) -> Option<&Series> {
+    /// Whether `s` has a reading inside the window.
+    fn in_view(&self, s: &Series) -> bool {
+        s.pts
+            .iter()
+            .any(|p| p.v.is_some_and(f64::is_finite) && p.t >= self.t0 && p.t <= self.t1)
+    }
+
+    /// The series whose scale labels the left axis: the first one with a reading in
+    /// view. A series with nothing in view gets no axis — its scale may be a placeholder
+    /// (a VRAM total the driver never reported read "0M / 0M / 0").
+    pub fn left_axis(&self) -> Option<&Series> {
         if !self.y_labels {
             return None;
         }
-        let (a, b) = (self.series.first()?, self.series.get(1)?);
+        self.series.iter().find(|s| self.in_view(s))
+    }
+
+    /// The series whose scale labels the right axis: the next one after the left axis's
+    /// with a reading in view, when its scale or unit differs.
+    pub fn right_axis(&self) -> Option<&Series> {
+        let a = self.left_axis()?;
+        let i = self.series.iter().position(|s| std::ptr::eq(s, a))?;
+        let b = self.series[i + 1..].iter().find(|s| self.in_view(s))?;
         (a.fmt != b.fmt || a.lo != b.lo || a.hi != b.hi).then_some(b)
     }
 
@@ -578,6 +635,17 @@ impl<Message> TimeChart<Message> {
                 height: (size.height - lane - axis - top).max(1.0),
             },
         }
+    }
+
+    /// The event marker within [`MARKER_HIT_PX`] of `x` (the nearest), inside the window.
+    pub fn marker_at(&self, x: f32, map: &Map) -> Option<&Marker> {
+        self.markers
+            .iter()
+            .filter(|m| m.t >= self.t0 && m.t <= self.t1)
+            .map(|m| (m, (map.x(m.t) - x).abs()))
+            .filter(|&(_, d)| d <= MARKER_HIT_PX)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(m, _)| m)
     }
 
     fn has_data(&self) -> bool {
@@ -631,73 +699,80 @@ impl<Message> TimeChart<Message> {
             if xb < plot.x || xa > plot.x + plot.width {
                 continue;
             }
+            // A single throttled tick still gets 2 px — inside the plot.
+            let right = plot.x + plot.width;
+            let xb = xb.max(xa + 2.0).min(right);
+            let xa = xa.min(xb - 2.0).max(plot.x);
             frame.fill_rectangle(
                 Point::new(xa, plot.y),
-                Size::new((xb - xa).max(2.0), plot.height),
+                Size::new((xb - xa).max(0.0), plot.height),
                 Pal::alpha(p.red, if p.dark { 0.14 } else { 0.12 }),
             );
         }
-        // Series: every area first, then every line on top — CLIPPED to the plot. The
-        // point filter keeps one point past each edge (so a line enters the plot instead
-        // of starting inside it) and rollup rows can sit before t0; unclipped, lines and
-        // fills ran under the y-axis labels and over the right axis after zoom/pan.
-        frame.with_clip(plot, |f| {
-            // `with_clip` draws in a frame whose origin is the clip's corner.
-            f.translate(iced::Vector::new(-plot.x, -plot.y));
-            for pass in [true, false] {
-                for s in &self.series {
-                    if pass && !s.fill {
+        // Series: every area first, then every line on top — CLIPPED to the plot
+        // analytically ([`clip_x`]). The point filter keeps one point past each edge (so a
+        // line enters the plot instead of starting inside it) and rollup rows can sit
+        // before t0; unclipped, lines and fills ran under the y-axis labels and over the
+        // right axis after zoom/pan. iced's `Frame::with_clip` is NOT used: its draft
+        // frame keeps absolute coordinates on wgpu (a compensating translate shifted every
+        // series 34 px left and 4 px up) and tiny-skia does not honor the clip at all.
+        let (x_lo, x_hi) = (plot.x, plot.x + plot.width);
+        for pass in [true, false] {
+            for s in &self.series {
+                if pass && !s.fill {
+                    continue;
+                }
+                for seg in &segments(&s.pts, s.gap_ms) {
+                    let raw: Vec<Point> = seg
+                        .iter()
+                        .filter(|(t, _)| *t + s.gap_ms >= self.t0 && *t <= self.t1 + s.gap_ms)
+                        .map(|&(t, v)| Point::new(map.x(t), map.y(v, s.lo, s.hi)))
+                        .collect();
+                    // A stroke reaches half its width past its path on a steep segment:
+                    // lines are cut that much inside the plot, areas at its edge.
+                    let inset = if pass { 0.0 } else { s.width / 2.0 };
+                    let pts = clip_x(&raw, x_lo + inset, x_hi - inset);
+                    if pts.is_empty() {
                         continue;
                     }
-                    let segs = segments(&s.pts, s.gap_ms);
-                    for seg in &segs {
-                        let pts: Vec<Point> = seg
-                            .iter()
-                            .filter(|(t, _)| *t + s.gap_ms >= self.t0 && *t <= self.t1 + s.gap_ms)
-                            .map(|&(t, v)| Point::new(map.x(t), map.y(v, s.lo, s.hi)))
-                            .collect();
-                        if pts.is_empty() {
-                            continue;
+                    if pts.len() == 1 {
+                        if !pass {
+                            frame.fill(&Path::circle(pts[0], s.width.max(1.5)), s.color);
                         }
-                        if pts.len() == 1 {
-                            if !pass {
-                                f.fill(&Path::circle(pts[0], s.width.max(1.5)), s.color);
-                            }
-                            continue;
-                        }
-                        if pass {
-                            let base = plot.y + plot.height;
-                            let area = Path::new(|b| {
-                                b.move_to(Point::new(pts[0].x, base));
-                                for q in &pts {
-                                    b.line_to(*q);
-                                }
-                                b.line_to(Point::new(pts[pts.len() - 1].x, base));
-                                b.close();
-                            });
-                            f.fill(&area, Pal::alpha(s.color, if p.dark { 0.13 } else { 0.14 }));
-                            continue;
-                        }
-                        let line = Path::new(|b| {
-                            b.move_to(pts[0]);
-                            for q in &pts[1..] {
+                        continue;
+                    }
+                    if pass {
+                        let base = plot.y + plot.height;
+                        let area = Path::new(|b| {
+                            b.move_to(Point::new(pts[0].x, base));
+                            for q in &pts {
                                 b.line_to(*q);
                             }
+                            b.line_to(Point::new(pts[pts.len() - 1].x, base));
+                            b.close();
                         });
-                        f.stroke(
-                            &line,
-                            Stroke {
-                                line_dash: LineDash {
-                                    segments: s.dash.segments(),
-                                    offset: 0,
-                                },
-                                ..Stroke::default().with_color(s.color).with_width(s.width)
-                            },
-                        );
+                        frame.fill(&area, Pal::alpha(s.color, if p.dark { 0.13 } else { 0.14 }));
+                        continue;
                     }
+                    let line = Path::new(|b| {
+                        b.move_to(pts[0]);
+                        for q in &pts[1..] {
+                            b.line_to(*q);
+                        }
+                    });
+                    frame.stroke(
+                        &line,
+                        Stroke {
+                            line_dash: LineDash {
+                                segments: s.dash.segments(),
+                                offset: 0,
+                            },
+                            ..Stroke::default().with_color(s.color).with_width(s.width)
+                        },
+                    );
                 }
             }
-        });
+        }
         // Reference lines, each in its own series' scale.
         {
             for r in &self.refs {
@@ -732,7 +807,7 @@ impl<Message> TimeChart<Message> {
                         size: Pixels(10.0),
                         align_x: iced::alignment::Horizontal::Right.into(),
                         align_y: alignment::Vertical::Bottom,
-                        font: iced::Font::MONOSPACE,
+                        font: crate::view::widgets::MONO,
                         ..Text::default()
                     });
                 }
@@ -775,17 +850,20 @@ impl<Message> TimeChart<Message> {
                     let v = s.lo + (s.hi - s.lo) * i as f64 / 2.0;
                     frame.fill_text(Text {
                         content: axis_value(s.fmt, v, self.units),
-                        position: Point::new(plot.x + plot.width + 4.0, map.y(v, s.lo, s.hi)),
+                        position: Point::new(
+                            plot.x + plot.width + 4.0,
+                            map.y(v, s.lo, s.hi).max(LABEL_HALF_H),
+                        ),
                         color: s.color,
                         size: Pixels(10.0),
                         align_x: iced::alignment::Horizontal::Left.into(),
                         align_y: alignment::Vertical::Center,
-                        font: iced::Font::MONOSPACE,
+                        font: crate::view::widgets::MONO,
                         ..Text::default()
                     });
                 }
             }
-            if let Some(first) = self.series.first() {
+            if let Some(first) = self.left_axis() {
                 let color = if right.is_some() {
                     first.color
                 } else {
@@ -793,7 +871,7 @@ impl<Message> TimeChart<Message> {
                 };
                 for i in 0..=2 {
                     let v = first.lo + (first.hi - first.lo) * i as f64 / 2.0;
-                    let y = map.y(v, first.lo, first.hi);
+                    let y = map.y(v, first.lo, first.hi).max(LABEL_HALF_H);
                     frame.fill_text(Text {
                         content: axis_value(first.fmt, v, self.units),
                         position: Point::new(plot.x - 4.0, y),
@@ -801,7 +879,7 @@ impl<Message> TimeChart<Message> {
                         size: Pixels(10.0),
                         align_x: iced::alignment::Horizontal::Right.into(),
                         align_y: alignment::Vertical::Center,
-                        font: iced::Font::MONOSPACE,
+                        font: crate::view::widgets::MONO,
                         ..Text::default()
                     });
                 }
@@ -863,16 +941,19 @@ impl<Message> TimeChart<Message> {
                     size: Pixels(11.0),
                     align_x: align,
                     align_y: alignment::Vertical::Bottom,
-                    font: iced::Font::MONOSPACE,
+                    font: crate::view::widgets::MONO,
                     ..Text::default()
                 });
             }
         }
         if !self.has_data() {
             if let Some(note) = &self.empty_note {
+                // Wrapped to the plot: a long note on a small window never runs over
+                // the axis labels.
                 frame.fill_text(Text {
                     content: note.clone(),
                     position: Point::new(plot.x + plot.width / 2.0, plot.y + plot.height / 2.0),
+                    max_width: (plot.width - 12.0).max(40.0),
                     color: p.muted,
                     size: Pixels(12.0),
                     align_x: iced::alignment::Horizontal::Center.into(),

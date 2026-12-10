@@ -111,6 +111,7 @@ pub fn view(app: &App) -> El<'_> {
         .collect();
     lane.axis = true;
     lane.on_click = Some(Box::new(|t| Message::Rewind(None, t)));
+    lane.on_gesture = Some(Box::new(Message::TlGesture));
     let shown = lane.markers.len();
     body = body.push(
         container(
@@ -157,6 +158,7 @@ pub fn view(app: &App) -> El<'_> {
         ch.empty_note = Some("Nothing recorded for this GPU in this window".into());
         let id = dev.device_id.clone();
         ch.on_click = Some(Box::new(move |t| Message::Rewind(Some(id.clone()), t)));
+        ch.on_gesture = Some(Box::new(Message::TlGesture));
         let thr = rows.iter().filter(|r| r.throttle_n > 0).count();
         let observable = history::throttle_observable(rows);
         let note = format!(
@@ -198,7 +200,8 @@ pub fn view(app: &App) -> El<'_> {
     }
     body = body.push(t(
         "Blue = utilization, orange = VRAM, red bands = observed throttling, hatching = not recorded \
-         (gpuviewer off or the host asleep — not an idle GPU). Click anywhere to replay that moment.",
+         (gpuviewer off or the host asleep — not an idle GPU). Click anywhere to replay that moment; \
+         the wheel zooms, a drag selects, shift- or middle-drag pans, a double-click returns to now.",
         12.0,
         pal.muted,
     ));

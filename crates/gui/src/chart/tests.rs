@@ -128,10 +128,11 @@ fn y_scaling_is_nice_and_mapping_is_inverted() {
 fn independent_scales_get_their_own_axis_and_refs() {
     let mut c: TimeChart<()> = TimeChart::new(0, 100, Pal::DARK, Units::default());
     c.y_labels = true;
+    let some = pts(&[(10, Some(1.0)), (50, Some(2.0))]);
     c.series.push(Series::line(
         "util",
         Pal::DARK.util,
-        vec![],
+        some.clone(),
         0.0,
         100.0,
         Fmt::Pct,
@@ -140,7 +141,7 @@ fn independent_scales_get_their_own_axis_and_refs() {
     c.series.push(Series::line(
         "power",
         Pal::DARK.amber,
-        vec![],
+        some.clone(),
         0.0,
         200_000.0,
         Fmt::Watts,
@@ -470,7 +471,9 @@ fn series_never_draw_outside_the_plot() {
     const CYAN: Color = Color::from_rgb(0.0, 1.0, 1.0);
     let (t0, t1) = (1_000_000u64, 1_300_000u64);
     let wide: Vec<Pt> = (0..=420u64)
-        .map(|i| Pt::new(t0 - 60_000 + i * 1_000, Some(40.0 + (i % 40) as f64)))
+        // Half a second off the grid: no sample sits exactly on an edge, so the clipped
+        // spill (cut AT the edge) differs from the in-window points (starting inside it).
+        .map(|i| Pt::new(t0 - 60_000 + 500 + i * 1_000, Some(40.0 + (i % 40) as f64)))
         .collect();
     let size = Size::new(420.0, 220.0);
     let render = |pts: Vec<Pt>| {
@@ -519,4 +522,314 @@ fn series_never_draw_outside_the_plot() {
     // Control: the spilled points DO change the plot's own edge columns (the line enters
     // from the edge), so the test would see an unclipped draw.
     assert!(differ_inside > 0, "the spill reaches the plot edge");
+}
+
+/// Render one chart alone and return its layout plus its RGBA pixels.
+fn render_chart(c: TimeChart<crate::app::Message>, size: Size) -> (Map, (u32, u32, Vec<u8>)) {
+    let map = c.layout(size);
+    let el: iced::Element<'_, crate::app::Message> = iced::widget::canvas(c)
+        .width(iced::Length::Fill)
+        .height(iced::Length::Fill)
+        .into();
+    let mut sim = crate::snapshots::simulator(size, el);
+    let snap = sim.snapshot(&Pal::DARK.iced_theme()).unwrap();
+    (map, crate::snapshots::pixels(&snap))
+}
+
+/// Logical-pixel positions of every strongly magenta pixel.
+fn magenta(px: &(u32, u32, Vec<u8>), size: Size) -> Vec<(f32, f32)> {
+    let (w, h, buf) = px;
+    let scale = *w as f32 / size.width;
+    let mut out = Vec::new();
+    for y in 0..*h {
+        for x in 0..*w {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
+            if r > 170 && b > 170 && g < 90 {
+                out.push(((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale));
+            }
+        }
+    }
+    out
+}
+
+/// Cycle-2 grading: `with_clip` + a compensating translate drew every series 34 px left
+/// and 4 px up of its axes on wgpu (and unclipped on tiny-skia). A known step must land
+/// exactly where the map puts it: its ends at the plot edges, its rise at map.x(step),
+/// its levels at map.y(v) — on whichever backend renders.
+#[test]
+fn a_series_is_drawn_where_the_axes_say() {
+    use crate::app::Message;
+    const MAGENTA: Color = Color::from_rgb(1.0, 0.0, 1.0);
+    let (t0, t1) = (1_000_000u64, 1_300_000u64);
+    let step = t0 + 150_000;
+    let pts: Vec<Pt> = (0..=300u64)
+        .map(|i| {
+            let t = t0 + i * 1_000;
+            Pt::new(t, Some(if t < step { 20.0 } else { 80.0 }))
+        })
+        .collect();
+    let size = Size::new(420.0, 220.0);
+    let mut c: TimeChart<Message> = TimeChart::new(t0, t1, Pal::DARK, Units::default());
+    c.y_labels = true;
+    c.axis = true;
+    c.series
+        .push(Series::line("util", MAGENTA, pts, 0.0, 100.0, Fmt::Pct));
+    let (map, px) = render_chart(c, size);
+    let m = magenta(&px, size);
+    assert!(!m.is_empty(), "the line is drawn");
+    let min_x = m.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+    let max_x = m.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+    assert!(
+        (min_x - map.x(t0)).abs() <= 2.0,
+        "the line starts at the plot's left edge {}: {min_x}",
+        map.x(t0)
+    );
+    assert!(
+        (max_x - map.x(t1)).abs() <= 2.0,
+        "the line ends at the plot's right edge {}: {max_x}",
+        map.x(t1)
+    );
+    // The rise: the pixels between the two levels.
+    let (y_lo, y_hi) = (map.y(20.0, 0.0, 100.0), map.y(80.0, 0.0, 100.0));
+    let rise: Vec<f32> = m
+        .iter()
+        .filter(|p| p.1 < y_lo - 10.0 && p.1 > y_hi + 10.0)
+        .map(|p| p.0)
+        .collect();
+    assert!(!rise.is_empty(), "the step's rise is drawn");
+    let rise_x = rise.iter().sum::<f32>() / rise.len() as f32;
+    // The rise runs between the last 20% point and the first 80% one (1 s apart).
+    let want = (map.x(step - 1_000) + map.x(step)) / 2.0;
+    assert!(
+        (rise_x - want).abs() <= 2.0,
+        "the rise sits at map.x(step) {want}: {rise_x}"
+    );
+    // The levels.
+    let level = |x: f32| -> f32 {
+        let ys: Vec<f32> = m
+            .iter()
+            .filter(|p| (p.0 - x).abs() < 1.0)
+            .map(|p| p.1)
+            .collect();
+        ys.iter().sum::<f32>() / ys.len().max(1) as f32
+    };
+    let q1 = map.x(t0 + 75_000);
+    let q3 = map.x(t0 + 225_000);
+    assert!(
+        (level(q1) - y_lo).abs() <= 2.0,
+        "20% at {y_lo}: {}",
+        level(q1)
+    );
+    assert!(
+        (level(q3) - y_hi).abs() <= 2.0,
+        "80% at {y_hi}: {}",
+        level(q3)
+    );
+}
+
+/// Cycle-2 grading: values above ~80% vanished from the small sparklines (the translate
+/// pushed them above the clip). A 96% value inside a 28 px tile must be drawn, at
+/// map.y(96), from the left edge.
+#[test]
+fn a_top_of_range_value_shows_in_a_sparkline() {
+    use crate::app::Message;
+    const MAGENTA: Color = Color::from_rgb(1.0, 0.0, 1.0);
+    let (t0, t1) = (1_000_000u64, 1_060_000u64);
+    let pts: Vec<Pt> = (0..=60u64)
+        .map(|i| Pt::new(t0 + i * 1_000, Some(96.0)))
+        .collect();
+    let size = Size::new(90.0, 28.0);
+    let mut c: TimeChart<Message> = TimeChart::new(t0, t1, Pal::DARK, Units::default());
+    c.hover = false;
+    let mut s = Series::line("util", MAGENTA, pts, 0.0, 100.0, Fmt::Pct);
+    s.width = 1.5;
+    c.series.push(s);
+    let (map, px) = render_chart(c, size);
+    let m = magenta(&px, size);
+    assert!(!m.is_empty(), "a 96% line is drawn in a sparkline");
+    let y = m.iter().map(|p| p.1).sum::<f32>() / m.len() as f32;
+    let want = map.y(96.0, 0.0, 100.0);
+    assert!((y - want).abs() <= 1.5, "at map.y(96) {want}: {y}");
+    let min_x = m.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+    assert!(min_x <= map.x(t0) + 2.0, "from the left edge: {min_x}");
+}
+
+#[test]
+fn clip_x_cuts_at_the_edges_with_the_entering_slope() {
+    let p = |x: f32, y: f32| Point::new(x, y);
+    // Enters from the left, leaves at the right.
+    let out = clip_x(
+        &[p(0.0, 0.0), p(20.0, 20.0), p(40.0, 40.0), p(60.0, 60.0)],
+        10.0,
+        50.0,
+    );
+    assert_eq!(
+        out,
+        vec![p(10.0, 10.0), p(20.0, 20.0), p(40.0, 40.0), p(50.0, 50.0)]
+    );
+    // One segment spanning the whole band.
+    assert_eq!(
+        clip_x(&[p(0.0, 0.0), p(100.0, 100.0)], 10.0, 50.0),
+        vec![p(10.0, 10.0), p(50.0, 50.0)]
+    );
+    // Entirely outside: nothing.
+    assert!(clip_x(&[p(0.0, 0.0), p(5.0, 5.0)], 10.0, 50.0).is_empty());
+    assert!(clip_x(&[p(60.0, 0.0), p(70.0, 5.0)], 10.0, 50.0).is_empty());
+    // A point on the edge is kept once.
+    assert_eq!(
+        clip_x(&[p(5.0, 0.0), p(10.0, 2.0), p(20.0, 2.0)], 10.0, 50.0),
+        vec![p(10.0, 2.0), p(20.0, 2.0)]
+    );
+}
+
+/// Cycle-2 grading (real i915): a VRAM series whose total was never reported and that
+/// had no reading drew a right axis "0M / 0M / 0". A series with nothing in view gets no
+/// axis; the next one that has readings takes it.
+#[test]
+fn a_series_with_nothing_in_view_gets_no_axis() {
+    let mut c: TimeChart<()> = TimeChart::new(0, 100, Pal::DARK, Units::default());
+    c.y_labels = true;
+    let none = pts(&[(10, None), (50, None)]);
+    let some = pts(&[(10, Some(1.0)), (50, Some(2.0))]);
+    c.series.push(Series::line(
+        "util",
+        Pal::DARK.util,
+        none.clone(),
+        0.0,
+        100.0,
+        Fmt::Pct,
+    ));
+    c.series.push(Series::line(
+        "VRAM",
+        Pal::DARK.vram,
+        none,
+        0.0,
+        1.0,
+        Fmt::Bytes,
+    ));
+    assert!(
+        c.left_axis().is_none() && c.right_axis().is_none(),
+        "nothing to read against"
+    );
+    c.series.push(Series::line(
+        "power",
+        Pal::DARK.amber,
+        some.clone(),
+        0.0,
+        200_000.0,
+        Fmt::Watts,
+    ));
+    assert_eq!(c.left_axis().map(|s| s.label.as_str()), Some("power"));
+    assert!(c.right_axis().is_none());
+    c.series.push(Series::line(
+        "temp",
+        Pal::DARK.red,
+        some,
+        30.0,
+        100.0,
+        Fmt::Temp,
+    ));
+    assert_eq!(c.right_axis().map(|s| s.label.as_str()), Some("temp"));
+    // Readings outside the window do not count.
+    let mut late: TimeChart<()> = TimeChart::new(0, 100, Pal::DARK, Units::default());
+    late.y_labels = true;
+    late.series.push(Series::line(
+        "u",
+        Pal::DARK.util,
+        pts(&[(500, Some(3.0))]),
+        0.0,
+        100.0,
+        Fmt::Pct,
+    ));
+    assert!(late.left_axis().is_none());
+}
+
+/// Cycle-2 grading: the live hero's event dots were not clickable (only Replay had a
+/// click). A click on a dot publishes its event's time; a click elsewhere publishes
+/// nothing; a drag across a dot still selects.
+#[test]
+fn a_click_on_an_event_dot_reaches_its_event() {
+    #[derive(Debug, PartialEq)]
+    enum N {
+        G(Gesture),
+        Marker(u64),
+    }
+    let mut c: TimeChart<N> = TimeChart::new(0, 100_000, Pal::DARK, Units::default());
+    c.on_gesture = Some(Box::new(N::G));
+    c.on_marker = Some(Box::new(N::Marker));
+    c.markers.push(Marker {
+        t: 40_000,
+        color: Pal::DARK.red,
+        label: "GPU0 began throttling".into(),
+    });
+    let m = |a: Option<canvas::Action<N>>| a.and_then(|a| a.into_inner().0);
+    // x=40 is t=40 s (100 px plot); a click 3 px off still hits it.
+    let mut s = ChartState::default();
+    assert!(m(c.handle(&mut s, &PRESS, B, at(43.0))).is_none());
+    assert_eq!(
+        m(c.handle(&mut s, &RELEASE, B, at(43.0))),
+        Some(N::Marker(40_000))
+    );
+    // Far from any dot: nothing (no on_click on the live chart).
+    let mut s = ChartState::default();
+    let _ = c.handle(&mut s, &PRESS, B, at(80.0));
+    assert!(m(c.handle(&mut s, &RELEASE, B, at(80.0))).is_none());
+    // A drag that starts on the dot is a selection, not a click.
+    let mut s = ChartState::default();
+    let _ = c.handle(&mut s, &PRESS, B, at(40.0));
+    let _ = c.handle(&mut s, &moved(70.0), B, at(70.0));
+    assert!(matches!(
+        m(c.handle(&mut s, &RELEASE, B, at(70.0))),
+        Some(N::G(Gesture::Select(..)))
+    ));
+}
+
+/// Cycle-2 grading: at 320×240 the empty note "Nothing recorded in this window" ran over
+/// the "50%" and "0M" axis labels. The note wraps inside the plot, and an empty chart
+/// draws no y labels: the left gutter stays blank.
+#[test]
+fn an_empty_note_stays_inside_a_small_plot() {
+    use crate::app::Message;
+    let size = Size::new(240.0, 120.0);
+    let mut c: TimeChart<Message> = TimeChart::new(0, 900_000, Pal::DARK, Units::default());
+    c.y_labels = true;
+    c.axis = true;
+    c.series.push(Series::line(
+        "util",
+        Pal::DARK.util,
+        pts(&[(1000, None)]),
+        0.0,
+        100.0,
+        Fmt::Pct,
+    ));
+    c.empty_note = Some("This GPU reports none of the shown readings: utilization".into());
+    let (map, (w, h, px)) = render_chart(c, size);
+    let scale = w as f32 / size.width;
+    let gutter = ((map.plot.x - 1.0) * scale) as u32;
+    let bg = &px[0..4];
+    let mut ink = 0;
+    for y in 0..((map.plot.y + map.plot.height) * scale) as u32 {
+        for x in 0..gutter {
+            let i = ((y * w + x) * 4) as usize;
+            if &px[i..i + 4] != bg {
+                ink += 1;
+            }
+        }
+    }
+    assert!(h > 0);
+    assert_eq!(
+        ink, 0,
+        "nothing drawn in the left gutter (plot from {})",
+        map.plot.x
+    );
+    // The note IS drawn (inside the plot).
+    let inside = (0..h)
+        .flat_map(|y| (gutter + 4..w - 4).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let i = ((y * w + x) * 4) as usize;
+            px[i] > 90 && px[i + 1] > 90 && px[i + 2] > 90
+        })
+        .count();
+    assert!(inside > 50, "the note's glyphs are in the plot: {inside}");
 }

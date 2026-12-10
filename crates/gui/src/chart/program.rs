@@ -174,7 +174,7 @@ impl<Message> TimeChart<Message> {
                     state.press = None;
                     return Some(canvas::Action::publish(f(Gesture::Reset)).and_capture());
                 }
-                if !gestures && self.on_click.is_none() {
+                if !gestures && self.on_click.is_none() && self.on_marker.is_none() {
                     return None;
                 }
                 state.press = Some(Press {
@@ -200,6 +200,11 @@ impl<Message> TimeChart<Message> {
                         );
                     }
                     return Some(canvas::Action::request_redraw());
+                }
+                if let Some(f) = &self.on_marker {
+                    if let Some(m) = self.marker_at(p.x0, &map) {
+                        return Some(canvas::Action::publish(f(m.t)).and_capture());
+                    }
                 }
                 let f = self.on_click.as_ref()?;
                 Some(canvas::Action::publish(f(map.t_at(p.x0))).and_capture())
@@ -327,7 +332,7 @@ impl<Message> canvas::Program<Message> for TimeChart<Message> {
                     position: Point::new(bx + 8.0, by + 5.0 + i as f32 * 15.0),
                     color: c,
                     size: Pixels(11.0),
-                    font: iced::Font::MONOSPACE,
+                    font: crate::view::widgets::MONO,
                     ..Text::default()
                 });
             }
@@ -349,7 +354,12 @@ impl<Message> canvas::Program<Message> for TimeChart<Message> {
         }
         if self.on_gesture.is_some() && state.modifiers.shift() {
             mouse::Interaction::Grab
-        } else if self.on_click.is_some() {
+        } else if self.on_click.is_some()
+            || (self.on_marker.is_some()
+                && cursor
+                    .position_in(bounds)
+                    .is_some_and(|p| self.marker_at(p.x, &self.layout(bounds.size())).is_some()))
+        {
             mouse::Interaction::Pointer
         } else if self.hover || self.on_gesture.is_some() {
             mouse::Interaction::Crosshair

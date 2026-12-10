@@ -314,6 +314,12 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   `docs/packaging/gpuviewer.desktop` (pinned by a test). Release builds on Windows are
   `windows_subsystem = "windows"`; children spawn with `CREATE_NO_WINDOW`. The iced stack
   needs no build-time system packages (X11/Wayland/xkbcommon are dlopen'd).
+  ONE window per user and flavor (`gpuviewer_ipc::gui_instance`: `gui[-mock].lock` in the
+  state dir, claimed BEFORE the display check): a second launch — a menu click, the
+  tray's "Open gpuviewer", which always just spawns the GUI — writes `gui*.raise`, prints
+  "already open" and exits 0; the window polls for it (`procs::RAISE_POLL`, 500 ms) and
+  un-minimizes + `gain_focus` + `request_user_attention` (Wayland compositors may refuse
+  the focus and only flag it). An unusable lock opens anyway, with a stderr note.
   Live/replay layout (`view/dashboard.rs`): a device rail (collapsible, persisted as
   `device_rail`; auto-collapses below 900 px), ONE hero chart whose legend chips are the
   readings and the series toggles (each series on its own scale; a second distinct scale

@@ -23,6 +23,9 @@ pub struct Options {
     /// `--about`: open on the About box (the tray's "About gpuviewer" menu item). Never
     /// forwarded to a child or the tray.
     pub about: bool,
+    /// Not a flag: the single-window lock this process holds (set by `main` once it won
+    /// it). The window watches beside it for another launch's raise request.
+    pub instance_lock: Option<PathBuf>,
 }
 
 /// Time since this process started (first call happens in `main`).
@@ -322,8 +325,15 @@ mod tests {
         }
         let app = crate::app::App::with(o, crate::settings::Settings::default());
         assert!(app.about_open, "--about opens the About box");
-        let plain = crate::app::App::with(opts(&["--mock"]), crate::settings::Settings::default());
+        let mut plain =
+            crate::app::App::with(opts(&["--mock"]), crate::settings::Settings::default());
         assert!(!plain.about_open);
+        // A window already open: the second `--about` launch reaches it as a raise
+        // request that carries About (a bare raise must not open it).
+        let _ = plain.update(crate::app::Message::Raise(false));
+        assert!(!plain.about_open);
+        let _ = plain.update(crate::app::Message::Raise(true));
+        assert!(plain.about_open, "the tray's About reaches an open window");
     }
 
     #[test]

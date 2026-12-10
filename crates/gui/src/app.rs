@@ -20,7 +20,7 @@ use crate::settings::Settings;
 use crate::theme::{Pal, ThemePref};
 use crate::wire::{self, Line, Report};
 
-mod update;
+pub(crate) mod update;
 
 mod feed;
 
@@ -277,7 +277,11 @@ pub enum Message {
     SystemDark(bool),
     /// The window opened (or its scale factor changed): ask for its scale and monitor.
     WindowSeen(iced::window::Id),
+    /// Another launch asked this window forward (`true`: and to open About).
+    Raise(bool),
     DisplayInfo {
+        /// The window to refit (`None` in tests).
+        id: Option<iced::window::Id>,
         os: f32,
         monitor: Option<iced::Size>,
         /// The interface scale in effect when the monitor size was measured.
@@ -325,6 +329,8 @@ pub enum Message {
     TlZoom(usize),
     TlPan(i64),
     TlNow,
+    /// A wheel/drag gesture on a timeline strip or the event lane.
+    TlGesture(Gesture),
     ReplayAt(u64),
     ReplayStep(i64),
     ReplayEvent(bool),
@@ -518,6 +524,10 @@ pub struct App {
     /// The end-process confirm dialog is open.
     pub kill: Option<KillAsk>,
     pub display: Display,
+    /// The window size (layout units) last requested after a scale change (tests read it).
+    pub refit: Option<(f32, f32)>,
+    /// The open window (from its open/rescale events), for raise requests.
+    pub window_id: Option<iced::window::Id>,
     /// Tells the live feed's pacer what the window shows (see `pace.rs`).
     pub pace: crate::pace::Pace,
     /// The last live delivery was a held batch (the chart caption says so).
@@ -649,6 +659,8 @@ impl App {
             proc_menu: None,
             kill: None,
             display: Display::default(),
+            refit: None,
+            window_id: None,
             pace: crate::pace::Pace::default(),
             paced: false,
         }
@@ -877,6 +889,12 @@ impl App {
                 _ => None,
             }),
         ];
+        // Another launch's raise request (see gpuviewer_ipc::gui_instance).
+        if let Some(lock) = &self.opts.instance_lock {
+            subs.push(
+                Subscription::run_with(lock.clone(), procs::raise_requests).map(Message::Raise),
+            );
+        }
         if matches!(self.child, ChildState::Detached) {
             subs.push(Subscription::run(procs::heartbeat_stream).map(|()| Message::Heartbeat));
         } else {
@@ -920,10 +938,29 @@ impl App {
                 }
             }
             Message::Heartbeat => return self.periodic(),
+            Message::Raise(about) => {
+                if about {
+                    self.about_open = true;
+                }
+                if let Some(id) = self.window_id {
+                    // Un-minimize, ask for focus, and (where a compositor refuses focus
+                    // stealing — most Wayland ones) at least flag the window for attention.
+                    return Task::batch([
+                        iced::window::minimize(id, false),
+                        iced::window::gain_focus(id),
+                        iced::window::request_user_attention(
+                            id,
+                            Some(iced::window::UserAttention::Informational),
+                        ),
+                    ]);
+                }
+            }
             Message::WindowSeen(id) => {
+                self.window_id = Some(id);
                 let scale_then = self.ui_scale();
                 return iced::window::scale_factor(id).then(move |os| {
                     iced::window::monitor_size(id).map(move |monitor| Message::DisplayInfo {
+                        id: Some(id),
                         os,
                         monitor,
                         scale_then,
@@ -931,15 +968,30 @@ impl App {
                 });
             }
             Message::DisplayInfo {
+                id,
                 os,
                 monitor,
                 scale_then,
             } => {
+                let before = self.ui_scale();
                 self.display = Display {
                     os_scale: Some(os),
                     monitor_px_w: monitor
                         .map(|m| crate::settings::physical_width(m.width, os, scale_then)),
                 };
+                // A new interface scale keeps the window's physical size, so a 4K panel
+                // at ×2 opened a 720×470 compact layout. Refit it to the default
+                // workspace at the new scale (within the monitor).
+                let fit = crate::settings::refit_window(
+                    monitor.map(|m| (m.width, m.height)),
+                    scale_then,
+                    before,
+                    self.ui_scale(),
+                );
+                self.refit = fit;
+                if let (Some(id), Some((w, h))) = (id, fit) {
+                    return iced::window::resize(id, iced::Size::new(w, h));
+                }
             }
             Message::KeyWith(k, m) => return self.on_key(k, m),
             Message::Chart(g) => self.on_gesture(g),
@@ -1105,6 +1157,14 @@ impl App {
                         // Reaching the newest frame means following it again.
                         end: (b < edge).then_some(b),
                     });
+                // Back at the preset's own span, following now: that is no zoom at all
+                // (the "reset" chip would offer to undo nothing).
+                if self
+                    .live_zoom
+                    .is_some_and(|z| z.end.is_none() && z.span_ms == self.range.ms())
+                {
+                    self.live_zoom = None;
+                }
                 self.refresh_range(false);
             }
             Screen::Replay => {

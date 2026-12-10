@@ -56,6 +56,12 @@ impl App {
         };
     }
 
+    /// The cached range rows belong to another device than the selected one (or were
+    /// never loaded): the live chart cannot tell recorded from unrecorded time yet.
+    pub fn range_cache_stale_device(&self) -> bool {
+        self.range_cache.dev.as_ref() != self.model.devices.get(self.sel).map(|d| &d.id)
+    }
+
     pub fn rewind(&mut self, dev: Option<DeviceId>, at: u64) {
         if self.db.is_none() {
             self.open_db();

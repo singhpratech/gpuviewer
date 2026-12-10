@@ -6,8 +6,13 @@
 use std::process::Command;
 
 fn gui(display: Option<&str>) -> std::process::Output {
-    let scratch =
-        std::env::temp_dir().join(format!("gpuviewer-gui-nodisplay-{}", std::process::id()));
+    // One scratch per case: both run at once, and a shared runtime dir would let one
+    // see the other's single-window lock (and "raise" it instead of failing).
+    let scratch = std::env::temp_dir().join(format!(
+        "gpuviewer-gui-nodisplay-{}-{}",
+        std::process::id(),
+        display.unwrap_or("none").replace(':', "")
+    ));
     std::fs::create_dir_all(&scratch).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_gpuviewer-gui"));
     c.args(["--mock", "--no-tray"])
@@ -53,4 +58,45 @@ fn no_display_is_a_clear_error_not_a_panic() {
 #[test]
 fn an_unreachable_display_is_a_clear_error_not_a_panic() {
     assert_clean_refusal(&gui(Some(":87")));
+}
+
+/// A second launch while a window is open (another menu click, the tray's "Open
+/// gpuviewer") never opens a second window: it leaves a raise request for the open one
+/// and exits 0 — even with no display of its own.
+#[test]
+fn a_second_launch_raises_the_open_window_and_exits_0() {
+    use gpuviewer_ipc::gui_instance::{claim, lock_path, raise_path, Claim};
+    let scratch = std::env::temp_dir().join(format!("gpuviewer-gui-second-{}", std::process::id()));
+    let state = scratch.join("gpuviewer");
+    gpuviewer_ipc::prepare_private_dir(&state).unwrap();
+    let lock = lock_path(&state, true);
+    let Claim::First(_held) = claim(&lock).unwrap() else {
+        panic!("the test holds the window lock");
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_gpuviewer-gui"))
+        .args(["--mock", "--no-tray"])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("HOME", &scratch)
+        .env("XDG_DATA_HOME", &scratch)
+        .env("XDG_CONFIG_HOME", &scratch)
+        .env("XDG_RUNTIME_DIR", &scratch)
+        .env("GPUVIEWER_BIN", scratch.join("no-such-gpuviewer"))
+        .env("GPUVIEWER_TRAY_BIN", scratch.join("no-such-tray"))
+        .output()
+        .expect("run gpuviewer-gui");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("already open"), "{text}");
+    assert!(
+        raise_path(&lock).exists(),
+        "the request is left for the window"
+    );
+    let _ = std::fs::remove_dir_all(scratch);
 }

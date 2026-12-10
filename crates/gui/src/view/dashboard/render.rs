@@ -16,6 +16,18 @@ pub fn hero_chart_height(body_h: f32) -> f32 {
     (window_h * HERO_SHARE - 130.0).clamp(160.0, 1400.0)
 }
 
+/// The hero chart's height when the drawer is CLOSED: what the body leaves after the
+/// hero's own rows (header, legend, caption, sparklines; [`HERO_ROWS_H`]), the details
+/// row and the drawer's summary line — the chart takes the room the drawer gave up
+/// instead of leaving the bottom third of the window empty.
+pub fn hero_chart_height_drawer_closed(body_h: f32, details_h: f32) -> f32 {
+    (body_h - HERO_ROWS_H - details_h).clamp(160.0, 2000.0)
+}
+
+/// The hero's rows other than the chart, plus the page padding and the closed drawer's
+/// line (an upper bound: the legend may take two rows).
+pub const HERO_ROWS_H: f32 = 340.0;
+
 /// About how tall the details row will draw at `body_w`: one 34 px line per ~170 px
 /// chips' worth of width (they wrap). 0 without details.
 pub fn details_height(n: usize, body_w: f32) -> f32 {
@@ -56,20 +68,31 @@ pub(super) fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
             main = main.push(collector_down_banner(app, msg));
         }
     }
+    let small = size.height < DRAWER_AUTO_COLLAPSE_H;
+    let drawer_shut = !drawer_open(app.settings.drawer_open, small, app.drawer_small_open);
     if has_device {
+        let rail_w = if collapsed { RAIL_W_COLLAPSED } else { RAIL_W };
         main = main.push(if compact {
-            hero_compact(app, d, compact_chart_height(size.height))
+            hero_compact(
+                app,
+                d,
+                compact_chart_height(size.height),
+                name_chars(size.width - rail_w),
+            )
         } else {
             // The details row lives inside the hero's share: the chart gives up its
             // height, so the drawer below never moves for it.
-            let h = (hero_chart_height(size.height) - details_height(d.details.len(), size.width))
-                .max(160.0);
+            let details = details_height(d.details.len(), size.width);
+            let h = if drawer_shut {
+                hero_chart_height_drawer_closed(size.height, details)
+            } else {
+                (hero_chart_height(size.height) - details).max(160.0)
+            };
             hero(app, d, h, size.width < 1280.0)
         });
     } else if d.replay_at.is_none() {
         main = main.push(waiting(app));
     }
-    let small = size.height < DRAWER_AUTO_COLLAPSE_H;
     main = main.push(drawer(app, d, size.width < 1100.0, small));
     row![
         side,
@@ -134,13 +157,21 @@ pub(super) fn range_row<'a>(app: &'a App, d: &Dash) -> El<'a> {
     tail.wrap().vertical_spacing(6).into()
 }
 
+/// How many characters of a GPU name fit the compact hero's device line in a main column
+/// `main_w` layout px wide (13 px semibold ≈ 7.5 px a character; the paddings, the index
+/// badge and the scrollbar come off first). A name is cut by the room it has — a fixed
+/// 18 cut "GeForce RTX 4090 ..." beside empty space on a 720 px window.
+pub fn name_chars(main_w: f32) -> usize {
+    ((main_w - 80.0) / 7.5).floor().clamp(8.0, 80.0) as usize
+}
+
 /// The hero for a small window: device line, chart, then the ranges and readings.
-pub(super) fn hero_compact<'a>(app: &'a App, d: &Dash, chart_h: f32) -> El<'a> {
+pub(super) fn hero_compact<'a>(app: &'a App, d: &Dash, chart_h: f32, chars: usize) -> El<'a> {
     let pal = app.pal();
     let mut head = row![].spacing(8).align_y(Alignment::Center);
     if let Some(c) = d.cards.get(d.sel) {
         head = head.push(idx_badge(c.idx, vendor_color(c.vendor, pal), pal));
-        head = head.push(semi(fmt::ellipsize(&c.name, 18), 13.0, pal.text));
+        head = head.push(semi(fmt::ellipsize(&c.name, chars), 13.0, pal.text));
     }
     // The "why" banner goes right under the chart here: on one line with the device it
     // would wrap and push the chart off a 240 px window.
@@ -357,7 +388,7 @@ pub(super) fn rail<'a>(app: &'a App, d: &Dash, collapsed: bool, narrow: bool) ->
         .spacing(7);
         if let Some((b, lvl)) = &c.badge {
             let (bg, fg) = badge_colors(*lvl, pal);
-            body = body.push(pill(mono_b(b.clone(), 10.0, fg), bg, fg, None));
+            body = body.push(pill(badge_text(b.clone(), 10.0, fg), bg, fg, None));
         }
         col = col.push(
             button(body)
@@ -483,7 +514,10 @@ pub(super) fn hero<'a>(app: &'a App, d: &Dash, chart_h: f32, compact: bool) -> E
             Space::new().width(Length::Fill),
             t(
                 if d.replay_at.is_none() {
-                    format!("{} · wheel zooms, drag selects", d.source_note)
+                    format!(
+                        "{} · wheel zooms, drag selects, click a dot to rewind",
+                        d.source_note
+                    )
                 } else {
                     "click to move the cursor · wheel zooms, drag selects".into()
                 },
@@ -574,6 +608,40 @@ pub(crate) fn labels_now(app: &App, d: &Dash) -> bool {
     d.replay_at.is_none() && app.live_key().1.is_none()
 }
 
+/// What the hero says when it has nothing to draw — never "nothing recorded" for a
+/// window the device WAS recorded in: then the shown readings are simply not reported,
+/// and each says why (the absence reason the legend's "—" carries).
+pub fn hero_empty_note(app: &App, d: &Dash, none_on: bool) -> String {
+    if none_on {
+        return "No series selected — click a reading above to chart it".into();
+    }
+    if !d.recorded {
+        return "Nothing recorded in this window".into();
+    }
+    let shown: Vec<&Track> = d
+        .tracks
+        .iter()
+        .filter(|tr| app.shown.has(tr.metric))
+        .collect();
+    if let [tr] = shown.as_slice() {
+        return tr.empty.clone();
+    }
+    const MAX: usize = 3;
+    let mut lines = vec![if d.replay_at.is_some() {
+        "Recorded here, but none of the shown readings were reported:".to_string()
+    } else {
+        "This GPU reports none of the shown readings:".to_string()
+    }];
+    lines.extend(shown.iter().take(MAX).map(|tr| tr.empty.clone()));
+    if shown.len() > MAX {
+        lines.push(format!(
+            "+{} more — hover a \u{2014} in the legend for why",
+            shown.len() - MAX
+        ));
+    }
+    lines.join("\n")
+}
+
 pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
     let pal = app.pal();
     let mut c: TimeChart<Message> = TimeChart::new(d.t0, d.t1, pal, app.settings.units);
@@ -593,13 +661,13 @@ pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
     c.y_labels = true;
     c.now_label = labels_now(app, d);
     c.cursor = d.replay_at;
-    c.empty_note = Some(match app.shown.sole().and_then(|m| d.track(m)) {
-        _ if none_on => "No series selected — click a reading above to chart it".into(),
-        Some(tr) if d.replay_at.is_none() => tr.empty.clone(),
-        _ => "Nothing recorded in this window".into(),
-    });
+    c.empty_note = Some(hero_empty_note(app, d, none_on));
     if d.replay_at.is_some() {
         c.on_click = Some(Box::new(Message::ReplayAt));
+    } else {
+        // A dot on the live chart rewinds to its event, like a row in the feed.
+        let dev = app.model.devices.get(app.sel).map(|d| d.id.clone());
+        c.on_marker = Some(Box::new(move |t| Message::Rewind(dev.clone(), t)));
     }
     c.on_gesture = Some(Box::new(Message::Chart));
     container(canvas(c).width(Length::Fill).height(h))
