@@ -1268,7 +1268,15 @@ fn every_build_script_tolerates_the_missing_repo_icon() {
     let ci = read(".github/workflows/ci.yml");
     let pkg = &ci[ci.find("\n  package:").expect("package job")..];
     let pkg = &pkg[..pkg[1..].find("\n  # ").map_or(pkg.len(), |i| i + 1)];
-    assert!(pkg.contains("windows-latest"), "{pkg}");
+    // Every OS `cargo install` is offered on builds the packaged crates (grading cycle 4,
+    // row 10.1: macOS, with its own objc2/tray-icon code, was never built from a tarball).
+    let matrix = pkg
+        .lines()
+        .find(|l| l.trim_start().starts_with("os: ["))
+        .expect("package job os matrix");
+    for os in ["ubuntu-latest", "windows-latest", "macos-15"] {
+        assert!(matrix.contains(os), "package job skips {os}: {matrix}");
+    }
     assert!(
         pkg.contains("cargo package --workspace --locked\n"),
         "{pkg}"
@@ -1319,6 +1327,303 @@ fn every_crate_ships_the_license_texts_and_no_merge_debris() {
         }
     }
     assert!(bad.is_empty(), "merge/editor debris would ship: {bad:?}");
+}
+
+/// Shell-style match of one `/`-separated path against a pattern: `**` spans any number
+/// of directories (zero included), `*` any run of characters inside one name.
+fn glob(pat: &str, path: &str) -> bool {
+    fn name(p: &str, s: &str) -> bool {
+        match p.split_once('*') {
+            None => p == s,
+            Some((pre, post)) => {
+                s.len() >= pre.len() + post.len() && s.starts_with(pre) && s.ends_with(post)
+            }
+        }
+    }
+    fn segs(p: &[&str], s: &[&str]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => segs(&p[1..], s) || (!s.is_empty() && segs(p, &s[1..])),
+            (Some(a), Some(b)) => name(a, b) && segs(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    let p: Vec<&str> = pat.split('/').collect();
+    let s: Vec<&str> = path.split('/').collect();
+    segs(&p, &s)
+}
+
+#[test]
+fn the_package_allowlist_glob_matches_what_it_says() {
+    assert!(glob("src/**/*.rs", "src/lib.rs"));
+    assert!(glob("src/**/*.rs", "src/a/b/c.rs"));
+    assert!(!glob("src/**/*.rs", "src/a/b/c.rs.orig"));
+    assert!(!glob("tests/*.rs", "tests/common/schema.rs"));
+    assert!(glob("tests/fixtures/**", "tests/fixtures/a/b"));
+    assert!(!glob("tests/fixtures/**", "tests/other"));
+    assert!(glob("Cargo.toml", "Cargo.toml"));
+    assert!(!glob("Cargo.toml", "Cargo.toml.bak"));
+}
+
+/// Grading cycle 4, row 10.2: nothing checked what `cargo package` actually puts in a
+/// tarball — the debris guard above walks only src/ and tests/ on disk, so a stray file
+/// at a crate root, in fonts/ or examples/, or any file no build or test needs, would
+/// ship to crates.io unseen. Every file `cargo package --list` names must match the
+/// crate's allowlist below, no editor/merge debris may appear anywhere, every core
+/// fixture tree must be one a packaged test reads, and the tui tarball carries none of
+/// the repository-wide checks (this file, code_quality.rs) that need `../../` to run.
+#[test]
+fn every_crate_tarball_holds_only_allowlisted_files() {
+    const COMMON: [&str; 8] = [
+        ".cargo_vcs_info.json",
+        "Cargo.lock",
+        "Cargo.toml",
+        "Cargo.toml.orig",
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "README.md",
+        "src/**/*.rs",
+    ];
+    let own: [(&str, &[&str]); 6] = [
+        (
+            "core",
+            &[
+                "examples/macos_probe.rs",
+                "tests/*.rs",
+                "tests/nvml_stub/stub.rs",
+                "tests/fixtures/**",
+            ],
+        ),
+        ("history", &["tests/*.rs"]),
+        ("ipc", &[]),
+        (
+            "tui",
+            &[
+                "build.rs",
+                "tests/*.rs",
+                "tests/common/*.rs",
+                // launch_artifacts.rs's submodules (`mod nvml_faulted;`): the target
+                // does not compile from the tarball without them.
+                "tests/launch_artifacts/*.rs",
+                "tests/goldens/*.txt",
+            ],
+        ),
+        ("tray", &["build.rs"]),
+        (
+            "gui",
+            &[
+                "build.rs",
+                "fonts/*.ttf",
+                "fonts/OFL.txt",
+                "tests/*.rs",
+                "tests/goldens/*.sha256",
+            ],
+        ),
+    ];
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    // A fork like every other in this file: held under the exec lock (the ETXTBSY race).
+    #[cfg(unix)]
+    let _serial = exec_serial();
+    for (dir, extra) in own {
+        let pkg = format!("gpuviewer-{dir}");
+        // --offline: the workspace resolves from the cache the build just filled; a test
+        // never touches the network. --allow-dirty: list what a publish from THIS tree
+        // would carry, untracked files included — exactly where debris hides.
+        let out = std::process::Command::new(&cargo)
+            .current_dir(repo())
+            .args([
+                "package",
+                "--list",
+                "--allow-dirty",
+                "--offline",
+                "-p",
+                &pkg,
+            ])
+            .output()
+            .expect("spawn cargo package --list");
+        assert!(
+            out.status.success(),
+            "cargo package --list -p {pkg} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let list: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().replace('\\', "/"))
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert!(
+            list.iter().any(|f| f == "Cargo.toml") && list.iter().any(|f| f.starts_with("src/")),
+            "{pkg}: implausible listing {list:?}"
+        );
+        for f in &list {
+            assert!(
+                COMMON.iter().chain(extra.iter()).any(|p| glob(p, f)),
+                "{pkg} would ship {f}, which is on no allowlist — exclude it from the \
+                 crate or add it here with a reason"
+            );
+            let name = f.rsplit('/').next().unwrap();
+            let debris = [".orig", ".rej", ".bak", ".swp", ".tmp", ".DS_Store"]
+                .iter()
+                .any(|s| name.ends_with(s))
+                || name.ends_with('~');
+            assert!(
+                !debris || f == "Cargo.toml.orig",
+                "{pkg} would ship editor/merge debris: {f}"
+            );
+        }
+        if dir == "core" {
+            // Every fixture tree is read by a packaged source or test (by name).
+            let sources: String = list
+                .iter()
+                .filter(|f| f.ends_with(".rs"))
+                .map(|f| read(&format!("crates/core/{f}")))
+                .collect();
+            let mut trees: Vec<&str> = list
+                .iter()
+                .filter_map(|f| f.strip_prefix("tests/fixtures/"))
+                .filter_map(|f| f.split_once('/').map(|(d, _)| d))
+                .collect();
+            trees.dedup();
+            assert!(trees.len() >= 20, "{trees:?}");
+            for t in trees {
+                assert!(
+                    sources.contains(t),
+                    "core ships fixture tree {t}, which no packaged test reads"
+                );
+            }
+        }
+        if dir == "tui" {
+            for repo_wide in ["tests/packaging.rs", "tests/code_quality.rs"] {
+                assert!(
+                    !list.iter().any(|f| f == repo_wide),
+                    "{repo_wide} reads ../../ and cannot run from the tarball"
+                );
+            }
+        }
+    }
+}
+
+/// Grading cycle 4, rows 10.4/11.1/16.2. The tap's daily cron had never fired (its
+/// Actions tab held only a manual run), yet the README and install guide promised a bump
+/// "within a day" and a brew audit/install/test gate that runs only on Linux before the
+/// commit; the site said checksums are verified "before anything lands on disk" (the
+/// installers download into a temp dir first); the install guide sent GUI builders to
+/// headers no build needs. The release checklist lacked the push, the CHANGELOG date and
+/// the Pages check.
+#[test]
+fn install_claims_and_the_release_day_steps_match_what_happens() {
+    for f in ["README.md", "docs/packaging/installing.md"] {
+        let t = read(f);
+        assert!(
+            !t.contains("within a day") && !t.contains("up to a day"),
+            "{f}: the tap's schedule has never fired; promise no delay"
+        );
+        assert!(
+            t.contains("on Linux"),
+            "{f}: the pre-commit gate is Linux-only"
+        );
+    }
+    let install = read("docs/packaging/installing.md");
+    assert!(install.contains("run by hand on release day"));
+    assert!(install.contains("the macOS install and test (the\ntap's `test.yml`) run right after"));
+    assert!(!install.contains("libxkbcommon-dev"));
+    assert!(install.contains("no system packages or headers are needed to build any of the three"));
+    assert!(install.contains("a C compiler (SQLite is bundled"));
+    // ...which ci.yml proves: it installs no packages before building the GUI.
+    let ci = read(".github/workflows/ci.yml");
+    let test_job = &ci[ci.find("\n  test:").unwrap()..ci.find("\n  msrv:").unwrap()];
+    assert!(!test_job.contains("libxkbcommon-dev") && !test_job.contains("libwayland-dev"));
+    let site = read("docs/index.html");
+    assert!(!site.contains("lands on disk"));
+    assert!(site.contains("verify a SHA-256 checksum\n      before anything is installed"));
+    for (sh, verify, install_step) in [
+        ("install.sh", "\nsha_check \"$work\"", "install -m"),
+        ("install.ps1", "Get-FileHash", "Copy-Item"),
+    ] {
+        let s = read(sh);
+        let (v, i) = (s.find(verify), s.rfind(install_step));
+        assert!(
+            v.is_some() && i.is_some() && v < i,
+            "{sh}: the checksum is checked before the install step"
+        );
+    }
+
+    let c = read("docs/release-checklist.md");
+    let launch = &c[c.find("## Release and launch").expect("release section")..];
+    let order = [
+        "- [ ] **Push** the release branch and open the release PR",
+        "- [ ] **CHANGELOG** — replace \"0.3.0 — unreleased\" with the release date",
+        "- [ ] **CI green on the release SHA**",
+        "- [ ] **Merge to main**",
+        "- [ ] **Pages** — after the merge, the `pages-build-deployment` run for `main` is green",
+        "- [ ] **Tag**",
+        "- [ ] **crates.io**",
+        "- [ ] **Homebrew** — dispatch the tap's `bump.yml` by hand",
+        "- [ ] **Repository metadata**",
+        "- [ ] **Launch**",
+    ];
+    let mut at = 0;
+    for step in order {
+        let i = launch[at..]
+            .find(step)
+            .unwrap_or_else(|| panic!("release checklist lacks (or misorders) {step:?}"));
+        at += i + step.len();
+    }
+    assert!(launch.contains(gpuviewer_ipc::about::SITE_URL));
+}
+
+/// Grading cycle 4, row 9.2: the Windows/macOS test floors came from macro expansion and
+/// "cfg-reasoned increments", not from a real `--list` run. The floor comment now names
+/// the CI run whose logs the columns were copied from, and no derivation wording is left.
+#[test]
+fn ci_floors_name_the_ci_run_they_were_copied_from() {
+    let ci = read(".github/workflows/ci.yml");
+    let step = ci.find("- name: Test-count floors").expect("floor step");
+    let comment = &ci[ci[..step].rfind("\n\n").expect("comment start")..step];
+    assert!(
+        comment.contains("Floors = REAL `cargo test <target> -- --list` counts"),
+        "{comment}"
+    );
+    let run = "https://github.com/singhpratech/gpuviewer/actions/runs/";
+    let i = comment
+        .find(run)
+        .expect("the floor comment names a CI run URL")
+        + run.len();
+    assert!(
+        comment[i..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .count()
+            >= 8,
+        "{comment}"
+    );
+    for derived in [
+        "macro-expanding",
+        "cfg-reasoned",
+        "replace with the first CI run",
+    ] {
+        assert!(
+            !comment.contains(derived),
+            "floor comment still says {derived:?}"
+        );
+    }
+    // The step itself enumerates with `--list` on every OS.
+    assert!(ci[step..].contains("cargo test \"$@\" -- --list | grep -c ': test$'"));
+}
+
+/// Grading cycle 4, row 8.2: doctor prints the home directory as `~`, so the hardware
+/// report form and the README no longer tell the reporter to edit the path out by hand.
+#[test]
+fn the_report_form_trusts_doctor_to_hide_the_home_directory() {
+    for f in [".github/ISSUE_TEMPLATE/hardware-report.yml", "README.md"] {
+        let t = read(f);
+        assert!(
+            !t.contains("edit that out") && !t.contains("which you can edit out"),
+            "{f}"
+        );
+        assert!(t.contains("home directory shown as `~`"), "{f}");
+    }
+    assert!(read("crates/tui/src/doctor.rs").contains("home::scrub("));
 }
 
 /// Grading cycle 3, row 15: the terminal and tray launcher entries still said "GPU

@@ -20,6 +20,7 @@ use gpuviewer_history::{DataSource, SqliteStore};
 use crate::collector::{Engine, EngineConfig, FrameDevice};
 
 mod desktop;
+mod home;
 mod xid;
 use xid::{opened_nvidia, xid_verdict};
 
@@ -163,7 +164,8 @@ pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String>
         "desktop": desktop,
         "history": lines(&history),
     });
-    Ok(serde_json::to_string_pretty(&v)?)
+    // Pasted into public issues: every home path reads `~` (home.rs).
+    Ok(home::scrub_json(&serde_json::to_string_pretty(&v)?))
 }
 
 /// Build the full report. `db` is the history database the live session would record
@@ -251,7 +253,8 @@ pub fn report(mock: bool, db: Option<std::path::PathBuf>) -> Result<String> {
 
     writeln!(out, "\nhistory")?;
     history_section(&mut out, db)?;
-    Ok(out)
+    // Pasted into public issues: every home path reads `~` (home.rs).
+    Ok(home::scrub(&out))
 }
 
 /// The `pcie max` row: the reported link maximum the degraded-link check judges against.

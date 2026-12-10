@@ -341,8 +341,9 @@ desktop can show.
   menu finds "gpuviewer" and it opens the window app without a console window; the zip's
   README-windows.txt pin-to-Start steps work by hand.
 - [ ] **macOS tar.gz / Homebrew** — Pass: `brew install singhpratech/tap/gpuviewer` (after
-  the tap's `bump.yml` has moved the formula to the new version — it runs daily; run it
-  by hand from the tap's Actions tab to skip the wait) installs all three and `brew test`
+  the tap's `bump.yml` has moved the formula to the new version — dispatch it by hand:
+  `gh workflow run bump.yml -R singhpratech/homebrew-tap`; its daily schedule is only a
+  backstop and had not fired once as of 2026-12-10) installs all three and `brew test`
   passes;
   a browser-downloaded archive runs after `xattr -dr com.apple.quarantine .`.
 
@@ -351,6 +352,11 @@ desktop can show.
 The launch drafts in `docs/launch/` link the README screenshots and the release page
 through `main`, so nothing is posted until every box above it is ticked.
 
+- [ ] **Push** the release branch and open the release PR against `main` (CI and
+  deep-checks run on it; nothing below is judged on an unpushed SHA).
+- [ ] **CHANGELOG** — replace "0.3.0 — unreleased" with the release date (and the same for
+  any later version) in the release PR, before tagging: the release notes are cut from
+  that section.
 - [ ] **CI green on the release SHA** — `ci.yml` passed on all three legs (ubuntu,
   windows, macos-15) including launch-smoke, the per-target test floors, `msrv` and
   `package`, AND `deep-checks.yml` (fuzz, Miri, ASan, the 30-minute soak) is green on
@@ -363,14 +369,21 @@ through `main`, so nothing is posted until every box above it is ticked.
   is green: every asset built, packaged and verified (Linux, macOS and Windows jobs each
   run `verify-release-assets.sh --only-present` on their own assets).
 - [ ] **Merge to main** — the README/site screenshots and docs resolve through `main`.
+- [ ] **Pages** — after the merge, the `pages-build-deployment` run for `main` is green and
+  https://singhpratech.github.io/gpuviewer/ (the README's "Website", the About box's URL)
+  shows the release's site: the tagline and the three-program install block.
 - [ ] **Tag** `v<ver>` on the merge commit; `release.yml` builds the draft and
   `verify-assets` re-verifies it; publish the draft (its notes carry the CHANGELOG
   section for the tag plus the install/signing notes).
 - [ ] **crates.io** — publish in order: `gpuviewer-core` → `gpuviewer-history` →
   `gpuviewer-ipc` → `gpuviewer-tui`, `gpuviewer-gui`, `gpuviewer-tray`; then
   `cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray` on a clean machine.
-- [ ] **Homebrew** — the tap's `bump.yml` moved the formula (dispatch it by hand to skip
-  the daily wait) and its `test.yml` passed; `brew install singhpratech/tap/gpuviewer`.
+- [ ] **Homebrew** — dispatch the tap's `bump.yml` by hand (`gh workflow run bump.yml -R
+  singhpratech/homebrew-tap`; the daily schedule is a backstop, not the release path):
+  it moved the formula after its Linux `brew audit`/`install`/`test`, and the macOS
+  `test.yml` it dispatches passed; `brew install singhpratech/tap/gpuviewer`. While the
+  tap's Actions tab still shows no `schedule` run, the docs must not promise a bump
+  "within a day".
 - [ ] **Repository metadata** — description = the tagline
   (`gh repo edit --description "…"`), topics include `gpu`, `gui`, `iced`, `tui`,
   `monitoring`; the `hardware-report` issue label exists (`gh label create

@@ -810,8 +810,10 @@ the ignored `real_enospc` test (a REAL full disk: Degraded → Recovered, file i
 without a recorded reason. Three more jobs: `msrv` (`cargo +1.95.0 check --workspace
 --all-targets --locked`), `package` (`cargo package --workspace --locked`, verification ON —
 every crate, ipc included, must package AND build from its package as committed; publish
-order core → history → ipc → tui/gui/tray; ubuntu AND windows, so `cargo install` from
-crates.io is built on Windows), and `launch-smoke` (3 OSes: GUI and tray exit 0
+order core → history → ipc → tui/gui/tray; on all three OSes, so `cargo install` from
+crates.io is built on Windows and macOS too; what each tarball may hold is a per-crate
+`cargo package --list` allowlist in packaging.rs, and tui excludes the repo-wide
+`tests/packaging.rs`/`code_quality.rs`), and `launch-smoke` (3 OSes: GUI and tray exit 0
 via `--smoke-exit-after <secs>`, a test-only flag never forwarded to children; the GUI's
 last line must read "smoke OK: window opened: yes" (else exit 1), the tray must log "tray
 icon created" (a failed icon exits 1 under the flag), the recording must carry its stop
@@ -858,10 +860,11 @@ the image. The tray's autostart from an AppImage is `$APPIMAGE --tray …`, minu
 `--gpuviewer` that names the transient mount (`crates/tray/src/app.rs
 autostart_command_from`). Contract pinned by
 `crates/tui/tests/packaging.rs`. The Homebrew tap is a separate repo
-(`singhpratech/homebrew-tap`) whose formula is bumped AUTOMATICALLY by its `bump.yml`
-(daily cron + workflow_dispatch: latest release → per-target `SHA256SUMS-<target>` →
-`brew audit`/`install`/`test` → commit; first successful run 2026-12-09) — a fresh
-release can take up to a day to reach `brew upgrade`. `packaging/homebrew-tap/` stages
+(`singhpratech/homebrew-tap`) whose formula is bumped by its `bump.yml` (workflow_dispatch
++ a daily cron: latest release → per-target `SHA256SUMS-<target>` → Linux `brew
+audit`/`install`/`test` → commit → macOS `test.yml`; first successful run 2026-12-09, by
+hand — the cron had never fired as of 2026-12-10, so the release checklist dispatches it
+and the docs promise no "within a day"). `packaging/homebrew-tap/` stages
 the tap's NEXT workflows (SHA-pinned actions, `repository_dispatch` `gpuviewer-release`
 fired by this repo's `tap-dispatch.yml` on publish, a `bump-path` re-bump job) until the
 owner copies them over (its README says how; needs secret `HOMEBREW_TAP_DISPATCH_TOKEN`).

@@ -11,6 +11,10 @@ keywords = ["gpu", "nvidia", "monitoring", "tui", "observability"]
 categories = ["command-line-utilities", "hardware-support", "visualization"]
 repository.workspace = true
 description = "gpuviewer — the GPU task manager that remembers: terminal UI with history, replay and narrated events for NVIDIA, AMD, Intel and Apple GPUs"
+# Repository-wide checks, not this crate's: they read the workflows, docs, tools and every
+# other crate (`../../`), so they cannot run from the crates.io tarball. Pinned with the
+# per-crate `cargo package --list` allowlist in tests/packaging.rs.
+exclude = ["tests/packaging.rs", "tests/code_quality.rs"]
 
 # The library half holds the pure parsers (config.toml, setup lists, time specs, the
 # doctor's OS-version readers) so the cargo-fuzz targets call them directly.

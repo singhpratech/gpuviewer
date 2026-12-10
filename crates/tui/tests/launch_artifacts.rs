@@ -1131,6 +1131,72 @@ fn doctor_json_is_one_object_with_reasons() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Doctor output is pasted into public issues, and a home directory spells out the user
+/// name: every path doctor prints (text and `--json`, default and explicit `--db`, a
+/// missing and an existing database) shows the home as `~`, never the absolute prefix
+/// (grading cycle 4, row 8.2).
+#[test]
+fn doctor_shows_the_home_directory_as_a_tilde() {
+    let dir = scratch_dir("doctor-home");
+    let sep = std::path::MAIN_SEPARATOR;
+    let abs = dir.to_string_lossy().into_owned();
+    let abs_json = serde_json::to_string(&abs).unwrap();
+    let abs_json = abs_json.trim_matches('"').to_string();
+    // An existing db under the home too, so the size/schema/source lines print.
+    let explicit = dir.join("explicit-mock.db");
+    drop(SqliteStore::open(&explicit).expect("seed db"));
+    let check = |db_line: &str, out: &str, what: &str| {
+        assert!(
+            db_line.starts_with(&format!("~{sep}")),
+            "{what}: the database path must read home-relative: {db_line:?}\n{out}"
+        );
+        assert!(
+            !out.contains(&abs) && !out.contains(&abs_json),
+            "{what}: the absolute home {abs:?} leaked:\n{out}"
+        );
+    };
+    for extra in [&[][..], &["--db", explicit.to_str().unwrap()][..]] {
+        let text = bin_hermetic(&dir)
+            .args(["doctor", "--mock"])
+            .args(extra)
+            .output()
+            .expect("spawn");
+        assert!(
+            text.status.success(),
+            "{}",
+            String::from_utf8_lossy(&text.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&text.stdout).into_owned();
+        let line = stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("database"))
+            .unwrap_or_else(|| panic!("no database line:\n{stdout}"))
+            .trim();
+        check(line, &stdout, &format!("doctor {extra:?}"));
+
+        let json = bin_hermetic(&dir)
+            .args(["doctor", "--mock", "--json"])
+            .args(extra)
+            .output()
+            .expect("spawn");
+        assert!(
+            json.status.success(),
+            "{}",
+            String::from_utf8_lossy(&json.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&json.stdout).into_owned();
+        let v: serde_json::Value = serde_json::from_str(&stdout).expect("still one JSON object");
+        let line = v["history"][0]
+            .as_str()
+            .and_then(|l| l.strip_prefix("database"))
+            .unwrap_or_else(|| panic!("no database line:\n{stdout}"))
+            .trim()
+            .to_string();
+        check(&line, &stdout, &format!("doctor --json {extra:?}"));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {

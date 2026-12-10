@@ -39,11 +39,13 @@ brew install singhpratech/tap/gpuviewer
 The tap installs the prebuilt release archive on Apple Silicon Macs and x86_64 Linux,
 and builds from source on Intel Macs (Rust is pulled in automatically). Homebrew sets no
 `com.apple.quarantine` attribute, so Gatekeeper never blocks the unsigned binaries.
-`brew upgrade` picks up a new release once the tap's formula has been bumped to it, by a
-daily job: the tap's `bump.yml` workflow checks the latest GitHub release once a day (and
-on demand), takes each platform's checksum from the release's own `SHA256SUMS-<target>`
-asset, and commits the new formula only after `brew audit`, `brew install` and
-`brew test` pass on it. A fresh release can take up to a day to reach `brew upgrade`.
+`brew upgrade` picks up a new release once the tap's formula has been bumped to it. The
+tap's `bump.yml` workflow does that: it is run by hand on release day and is also
+scheduled daily as a backstop (GitHub may delay or skip scheduled runs, so the schedule is
+not a promise of when). It reads the latest GitHub release, takes each platform's checksum
+from the release's own `SHA256SUMS-<target>` asset, and commits the new formula only after
+`brew audit`, `brew install` and `brew test` pass on Linux; the macOS install and test (the
+tap's `test.yml`) run right after that commit.
 
 ## One-line install
 
@@ -232,6 +234,7 @@ cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-g
 ```
 
 (A bare `cargo build --release` builds only `gpuviewer`: the tray and the GUI are not
-default workspace members.) On Linux the GUI build may need the windowing headers the
-release runner installs: `pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev`
-(Debian/Ubuntu names).
+default workspace members.) Beyond Rust and a C compiler (SQLite is bundled and compiled
+from source), no system packages or headers are needed to build any of the three, the GUI
+included: its X11, Wayland and xkbcommon libraries are loaded at run time, not linked (CI
+builds and tests it on runners that install none of their headers).

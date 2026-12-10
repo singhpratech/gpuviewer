@@ -114,49 +114,32 @@ jobs:
       # tested here by the --workspace steps; the GUI's iced build needs no apt packages
       # (winit/wayland/x11/xkbcommon are dlopen'd).
       #
-      # Floors = the enumerated counts in grading cycle 2 (2026-12-09). Linux from
-      # `-- --list`; Windows and macOS counted cfg-exactly for x86_64-pc-windows-msvc /
-      # aarch64-apple-darwin by macro-expanding each target (`cargo rustc --profile test
-      # --target <t> -- -Zunpretty=expanded`, counting `rustc_test_marker`; that method
-      # reproduces `--list` exactly on Linux: core lib 260 = 260). Why the OSes differ:
-      # core's Linux backends (amd/intel/kmsg/proc_meta) and their tests are Linux-only,
-      # wddm's Windows-only, apple's macOS-only; the tray's supervisor, socket-endpoint
-      # and non-UTF-8 autostart tests and the GUI's fake-child/socket live-source tests
-      # are unix-only, the registry round trip Windows-only; packaging's script tests and
-      # most signal/pty launch tests are unix (some Linux-only); the no-display test is
-      # Linux-only. `--list` includes ignored tests (the GUI screenshot dump, db_growth,
-      # real_enospc). RAISE a floor when tests land; never lower one without a recorded
-      # reason in this comment. Re-counted the same way after the cycle-2 lane merge
-      # (2026-12-10); no_network is a Linux-only /proc probe. Cycle 3 raised core (+7:
-      # streaming-key redaction, the shared ledger, text cleaning), packaging (+1 unix
-      # fork-lock guard), ipc (+1 unix squatted state dir), tray (+3, +1 unix scale
-      # forward), GUI (+2) and added code_quality (unsafe inventory, line budget, no net);
-      # then the break-it cases: TUI bin +2 (OS-version readers; Linux capture trees),
-      # ipc +1 unix (take_raise vs hostile request files); core +1 and GUI +1 for the
-      # shared "why" verdict. Cycle-3 lane merge (2026-12-10): Linux columns re-enumerated
-      # with `--list`; macOS core/ipc/tray re-counted by macro expansion (181/21/84);
-      # Windows = the lanes' cfg-reasoned increments (the windows-gnu expansion needs
-      # mingw's dlltool, absent here) — replace with the first CI run's counts.
-      # REAL counts (2026-12-10, CI run 48500010837 at bcb0ca5, read from each leg's own
-      # `running N tests` lines): every Windows/macOS column matched or exceeded its
-      # floor except the TUI bin, whose derived floor was one too high on both (real:
-      # Windows 274, macOS 275 = Linux 290 minus 15 Linux-only tests: pidfd signalling,
-      # sysfs capture, XDG paths, the Wayland/X11 probe, /proc CPU) — lowered to the real
-      # counts for that recorded reason. Windows core lib raised to its real 205.
-      # Cycle-4 engineering (13.4 parsers into libraries — tests MOVED, not dropped):
-      # the tray's 20 NDJSON status tests went to gpuviewer-ipc with `status` (tray
-      # 84/68/84 → 64/48/64); the GUI's 4 settings-file tests to ipc `gui_settings` and
-      # its 5 wire tests to core `wire`, its autostart parse test to ipc (−1), plus the
-      # lane-pill, one-verdict-in-both-UIs, golden-pending and live-hostile tests (+4)
-      # (194/180/192 → 188/174/186); the TUI's config/setup/timespec/doctor_parse tests
-      # (24 on Linux, 23 elsewhere: one config test is Linux-only) to the new
-      # `gpuviewer-tui --lib` row, +1 backoff test in the bin (290/274/275 → 267/252/253).
-      # Raised: core +8 (wire 5, session::premise 3), history +2 (retention knob), ipc
-      # +26 (status 20, gui_settings 4, autostart answer, note names). All moved tests
-      # are ungated, so each OS moves by the same count (enumerated on Linux).
-      # Checklist cycle 1 (tui lane): TUI bin +5 on every OS (sort keys for every
-      # column, exited-section order, K vs ! signal prompts, overview footer), GUI
-      # no_display +1 (Linux) and the new closed_stdout target (2, every OS).
+      # Floors = REAL `cargo test <target> -- --list` counts, never derived.
+      # Windows/macOS columns = the `<target> enumerates N tests` lines this very step
+      # printed on windows-latest and macos-15 in CI run 48501289610
+      # (https://github.com/singhpratech/gpuviewer/actions/runs/48501289610, HEAD 34bd489,
+      # 2026-12-10) — every column there equaled its count exactly — with ONE kind of
+      # arithmetic applied since: tests that MOVED between targets in checklist cycle 1
+      # (parsers into libraries) move their counted number with them. The tray's 20 NDJSON
+      # status tests went to ipc `status`; the GUI's 4 settings-file tests to ipc
+      # `gui_settings`, its 5 wire tests to core `wire` and its autostart-answer test to
+      # ipc; the TUI bin's config/setup/timespec/doctor_parse tests to the new
+      # `gpuviewer-tui --lib` (24 on Linux, 23 elsewhere: one config test is Linux-only).
+      # So Windows/macOS: core 205/181 +5, ipc 15/21 +25, tray 68/84 −20, GUI 180/192
+      # −10, TUI bin 274/275 −23, TUI lib 23/23. Tests ADDED since that run raise the Linux
+      # column only (a real lower bound elsewhere) until the next run's log is copied in
+      # the same way; the one exception is the new `closed_stdout` target (2 tests, no cfg
+      # gate), which the run could not count. Linux = local `--list` at the checklist
+      # cycle-1 merge (2026-12-10). Why the OSes differ: core's Linux backends
+      # (amd/intel/kmsg/proc_meta) and their tests are Linux-only, wddm's Windows-only,
+      # apple's macOS-only; the tray's supervisor, socket-endpoint and non-UTF-8 autostart
+      # tests and the GUI's fake-child/socket live-source tests are unix-only, the
+      # registry round trip Windows-only; packaging's script tests and most signal/pty
+      # launch tests are unix (some Linux-only); the TUI bin's pidfd signalling, sysfs
+      # capture, XDG paths, Wayland/X11 probe and /proc CPU tests are Linux-only; the
+      # no-display and no_network tests are Linux-only. `--list` includes ignored tests
+      # (the GUI screenshot dump, db_growth, real_enospc). RAISE a floor when tests land;
+      # never lower one without a recorded reason in this comment.
       - name: Test-count floors (every target, every OS)
         shell: bash
         run: |
@@ -182,23 +165,23 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 311   213  189  -p gpuviewer-core --lib
+          floor 318   210  186  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
-          floor  65    62   65  -p gpuviewer-history --lib
+          floor  65    60   63  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
           floor  24    23   23  -p gpuviewer-tui --lib
-          floor 272   257  258  -p gpuviewer-tui --bin gpuviewer
+          floor 286   251  252  -p gpuviewer-tui --bin gpuviewer
           floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
-          floor  28    23   25  -p gpuviewer-tui --test launch_artifacts
-          floor  33    22   32  -p gpuviewer-tui --test packaging
+          floor  30    23   25  -p gpuviewer-tui --test launch_artifacts
+          floor  38    22   32  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
           floor   3     3    3  -p gpuviewer-tui --test code_quality
-          floor  47    41   47  -p gpuviewer-ipc
+          floor  47    40   46  -p gpuviewer-ipc
           floor  64    48   64  -p gpuviewer-tray
-          floor 194   180  192  -p gpuviewer-gui --bin gpuviewer-gui
+          floor 195   170  182  -p gpuviewer-gui --bin gpuviewer-gui
           floor   4     -    -  -p gpuviewer-gui --test no_display
           floor   2     2    2  -p gpuviewer-gui --test closed_stdout
 
@@ -279,10 +262,11 @@ jobs:
           # Cycle-3 (metrics honesty): amd 53 (+ energy accumulator, pci.ids name), intel 70
           # (+ frequency table, requested clock, limiter names, energy cause, pci.ids), stub 8
           # (+ the per-process memory-bandwidth share read from the utilization sample); intel
-          # 71 with the ship lane's system-pci.ids naming test.
+          # 71 with the ship lane's system-pci.ids naming test. Checklist cycle 1: stub 10
+          # (+ the faulted and partly-faulted NVML builds).
           check_floor amd_fixtures 53
           check_floor intel_fixtures 71
-          check_floor nvml_stub_loader 8
+          check_floor nvml_stub_loader 10
           check_floor registry_dedupe 7
 
   # The MSRV is a promise (rust-version = 1.95 in the workspace manifest, forced by
@@ -419,11 +403,15 @@ jobs:
   # script once panicked there (rc.exe could not find docs/assets/icon/gpuviewer.ico),
   # so the "any platform" cargo channel was broken on Windows from 0.1 to 0.3 with
   # nothing in CI building a packaged crate on Windows.
+  #
+  # And on macOS (grading cycle 4, row 10.1): `cargo install` there compiles the
+  # objc2/Metal/IOKit backend and the tray-icon + tao tray from the tarballs, code no
+  # other OS's package build ever touches.
   package:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
