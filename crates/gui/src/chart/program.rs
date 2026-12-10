@@ -396,6 +396,10 @@ impl<Message> TimeChart<Message> {
         } else {
             Color::WHITE
         };
+        // The pointer is always over the chart when a wheel there raises the hint, so
+        // the hint must not depend on "no hover" (it never showed on the hero chart);
+        // while it is up it takes the tooltip's place — the two would overlap.
+        let hint = state.hint_until.is_some();
         if let Some(at) = state
             .at
             .filter(|a| a.x >= map.plot.x && state.press.is_none())
@@ -419,22 +423,25 @@ impl<Message> TimeChart<Message> {
                     );
                 }
             }
-            let lines = self.tooltip_lines(t, Some((at.x, &map)));
-            let (bx, by, w, h) = tooltip_box(&lines, at, bounds.size());
-            let bg = Path::rounded_rectangle(Point::new(bx, by), Size::new(w, h), 6.0.into());
-            frame.fill(&bg, bg_color);
-            frame.stroke(&bg, Stroke::default().with_color(p.border).with_width(1.0));
-            for (i, (l, c)) in lines.into_iter().enumerate() {
-                frame.fill_text(Text {
-                    content: l,
-                    position: Point::new(bx + 8.0, by + 5.0 + i as f32 * 15.0),
-                    color: c,
-                    size: Pixels(11.0),
-                    font: crate::view::widgets::MONO,
-                    ..Text::default()
-                });
+            if !hint {
+                let lines = self.tooltip_lines(t, Some((at.x, &map)));
+                let (bx, by, w, h) = tooltip_box(&lines, at, bounds.size());
+                let bg = Path::rounded_rectangle(Point::new(bx, by), Size::new(w, h), 6.0.into());
+                frame.fill(&bg, bg_color);
+                frame.stroke(&bg, Stroke::default().with_color(p.border).with_width(1.0));
+                for (i, (l, c)) in lines.into_iter().enumerate() {
+                    frame.fill_text(Text {
+                        content: l,
+                        position: Point::new(bx + 8.0, by + 5.0 + i as f32 * 15.0),
+                        color: c,
+                        size: Pixels(11.0),
+                        font: crate::view::widgets::MONO,
+                        ..Text::default()
+                    });
+                }
             }
-        } else if state.hint_until.is_some() {
+        }
+        if hint {
             // Centered in the plot, over everything (this is the top layer).
             let w = WHEEL_HINT_TEXT.chars().count() as f32 * 6.6 + 20.0;
             let h = 24.0;

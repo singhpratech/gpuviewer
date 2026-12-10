@@ -181,10 +181,16 @@ pub fn view(app: &App) -> El<'_> {
         tile(
             "Mean GPU util",
             r.mean_util.map(|u| fmt::pct(u as f32)),
-            "per-process, over the run".into(),
+            if r.mean_util.is_some() {
+                "this process's own, over the run".into()
+            } else {
+                "not attributed to this process".into()
+            },
             pal.util,
-            r.why_of("util")
-                .unwrap_or("No per-process utilization was reported for this process."),
+            r.why_of("util").unwrap_or(
+                "The driver did not attribute GPU utilization to this process here \
+                 (the chart's grey line is the whole device's).",
+            ),
             pal,
         ),
         tile(
@@ -275,6 +281,21 @@ pub fn view(app: &App) -> El<'_> {
         )
         .gap(gap),
     );
+    if r.device_util.iter().any(|p| p.v.is_some()) {
+        // Context, never passed off as the process's: the WHOLE device's util.
+        ch.series.push(
+            Series::line(
+                "Device util (whole GPU)",
+                pal.muted,
+                r.device_util.clone(),
+                0.0,
+                100.0,
+                Fmt::Pct,
+            )
+            .dashed(crate::chart::Dash::Dashed)
+            .gap(gap),
+        );
+    }
     ch.series.push(
         Series::line(
             "VRAM (this process)",
@@ -322,7 +343,8 @@ pub fn view(app: &App) -> El<'_> {
             ],
             ch.view(Length::Fill, 240),
             t(
-                "Blue = this process's GPU util, orange = its VRAM, red bands = the DEVICE was throttling \
+                "Blue = this process's own GPU util (where the driver attributes it), dashed grey = the \
+                 whole device's util, orange = its VRAM, red bands = the DEVICE was throttling \
                  (observed), hatching = not recorded. With more samples than pixels a line is the \
                  average and its pale band the min–max; a numbered dot counts the events there.",
                 12.0,

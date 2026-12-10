@@ -195,9 +195,9 @@ pub(crate) fn text_bounds(
 /// Cancel on the signals' row — and still fits a 320 px window.
 #[test]
 fn the_end_process_confirm_is_a_centred_dialog() {
-    use crate::view::procs::{confirm_width, signal_items, signal_words, CONFIRM_W};
+    use crate::view::procs::{confirm_sigs, confirm_width, signal_words, CONFIRM_W};
     use gpuviewer_core::proc_signal::Sig;
-    for (w, h) in [(1440.0f32, 980.0f32), (320.0, 240.0)] {
+    for (w, h) in [(1440.0f32, 980.0f32), (1000.0, 800.0), (320.0, 240.0)] {
         let mut app = fresh_app();
         app.win_w = w;
         app.kill = Some(crate::app::KillAsk {
@@ -223,18 +223,28 @@ fn the_end_process_confirm_is_a_centred_dialog() {
             "{w}: the dialog is centred (title at {}, box from {left})",
             title.x
         );
-        if w > 1000.0 {
+        if w >= 1000.0 {
             assert_eq!(dw, CONFIRM_W);
-            // Cancel shares the signals' row.
-            let (_, sig) = signal_items()[0];
-            let b = text_bounds(&mut sim, signal_words(sig).2).expect("a signal button");
-            assert!(
-                (b.y - cancel.y).abs() < 2.0,
-                "Cancel ({}) on the signals' row ({})",
-                cancel.y,
-                b.y
-            );
-            assert!(cancel.x < b.x, "Cancel first");
+            // Cancel shares the signals' row — EVERY signal, not just the first (cycle-1
+            // grading: "Force kill (SIGKILL)" wrapped to a second row at 520 px while the
+            // first-button check passed).
+            let mut prev = cancel;
+            for sig in confirm_sigs(Sig::Term) {
+                let b = text_bounds(&mut sim, signal_words(sig).2).expect("a signal button");
+                assert!(
+                    (b.y - cancel.y).abs() < 2.0,
+                    "{w}: {:?} ({}) on Cancel's row ({})",
+                    sig,
+                    b.y,
+                    cancel.y
+                );
+                assert!(prev.x < b.x, "{w}: in order, Cancel first");
+                assert!(
+                    b.x + b.width <= left + dw + 1.0,
+                    "{w}: {sig:?} inside the dialog"
+                );
+                prev = b;
+            }
         }
         assert!(
             cancel.x + cancel.width <= left + dw + 1.0,

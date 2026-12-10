@@ -983,3 +983,59 @@ fn nothing_the_chart_draws_shows_through_the_tooltip() {
         "the empty note shows through the tooltip"
     );
 }
+
+/// Cycle-1 grading: the "Ctrl+wheel zooms (or click the chart first)" hint never showed on
+/// the hero chart — `draw_top` drew it only with no hover, and the pointer that turned the
+/// wheel is always hovering. Rendered for real: hover, then a plain wheel; the hint box
+/// appears centred in the plot (and the tooltip, which would overlap it, steps aside).
+#[test]
+fn the_wheel_hint_shows_while_the_pointer_hovers() {
+    use crate::app::Message;
+    let size = Size::new(800.0, 300.0);
+    let (t0, t1) = (1_000_000u64, 1_600_000u64);
+    let mut c: TimeChart<Message> = TimeChart::new(t0, t1, Pal::DARK, Units::default());
+    c.axis = true;
+    c.y_labels = true;
+    c.series.push(Series::line(
+        "util",
+        Pal::DARK.util,
+        (0..=600u64)
+            .map(|i| Pt::new(t0 + i * 1000, Some(10.0)))
+            .collect(),
+        0.0,
+        100.0,
+        Fmt::Pct,
+    ));
+    c.on_gesture = Some(Box::new(Message::Chart));
+    let map = c.layout(size);
+    // The pointer near the plot's left edge: its tooltip sits well left of the centre.
+    let p = Point::new(map.plot.x + 20.0, map.plot.y + map.plot.height * 0.8);
+    let el: iced::Element<'_, Message> = c.view(iced::Length::Fill, iced::Length::Fill);
+    let mut sim = crate::snapshots::simulator(size, el);
+    sim.point_at(p);
+    let _ = sim.simulate([Event::Mouse(mouse::Event::CursorMoved { position: p })]);
+    let hover = crate::snapshots::pixels(&sim.snapshot(&Pal::DARK.iced_theme()).unwrap());
+    let _ = sim.simulate([Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+    })]);
+    let hinted = crate::snapshots::pixels(&sim.snapshot(&Pal::DARK.iced_theme()).unwrap());
+    let (w, _, a) = &hover;
+    let (_, _, b) = &hinted;
+    let scale = *w as f32 / size.width;
+    // The centre band of the plot, where the hint box is drawn.
+    let cx = map.plot.x + map.plot.width / 2.0;
+    let cy = map.plot.y + map.plot.height / 2.0;
+    let mut changed = 0;
+    for y in ((cy - 10.0) * scale) as u32..((cy + 10.0) * scale) as u32 {
+        for x in ((cx - 120.0) * scale) as u32..((cx + 120.0) * scale) as u32 {
+            let i = ((y * w + x) * 4) as usize;
+            if a[i..i + 4] != b[i..i + 4] {
+                changed += 1;
+            }
+        }
+    }
+    assert!(
+        changed > 500,
+        "the hint box is drawn over the hovered chart ({changed} px changed)"
+    );
+}

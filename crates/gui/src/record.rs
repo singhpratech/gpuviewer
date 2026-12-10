@@ -37,6 +37,9 @@ pub struct RecordData {
     pub gone_ms: Option<u64>,
     pub before_session: bool,
     pub peak_mem: Option<(u64, u64)>,
+    /// THIS process's mean GPU util over the run — the driver's per-process attribution
+    /// (recorded `ProcessRollup::util_avg`, or the ledger's per-tick series), never the
+    /// device's. `None` when no per-process util was attributed.
     pub mean_util: Option<f64>,
     /// `None` = throttling not observable on this source over the run.
     pub throttled_ms: Option<u64>,
@@ -50,7 +53,10 @@ pub struct RecordData {
     pub shared_with: Option<usize>,
     pub not_recorded_ms: u64,
     pub not_recorded_note: String,
+    /// THIS process's GPU util (per-process attribution only).
     pub util: Vec<Pt>,
+    /// The WHOLE device's util over the run — context, labeled as the device's.
+    pub device_util: Vec<Pt>,
     pub vram: Vec<Pt>,
     pub throttle: Vec<(u64, u64)>,
     pub holes: Vec<(u64, u64)>,
@@ -156,7 +162,7 @@ pub fn build(
         .unwrap_or_default();
     if !rows.is_empty() {
         let tier = Tier::TenSec;
-        r.util = history::pts(&rows, tier, |x| x.util_avg.map(f64::from));
+        r.device_util = history::pts(&rows, tier, |x| x.util_avg.map(f64::from));
         r.throttle = history::throttle_spans(&rows, tier);
         r.holes = history::holes(&rows, tier, from, to);
         let present: std::collections::BTreeSet<u64> =
@@ -165,11 +171,13 @@ pub fn build(
             .iter()
             .filter(|x| present.is_empty() || present.contains(&x.bucket_ms))
             .collect();
-        let utils: Vec<f64> = attached
+        // The process's OWN util: its per-process buckets, never the device rows (a 3%
+        // job on a 70%-busy GPU once read "63% · per-process").
+        r.util = buckets
             .iter()
-            .filter_map(|x| x.util_avg.map(f64::from))
+            .map(|b| Pt::new(b.bucket_ms + 5_000, b.util_avg.map(f64::from)))
             .collect();
-        r.mean_util = (!utils.is_empty()).then(|| utils.iter().sum::<f64>() / utils.len() as f64);
+        r.mean_util = mean(buckets.iter().filter_map(|b| b.util_avg.map(f64::from)));
         if history::throttle_observable(&rows) {
             // Fraction of each bucket's frames that were throttled × the bucket width.
             let ms: f64 = attached
@@ -224,7 +232,7 @@ pub fn build(
         // Session-only: the device's live series and the ledger's exact tallies.
         if let Some(d) = device {
             let samples: Vec<_> = d.since(from).filter(|s| s.ts_ms <= to).collect();
-            r.util = samples
+            r.device_util = samples
                 .iter()
                 .map(|s| Pt::new(s.ts_ms, s.util_pct.map(f64::from)))
                 .collect();
@@ -235,12 +243,6 @@ pub fn build(
             r.throttle = chart::throttle_spans(&flags, GAP_BRIDGE_MS);
             let times: Vec<u64> = samples.iter().map(|s| s.ts_ms).collect();
             r.holes = chart::holes(&times, from, to, GAP_BRIDGE_MS);
-            let utils: Vec<f64> = samples
-                .iter()
-                .filter_map(|s| s.util_pct.map(f64::from))
-                .collect();
-            r.mean_util =
-                (!utils.is_empty()).then(|| utils.iter().sum::<f64>() / utils.len() as f64);
             if flags.iter().any(|(_, f)| f.is_some()) {
                 r.throttled_ms = Some(r.throttle.iter().map(|(a, b)| b - a).sum());
             }
@@ -250,6 +252,13 @@ pub fn build(
             .iter()
             .map(|p| Pt::new(p.ts_ms, p.mem.map(|m| m as f64)))
             .collect();
+        // The process's own per-tick util from the ledger — never the device's.
+        r.util = rec
+            .series
+            .iter()
+            .map(|p| Pt::new(p.ts_ms, p.util.map(f64::from)))
+            .collect();
+        r.mean_util = mean(rec.series.iter().filter_map(|p| p.util.map(f64::from)));
         r.energy_wh = rec.energy.wh();
         r.energy_unobserved_ms = rec.energy.unobserved_ms;
         let mut notes = Vec::new();
@@ -320,6 +329,12 @@ pub fn build(
     r
 }
 
+/// The mean of `vals`, `None` when there are none (never a 0 for "unattributed").
+fn mean(vals: impl Iterator<Item = f64>) -> Option<f64> {
+    let (sum, n) = vals.fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
+    (n > 0).then(|| sum / n as f64)
+}
+
 fn same_event(a: &Event, b: &Event) -> bool {
     a.ts_ms == b.ts_ms && a.kind == b.kind && a.title == b.title && a.device == b.device
 }
@@ -370,6 +385,109 @@ mod tests {
         assert!(r.rewind_label.starts_with("Rewind to"));
     }
 
+    /// Grading (cycle 1): the record's "Mean GPU util · per-process" tile and its blue
+    /// "this process" line were the DEVICE's util — blender at 3% read 63%. Both now come
+    /// from the process's own attribution, recorded and session-only; the device's util
+    /// is its own, labeled series.
+    #[test]
+    fn the_record_shows_the_process_util_not_the_device_util() {
+        use gpuviewer_core::Vendor;
+        use gpuviewer_history::{DataSource, Recorder, SqliteStore};
+        let path = scratch("record-proc-util");
+        let dev = DeviceId("gpu-util".into());
+        let t0 = 1_780_000_000_000u64;
+        let dev_s = |ts| DynamicSample {
+            ts_ms: ts,
+            util_pct: Some(70.0),
+            power_mw: Some(100_000),
+            ..Default::default()
+        };
+        let proc_s = |util| ProcessSample {
+            pid: 77,
+            name: "blender".into(),
+            mem_bytes: Some(1 << 30),
+            util_pct: util,
+            ..Default::default()
+        };
+        {
+            let (store, _) = SqliteStore::open_recording(&path, DataSource::Mock).unwrap();
+            let mut rec = Recorder::new(store);
+            rec.store_mut()
+                .register_device(&dev, "Test GPU", Vendor::Nvidia, Some(8 << 30))
+                .unwrap();
+            for i in 0..120u64 {
+                rec.observe(&dev, &dev_s(t0 + i * 1000), &[proc_s(Some(3.0))]);
+            }
+            rec.flush();
+        }
+        let db = Db::open(&path).unwrap();
+        let key = ProcKey {
+            dev: dev.clone(),
+            pid: 77,
+            first_seen_ms: t0,
+        };
+        let r = build(&key, None, None, "GPU0".into(), Some(&db), &[]);
+        assert!(!r.session_only);
+        let m = r.mean_util.expect("per-process util was recorded");
+        assert!(
+            (m - 3.0).abs() < 0.5,
+            "process mean util {m}, not the device's 70"
+        );
+        assert!(!r.util.is_empty());
+        assert!(
+            r.util
+                .iter()
+                .filter_map(|p| p.v)
+                .all(|v| (v - 3.0).abs() < 0.5),
+            "{:?}",
+            r.util
+        );
+        assert!(
+            r.device_util.iter().filter_map(|p| p.v).any(|v| v > 60.0),
+            "the device's util is its own series"
+        );
+
+        // Session-only: the ledger's per-process series, not the device samples.
+        let mut ledger = Ledger::default();
+        let mut model = crate::live::LiveModel::default();
+        for i in 0..20u64 {
+            let s = dev_s(i * 1000);
+            let p = proc_s(Some(3.0));
+            ledger.observe(&dev, &s, std::slice::from_ref(&p));
+            model.fold_frame(crate::live::tests::frame(i * 1000, Some(s), Some(vec![p])));
+        }
+        let rec = ledger.running(&dev).next().unwrap().clone();
+        let r = build(
+            &rec.key(),
+            Some((&rec, None)),
+            model.devices.first(),
+            "GPU0".into(),
+            None,
+            &[],
+        );
+        assert!(r.session_only);
+        assert_eq!(r.mean_util, Some(3.0));
+        assert!(r.util.iter().filter_map(|p| p.v).all(|v| v == 3.0));
+        assert!(r.device_util.iter().filter_map(|p| p.v).all(|v| v == 70.0));
+
+        // No per-process attribution: "—", never the device's number.
+        let mut ledger = Ledger::default();
+        for i in 0..20u64 {
+            ledger.observe(&dev, &dev_s(i * 1000), &[proc_s(None)]);
+        }
+        let rec = ledger.running(&dev).next().unwrap().clone();
+        let r = build(
+            &rec.key(),
+            Some((&rec, None)),
+            model.devices.first(),
+            "GPU0".into(),
+            None,
+            &[],
+        );
+        assert_eq!(r.mean_util, None, "unattributed util is unknown, not 70%");
+        assert!(r.util.iter().all(|p| p.v.is_none()));
+    }
+
     #[test]
     fn session_only_run_uses_ledger_and_says_unobservable() {
         let dev = DeviceId("gpu0".into());
@@ -404,7 +522,9 @@ mod tests {
         );
         assert!(r.session_only && r.running);
         assert_eq!(r.throttled_ms, None, "unobservable throttle is not 0");
-        assert_eq!(r.mean_util, Some(50.0));
+        // The process carried no util of its own: the device's 50% is not its number.
+        assert_eq!(r.mean_util, None);
+        assert!(r.device_util.iter().filter_map(|p| p.v).all(|v| v == 50.0));
         // 19 s × 100 W = 1900 J.
         assert!((r.energy_wh.unwrap() - 1900.0 / 3600.0).abs() < 1e-9);
         assert_eq!(r.shared_with, Some(0));
