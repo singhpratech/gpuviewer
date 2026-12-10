@@ -742,13 +742,18 @@ the ignored `real_enospc` test (a REAL full disk: Degraded → Recovered, file i
 without a recorded reason. Three more jobs: `msrv` (`cargo +1.95.0 check --workspace
 --all-targets --locked`), `package` (`cargo package --workspace --locked`, verification ON —
 every crate, ipc included, must package AND build from its package as committed; publish
-order core → history → ipc → tui/gui/tray), and `launch-smoke` (3 OSes: GUI and tray exit 0
+order core → history → ipc → tui/gui/tray; ubuntu AND windows, so `cargo install` from
+crates.io is built on Windows), and `launch-smoke` (3 OSes: GUI and tray exit 0
 via `--smoke-exit-after <secs>`, a test-only flag never forwarded to children; the GUI's
 last line must read "smoke OK: window opened: yes" (else exit 1), the tray must log "tray
 icon created" (a failed icon exits 1 under the flag), the recording must carry its stop
 mark, and the DEFAULT path (no `--no-tray`) must end "live via tray" with the tray still
-running after the window closed; on Linux `tools/smoke-launch.sh` also proves the window
-is mapped under Xvfb and the tray's SNI name is on a private D-Bus session).
+running after the window closed, then quitting cleanly on its own via the GUI's test-only
+`--smoke-tray-exit-after` with one more stop mark — Windows included; RELEASE builds, since
+the Windows GUI/tray are GUI-subsystem only there; on Linux `tools/smoke-launch.sh` also
+proves the window is mapped under Xvfb and the tray's SNI name is on a private D-Bus
+session, elsewhere `tools/smoke-launch-native.sh`; release.yml runs both over the
+unpacked assets, plus the AppImage's GUI and `--tray` routes).
 `deep-checks.yml` runs daily, by hand AND on pull requests touching code (schedule/dispatch
 alone never run before a file reaches `main`). `release.yml` also takes `workflow_dispatch` with a `version` input: a DRY
 RUN that builds, packages and verifies every asset but creates no release, uploads and

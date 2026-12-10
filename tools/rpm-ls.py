@@ -3,11 +3,14 @@
 
     python3 tools/rpm-ls.py <file.rpm>            # one installed path per line
     python3 tools/rpm-ls.py --requires <file.rpm> # the package's Requires names
+    python3 tools/rpm-ls.py --compressor <file.rpm>  # the payload compressor (zstd, xz, gzip)
+    python3 tools/rpm-ls.py --payload <file.rpm>  # the raw (compressed) cpio payload, to stdout
 
 Why: neither the dev boxes nor the GitHub ubuntu runners are guaranteed to have `rpm`,
 and tools/verify-release-assets.sh must prove the .rpm carries all three binaries without
 an apt round-trip. Reads only the RPM header (lead -> signature header -> main header);
-the payload is never decompressed. Format: https://rpm-software-management.github.io/rpm/manual/format.html
+the payload is never decompressed here. --payload hands it to a decompressor + cpio so
+tools/smoke-release-assets.sh can RUN the rpm's binaries without `rpm2cpio`. Format: https://rpm-software-management.github.io/rpm/manual/format.html
 """
 
 import struct
@@ -18,6 +21,8 @@ TAG_DIRINDEXES = 1116
 TAG_BASENAMES = 1117
 TAG_DIRNAMES = 1118
 TAG_REQUIRENAME = 1049
+TAG_PAYLOADCOMPRESSOR = 1125
+TYPE_STRING = 6
 TYPE_INT32 = 4
 TYPE_STRING_ARRAY = 8
 
@@ -33,7 +38,10 @@ def read_header(buf, off):
     for i in range(nindex):
         tag, typ, doff, count = struct.unpack(">iiii", buf[index + 16 * i : index + 16 * (i + 1)])
         p = store + doff
-        if typ == TYPE_INT32:
+        if typ == TYPE_STRING:
+            end = buf.index(b"\x00", p)
+            tags[tag] = buf[p:end].decode("utf-8", "replace")
+        elif typ == TYPE_INT32:
             tags[tag] = list(struct.unpack(f">{count}i", buf[p : p + 4 * count]))
         elif typ == TYPE_STRING_ARRAY:
             out = []
@@ -45,15 +53,20 @@ def read_header(buf, off):
     return tags, store + hsize
 
 
-def parse(path):
+def parse_with_payload(path):
+    """The main header's tags and the payload offset (just past the main header)."""
     with open(path, "rb") as f:
         buf = f.read()
     if buf[:4] != b"\xed\xab\xee\xdb":
         raise ValueError(f"{path}: not an RPM (bad lead magic)")
     _sig, end = read_header(buf, 96)
     end += (8 - end % 8) % 8  # the signature header is padded to an 8-byte boundary
-    main, _ = read_header(buf, end)
-    return main
+    main, payload = read_header(buf, end)
+    return main, buf[payload:]
+
+
+def parse(path):
+    return parse_with_payload(path)[0]
 
 
 def files(tags):
@@ -62,12 +75,18 @@ def files(tags):
 
 
 def main(argv):
+    if len(argv) == 3 and argv[1] == "--compressor":
+        print(parse(argv[2]).get(TAG_PAYLOADCOMPRESSOR, "gzip"))
+        return 0
+    if len(argv) == 3 and argv[1] == "--payload":
+        sys.stdout.buffer.write(parse_with_payload(argv[2])[1])
+        return 0
     if len(argv) == 3 and argv[1] == "--requires":
         for r in sorted(set(parse(argv[2]).get(TAG_REQUIRENAME, []))):
             print(r)
         return 0
     if len(argv) != 2:
-        print("usage: rpm-ls.py [--requires] <file.rpm>", file=sys.stderr)
+        print("usage: rpm-ls.py [--requires|--compressor|--payload] <file.rpm>", file=sys.stderr)
         return 2
     for p in files(parse(argv[1])):
         print(p)

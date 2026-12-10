@@ -9,8 +9,11 @@
 # v1 frame. Then the one-line installer is run against these very assets, served from
 # a local HTTP mirror (GPUVIEWER_BASE_URL), into a scratch prefix: the checksum must
 # verify, all three binaries must land and run, and (Linux) the launcher entries must
-# point at the installed paths. Linux also runs the binary inside the .deb and the
-# AppImage (extract-and-run: no FUSE on runners).
+# point at the installed paths. Linux also runs the binaries inside the .deb and the .rpm
+# (payload unpacked by tools/rpm-ls.py + zstd/xz/gzip + cpio — no `rpm` on the runner)
+# and the AppImage (extract-and-run: no FUSE on runners). The desktop routes (a mapped
+# GUI window, the tray, the AppImage's GUI and --tray routes) are tools/smoke-launch.sh
+# and tools/smoke-launch-appimage.sh, run by release.yml right after this.
 #
 # The installer needs a SHA256SUMS file; the release's own is written AFTER this step
 # (nothing is checksummed until it ran), so the mirror gets its own copy.
@@ -89,6 +92,21 @@ case "$TARGET" in
     if [ -f "$deb" ]; then
       dpkg-deb -x "$deb" "$work/deb"
       runs "$work/deb/usr/bin"
+    fi
+    rpm="$DIST/gpuviewer-${V}-1.x86_64.rpm"
+    if [ -f "$rpm" ]; then
+      case "$(python3 -I "$REPO_ROOT/tools/rpm-ls.py" --compressor "$rpm")" in
+        zstd) unz() { zstd -dc; } ;;
+        xz | lzma) unz() { xz -dc; } ;;
+        gzip) unz() { gzip -dc; } ;;
+        *) fail "$rpm: unknown payload compressor" ;;
+      esac
+      mkdir -p "$work/rpm"
+      python3 -I "$REPO_ROOT/tools/rpm-ls.py" --payload "$rpm" | unz | (cd "$work/rpm" && cpio -idm --quiet) \
+        || fail "could not unpack $rpm"
+      runs "$work/rpm/usr/bin"
+    elif [ "${CI:-}" = true ]; then
+      fail "missing $rpm"
     fi
     for img in "$DIST"/gpuviewer-"$V"-x86_64.AppImage; do
       [ -f "$img" ] || continue

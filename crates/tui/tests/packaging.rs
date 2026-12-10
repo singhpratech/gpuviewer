@@ -1003,6 +1003,88 @@ fn release_jobs_ship_notices_and_run_their_assets_before_checksumming() {
     assert!(read("install.sh").contains("GPUVIEWER_BASE_URL"));
 }
 
+/// Grading cycle 3, rows 9 + 10: the desktop binaries are LAUNCHED as users get them.
+/// launch-smoke built debug exes (console-subsystem on Windows — the shipped
+/// `windows_subsystem = "windows"` + CREATE_NO_WINDOW path never ran), ended the Windows
+/// window-started tray with `taskkill /F` (no stop mark checked), and the release jobs
+/// only asked the packaged binaries for `--version` — never the rpm, the AppImage's GUI
+/// and `--tray` routes, or a shipped window/tray.
+#[test]
+fn shipped_desktop_binaries_are_launched_in_release_builds() {
+    let ci = read(".github/workflows/ci.yml");
+    let at = ci.find("\n  launch-smoke:").expect("launch-smoke job");
+    let smoke = &ci[at..];
+    let smoke = &smoke[..smoke[1..].find("\n  # ").map_or(smoke.len(), |e| e + 1)];
+    assert!(smoke.contains(
+        "cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui"
+    ));
+    assert!(
+        !smoke.contains("target/debug"),
+        "launch-smoke must run release builds"
+    );
+    assert!(smoke.contains("tools/smoke-launch.sh target/release"));
+    assert!(smoke.contains("tools/smoke-launch-native.sh target/release"));
+    assert!(
+        !smoke.contains("taskkill"),
+        "the tray must quit cleanly, not be killed"
+    );
+
+    let native = read("tools/smoke-launch-native.sh");
+    assert!(native.contains("--smoke-tray-exit-after"));
+    assert!(
+        native.contains("[ \"$after\" -gt \"$before\" ]"),
+        "stop marks are counted"
+    );
+    assert!(native.contains("grep \"tray icon created\""));
+    assert!(native.contains("smoke OK: window opened: yes; live source: live via tray"));
+    // The only taskkill is the cleanup after a FAILED clean quit.
+    for line in native.lines().filter(|l| l.contains("taskkill")) {
+        assert!(
+            line.trim_start()
+                .starts_with("[ \"$windows\" = 1 ] && taskkill"),
+            "{line}"
+        );
+    }
+    let gui_cli = read("crates/gui/src/cli.rs");
+    assert!(gui_cli.contains("\"--smoke-tray-exit-after\" =>"));
+
+    let rel = read(".github/workflows/release.yml");
+    let jobs = [
+        "\n  linux:",
+        "\n  windows:",
+        "\n  macos:",
+        "\n  verify-assets:",
+    ];
+    for w in jobs.windows(2) {
+        let (a, b) = (rel.find(w[0]).expect(w[0]), rel.find(w[1]).expect(w[1]));
+        let body = &rel[a..b];
+        let launch = body.find("name: Launch the shipped GUI and tray");
+        let sums = body.find("name: Checksums");
+        assert!(
+            matches!((launch, sums), (Some(l), Some(c)) if l < c),
+            "{} must launch its shipped GUI and tray before checksumming",
+            w[0].trim()
+        );
+    }
+    assert!(rel.contains("tools/smoke-launch.sh \"$x/gpuviewer-$v-$TARGET\""));
+    assert!(rel.contains("tools/smoke-launch-appimage.sh \"dist/gpuviewer-$v-x86_64.AppImage\""));
+    assert_eq!(rel.matches("tools/smoke-launch-native.sh ").count(), 2);
+
+    let appimage = read("tools/smoke-launch-appimage.sh");
+    assert!(appimage.contains("\"$img\" --tray --mock --smoke-exit-after"));
+    assert!(appimage.contains("xdotool search --onlyvisible --class gpuviewer-gui"));
+    assert!(
+        !appimage.contains("pkill"),
+        "stop only what the script started"
+    );
+
+    let assets = read("tools/smoke-release-assets.sh");
+    assert!(assets.contains("rpm-ls.py\" --payload"));
+    assert!(assets.contains("runs \"$work/rpm/usr/bin\""));
+    let rpm_ls = read("tools/rpm-ls.py");
+    assert!(rpm_ls.contains("--payload") && rpm_ls.contains("--compressor"));
+}
+
 /// Grading cycle 2, row 10: the Homebrew tap's workflows (staged in packaging/homebrew-tap
 /// until the owner copies them over) pin every action to a commit SHA, bump on the
 /// release's repository_dispatch, and exercise the bump path in CI; this repository fires

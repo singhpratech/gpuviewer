@@ -234,6 +234,22 @@ jobs:
       - name: Run the shipped binaries and the installer
         run: tools/smoke-release-assets.sh dist "${TAG#v}" "$TARGET"
 
+      # LAUNCH what we ship, not just --version: the unpacked archive's GUI maps a window
+      # under Xvfb, its tray registers on a private D-Bus session, and the default path's
+      # window-started tray outlives the window (tools/smoke-launch.sh); then the
+      # AppImage's own desktop routes — `--tray`, and no arguments = the GUI
+      # (tools/smoke-launch-appimage.sh). ci.yml's launch-smoke runs the same scripts over
+      # target/release; this proves the packaged files.
+      - name: Launch the shipped GUI and tray (archive, AppImage routes)
+        run: |
+          sudo apt-get install -y -qq xvfb xdotool x11-utils dbus libxkbcommon-x11-0
+          v="${TAG#v}"
+          x="$RUNNER_TEMP/launch"
+          mkdir -p "$x"
+          tar -xzf "dist/gpuviewer-$v-$TARGET.tar.gz" -C "$x"
+          tools/smoke-launch.sh "$x/gpuviewer-$v-$TARGET"
+          tools/smoke-launch-appimage.sh "dist/gpuviewer-$v-x86_64.AppImage"
+
       # Explicit patterns, not *: the glob must not pick up the checksum file itself.
       - name: Checksums
         run: |
@@ -374,6 +390,14 @@ jobs:
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
 
+      # LAUNCH the unpacked zip's exes — GUI-subsystem binaries that spawn their children
+      # with CREATE_NO_WINDOW, exactly as users get them: a window and a live frame, the
+      # tray's icon and stop mark, and the default path's window-started tray outliving
+      # the window and then quitting cleanly with its stop mark.
+      - name: Launch the shipped GUI and tray
+        shell: bash
+        run: tools/smoke-launch-native.sh "$(cygpath -u "$RUNNER_TEMP")/shipped/unpacked"
+
       - name: Checksums
         shell: pwsh
         run: |
@@ -432,6 +456,17 @@ jobs:
 
       - name: Run the shipped binaries and the installer
         run: tools/smoke-release-assets.sh dist "${TAG#v}" "$TARGET"
+
+      # LAUNCH what we ship: the unpacked archive's GUI opens a window with a live frame,
+      # the tray creates its icon and stops with its stop mark, and the default path's
+      # window-started tray outlives the window, then quits cleanly with its stop mark.
+      - name: Launch the shipped GUI and tray
+        run: |
+          v="${TAG#v}"
+          x="$RUNNER_TEMP/launch"
+          mkdir -p "$x"
+          tar -xzf "dist/gpuviewer-$v-$TARGET.tar.gz" -C "$x"
+          tools/smoke-launch-native.sh "$x/gpuviewer-$v-$TARGET"
 
       - name: Checksums
         run: |
