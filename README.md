@@ -51,9 +51,10 @@ irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | 
 
 Or download a `.deb`, `.rpm`, AppImage (Linux), `.zip` (Windows) or `.tar.gz` from
 [Releases](https://github.com/singhpratech/gpuviewer/releases) — each with SHA256 checksums
-and build-provenance attestations. The Homebrew tap picks up a new release within a day,
-by a daily bump job that checks each release's SHA256SUMS and runs `brew test` before
-committing. No root, no daemon, no kernel module. Details:
+and build-provenance attestations. The Homebrew tap's formula is moved to a new release by
+the tap's bump workflow (run on release day, with a daily schedule as a backstop): it takes
+the checksums from the release's SHA256SUMS and runs `brew audit`, `install` and `test` on
+Linux before committing, then tests on macOS. No root, no daemon, no kernel module. Details:
 [install guide](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md).
 
 **NVIDIA: `nvidia-smi` is not required**, and neither is the CUDA toolkit. gpuviewer reads
@@ -226,8 +227,8 @@ gpuviewer doctor
 Then [open a hardware report](https://github.com/singhpratech/gpuviewer/issues/new?template=hardware-report.yml)
 with its output. It lists what this build can see on your machine — OS and kernel,
 backends, GPU models and driver, which metrics read and which don't — plus your history
-file's path, which you can edit out. Whether everything looked right or something looked
-wrong, the report is useful.
+file's path with your home directory shown as `~`. Whether everything looked right or
+something looked wrong, the report is useful.
 
 ## Learn more
 

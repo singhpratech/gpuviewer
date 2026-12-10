@@ -22,7 +22,7 @@ body:
         metrics read and why each missing one is missing, and a `desktop` section (display
         session, tray host, tray and recording state) that answers the GUI/tray questions
         below.
-        It also prints your history file's path — edit that out if you prefer.
+        It also prints your history file's path, with your home directory shown as `~`.
       render: text
     validations:
       required: true

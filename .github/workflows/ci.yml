@@ -95,35 +95,25 @@ jobs:
       # tested here by the --workspace steps; the GUI's iced build needs no apt packages
       # (winit/wayland/x11/xkbcommon are dlopen'd).
       #
-      # Floors = the enumerated counts in grading cycle 2 (2026-12-09). Linux from
-      # `-- --list`; Windows and macOS counted cfg-exactly for x86_64-pc-windows-msvc /
-      # aarch64-apple-darwin by macro-expanding each target (`cargo rustc --profile test
-      # --target <t> -- -Zunpretty=expanded`, counting `rustc_test_marker`; that method
-      # reproduces `--list` exactly on Linux: core lib 260 = 260). Why the OSes differ:
-      # core's Linux backends (amd/intel/kmsg/proc_meta) and their tests are Linux-only,
-      # wddm's Windows-only, apple's macOS-only; the tray's supervisor, socket-endpoint
-      # and non-UTF-8 autostart tests and the GUI's fake-child/socket live-source tests
-      # are unix-only, the registry round trip Windows-only; packaging's script tests and
-      # most signal/pty launch tests are unix (some Linux-only); the no-display test is
-      # Linux-only. `--list` includes ignored tests (the GUI screenshot dump, db_growth,
-      # real_enospc). RAISE a floor when tests land; never lower one without a recorded
-      # reason in this comment. Re-counted the same way after the cycle-2 lane merge
-      # (2026-12-10); no_network is a Linux-only /proc probe. Cycle 3 raised core (+7:
-      # streaming-key redaction, the shared ledger, text cleaning), packaging (+1 unix
-      # fork-lock guard), ipc (+1 unix squatted state dir), tray (+3, +1 unix scale
-      # forward), GUI (+2) and added code_quality (unsafe inventory, line budget, no net);
-      # then the break-it cases: TUI bin +2 (OS-version readers; Linux capture trees),
-      # ipc +1 unix (take_raise vs hostile request files); core +1 and GUI +1 for the
-      # shared "why" verdict. Cycle-3 lane merge (2026-12-10): Linux columns re-enumerated
-      # with `--list`; macOS core/ipc/tray re-counted by macro expansion (181/21/84);
-      # Windows = the lanes' cfg-reasoned increments (the windows-gnu expansion needs
-      # mingw's dlltool, absent here) — replace with the first CI run's counts.
-      # REAL counts (2026-12-10, CI run 48500010837 at bcb0ca5, read from each leg's own
-      # `running N tests` lines): every Windows/macOS column matched or exceeded its
-      # floor except the TUI bin, whose derived floor was one too high on both (real:
-      # Windows 274, macOS 275 = Linux 290 minus 15 Linux-only tests: pidfd signalling,
-      # sysfs capture, XDG paths, the Wayland/X11 probe, /proc CPU) — lowered to the real
-      # counts for that recorded reason. Windows core lib raised to its real 205.
+      # Floors = REAL `cargo test <target> -- --list` counts, never derived.
+      # Windows/macOS columns = the `<target> enumerates N tests` lines this very step
+      # printed on windows-latest and macos-15 in CI run 48501289610
+      # (https://github.com/singhpratech/gpuviewer/actions/runs/48501289610, HEAD 34bd489,
+      # 2026-12-10) — every column there equals its count exactly. Linux = local `--list`
+      # at the commit that last touched a row. Tests landed since that run (grading
+      # cycle 4: doctor's `~` home, +5 tui bin / +1 launch_artifacts; the tarball
+      # allowlist, install-claim and floor-provenance pins, +5 packaging) raise the Linux
+      # column only; the Windows/macOS columns stay at the run's counts (a real lower
+      # bound) until the next run's log is copied in the same way. Why the OSes differ: core's Linux backends
+      # (amd/intel/kmsg/proc_meta) and their tests are Linux-only, wddm's Windows-only,
+      # apple's macOS-only; the tray's supervisor, socket-endpoint and non-UTF-8 autostart
+      # tests and the GUI's fake-child/socket live-source tests are unix-only, the
+      # registry round trip Windows-only; packaging's script tests and most signal/pty
+      # launch tests are unix (some Linux-only); the TUI bin's pidfd signalling, sysfs
+      # capture, XDG paths, Wayland/X11 probe and /proc CPU tests are Linux-only; the
+      # no-display and no_network tests are Linux-only. `--list` includes ignored tests
+      # (the GUI screenshot dump, db_growth, real_enospc). RAISE a floor when tests land;
+      # never lower one without a recorded reason in this comment.
       - name: Test-count floors (every target, every OS)
         shell: bash
         run: |
@@ -155,10 +145,10 @@ jobs:
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
-          floor 290   274  275  -p gpuviewer-tui --bin gpuviewer
+          floor 295   274  275  -p gpuviewer-tui --bin gpuviewer
           floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
-          floor  28    23   25  -p gpuviewer-tui --test launch_artifacts
-          floor  33    22   32  -p gpuviewer-tui --test packaging
+          floor  29    23   25  -p gpuviewer-tui --test launch_artifacts
+          floor  38    22   32  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
           floor   3     3    3  -p gpuviewer-tui --test code_quality
@@ -386,11 +376,15 @@ jobs:
   # script once panicked there (rc.exe could not find docs/assets/icon/gpuviewer.ico),
   # so the "any platform" cargo channel was broken on Windows from 0.1 to 0.3 with
   # nothing in CI building a packaged crate on Windows.
+  #
+  # And on macOS (grading cycle 4, row 10.1): `cargo install` there compiles the
+  # objc2/Metal/IOKit backend and the tray-icon + tao tray from the tarballs, code no
+  # other OS's package build ever touches.
   package:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

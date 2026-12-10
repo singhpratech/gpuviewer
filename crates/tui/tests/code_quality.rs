@@ -161,14 +161,16 @@ const LONG_FILES: &[(&str, usize, &str)] = &[
     ),
     (
         "tui/tests/launch_artifacts.rs",
-        1_950,
-        "one hermetic harness that runs the real binary; every CLI surface in one place",
+        2_050,
+        "one hermetic harness that runs the real binary; every CLI surface in one place \
+         (cycle 4: + doctor's home-as-~ privacy run)",
     ),
     (
         "tui/tests/packaging.rs",
-        1_400,
+        1_700,
         "every forking packaging test holds one in-file exec lock (the ETXTBSY race) and \
-         forks_outside_the_lock_are_never_added scans this one file for unguarded forks",
+         forks_outside_the_lock_are_never_added scans this one file for unguarded forks \
+         (cycle 4: + the per-crate `cargo package --list` allowlist and release-day pins)",
     ),
     (
         "core/tests/intel_fixtures.rs",
