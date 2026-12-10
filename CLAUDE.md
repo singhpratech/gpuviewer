@@ -77,7 +77,9 @@ from a `watch` loop, no fight for the recording lock).
 `report` takes `--since`/`--until`/`--db`/`--mock`/`--json` (one `"type":"report"` object);
 `export` takes `--since`/`--until`/`--db`/`--mock`/`--keep-cmdline` plus one output path (an
 inverted window is refused); `doctor` takes `--db`/`--mock`/`--json` (one
-`"type":"doctor"` object) and never opens the db for writing; every absent metric it lists
+`"type":"doctor"` object) and never opens the db for writing; it prints the home
+directory as `~` (`doctor/home.rs`, text and JSON — output is pasted into public hardware
+reports) and names NVIDIA boards NVML counts but cannot open (`doctor/xid.rs`); every absent metric it lists
 carries its reason from `gpuviewer_core::absence` (shared with the TUI info panel
 and the GUI's "—" tooltips): the OBSERVED cause the backend recorded on that sample
 (`DynamicSample::note_absent` → `sample.absence`, e.g. `gt_asleep`, `needs_privilege`,
@@ -475,8 +477,9 @@ there) · `i` info panel (opens focused, ↑↓ or the wheel over it scroll ever
 "—" reason, `App::scroll_info` clamped to `info_max_scroll`; Esc closes it before quitting,
 in replay too) · `p` pause · `r` replay · `t`
 timeline · `c` chart style · `v` chart panel set (the shown ones) · `F2`/`C` setup screen (columns + panels, modal, saves on close) · `+`/`-` live zoom 1m/5m/15m/1h · `f` story
-filter · `?` help. Processes (live+replay, never timeline): `S` sort (skips columns the
-width hides) · `/` filter input · `Space` detail popup (Enter = replay at first sighting,
+filter · `?` help. Processes (live+replay, never timeline): `S` sort (every one of the 14
+columns has a key — pinned by `every_table_column_has_a_sort_key`; skips columns the
+width hides; the exited section stays newest-first and says so) · `/` filter input · `Space` detail popup (Enter = replay at first sighting,
 `e` = its environment: live, own uid, redacted via `core::proc_env`) · `x` exited section ·
 `u` all GPUs · `z` table full width (charts' column too; an enabled column the width drops
 is counted in the title) · `m` mark (live; one `K` signals every mark) · `K` confirm (ending signals ONLY: `i`/`y`/`K`) · `!` the other
@@ -494,7 +497,7 @@ GUI (`crates/gui/src/app.rs` `on_key` + `SHORTCUTS`, the `?` list — pinned by
 `the_shortcut_list_names_the_new_keys`): the same GPU keys (`0`-`9`, `[``]`, ←→ on Live;
 ←→ step 10 s in Replay), Tab focus processes ↔ events, ↑↓ in the focused pane, `j``k`
 processes and `w``s` events in any focus, Enter opens, `K` end process, `+`/`-`/Ctrl+0
-chart zoom (the range presets are buttons, no key), `t`/`r`/`o`, Ctrl+1-4 screens, Ctrl+,
+chart zoom (on Live while following now `+`/`-` stay anchored at now, like the TUI; the range presets are buttons, no key), `t`/`r`/`o`, Ctrl+1-4 screens, Ctrl+,
 settings (Cmd on macOS), Esc, `?`; Shift+←→ pans the chart (and the timeline) a quarter
 window; TUI-parity keys `/ S R x u Space a d f e i p q` (`i` GPU facts dialog, `e` the
 event in full, `p` freezes the live chart — the caption says "held at"); the `?` list
@@ -749,7 +752,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   `fuzz/seed-corpora.sh [gpuviewer]` then `fuzz/run-all.sh [secs]` (nightly + cargo-fuzz);
   a crash fails the run with its input in `fuzz/artifacts/<t>/`.
 - Goldens: `crates/tui/src/goldens.rs` (cell text + FNV style digest, `tests/goldens/*.txt`
-  — live, overview, replay, timeline, process popup, info panel, …; every renderer clock
+  — every surface at BOTH 80×24 and 220×70 (live, zoom 1m/1h, the `v` panel sets,
+  overview, info panel, story selection, event popup, replay, timeline, help, process
+  popup; `goldens_child` fails if a size is missing) plus the original 144-wide set; every renderer clock
   read goes through `App::now()` and a render 1.1 s later must be identical) and
   `crates/gui/src/goldens.rs` (tiny-skia hashes keyed `<screen>-<os>-<arch>` for dashboard
   (dark/light), overview, process record, replay, timeline, settings, report; once a
@@ -802,8 +807,10 @@ GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. Lying-green guard: EVERY test
 target has a per-OS floor on EVERY leg — the `floor <linux> <windows> <macos> …` table in
 ci.yml's "Test-count floors" step is the single source of the numbers (do not copy them
-here; Windows/macOS counts come from macro-expanding each target for its triple, counting
-`rustc_test_marker` — the comment there says how), plus the Linux fixture suites
+here; Windows/macOS columns are COPIED from the `<target> enumerates N tests` lines of a
+named CI run — never derived; the one arithmetic allowed is moving a count with tests that
+moved between targets, and `ci_floors_name_the_ci_run_they_were_copied_from` pins the
+comment), plus the Linux fixture suites
 (`check_floor amd_fixtures …`); the Linux leg mounts a 4 MiB tmpfs and runs
 the ignored `real_enospc` test (a REAL full disk: Degraded → Recovered, file intact); the macOS leg also runs `apple_backend_real` as its own
 `--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them

@@ -8,9 +8,9 @@
 <rect x="24.4" y="46.0" width="25.2" height="18" fill="#3fb950"/>
 <rect x="284.8" y="46.0" width="25.2" height="18" fill="#ff7b72"/>
 <rect x="562.0" y="46.0" width="25.2" height="18" fill="#58a6ff"/>
-<rect x="74.8" y="190.0" width="50.4" height="18.00" fill="#ff7b72"/>
-<rect x="167.2" y="190.0" width="42.0" height="18.00" fill="#ff7b72"/>
-<rect x="234.4" y="190.0" width="58.8" height="18.00" fill="#ff7b72"/>
+<rect x="66.4" y="190.0" width="58.8" height="18.00" fill="#ff7b72"/>
+<rect x="158.8" y="190.0" width="58.8" height="18.00" fill="#ff7b72"/>
+<rect x="234.4" y="190.0" width="67.2" height="18.00" fill="#ff7b72"/>
 <rect x="326.8" y="190.0" width="50.4" height="18.00" fill="#ff7b72"/>
 <rect x="66.4" y="406.0" width="92.4" height="18" fill="#d29922"/>
 <rect x="242.8" y="406.0" width="151.2" height="18" fill="#ff7b72"/>
@@ -35,17 +35,18 @@
 <text x="620.8" y="77.5" fill="#39c5cf" textLength="604.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">┌ ▸ processes · mem↓ ──────────────────────────────────────────────────┐</text>
 <text x="16.0" y="95.5" fill="#c9d1d9" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│100│</text>
 <text x="66.4" y="95.5" fill="#39c5cf" textLength="50.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⠒⠒⠒⠒⠒⢲</text>
-<text x="133.6" y="95.5" fill="#39c5cf" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⢰⠒⠒⠒⠒⠒⠋⡇</text>
-<text x="217.6" y="95.5" fill="#39c5cf" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⢰⠒⠒⠒⠒⠒⠒⡆</text>
-<text x="301.6" y="95.5" fill="#39c5cf" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⢰⠒⠒⠒⠒⠒⠒⡆</text>
+<text x="133.6" y="95.5" fill="#39c5cf" textLength="75.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⢰⠒⠒⠒⠒⠒⠒⣆⡀</text>
+<text x="217.6" y="95.5" fill="#39c5cf" textLength="75.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⢰⠒⠒⠒⠒⠒⠒⣆⡀</text>
+<text x="301.6" y="95.5" fill="#39c5cf" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⡖⠒⠒⠒⠒⠒⠒⡆</text>
 <text x="612.4" y="95.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="620.8" y="95.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="629.2" y="95.5" fill="#6e7681" textLength="562.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">pid     name                               type mem       util  cpu</text>
 <text x="1217.2" y="95.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="16.0" y="113.5" fill="#c9d1d9" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│   │</text>
-<text x="108.4" y="113.5" fill="#39c5cf" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⠘⢲⢰⠚</text>
-<text x="192.4" y="113.5" fill="#39c5cf" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⠓⢲⢸⠉</text>
-<text x="276.4" y="113.5" fill="#39c5cf" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⠓⡆⡤⠼</text>
+<text x="108.4" y="113.5" fill="#39c5cf" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⠈⢹⢠⠼</text>
+<text x="200.8" y="113.5" fill="#39c5cf" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⡇⢰⠚</text>
+<text x="284.8" y="113.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⡇</text>
+<text x="301.6" y="113.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⡇</text>
 <text x="360.4" y="113.5" fill="#39c5cf" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⠉⠁</text>
 <text x="612.4" y="113.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="620.8" y="113.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
@@ -53,15 +54,15 @@
 <text x="1217.2" y="113.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="16.0" y="131.5" fill="#c9d1d9" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│50 │</text>
 <text x="116.8" y="131.5" fill="#39c5cf" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⢸⢸</text>
-<text x="200.8" y="131.5" fill="#39c5cf" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⢸⢸</text>
-<text x="284.8" y="131.5" fill="#39c5cf" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⡇⡇</text>
+<text x="200.8" y="131.5" fill="#39c5cf" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⡇⢸</text>
+<text x="284.8" y="131.5" fill="#39c5cf" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⡇⡏⠁</text>
 <text x="612.4" y="131.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="620.8" y="131.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="629.2" y="131.5" fill="#c9d1d9" textLength="554.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">1203    Xorg                               G    420 MiB   2%    6%</text>
 <text x="1217.2" y="131.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="16.0" y="149.5" fill="#c9d1d9" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│0  │</text>
 <text x="116.8" y="149.5" fill="#39c5cf" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⢸⣸</text>
-<text x="200.8" y="149.5" fill="#39c5cf" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⢸⣸</text>
+<text x="200.8" y="149.5" fill="#39c5cf" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⣇⣸</text>
 <text x="284.8" y="149.5" fill="#39c5cf" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⣇⡇</text>
 <text x="612.4" y="149.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="620.8" y="149.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
@@ -73,10 +74,10 @@
 <text x="620.8" y="185.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="1217.2" y="185.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="16.0" y="203.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="24.4" y="203.5" fill="#6e7681" textLength="50.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">thr ··</text>
-<text x="125.2" y="203.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·····</text>
-<text x="209.2" y="203.5" fill="#6e7681" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">···</text>
-<text x="293.2" y="203.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">····</text>
+<text x="24.4" y="203.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">thr ·</text>
+<text x="125.2" y="203.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">····</text>
+<text x="217.6" y="203.5" fill="#6e7681" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">··</text>
+<text x="301.6" y="203.5" fill="#6e7681" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">···</text>
 <text x="612.4" y="203.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="620.8" y="203.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="1217.2" y="203.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
@@ -92,7 +93,7 @@
 <text x="620.8" y="257.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="1217.2" y="257.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="16.0" y="275.5" fill="#c9d1d9" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│   │</text>
-<text x="66.4" y="275.5" fill="#bc8cff" textLength="310.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⠤⠤⠤⠤⠤⠴⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠋⠉⠉⠉⠉⠉⠉⠉⠉⠉⠁</text>
+<text x="66.4" y="275.5" fill="#bc8cff" textLength="310.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⠤⠤⠤⠤⠤⠴⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠋⠉⠉⠉⠉⠉⠉⠉⠉⠁</text>
 <text x="612.4" y="275.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="620.8" y="275.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="1217.2" y="275.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
@@ -118,11 +119,11 @@
 <text x="620.8" y="401.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="1217.2" y="401.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
 <text x="16.0" y="419.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="66.4" y="419.5" fill="#c9d1d9" textLength="92.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">323W / 450W</text>
+<text x="66.4" y="419.5" fill="#c9d1d9" textLength="92.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">333W / 450W</text>
 <text x="209.2" y="419.5" fill="#c9d1d9" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">││</text>
 <text x="242.8" y="419.5" fill="#c9d1d9" textLength="142.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">85°C ⚠ THROTTLING</text>
 <text x="410.8" y="419.5" fill="#c9d1d9" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">││</text>
-<text x="444.4" y="419.5" fill="#c9d1d9" textLength="117.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">fan 72% · 1844</text>
+<text x="444.4" y="419.5" fill="#c9d1d9" textLength="117.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">fan 71% · 1916</text>
 <text x="570.4" y="419.5" fill="#58a6ff" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">MHz</text>
 <text x="612.4" y="419.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="620.8" y="419.5" fill="#39c5cf" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">│</text>
@@ -130,35 +131,37 @@
 <text x="16.0" y="437.5" fill="#c9d1d9" textLength="604.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────┘└──────────────────────┘└──────────────────────┘</text>
 <text x="620.8" y="437.5" fill="#39c5cf" textLength="604.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">└──────────────────────────────────────────────────────────────────────┘</text>
 <text x="16.0" y="455.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌</text>
-<text x="32.8" y="455.5" fill="#c9d1d9" textLength="268.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">story — events 02:37:31–02:47:31</text>
+<text x="32.8" y="455.5" fill="#c9d1d9" textLength="268.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">story — events 05:04:02–05:14:02</text>
 <text x="310.0" y="455.5" fill="#c9d1d9" textLength="915.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">────────────────────────────────────────────────────────────────────────────────────────────────────────────┐</text>
 <text x="16.0" y="473.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="24.4" y="473.5" fill="#6e7681" textLength="512.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">02:40:21 · ollama (pid 7777) attached to GPU1, using 11.3 GiB</text>
+<text x="24.4" y="473.5" fill="#6e7681" textLength="512.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">05:06:52 · ollama (pid 7777) attached to GPU1, using 11.3 GiB</text>
 <text x="1217.2" y="473.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="16.0" y="491.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="24.4" y="491.5" fill="#6e7681" textLength="84.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">02:40:22 ·</text>
+<text x="24.4" y="491.5" fill="#6e7681" textLength="84.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">05:06:53 ·</text>
 <text x="116.8" y="491.5" fill="#6e7681" textLength="50.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">likely</text>
 <text x="175.6" y="491.5" fill="#6e7681" textLength="831.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">GPU0 sat idle 15s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall</text>
 <text x="1217.2" y="491.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="16.0" y="509.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="24.4" y="509.5" fill="#6e7681" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">02:40:57</text>
+<text x="24.4" y="509.5" fill="#6e7681" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">05:07:28</text>
 <text x="100.0" y="509.5" fill="#d29922" textLength="470.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠ GPU0 began throttling (thermal) — clocks 2438→1830 MHz</text>
 <text x="1217.2" y="509.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="16.0" y="527.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="24.4" y="527.5" fill="#6e7681" textLength="470.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">02:41:34 · ollama (pid 7777) left GPU1, freeing 11.3 GiB</text>
+<text x="24.4" y="527.5" fill="#6e7681" textLength="470.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">05:08:05 · ollama (pid 7777) left GPU1, freeing 11.3 GiB</text>
 <text x="1217.2" y="527.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="16.0" y="545.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="24.4" y="545.5" fill="#6e7681" textLength="369.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">02:41:40 · GPU0 stopped throttling after 43s</text>
+<text x="24.4" y="545.5" fill="#6e7681" textLength="369.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">05:08:11 · GPU0 stopped throttling after 43s</text>
 <text x="1217.2" y="545.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="16.0" y="563.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="24.4" y="563.5" fill="#6e7681" textLength="84.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">02:41:54 ·</text>
+<text x="24.4" y="563.5" fill="#6e7681" textLength="84.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">05:08:25 ·</text>
 <text x="116.8" y="563.5" fill="#6e7681" textLength="50.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">likely</text>
 <text x="175.6" y="563.5" fill="#6e7681" textLength="831.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">GPU0 sat idle 17s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall</text>
 <text x="1217.2" y="563.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="16.0" y="581.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="24.4" y="581.5" fill="#0d1117" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">02:42:31</text>
+<text x="24.4" y="581.5" fill="#0d1117" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">05:09:02</text>
 <text x="100.0" y="581.5" fill="#0d1117" textLength="470.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠ GPU0 began throttling (thermal) — clocks 2507→1759 MHz</text>
 <text x="1217.2" y="581.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="16.0" y="599.5" fill="#c9d1d9" textLength="1209.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
-<text x="24.4" y="617.5" fill="#6e7681" textLength="781.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">REPLAY 02:42:31 (mock data)  ? help · esc live · ←→ scrub · ↑↓ select a process · Tab → story</text>
+<text x="16.0" y="599.5" fill="#c9d1d9" textLength="882.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└────────────────────────────────────────────────────────────────────────────────────────────────────────</text>
+<text x="906.4" y="599.5" fill="#d29922" textLength="302.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">↑ +7 earlier · ↓ +1 later · cursor ↓</text>
+<text x="1217.2" y="599.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┘</text>
+<text x="24.4" y="617.5" fill="#6e7681" textLength="781.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">REPLAY 05:09:02 (mock data)  ? help · esc live · ←→ scrub · ↑↓ select a process · Tab → story</text>
 </svg>
