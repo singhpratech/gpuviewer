@@ -118,6 +118,12 @@ jobs:
       # with `--list`; macOS core/ipc/tray re-counted by macro expansion (181/21/84);
       # Windows = the lanes' cfg-reasoned increments (the windows-gnu expansion needs
       # mingw's dlltool, absent here) — replace with the first CI run's counts.
+      # REAL counts (2026-12-10, CI run 48500010837 at bcb0ca5, read from each leg's own
+      # `running N tests` lines): every Windows/macOS column matched or exceeded its
+      # floor except the TUI bin, whose derived floor was one too high on both (real:
+      # Windows 274, macOS 275 = Linux 290 minus 15 Linux-only tests: pidfd signalling,
+      # sysfs capture, XDG paths, the Wayland/X11 probe, /proc CPU) — lowered to the real
+      # counts for that recorded reason. Windows core lib raised to its real 205.
       - name: Test-count floors (every target, every OS)
         shell: bash
         run: |
@@ -143,13 +149,13 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 303   201  181  -p gpuviewer-core --lib
+          floor 303   205  181  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
           floor  63    60   63  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
-          floor 290   275  276  -p gpuviewer-tui --bin gpuviewer
+          floor 290   274  275  -p gpuviewer-tui --bin gpuviewer
           floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
           floor  28    23   25  -p gpuviewer-tui --test launch_artifacts
           floor  33    22   32  -p gpuviewer-tui --test packaging
