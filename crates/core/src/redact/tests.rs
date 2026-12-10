@@ -92,7 +92,8 @@ fn real_world_leak_corpus_is_redacted() {
         concat!("wandb login 0123456789abcdef0123", "456789abcdef0123LEAK"),
         "wandb login --relogin LEAK60 ",
         concat!("python train.py --wandb 0123456789abcdef0123", "456789abcdef01234567 --epochs KEEP61"),
-        "app --maps AIzaSyLEAK62abcdefghijklmnopqrstuvwxyz0 KEEP62",
+        // Split so secret scanners do not mistake this fake key for a real one.
+        concat!("app --maps AIza", "SyLEAK62abcdefghijklmnopqrstuvwxyz0 KEEP62"),
         "pay sk_live_LEAK63abcdefghijkl KEEP63",
         "pay rk_live_LEAK64abcdefghijkl sk_test_LEAK65abcdefghijkl",
         "groq gsk_LEAK66abcdefghijklmnopqrstu",
