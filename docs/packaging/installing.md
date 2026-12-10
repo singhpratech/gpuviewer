@@ -39,8 +39,8 @@ brew install singhpratech/tap/gpuviewer
 The tap installs the prebuilt release archive on Apple Silicon Macs and x86_64 Linux,
 and builds from source on Intel Macs (Rust is pulled in automatically). Homebrew sets no
 `com.apple.quarantine` attribute, so Gatekeeper never blocks the unsigned binaries.
-`brew upgrade` picks up a new release once the tap's formula has been bumped to it. That
-is automatic: the tap's `bump.yml` workflow checks the latest GitHub release daily (and
+`brew upgrade` picks up a new release once the tap's formula has been bumped to it, by a
+daily job: the tap's `bump.yml` workflow checks the latest GitHub release once a day (and
 on demand), takes each platform's checksum from the release's own `SHA256SUMS-<target>`
 asset, and commits the new formula only after `brew audit`, `brew install` and
 `brew test` pass on it. A fresh release can take up to a day to reach `brew upgrade`.
@@ -189,6 +189,16 @@ Drafts live in [`packaging/`](../../packaging/README.md): an AUR `gpuviewer-bin`
 (installs the release tarball) and winget manifests for the Windows zip. They are not
 submitted yet, because submission needs the maintainer's AUR and winget-pkgs accounts.
 Until they are, use the channels above.
+
+## Upgrading from 0.2.x: a one-way history upgrade
+
+0.3.0 upgrades your history database (`history.db`) from schema v4 to v5 the first time
+it records into it. The upgrade only adds columns, and it keeps every recorded sample and
+event. It cannot be undone. A 0.2.x binary pointed at an upgraded file (an old
+`cargo install` copy left on `PATH`, or a downgrade) still monitors live and can still
+`report` and `export` from it, but it will not record into it. It prints "its schema is
+v5, written by a newer gpuviewer than this build" and leaves the file untouched. Remove
+or upgrade any older copy, or give it its own file with `--db`.
 
 ## Verify what you downloaded
 

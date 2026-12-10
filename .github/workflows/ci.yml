@@ -135,7 +135,7 @@ jobs:
           floor 272   260  261  -p gpuviewer-tui --bin gpuviewer
           floor   6     6    6  -p gpuviewer-tui --test ndjson_contract
           floor  28    23   25  -p gpuviewer-tui --test launch_artifacts
-          floor  27    17   26  -p gpuviewer-tui --test packaging
+          floor  31    21   30  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
           floor  18    14   18  -p gpuviewer-ipc
@@ -145,7 +145,7 @@ jobs:
 
       # The Homebrew tap's bump script (staged in packaging/homebrew-tap until the owner
       # copies it into singhpratech/homebrew-tap): its unit tests run here too, so the
-      # bump path is exercised on every push of this repository, not only in the tap.
+      # bump path is exercised on every pull request and push to main of this repository, not only in the tap.
       - if: runner.os == 'Linux'
         name: Homebrew tap bump-script tests
         working-directory: packaging/homebrew-tap
@@ -236,7 +236,8 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo check --workspace --all-targets --locked
 
-  # Coverage-guided fuzzing gates EVERY push, not only the nightly run: every cargo-fuzz
+  # Coverage-guided fuzzing gates every pull request and push to main, not only the
+  # nightly run: every cargo-fuzz
   # target (fuzz/fuzz_targets, 17) for 4 s each from the generated seed corpora — about a
   # minute of libFuzzer, enough to catch a parser that now panics on its own seeds or on
   # the first mutations. The long run (20 s/target) stays in deep-checks.yml.
@@ -263,7 +264,7 @@ jobs:
         working-directory: fuzz
       - run: fuzz/run-all.sh 4
 
-  # Miri on every push over the pure parsers (the same selection deep-checks ran nightly,
+  # Miri on every pull request and push to main over the pure parsers (the same selection deep-checks ran nightly,
   # plus redaction, the PCIe cadence rule, terminal sanitizing, and the parsers that live
   # in the tray/GUI/TUI binaries: NDJSON status folding, the GUI wire decoder and settings
   # file, config.toml and the time specs). FFI-backed tests cannot run under Miri — see
@@ -323,8 +324,10 @@ jobs:
 
   # "No network calls", dependency half: deny.toml bans every HTTP/TLS/socket/telemetry
   # crate from the graph (the runtime half is crates/tui/tests/no_network.rs and
-  # tools/assert-no-inet.sh in launch-smoke). Bans only: licenses/advisories are not
-  # what this job promises.
+  # tools/assert-no-inet.sh in launch-smoke). Plus advisories: a known-vulnerable or
+  # YANKED crate in Cargo.lock fails here (deny.toml [advisories]) — grading cycle 3 found
+  # a yanked pin-project-lite and libsqlite3-sys/serde_json RUSTSEC entries in the lock
+  # with nothing in CI to say so. Licenses are not what this job promises.
   deny:
     runs-on: ubuntu-latest
     steps:
@@ -334,7 +337,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo install --locked cargo-deny@0.19.6
-      - run: cargo deny --all-features check bans
+      - run: cargo deny --all-features check bans advisories
 
   # Every crate must package for crates.io as committed: a missing `include`d file, a path
   # dependency without a version, or a README the manifest cannot find fails here instead
@@ -343,8 +346,18 @@ jobs:
   # (core/history/ipc) served from cargo's temporary local registry — so a file the build
   # needs but the package dropped fails here too (verified locally 2026-12-09; the job
   # used to run --no-verify while this comment claimed verification).
+  #
+  # On Windows too: the README's `cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray`
+  # builds exactly these unpacked crates, which carry no docs/ — gpuviewer-tui's build
+  # script once panicked there (rc.exe could not find docs/assets/icon/gpuviewer.ico),
+  # so the "any platform" cargo channel was broken on Windows from 0.1 to 0.3 with
+  # nothing in CI building a packaged crate on Windows.
   package:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable

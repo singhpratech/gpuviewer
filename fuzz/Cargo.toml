@@ -23,7 +23,7 @@ serde_json = "1"
 # timespec.rs (compiled in by path from crates/tui) resolves HH:MM on the calendar.
 chrono = "0.4"
 # gpvr_rows writes hostile ROWS into a valid store (same version/features as the workspace).
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [profile.release]
 debug = 1

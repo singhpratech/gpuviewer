@@ -356,8 +356,9 @@ through `main`, so nothing is posted until every box above it is ticked.
   `package`, AND `deep-checks.yml` (fuzz, Miri, ASan, the 30-minute soak) is green on
   the release PR — it runs on every pull request that touches code, from the PR's own
   copy of the workflow (a `workflow_dispatch`/`schedule`-only file would not run before
-  it reached `main`). Link both runs in the release PR; the launch drafts cite the
-  deep-checks run, so post nothing until it is green.
+  it reached `main`). Link both runs in the release PR and record the green CI run's URL
+  here: `CI run on the release SHA: <url>`. The launch drafts' break-it bullet may then
+  link the deep-checks run; until a green run exists they name the jobs and cite no run.
 - [ ] **Release dry run** — `gh workflow run release.yml -f version=<ver> --ref <branch>`
   is green: every asset built, packaged and verified (Linux, macOS and Windows jobs each
   run `verify-release-assets.sh --only-present` on their own assets).

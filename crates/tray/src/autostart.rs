@@ -113,7 +113,7 @@ pub fn desktop_entry(exe: &Path, args: &[OsString]) -> String {
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=gpuviewer tray\n\
-         Comment=Keep the gpuviewer flight recorder running in the background\n\
+         Comment=Keep the GPU task manager that remembers recording in the background\n\
          Exec={exec}\n\
          Icon=gpuviewer\n\
          Terminal=false\n\

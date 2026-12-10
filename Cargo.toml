@@ -20,7 +20,7 @@ default-members = ["crates/core", "crates/history", "crates/tui"]
 version = "0.3.0"
 edition = "2021"
 # Empirically verified: 1.95 is the oldest toolchain that builds the workspace
-# (libsqlite3-sys 0.38's build script uses `cfg_select!`, stabilized in 1.95).
+# (libsqlite3-sys 0.38+'s build script uses `cfg_select!`, stabilized in 1.95).
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 # Without this, cargo packages NO readme and every crates.io page renders as a bare
@@ -43,9 +43,9 @@ anyhow = "1"
 ratatui = "0.30"
 chrono = "0.4"
 # `bundled` so SQLite is compiled in (no system lib, no soname churn — same rationale as
-# not linking librocm_smi64). 0.40's libsqlite3-sys needs `cfg_select!` (stable since
+# not linking librocm_smi64). rusqlite 0.40+'s libsqlite3-sys needs `cfg_select!` (stable since
 # rustc 1.95) — reflected in the workspace rust-version below.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [profile.release]
 lto = "thin"

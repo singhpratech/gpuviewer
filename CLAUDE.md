@@ -151,8 +151,8 @@ per value (`redact_value_word`). Every pattern must be listed in `docs/guide.md`
 unless `--keep-cmdline` — a `.gpvr` is made to be shared, so redaction is never relied on.
 
 MSRV is **1.95**, pinned once at the workspace root (`[workspace.package] rust-version`) and
-inherited by every crate — forced by libsqlite3-sys 0.38 (rusqlite 0.40, bundled) using
-`cfg_select!`, stable since 1.95. The CI test matrix builds on stable; a separate `msrv` job
+inherited by every crate — forced by libsqlite3-sys 0.39 (rusqlite 0.41, bundled — the
+SQLite 3.54 fix for RUSTSEC-2026-0459) using `cfg_select!`, stable since 1.95. The CI test matrix builds on stable; a separate `msrv` job
 runs `cargo +1.95.0 check --workspace --all-targets --locked` (still check locally before
 dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented_unsafe_blocks)]`
 (history and gui `forbid(unsafe_code)` outside tests) — every `unsafe` needs `// SAFETY:`.

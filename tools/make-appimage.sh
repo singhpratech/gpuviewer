@@ -134,7 +134,7 @@ else
   desktop_body='[Desktop Entry]
 Type=Application
 Name=gpuviewer
-Comment=GPU flight recorder
+Comment=GPU task manager that remembers, in the terminal: history, narrated events, per-process telemetry
 Exec=gpuviewer
 Icon=gpuviewer
 Terminal=true

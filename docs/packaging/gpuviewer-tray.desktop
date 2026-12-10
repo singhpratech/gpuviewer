@@ -5,7 +5,7 @@
 Type=Application
 Name=gpuviewer tray
 GenericName=GPU Recorder
-Comment=Keep the gpuviewer flight recorder running in the background
+Comment=Keep the GPU task manager that remembers recording in the background
 Exec=gpuviewer-tray
 Icon=gpuviewer
 Terminal=false

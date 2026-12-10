@@ -1,0 +1,9 @@
+# Issue labels this repository's templates file under — created/updated from here by
+# .github/workflows/labels.yml (on push to main and by hand). Tab-separated:
+# name<TAB>color (hex, no #)<TAB>description. Every `labels:` entry in
+# .github/ISSUE_TEMPLATE/*.yml must appear here (pinned by crates/tui/tests/packaging.rs
+# `every_issue_template_label_is_created_by_the_repo`): an issue form that names a label
+# the repository lacks files its issues unlabeled, silently.
+bug	d73a4a	Something isn't working
+enhancement	a2eeef	New feature or request
+hardware-report	1d76db	gpuviewer doctor output from real hardware (moves a platform toward verified)

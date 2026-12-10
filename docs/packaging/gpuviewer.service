@@ -30,7 +30,7 @@
 # do not expand $PATH in ExecStart.
 
 [Unit]
-Description=gpuviewer — GPU flight recorder (headless recording)
+Description=gpuviewer — the GPU task manager that remembers (headless recording)
 Documentation=https://github.com/singhpratech/gpuviewer
 
 [Service]
