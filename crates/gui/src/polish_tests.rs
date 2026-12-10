@@ -172,3 +172,73 @@ fn an_unrecorded_window_still_says_nothing_recorded() {
         "Nothing recorded in this window"
     );
 }
+
+/// `(x, y, w, h)` of the first text exactly `needle` on screen.
+pub(crate) fn text_bounds(
+    sim: &mut iced_test::Simulator<'_, Message>,
+    needle: &str,
+) -> Option<iced::Rectangle> {
+    use iced_test::selector::Candidate;
+    let n = needle.to_string();
+    sim.find(move |c: Candidate<'_>| match c {
+        Candidate::Text {
+            content, bounds, ..
+        } if content == n.as_str() => Some(bounds),
+        _ => None,
+    })
+    .ok()
+}
+
+/// Cycle-2 grading: the end-process confirm was as wide as the window (a Fill spacer in
+/// its wrapping button row defeated `max_width`), its content in the left ~520 px and
+/// "Cancel" alone on a line above the signals. It is now a centred 520 px dialog with
+/// Cancel on the signals' row — and still fits a 320 px window.
+#[test]
+fn the_end_process_confirm_is_a_centred_dialog() {
+    use crate::view::procs::{confirm_width, signal_items, signal_words, CONFIRM_W};
+    use gpuviewer_core::proc_signal::Sig;
+    for (w, h) in [(1440.0f32, 980.0f32), (320.0, 240.0)] {
+        let mut app = fresh_app();
+        app.win_w = w;
+        app.kill = Some(crate::app::KillAsk {
+            key: crate::ledger::ProcKey {
+                dev: gpuviewer_core::DeviceId("0000:01:00.0".into()),
+                pid: 4242,
+                first_seen_ms: 1,
+            },
+            pid: 4242,
+            name: "python".into(),
+            user: Some("alice".into()),
+            start_ms: Some(1),
+            sig: Sig::Term,
+        });
+        let mut sim = crate::snapshots::simulator((w, h), crate::view::view(&app));
+        let title = text_bounds(&mut sim, "End this process?").expect("the title");
+        let cancel = text_bounds(&mut sim, "Cancel").expect("Cancel");
+        let dw = confirm_width(w);
+        // Centred: the content starts where a centred `dw` box would (± the padding).
+        let left = (w - dw) / 2.0;
+        assert!(
+            (title.x - left).abs() <= 24.0,
+            "{w}: the dialog is centred (title at {}, box from {left})",
+            title.x
+        );
+        if w > 1000.0 {
+            assert_eq!(dw, CONFIRM_W);
+            // Cancel shares the signals' row.
+            let (_, sig) = signal_items()[0];
+            let b = text_bounds(&mut sim, signal_words(sig).2).expect("a signal button");
+            assert!(
+                (b.y - cancel.y).abs() < 2.0,
+                "Cancel ({}) on the signals' row ({})",
+                cancel.y,
+                b.y
+            );
+            assert!(cancel.x < b.x, "Cancel first");
+        }
+        assert!(
+            cancel.x + cancel.width <= left + dw + 1.0,
+            "inside the dialog"
+        );
+    }
+}

@@ -681,13 +681,12 @@ pub fn confirm<'a>(app: &'a App, a: &crate::app::KillAsk) -> El<'a> {
         ),
         t(what, 13.0, pal.muted),
         t(guard_words(a.pid, a.start_ms.is_some()), 12.0, pal.muted),
-        row![
-            button(t("Cancel", 13.0, pal.text))
-                .padding([8, 14])
-                .style(pal.ghost())
-                .on_press(Message::CloseOverlay),
-            Space::new().width(Length::Fill),
-        ]
+        // One row: Cancel, then the signals. (A Fill spacer here made the wrapping row,
+        // and with it the whole dialog, as wide as the window — Cancel alone on a line.)
+        row![button(t("Cancel", 13.0, pal.text))
+            .padding([8, 14])
+            .style(pal.ghost())
+            .on_press(Message::CloseOverlay)]
         .extend(
             signal_items()
                 .into_iter()
@@ -706,9 +705,18 @@ pub fn confirm<'a>(app: &'a App, a: &crate::app::KillAsk) -> El<'a> {
         ),
     ]
     .spacing(12)
-    .max_width(520)
+    .width(confirm_width(app.layout_width()))
     .into()
 }
+
+/// The confirm dialog's width for a window `win_w` layout px wide: 520, less on a window
+/// too narrow for it (the modal's margins and padding stay on screen).
+pub fn confirm_width(win_w: f32) -> f32 {
+    (win_w - 88.0).clamp(160.0, CONFIRM_W)
+}
+
+/// The confirm dialog's content width on a roomy window.
+pub const CONFIRM_W: f32 = 520.0;
 
 /// What runs before anything is sent, stated for THIS row and OS: the start-time check
 /// only when the row knew the start time (Windows/macOS rows carry it since 0.3.0; a
