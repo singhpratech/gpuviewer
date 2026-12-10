@@ -194,8 +194,9 @@
 
   /* ================================================================
      SIGNATURE: the recorder strip.
-     Eight hours of a night that already happened. Drag the orange
-     playhead; the card below reads back what was recorded there.
+     An illustration (labeled in its header): eight simulated hours.
+     Drag the orange playhead; the card below reads back the event
+     there, worded the way gpuviewer narrates it.
      ================================================================ */
   .recorder {
     background: var(--plate);
@@ -210,16 +211,7 @@
     font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.12em; text-transform: uppercase;
     color: var(--ink-3);
   }
-  .rec-head .live { display: inline-flex; align-items: center; gap: 0.42rem; color: var(--play); }
-  .rec-head .live .dot {
-    width: 6px; height: 6px; border-radius: 50%; background: var(--play);
-    animation: blip 2.4s ease-out infinite;
-  }
-  @keyframes blip {
-    0%   { box-shadow: 0 0 0 0 color-mix(in srgb, var(--play) 55%, transparent); }
-    70%  { box-shadow: 0 0 0 8px transparent; }
-    100% { box-shadow: 0 0 0 0 transparent; }
-  }
+  .rec-head .illus { color: var(--play); }
   .rec-head .spacer { margin-left: auto; }
 
   .rec-strip { position: relative; padding: 0.4rem 0 0; cursor: ew-resize; touch-action: pan-y; }
@@ -421,14 +413,14 @@
     <!-- ============ SIGNATURE ELEMENT ============ -->
     <div class="recorder" id="recorder">
       <div class="rec-head">
-        <span class="live"><span class="dot"></span> Recording</span>
+        <span class="illus">Illustration — a simulated night, not a recording</span>
         <span>GPU0 · RTX 4090</span>
         <span class="spacer"></span>
-        <span id="rec-span">8h recorded</span>
+        <span id="rec-span">22:00–06:00</span>
       </div>
 
       <div class="rec-strip" id="strip" role="slider" tabindex="0"
-           aria-label="Scrub the recorded night"
+           aria-label="Scrub the simulated night"
            aria-valuemin="0" aria-valuemax="480" aria-valuenow="254" aria-valuetext="02:14">
         <svg id="tape" viewBox="0 0 960 190" preserveAspectRatio="none" aria-hidden="true">
           <defs>
@@ -459,7 +451,9 @@
           <span>22:00</span><span>00:00</span><span>02:00</span><span>04:00</span><span>06:00</span>
         </div>
       </div>
-      <p class="rec-hint">Drag the playhead, click an event tick, or use <kbd>←</kbd> <kbd>→</kbd></p>
+      <p class="rec-hint">Drag the playhead, click an event tick, or use <kbd>←</kbd> <kbd>→</kbd>.
+        The night is made up; each line below is worded exactly the way gpuviewer narrates
+        that event.</p>
 
       <div class="readout" aria-live="polite">
         <div class="readout-top">
@@ -467,8 +461,8 @@
           <span class="tag fact" id="r-tag">Fact</span>
           <span class="kindname" id="r-kind">throttle_start</span>
         </div>
-        <p class="title" id="r-title">GPU0 throttling — thermal</p>
-        <p class="evidence" id="r-ev">clocks 2610 → 1725 MHz · temp 84 °C (slowdown 83 °C) · NVML clocks-event bitmask: SW_THERMAL_SLOWDOWN</p>
+        <p class="title" id="r-title">GPU0 began throttling (thermal) — clocks 2610→1725 MHz</p>
+        <p class="evidence" id="r-ev">throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 83°C slowdown threshold</p>
       </div>
     </div>
 
@@ -880,29 +874,35 @@ gpuviewer/main/install.ps1 | iex</pre>
 (function () {
   'use strict';
 
-  // ---- The recorded night ------------------------------------------------
-  // 22:00 -> 06:00, in minutes from the start of the window.
+  // ---- The simulated night ----------------------------------------------
+  // An ILLUSTRATION, labeled as one in the card's header: no GPU recorded this. Every
+  // title/evidence below is written in the exact shape gpuviewer's narration produces
+  // for that kind (crates/core/src/events/*.rs, crates/tui/src/collector/narrate.rs),
+  // with numbers that agree with each other the way the product computes them — e.g.
+  // the VRAM ETA is (total − used) / slope: (24.0 − 21.4) GiB / 41 MiB/min ≈ 65 min.
+  // crates/tui/tests/packaging.rs (site_and_draft_narrations_are_gpuviewers_own_words)
+  // pins both. 22:00 -> 06:00, in minutes from the start of the window.
   var SPAN = 480;
 
   var EVENTS = [
-    { t:   4, kind: 'recording_started', conf: 'fact',   title: 'Recording started — gpuviewer 0.3.0',
-      ev: 'interval 1.0s · backends: nvml (1 device) · db ~/.local/share/gpuviewer/history.db' },
+    { t:   4, kind: 'recording_started', conf: 'fact',   title: 'recording started — gpuviewer 0.3.0',
+      ev: 'gpuviewer 0.3.0; interval 1.0s; backends: nvidia (1 device); db history.db' },
     { t: 150, kind: 'power_limit_changed', conf: 'fact', title: 'GPU0 power limit lowered 450→350 W',
-      ev: 'enforced power limit read 450000 mW, now 350000 mW · drawing 431 W at the change · who changed it is not claimed' },
-    { t: 218, kind: 'process_attached',  conf: 'fact',   title: 'python (pid 4521) attached — 19.2 GiB',
-      ev: 'compute context on GPU0 · first seen 01:38:07 · 19.2 GiB of 24.0 GiB' },
-    { t: 254, kind: 'throttle_start',    conf: 'fact',   title: 'GPU0 throttling — thermal',
-      ev: 'clocks 2610 → 1725 MHz · temp 84 °C (slowdown 83 °C) · NVML clocks-event bitmask: SW_THERMAL_SLOWDOWN' },
-    { t: 291, kind: 'throttle_end',      conf: 'fact',   title: 'Throttling ended — clocks recovered',
-      ev: 'held 37m02s · clocks back to 2540 MHz (97% of pre-throttle) · temp 79 °C' },
-    { t: 296, kind: 'pcie_link_degraded', conf: 'likely', title: 'GPU0 PCIe link likely degraded — Gen1 x16 under load (supports Gen4)',
-      ev: 'link generation at or below Gen1 for 1m00s while util averaged 94% (≥50% every tick) · reported maximum Gen4 · links slow down at idle by design, so only a busy GPU is judged; a riser or a loose seat are common causes' },
-    { t: 302, kind: 'vram_pressure',     conf: 'likely', title: 'VRAM likely to run out in ~26 min',
-      ev: '21.4 GiB of 24.0 GiB (89%) climbing 41 MiB/min over the last 3m · largest holder python (pid 4521), 19.2 GiB · trend, not a reservation — an allocator flush would reset it' },
-    { t: 401, kind: 'idle_gap',          conf: 'likely', title: 'GPU likely starved for 4m12s — dataloader stall',
-      ev: 'util fell below 10% for 4m12s after 46m above 50% · python (pid 4521) held 19.2 GiB throughout and its CPU stayed at 780% of one core · consistent with input-pipeline starvation, not a finished job' },
-    { t: 432, kind: 'process_exited',    conf: 'fact',   title: 'python (pid 4521) exited — freed 19.2 GiB',
-      ev: 'ran 3h14m · VRAM 21.4 → 0.6 GiB · no further compute contexts on GPU0' }
+      ev: 'enforced power limit read 450000 mW, now 350000 mW; drawing 431 W at the change' },
+    { t: 218, kind: 'process_attached',  conf: 'fact',   title: 'python (pid 4521) attached to GPU0, using 19.2 GiB',
+      ev: 'new compute client in process list' },
+    { t: 254, kind: 'throttle_start',    conf: 'fact',   title: 'GPU0 began throttling (thermal) — clocks 2610→1725 MHz',
+      ev: 'throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 83°C slowdown threshold' },
+    { t: 291, kind: 'throttle_end',      conf: 'fact',   title: 'GPU0 stopped throttling after 37m 0s',
+      ev: 'throttle bits cleared; clocks recovered to 2540 MHz under load' },
+    { t: 296, kind: 'pcie_link_degraded', conf: 'likely', title: 'GPU0 PCIe link likely degraded — Gen1 x16 under load for 1m 0s (supports Gen4)',
+      ev: 'link generation at or below Gen1 for 1m 0s while device util averaged 94% (≥50% every tick); reported maximum Gen4 (width x16 reported max, not judged). Links slow down at idle by design, so only a busy GPU is judged; a riser, a loose seat, or signal integrity are common causes' },
+    { t: 302, kind: 'vram_pressure',     conf: 'likely', title: 'GPU0 VRAM 89% and climbing ~41 MiB/min — likely full in ~65 min (largest holder: python pid 4521)',
+      ev: 'used 21.4 GiB/24.0 GiB (89.2%); slope +41 MiB/min over last 3.0 min (linear extrapolation)' },
+    { t: 401, kind: 'idle_gap',          conf: 'likely', title: 'GPU0 sat idle 4m 12s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall',
+      ev: 'util 94% → mean 3.1% over 4m 12s (1796877408000..1796877660000 ms); python (pid 4521) held 20.8 GiB (its own util peaked at 97% before the gap) for the whole gap' },
+    { t: 432, kind: 'process_exited',    conf: 'fact',   title: 'python (pid 4521) left GPU0, freeing 20.8 GiB',
+      ev: 'pid 4521 no longer in process list; last seen holding 20.8 GiB' }
   ];
 
   var strip  = document.getElementById('strip');
@@ -913,8 +913,8 @@ gpuviewer/main/install.ps1 | iex</pre>
   var pArea  = document.getElementById('area');
   var W = 960, TOP = 8, BOT = 140;
 
-  // ---- Trace: a night that actually happened -----------------------------
-  // Deterministic — the same night on every load, because it is a recording.
+  // ---- Trace: the simulated night's utilization ---------------------------
+  // Deterministic (seeded), so every visitor sees the same illustration.
   function seeded(i) { var x = Math.sin(i * 12.9898) * 43758.5453; return x - Math.floor(x); }
 
   function utilAt(m) {
@@ -923,8 +923,8 @@ gpuviewer/main/install.ps1 | iex</pre>
     else if (m < 218)       u = 88 + seeded(m) * 9;           // warm-up job
     else if (m < 254)       u = 94 + seeded(m) * 5;           // the big run, healthy
     else if (m < 291)       u = 71 + seeded(m) * 7;           // throttled: work continues, slower
-    else if (m < 397)       u = 93 + seeded(m) * 6;           // recovered
-    else if (m < 409)       u = 3 + seeded(m) * 6;            // the stall
+    else if (m < 396.8)     u = 93 + seeded(m) * 6;           // recovered
+    else if (m < 401)       u = 1 + seeded(m) * 4;            // the stall (4m 12s)
     else if (m < 432)       u = 91 + seeded(m) * 7;           // back
     else                    u = 2 + seeded(m) * 3;            // process gone
     return Math.max(0, Math.min(100, u));
@@ -988,13 +988,13 @@ gpuviewer/main/install.ps1 | iex</pre>
     for (var i = 0; i < EVENTS.length; i++) if (EVENTS[i].t <= at) cur = EVENTS[i];
 
     strip.setAttribute('aria-valuenow', at);
-    strip.setAttribute('aria-valuetext', clock(at) + (cur ? ' — ' + cur.title : ' — nothing recorded yet'));
+    strip.setAttribute('aria-valuetext', clock(at) + (cur ? ' — ' + cur.title : ' — no event yet'));
 
     if (!cur) {
       elTag.className = 'tag fact'; elTag.textContent = 'Fact';
       elKind.textContent = '—';
-      elTitle.textContent = 'Nothing recorded yet at this point';
-      elEv.textContent = 'The window opens at 22:00; the recorder started at 22:04.';
+      elTitle.textContent = 'No event yet at this point';
+      elEv.textContent = 'The window opens at 22:00; the simulated recording starts at 22:04.';
       return;
     }
     elTag.className = 'tag ' + cur.conf;

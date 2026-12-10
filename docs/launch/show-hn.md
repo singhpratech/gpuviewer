@@ -17,9 +17,10 @@ show you the GPU as it is *now*.
 While it is open, gpuviewer records the GPUs and the processes on them to a local SQLite
 file (10-second rollups for 48 hours, 1-minute rollups and events for 30 days), and turns
 what it sees into events in plain English: "GPU0 began throttling (thermal) — clocks
-2520→1815 MHz", "VRAM 92% and climbing — likely full in ~8 min", "sat idle 47s while
-python stayed attached — likely a dataloader or checkpoint stall". Then you scroll back to
-the moment and see the charts, the processes and the story as they were.
+2520→1815 MHz", "GPU0 VRAM 92% and climbing ~270 MiB/min — likely full in ~8 min",
+"GPU0 sat idle 47s while python (pid 4521) stayed attached — likely a dataloader or
+checkpoint stall". Then you scroll back to the moment and see the charts, the processes
+and the story as they were.
 
 Some choices that might interest people here:
 
