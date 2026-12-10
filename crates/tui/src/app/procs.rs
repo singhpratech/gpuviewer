@@ -226,7 +226,7 @@ impl App {
                     );
                 }
                 self.collector.shared.lock().unwrap().ledger.note_signal(
-                    t.key.dev,
+                    &t.key.dev,
                     t.key.pid,
                     now_ms(),
                     sig.delivered_name(),

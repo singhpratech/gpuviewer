@@ -145,7 +145,7 @@ impl Session {
                 sh.history.push_sample(id, s.clone());
                 sh.latest[i] = Some(s.clone());
                 sh.processes[i] = procs.clone();
-                sh.ledger.observe(i, s, procs);
+                sh.ledger.observe(&i, s, procs);
             }
             sh.history.push_events(events);
             // Simulated host readings: a --mock session would show THIS machine's.

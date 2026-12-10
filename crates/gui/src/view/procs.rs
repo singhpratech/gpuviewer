@@ -138,7 +138,11 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
         };
         running = devs.iter().map(|(_, x)| led.running(&x.id).count()).sum();
         exited = led.exited().filter(|e| on(&e.rec.dev)).count();
-        dropped = led.exited_dropped();
+        // Per device, like the TUI: the shown GPUs' own overflow, not every GPU's.
+        dropped = devs
+            .iter()
+            .map(|(_, x)| led.exited_dropped(Some(&x.id)))
+            .sum();
         match app.proc_tab {
             ProcTab::Running => {
                 for (r, real) in devs

@@ -592,7 +592,7 @@ impl ProcView {
         let exited_older = if self.all_gpus {
             shared.ledger.exited_dropped(None)
         } else {
-            shared.ledger.exited_dropped(Some(selected))
+            shared.ledger.exited_dropped(Some(&selected))
         };
         let (exited, exited_hidden) = if self.show_exited {
             (exited, 0)
@@ -638,12 +638,12 @@ pub fn live_detail(shared: &Shared, key: ProcKey) -> Option<ProcDetail> {
     let info = shared.infos.get(key.dev);
     let mem_total = info.and_then(|i| i.mem_total_bytes);
     let (mut d, sample) = if key.gone_ms.is_none() {
-        if let Some(rec) = ledger.live(key.dev, key.pid) {
+        if let Some(rec) = ledger.live(&key.dev, key.pid) {
             Some((
                 ProcDetail::from_record(ProcRow::from_sample(key.dev, &rec.sample), rec),
                 &rec.sample,
             ))
-        } else if let Some(e) = ledger.exited_one(key.dev, key.pid, None) {
+        } else if let Some(e) = ledger.exited_one(&key.dev, key.pid, None) {
             Some((
                 ProcDetail::from_record(ProcRow::from_exited(e), &e.rec),
                 &e.rec.sample,
@@ -661,7 +661,7 @@ pub fn live_detail(shared: &Shared, key: ProcKey) -> Option<ProcDetail> {
                 })
         }
     } else {
-        ledger.exited_one(key.dev, key.pid, key.gone_ms).map(|e| {
+        ledger.exited_one(&key.dev, key.pid, key.gone_ms).map(|e| {
             (
                 ProcDetail::from_record(ProcRow::from_exited(e), &e.rec),
                 &e.rec.sample,

@@ -143,7 +143,7 @@ pub enum ChildRecording {
     Stopped,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LiveModel {
     pub devices: Vec<Device>,
     /// Newest last.
@@ -162,6 +162,26 @@ pub struct LiveModel {
     pub frames: u64,
     pub ledger: Ledger,
     pub child_recording: ChildRecording,
+}
+
+impl Default for LiveModel {
+    fn default() -> Self {
+        Self {
+            devices: Vec::new(),
+            events: VecDeque::new(),
+            events_dropped: 0,
+            host: None,
+            last_frame_ms: None,
+            deltas: VecDeque::new(),
+            announced_cadence_ms: None,
+            frames: 0,
+            // No per-process sparkline series: no GUI view draws them (the process record
+            // reads the recording), and at the documented scale they were the GUI's
+            // largest allocation.
+            ledger: Ledger::default().without_series(),
+            child_recording: ChildRecording::default(),
+        }
+    }
 }
 
 impl LiveModel {

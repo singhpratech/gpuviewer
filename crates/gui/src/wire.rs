@@ -97,10 +97,49 @@ pub enum Line {
     Ignored,
 }
 
+/// The routing keys of a line, everything else skipped.
+#[derive(Deserialize)]
+struct Envelope {
+    #[serde(default)]
+    v: Option<u64>,
+    #[serde(default, rename = "type")]
+    ty: Option<String>,
+}
+
 /// Route and decode one NDJSON line. Never panics, never errors: anything that is not a
 /// v1 frame or a known v1 event is [`Line::Ignored`].
 pub fn parse_line(line: &str) -> Line {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+    let line = line.trim();
+    // Fast path: one cheap routing pass (every other key skipped by the tokenizer,
+    // nothing materialized), then a direct typed decode. At the documented scale a frame
+    // is ~42 MB, and building a `Value` tree first and converting it (`from_value`)
+    // doubled the decode on the window's update path. Anything the fast path refuses
+    // (a duplicated key, a wrong-typed `v`) takes the original `Value` route below, so
+    // the fast path never rejects a line the loose route would accept.
+    if let Ok(env) = serde_json::from_str::<Envelope>(line) {
+        if env.v != Some(1) {
+            return Line::Ignored;
+        }
+        match env.ty.as_deref() {
+            Some("frame") => {
+                if let Ok(f) = serde_json::from_str::<Frame>(line) {
+                    return Line::Frame(Box::new(f));
+                }
+            }
+            Some("event") => {
+                if let Ok(e) = serde_json::from_str::<Event>(line) {
+                    return Line::Event(Box::new(e));
+                }
+            }
+            _ => return Line::Ignored,
+        }
+    }
+    parse_via_value(line)
+}
+
+/// The loose route: a `Value` tree first, then the typed decode.
+fn parse_via_value(line: &str) -> Line {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
         return Line::Ignored;
     };
     if v.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
@@ -317,7 +356,14 @@ mod tests {
                 }
             }
             let line: String = t.into_iter().collect();
-            match parse_line(&line) {
+            // Differential: whatever the loose `Value` route decodes, the fast path
+            // decodes identically (it may additionally accept an out-of-range number
+            // in a key nobody reads).
+            let (fast, loose) = (parse_line(&line), parse_via_value(line.trim()));
+            if !matches!(loose, Line::Ignored) {
+                assert_eq!(format!("{fast:?}"), format!("{loose:?}"), "{line:?}");
+            }
+            match fast {
                 Line::Frame(f) => m.fold_frame(*f),
                 Line::Event(e) => m.fold_event(*e),
                 Line::Ignored => {}

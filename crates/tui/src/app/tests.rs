@@ -2046,7 +2046,7 @@ fn process_selection_is_stable_by_pid_across_ticks() {
             ts_ms: ts,
             ..Default::default()
         };
-        sh.ledger.observe(0, &s, &procs);
+        sh.ledger.observe(&0, &s, &procs);
         sh.processes[0] = procs;
     };
     tick(
@@ -2211,7 +2211,7 @@ fn exited_section_is_capped_with_plus_n_older() {
     let app = App::new(test_collector(None));
     {
         let mut sh = app.collector.shared.lock().unwrap();
-        let n = crate::proc_ledger::EXITED_CAP as u32 + 3;
+        let n = gpuviewer_core::session::EXITED_CAP as u32 + 3;
         for pid in 0..n {
             let ts = 1_000 + pid as u64 * 2_000;
             let s = |ts_ms| DynamicSample {
@@ -2219,12 +2219,12 @@ fn exited_section_is_capped_with_plus_n_older() {
                 ..Default::default()
             };
             sh.ledger
-                .observe(0, &s(ts), &[gpu_proc(pid + 100, "short", 1, 1.0)]);
-            sh.ledger.observe(0, &s(ts + 1_000), &[]);
+                .observe(&0, &s(ts), &[gpu_proc(pid + 100, "short", 1, 1.0)]);
+            sh.ledger.observe(&0, &s(ts + 1_000), &[]);
         }
     }
     let rows = app.proc_rows();
-    assert_eq!(rows.exited.len(), crate::proc_ledger::EXITED_CAP);
+    assert_eq!(rows.exited.len(), gpuviewer_core::session::EXITED_CAP);
     assert_eq!(rows.exited_older, 3);
     let screen = draw(&app);
     assert!(screen.contains("+3 older"), "{screen}");
@@ -2280,7 +2280,7 @@ fn popup_opens_consumes_keys_and_esc_closes_it() {
                 power_mw: Some(360_000),
                 ..Default::default()
             };
-            sh.ledger.observe(0, &s, &procs);
+            sh.ledger.observe(&0, &s, &procs);
         }
         sh.processes[0] = procs;
     }
@@ -2326,7 +2326,7 @@ fn popup_energy_is_a_dash_when_power_is_unobservable() {
                 ts_ms: 1_000 + i * 1_000,
                 ..Default::default()
             };
-            sh.ledger.observe(0, &s, &procs);
+            sh.ledger.observe(&0, &s, &procs);
         }
         sh.processes[0] = procs;
     }
@@ -2351,7 +2351,7 @@ fn popup_enter_jumps_to_replay_at_first_seen() {
                 ts_ms: ts,
                 ..Default::default()
             };
-            sh.ledger.observe(0, &s, &procs);
+            sh.ledger.observe(&0, &s, &procs);
         }
         sh.processes[0] = procs;
     }
@@ -2418,7 +2418,7 @@ fn collector_thread_feeds_the_process_ledger() {
             let sh = collector.shared.lock().unwrap();
             if sh.tick_seq >= 2 && !sh.processes[0].is_empty() {
                 for p in &sh.processes[0] {
-                    let rec = sh.ledger.live(0, p.pid).expect("ledger record");
+                    let rec = sh.ledger.live(&0, p.pid).expect("ledger record");
                     assert!(rec.before_session || rec.first_seen_ms > 0);
                     assert!(!rec.series.is_empty());
                 }
@@ -2499,7 +2499,7 @@ fn ledger_frame(app: &App, procs: Vec<ProcessSample>) {
         ts_ms: gpuviewer_core::now_ms(),
         ..Default::default()
     };
-    sh.ledger.observe(0, &s, &procs);
+    sh.ledger.observe(&0, &s, &procs);
     sh.processes[0] = procs;
 }
 
@@ -2625,7 +2625,7 @@ fn more_signals_pause_and_resume_and_are_narrated() {
         let sh = app.collector.shared.lock().unwrap();
         let names: Vec<&str> = sh
             .ledger
-            .live(0, pid)
+            .live(&0, pid)
             .unwrap()
             .signals
             .iter()

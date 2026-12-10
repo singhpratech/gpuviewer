@@ -173,14 +173,19 @@ reason — all of it is calls into OS interfaces, none is a performance trick:
 | where | what the unsafe is for |
 |---|---|
 | `core/src/apple/{cf,ioreport,iokit}.rs` | CoreFoundation, IOKit and the private `libIOReport` (via `dlopen2`): raw CF pointers, Get/Create-rule ownership, one `Send` impl for the IOReport sampler |
-| `core/src/wddm.rs`, `wddm/{pdh,adapters}.rs` | Windows PDH counters, DXGI adapter enumeration, D3DKMT queries, `OpenProcess`/`QueryFullProcessImageNameW` |
+| `core/src/wddm.rs`, `core/src/wddm/{pdh,adapters}.rs` | Windows PDH counters, DXGI adapter enumeration, D3DKMT queries, `OpenProcess`/`QueryFullProcessImageNameW` |
 | `core/src/nvidia.rs` | one call: `nvmlDeviceGetRemappedRows` through its raw symbol (nvml-wrapper exposes no safe wrapper) |
 | `core/src/proc_signal.rs` | `pidfd_open`/`pidfd_send_signal`/`kill`, `getpid`/`geteuid`, macOS `proc_pidinfo` for the start-time identity check (the TUI `K` / GUI end-process path) |
 | `core/src/proc_meta.rs` | `sysconf(_SC_PAGESIZE)`, `sysconf(_SC_CLK_TCK)` |
+| `core/src/proc_env.rs` | `geteuid`: a process's environment is read only when its owner is the caller (the `e` environment view) |
 | `ipc/src/{unix,win}.rs` | `geteuid`, the socket peer-uid query, Windows SID/ACL and pipe-owner checks |
 | `tray/src/{endpoint,autostart,supervisor}.rs` | the Windows named pipe (owner+DACL, overlapped writes), the HKCU Run key, sending SIGTERM to the child |
-| `tui/src/{signals.rs,app/run.rs}` | signal-hook handler registration (SIGTERM/SIGINT/SIGHUP/SIGXFSZ), writing the terminal-restore sequence to fd 1 from the second-signal exit, `poll(2)` on stdin, `isatty` |
-| tests only | `core/tests/nvml_stub/stub.rs` (the C-ABI NVML stub), `history/src/tests.rs` (env vars), `tui/tests/launch_artifacts.rs` (a pty pair and `setrlimit` for the hang-up and `ulimit -f` tests) |
+| `tui/src/{signals,app/run}.rs` | signal-hook handler registration (SIGTERM/SIGINT/SIGHUP/SIGXFSZ), writing the terminal-restore sequence to fd 1 from the second-signal exit, `poll(2)` on stdin, `isatty` |
+| `tui/src/doctor.rs` | glibc's `gnu_get_libc_version` and reading its static C string (`CStr::from_ptr`) for the `doctor` platform line |
+| tests and examples only | `core/tests/nvml_stub/stub.rs` (the C-ABI NVML stub), `core/src/apple/tests.rs` (CF objects handed to the parser), `core/examples/macos_probe.rs` (the manual IOReport/IOKit capture), `history/src/tests.rs` (env vars), `tui/tests/launch_artifacts.rs` (a pty pair and `setrlimit` for the hang-up and `ulimit -f` tests) |
+
+`crates/tui/tests/code_quality.rs` fails when a file gains `unsafe` without a row here,
+or a row names a file that no longer has any.
 
 ## How it is tested
 

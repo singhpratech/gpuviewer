@@ -157,7 +157,7 @@ fn scale_16_gpus_x_5000_processes() {
     );
     assert_eq!(engine.recorder.is_some(), persist);
     let mut worst_at = 0;
-    let mut ledger = crate::proc_ledger::ProcLedger::new(DEVICES);
+    let mut ledger = crate::proc_ledger::ProcLedger::default();
     let rss0 = rss_bytes().unwrap_or(0);
     let (mut worst_tick, mut worst_fold) = (Duration::ZERO, Duration::ZERO);
     let mut rss_at_window = 0;
@@ -172,7 +172,7 @@ fn scale_16_gpus_x_5000_processes() {
         let t1 = Instant::now();
         for (i, fd) in frame.devices.iter().enumerate() {
             if let (Some(s), Some(p)) = (&fd.sample, &fd.processes) {
-                ledger.observe(i, s, p);
+                ledger.observe(&i, s, p);
             }
         }
         let fold_dur = t1.elapsed();
