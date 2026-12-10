@@ -207,7 +207,8 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
 - `crates/ipc` — the tray⇄GUI contract both sides compile from ONE source (it used to be
   mirrored, pinned by text-comparing tests): `TAGLINE` (every `--help`'s first line),
   `ALREADY_RUNNING_EXIT`, endpoint/lock/pid/launch-log naming, `state_dir`
-  (`$XDG_RUNTIME_DIR/gpuviewer` else `<tmp>/gpuviewer-<uid>`), `prepare_private_dir` (0700;
+  (`$XDG_RUNTIME_DIR/gpuviewer` else `<tmp>/gpuviewer-<uid>`; a squatted tmp path →
+  `<data dir>/gpuviewer/run`, `resolve_state_dir`), `prepare_private_dir` (0700;
   refuses a foreign-owned or non-directory path, tightens our own), `open_private_file`
   (`Access::{Lock,Replace,Read}` — O_NOFOLLOW, 0600, owner check, truncate only after the
   check), `euid`/`peer_uid` (unix), the Windows SID owner check, the `Hello` handshake,
@@ -412,7 +413,7 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   flag, remote clients rejected; the GUI checks the pipe owner SID at Identification QoS.
   The stream carries process names and (redacted) command lines — never widen access.
 - **Stop marks and the writer thread.** The tray stops the endpoint AFTER its child exits,
-  so `recording_stopped` is the last line every viewer sees; over-long (>1 MiB) and non-v1
+  so `recording_stopped` is the last line every viewer sees; over-long (>64 MiB) and non-v1
   lines are never forwarded. `Engine::finish` flushes then `sync`s the writer for up to
   `WRITER_DRAIN_GRACE` (30 s) ONCE; if that times out the mark says "writer still busy",
   finish does not wait again, and `BackgroundRecorder::drop` waits only
@@ -639,7 +640,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   covered there. `src/torture.rs` (cfg(test)) renders every surface at 1×1…220×70 with
   0/1/3/16 devices and mashes 100k seeded keys and mouse events against mode invariants.
 - The tray (`crates/tray`; per-OS counts in ci.yml's floor table; the child's stdout/stderr
-  lines are capped at `MAX_LINE_BYTES` = 1 MiB — longer ones are discarded with a note and
+  lines are capped at `MAX_LINE_BYTES` = 64 MiB (a 16 GPU × 5,000 process frame is ~42 MB) — longer ones are discarded with a note and
   never forwarded to viewers): tooltip honesty,
   terminal order, autostart files + the AppImage `--tray` entry, single-instance lock,
   NDJSON folding, icon pixels, broadcast fan-out (0/1/3 viewers, slow viewer dropped,

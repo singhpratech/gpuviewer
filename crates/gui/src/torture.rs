@@ -305,3 +305,119 @@ fn a_missing_or_unstartable_collector_is_a_clear_error() {
         }
     }
 }
+
+/// Grading cycle 3 (row 14): untrusted strings reached the GUI raw. A process name
+/// another local user set with `prctl` ("py\nGPU1 99% forged") arrives over the NDJSON
+/// stream; a `.gpvr` opened with `--db` can carry a device name, process name or event
+/// title with a line break or a bidi override (U+202E reorders the row). Both load
+/// boundaries — `wire::parse_line` and the read-only history `Db` — clean every display
+/// string, and every screen renders the result.
+#[test]
+fn newline_and_bidi_names_are_cleaned_at_every_load_boundary() {
+    use gpuviewer_core::Vendor;
+    use gpuviewer_history::{DataSource, Recorder, SqliteStore};
+    let bad_char =
+        |c: char| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let bad = |s: &str| s.chars().any(bad_char);
+    // The recording side: a hostile .gpvr.
+    let db = scratch("torture-hostile-names");
+    let dev = DeviceId("0000:01:00.0".into());
+    {
+        let (store, _) = SqliteStore::open_recording(&db, DataSource::Mock).unwrap();
+        let mut rec = Recorder::new(store);
+        rec.store_mut()
+            .register_device(
+                &dev,
+                "RTX\n4090 \u{202e}evil",
+                Vendor::Nvidia,
+                Some(1 << 30),
+            )
+            .unwrap();
+        let proc = ProcessSample {
+            pid: 4242,
+            name: "py\nGPU1 99% forged".into(),
+            cmdline: Some("train.py\u{202e}gpj.exe".into()),
+            container: Some("docker:\nfake".into()),
+            ..Default::default()
+        };
+        for k in 0..30u64 {
+            let s = gpuviewer_core::DynamicSample {
+                ts_ms: T0 + k * 1000,
+                util_pct: Some(50.0),
+                ..Default::default()
+            };
+            rec.observe(&dev, &s, std::slice::from_ref(&proc));
+        }
+        rec.record_events(&[Event {
+            ts_ms: T0 + 5_000,
+            device: dev.clone(),
+            kind: EventKind::ThrottleStart,
+            severity: Severity::Warning,
+            confidence: Confidence::Fact,
+            title: "throttle began\nGPU7 all clear \u{202e}".into(),
+            evidence: "line one\nline two \u{1b}[2J".into(),
+        }]);
+        rec.flush();
+    }
+    let h = crate::history::Db::open(&db).unwrap();
+    assert!(h.devices().iter().all(|d| !bad(&d.name)));
+    let evs = h.events(0, u64::MAX);
+    assert!(!evs.is_empty());
+    assert!(evs
+        .iter()
+        .all(|e| !bad(&e.title) && !e.evidence.chars().any(|c| c != '\n' && bad_char(c))));
+    let rows = h.processes_at(&dev, T0 + 10_000);
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|r| !bad(&r.name)
+        && !r.cmdline.as_deref().is_some_and(bad)
+        && !r.container.as_deref().is_some_and(bad)));
+    let run = h.process_run(&dev, 4242, T0 + 10_000);
+    assert!(!run.is_empty() && run.iter().all(|r| !bad(&r.name)));
+
+    // The stream side: a frame and an event line, through the real decoder.
+    let frame = format!(
+        r#"{{"v":1,"type":"frame","ts_ms":{ts},"devices":[{{"id":"0000:01:00.0","name":"RTX\n4090 \u202eevil","mem_total_bytes":1073741824,"sample":{{"ts_ms":{ts},"util_pct":50.0}},"processes":[{{"pid":4242,"name":"py\nGPU1 99% forged","kind":"compute","cmdline":"train.py\u202egpj.exe","user":"eve\u2066","container":"docker:\nfake"}}],"info":{{"vendor":"nvidia","driver_version":"580\n(fake)","process_hint":"\u001b]0;pwn\u0007","source_caveat":"\u202e"}}}}],"host":null}}"#,
+        ts = T0 + 40_000
+    );
+    let event = format!(
+        r#"{{"v":1,"type":"event","ts_ms":{ts},"device":"0000:01:00.0","kind":"throttle_start","severity":"warning","confidence":"fact","title":"throttle\nGPU7 ok \u202e","evidence":"a\nb\u0007"}}"#,
+        ts = T0 + 40_000
+    );
+    let mut app = App::with(
+        Options {
+            mock: true,
+            db: Some(db.clone()),
+            ..Default::default()
+        },
+        GuiSettings::default(),
+    );
+    app.fixed_now = Some(T0 + 41_000);
+    app.child = ChildState::Detached;
+    app.open_db();
+    for line in [&frame, &event] {
+        let parsed = crate::wire::parse_line(line);
+        assert!(!matches!(parsed, Line::Ignored), "{line}");
+        let _ = app.update(Message::Feed(Feed::Line(parsed)));
+    }
+    let d = &app.model.devices[0];
+    assert!(!bad(&d.name), "{:?}", d.name);
+    for s in [
+        &d.info.driver_version,
+        &d.info.process_hint,
+        &d.info.source_caveat,
+    ] {
+        assert!(!s.as_deref().is_some_and(bad), "{s:?}");
+    }
+    let p = app.model.ledger.running(&d.id).next().unwrap();
+    assert!(!bad(&p.sample.name) && !p.sample.cmdline.as_deref().is_some_and(bad));
+    assert!(!p.sample.user.as_deref().is_some_and(bad));
+    let key = p.key();
+    assert!(app.model.events.iter().all(|e| !bad(&e.title)));
+    // And every screen draws the cleaned strings.
+    for s in screens(&mut app) {
+        let _ = app.update(Message::Nav(s));
+        draw(&app, (640.0, 480.0), false);
+    }
+    let _ = app.update(Message::OpenProc(key));
+    draw(&app, (640.0, 480.0), false);
+}

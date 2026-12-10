@@ -414,7 +414,7 @@ pub struct App {
     /// Replay/timeline may show the first-run note ([`Self::young_history_note`]);
     /// off in the file viewer — a recording is what it is.
     pub(crate) history_hint: bool,
-    /// Pins "now" for the first-run note (golden snapshots); `None` = the wall clock.
+    /// Pins the renderer's clock (goldens; read via [`App::now`]); `None` = wall clock.
     pub(crate) fixed_now: Option<u64>,
     /// The recording file this session is pinned to (`gpuviewer view`); `Some` means there
     /// is no live source behind the UI, so the app never leaves replay.

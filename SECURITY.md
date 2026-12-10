@@ -35,7 +35,11 @@ a TCP/UDP port, or phones anything home.
 ## The local IPC trust model (tray → GUI)
 
 - **Unix**: a Unix domain socket in a per-user state directory —
-  `$XDG_RUNTIME_DIR/gpuviewer`, else `<tmp>/gpuviewer-<uid>`. The directory is created
+  `$XDG_RUNTIME_DIR/gpuviewer`, else `<tmp>/gpuviewer-<uid>`. When something another
+  user planted already sits at that shared-temp path (a file, a symlink, their
+  directory), the state directory moves to your own data directory
+  (`$XDG_DATA_HOME/gpuviewer/run`, else `~/.local/share/gpuviewer/run`) instead of
+  failing — a squatter cannot stop the recorder. The directory is created
   `0700`; a pre-existing one that is not owned by you or is not a real directory (a
   symlink) is **refused**, and one of yours with group/world bits is tightened to `0700`
   before use. Every connection's peer is checked with

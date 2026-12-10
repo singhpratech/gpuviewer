@@ -148,6 +148,23 @@ fn telegram_at(rest: &str) -> Option<(usize, usize)> {
     (run >= 30).then_some((digits + 1, run))
 }
 
+/// A Twitch stream key at the start of `rest`: `live_` + a 3–15 digit channel id + `_` +
+/// a ≥20-char run. Returns `(prefix len, rest len)`: `live_` stays, the rest is the key.
+fn twitch_at(rest: &str) -> Option<(usize, usize)> {
+    let tail = rest.strip_prefix("live_")?;
+    let digits = tail
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(tail.len());
+    if !(3..=15).contains(&digits) {
+        return None;
+    }
+    let after = tail[digits..].strip_prefix('_')?;
+    let run = after
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(after.len());
+    (run >= 20).then_some((5, digits + 1 + run))
+}
+
 /// A bare JWT at the start of `rest`: three `.`-separated base64url segments, the first
 /// starting `eyJ` (a base64'd `{"`). Returns the length of the whole token. Minimum
 /// segment lengths keep an `eyJ…` that is not a JWT (a dotted file name) readable.
@@ -214,7 +231,10 @@ fn redact_vendor_tokens(word: &str) -> Option<String> {
                 prev_is_token_char = true;
                 continue;
             }
-            if let Some((plen, run)) = vendor_token_at(rest).or_else(|| telegram_at(rest)) {
+            if let Some((plen, run)) = vendor_token_at(rest)
+                .or_else(|| telegram_at(rest))
+                .or_else(|| twitch_at(rest))
+            {
                 out.push_str(&rest[..plen]);
                 out.push_str("***");
                 rest = &rest[plen + run..];
@@ -244,6 +264,19 @@ const WEBHOOK_HOSTS: &[&str] = &[
     "maker.ifttt.com",
     "api.telegram.org",
 ];
+
+/// Live-streaming URL schemes. On RTMP the LAST path segment is the stream key
+/// (`rtmp://a.rtmp.youtube.com/live2/<key>`, `rtmp://live.twitch.tv/app/<key>`): whoever
+/// holds it can broadcast on that channel — and the canonical NVENC workload is exactly
+/// `ffmpeg … -c:v h264_nvenc -f flv rtmp://…/<key>`. SRT/RIST carry it in the query
+/// (`?streamid=…`, `?passphrase=…`, `?secret=…`).
+const STREAM_SCHEMES: &[&str] = &[
+    "rtmp", "rtmps", "rtmpe", "rtmpt", "rtmpte", "rtmpts", "srt", "rist",
+];
+
+/// Query parameters that carry a stream key on [`STREAM_SCHEMES`] URLs beyond the
+/// generic secret-name rule (`passphrase`/`secret` are already caught by it).
+const STREAM_KEY_PARAMS: &[&str] = &["streamid"];
 
 pub(crate) fn looks_secret(name: &str) -> bool {
     let n = name
@@ -314,21 +347,60 @@ fn redact_url(word: &str) -> Option<String> {
     let is_webhook = WEBHOOK_HOSTS
         .iter()
         .any(|w| host_lc == *w || host_lc.ends_with(&format!(".{w}")));
+    let stream = STREAM_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str());
     let path = if is_webhook && !path.is_empty() {
         "/***".to_string()
-    } else if let Some((p, query)) = path.split_once('?') {
-        let q: Vec<String> = query
-            .split('&')
-            .map(|kv| match kv.split_once('=') {
-                Some((k, _)) if looks_secret(k) => format!("{k}=***"),
-                _ => kv.to_string(),
-            })
-            .collect();
-        format!("{p}?{}", q.join("&"))
     } else {
-        path.to_string()
+        let (p, query) = match path.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path, None),
+        };
+        let p = if stream && scheme.to_ascii_lowercase().starts_with("rtmp") {
+            redact_stream_key(p)
+        } else {
+            p.to_string()
+        };
+        match query {
+            Some(query) => {
+                let q: Vec<String> = query
+                    .split('&')
+                    .map(|kv| match kv.split_once('=') {
+                        Some((k, _))
+                            if looks_secret(k)
+                                || (stream
+                                    && STREAM_KEY_PARAMS
+                                        .contains(&k.to_ascii_lowercase().as_str())) =>
+                        {
+                            format!("{k}=***")
+                        }
+                        _ => kv.to_string(),
+                    })
+                    .collect();
+                format!("{p}?{}", q.join("&"))
+            }
+            None => p,
+        }
     };
     Some(format!("{scheme}://{userinfo}{host}{path}"))
+}
+
+/// An RTMP path with its stream key (the last non-empty segment after the application
+/// name) replaced: `/live2/abcd-efgh` → `/live2/***`. A path of one segment is only the
+/// application name (`rtmp://host/live`) and stays.
+fn redact_stream_key(path: &str) -> String {
+    let fragment = path.find('#').map_or("", |i| &path[i..]);
+    let path = &path[..path.len() - fragment.len()];
+    let segs: Vec<&str> = path.split('/').collect();
+    let filled = segs.iter().filter(|s| !s.is_empty()).count();
+    let Some(last) = segs.iter().rposition(|s| !s.is_empty()) else {
+        return format!("{path}{fragment}");
+    };
+    if filled < 2 {
+        return format!("{path}{fragment}");
+    }
+    let mut out: Vec<&str> = segs.clone();
+    out[last] = "***";
+    format!("{}{fragment}", out.join("/"))
 }
 
 /// Characters that end an UNQUOTED value inside a word (`a=1;AccountKey=…;b=2`,
@@ -537,8 +609,9 @@ fn join_capped(args: &[String]) -> String {
 ///   aws_secret_access_key X`, [`SECRET_WORDS`]), every positional word after `login` for
 ///   [`POSITIONAL_LOGIN_CLIS`] (`wandb login KEY`), `az login -p PASS`, and a 40-hex
 ///   W&B key after a word naming wandb (`--wandb KEY`);
-/// - URL userinfo (`scheme://user:pass@host`), secret-looking query parameters, and the
-///   whole path of a webhook URL ([`WEBHOOK_HOSTS`]);
+/// - URL userinfo (`scheme://user:pass@host`), secret-looking query parameters, the
+///   whole path of a webhook URL ([`WEBHOOK_HOSTS`]), the stream key of an RTMP URL and
+///   `streamid` of an SRT/RIST one ([`STREAM_SCHEMES`]), and Twitch `live_…` keys;
 /// - secret-named `key=value` pairs INSIDE a word ([`redact_inner_assignments`]), DSN
 ///   userinfo outside a URL ([`redact_userinfo`]), SendGrid and Telegram bot tokens;
 /// - the CLI an interpreter runs decides the CLI rules (`python3 …/wandb login KEY`).

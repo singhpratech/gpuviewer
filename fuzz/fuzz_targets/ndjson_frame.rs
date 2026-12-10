@@ -32,7 +32,7 @@ fuzz_target!(|data: &[u8]| {
     let mut stderr = Vec::new();
     for line in text.lines() {
         let _ = wire::parse_line(line);
-        let _ = st.apply_line(line);
+        let _ = st.apply_parsed(status::parse_line(line).as_ref());
         let _ = status::locked_out_by(line);
         stderr.push(line.to_string());
     }

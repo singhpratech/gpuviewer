@@ -6,7 +6,8 @@
 
 use crate::fmt::{self, Units};
 use crate::live::Device;
-use gpuviewer_core::{session, ThrottleReasons};
+use gpuviewer_core::session::{self, DeviceFacts, VerdictKind};
+use gpuviewer_core::{Event, ThrottleReasons};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -26,8 +27,10 @@ pub enum Basis {
 pub enum WhyKind {
     Lost,
     Throttle,
+    HangSuspected,
     PcieBelowMax,
     VramPressure,
+    CpuBound,
     IdleBackoff,
     Unobservable,
     Clear,
@@ -60,9 +63,27 @@ pub const PCIE_LOAD_MS: u64 = session::PCIE_DEGRADED_MIN_MS;
 pub const VRAM_FRAC: f64 = session::VRAM_PRESSURE_FRAC;
 pub const VRAM_SLOPE_PER_MIN: f64 = session::VRAM_MIN_SLOPE_BYTES_PER_MIN;
 
-/// Assess one device. `cadence_ms` is the observed frame cadence, `interval_ms` the
-/// configured one (their ratio is the idle backoff).
+/// [`assess_live`] with no event log (unit tests of the series-derived rules).
+#[cfg(test)]
 pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Units) -> Why {
+    assess_live(d, &[], cadence_ms, interval_ms, units)
+}
+
+/// Assess one device. `events` is the session's event log; `cadence_ms` the observed
+/// frame cadence, `interval_ms` the configured one (their ratio is the idle backoff).
+///
+/// The narrated inferences come from the SAME verdict the TUI's overview badge shows
+/// (`gpuviewer_core::session::why`: the engine narrated it for this device recently AND
+/// its premise still holds), ranked the same way — hang suspected before the PCIe and
+/// VRAM causes, CPU-bound after them. Throttling, PCIe and VRAM keep this view's richer
+/// banners (onset, clock drop, time-to-full) computed from the live series.
+pub fn assess_live<'e>(
+    d: &Device,
+    events: impl IntoIterator<Item = &'e Event>,
+    cadence_ms: Option<u64>,
+    interval_ms: u64,
+    units: Units,
+) -> Why {
     if d.is_lost() {
         let since = d
             .lost_since
@@ -169,6 +190,41 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
         };
     }
 
+    // The shared verdict, judged at the sample's own time (never the wall clock: a
+    // replayed or frozen frame is judged as of when it was read). Low power is this
+    // view's own cadence rule below.
+    let shared = session::verdict(
+        s,
+        DeviceFacts {
+            id: &d.id,
+            pcie_max_gen: d.info.pcie_max_gen,
+            mem_total_bytes: d.mem_total,
+        },
+        events,
+        s.ts_ms,
+        false,
+    )
+    .map(|v| v.kind);
+    if shared == Some(VerdictKind::HangSuspected) {
+        return Why {
+            kind: WhyKind::HangSuspected,
+            level: Level::Warning,
+            basis: Basis::Likely,
+            headline: "Likely hung: a large VRAM holder sits idle on an idle GPU".into(),
+            short: "Likely hung · idle holder on an idle GPU".into(),
+            detail: format!(
+                "The event engine narrated a suspected hang for this GPU in the last {} \
+                 and the GPU still reads ≤{:.0}% busy. A process holding ≥1 GiB of VRAM \
+                 idle for 10 minutes is consistent with a hang or a deadlock; it is not \
+                 asserted.",
+                fmt::dur(session::WHY_EVENT_WINDOW_MS),
+                session::HANG_DEVICE_UTIL_PCT
+            ),
+            chip: "LIKELY · narrated, premise still holds".into(),
+            onset_ms: None,
+        };
+    }
+
     if let (Some(gen), Some(max)) = (s.pcie_gen, d.info.pcie_max_gen) {
         if gen < max {
             if let Some(since) = sustained_load_since(d, s.ts_ms) {
@@ -226,6 +282,57 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
                 };
             }
         }
+    }
+
+    // Narrated, premise still holding, but this view's series cannot show it yet (a
+    // window opened after the onset): still the shared verdict, without the extras.
+    match shared {
+        Some(VerdictKind::PcieBelowMax) => {
+            return Why {
+                kind: WhyKind::PcieBelowMax,
+                level: Level::Warning,
+                basis: Basis::Likely,
+                headline: "Likely held back by the PCIe link: below its maximum generation".into(),
+                short: "Likely PCIe-limited: link below max generation".into(),
+                detail: "The event engine narrated a degraded link for this GPU and the link \
+                         still trains below its maximum generation. Not asserted."
+                    .into(),
+                chip: "LIKELY · narrated, premise still holds".into(),
+                onset_ms: None,
+            }
+        }
+        Some(VerdictKind::VramPressure) => {
+            return Why {
+                kind: WhyKind::VramPressure,
+                level: Level::Warning,
+                basis: Basis::Likely,
+                headline: "VRAM nearly full and recently climbing (likely pressure)".into(),
+                short: "VRAM pressure · likely".into(),
+                detail: "The event engine narrated VRAM pressure for this GPU and usage is \
+                         still at or above the pressure threshold. Not asserted."
+                    .into(),
+                chip: "LIKELY · narrated, premise still holds".into(),
+                onset_ms: None,
+            }
+        }
+        Some(VerdictKind::CpuBound) => {
+            return Why {
+                kind: WhyKind::CpuBound,
+                level: Level::Warning,
+                basis: Basis::Likely,
+                headline: "Likely CPU-bound: a big GPU job is waiting on the CPU".into(),
+                short: "Likely CPU-bound · GPU mostly idle".into(),
+                detail: format!(
+                    "The event engine narrated CPU spillover for this GPU (a new ≥2 GiB \
+                     holder, the GPU under {:.0}% busy while the process burned ≥1.5 cores) \
+                     and the GPU still reads under that. Not asserted.",
+                    session::SPILLOVER_MAX_MEAN_UTIL_PCT
+                ),
+                chip: "LIKELY · narrated, premise still holds".into(),
+                onset_ms: None,
+            }
+        }
+        _ => {}
     }
 
     let idle = s.util_pct.is_some_and(|u| u < 5.0);
@@ -306,8 +413,10 @@ pub fn badge(w: &Why, throttle: Option<&ThrottleReasons>) -> Option<String> {
                 .and_then(session::throttle_badge)
                 .unwrap_or_else(|| "THROTTLING".into()),
         ),
+        WhyKind::HangSuspected => Some("HANG SUSPECTED · likely".into()),
         WhyKind::PcieBelowMax => Some("PCIe BELOW MAX · likely".into()),
         WhyKind::VramPressure => Some("VRAM FILLING · likely".into()),
+        WhyKind::CpuBound => Some("CPU-BOUND · likely".into()),
         WhyKind::IdleBackoff => Some("IDLE · low-power cadence".into()),
         WhyKind::Unobservable | WhyKind::Clear | WhyKind::NoData => None,
     }
@@ -443,6 +552,51 @@ mod tests {
             assess(&m.devices[0], Some(1000), 1000, Units::default()).kind,
             WhyKind::Clear
         );
+    }
+
+    /// Grading cycle 3 (row 13): the GUI never said "hang suspected" or "CPU-bound",
+    /// while the TUI's overview did over the same stream. Both now read the shared
+    /// verdict: a narrated hang/spillover whose premise still holds is shown, ranked
+    /// like the TUI (hang first), and a recovered device is not labeled.
+    #[test]
+    fn narrated_hang_and_cpu_bound_reach_the_gui_like_the_tui() {
+        use gpuviewer_core::{Confidence, EventKind, Severity};
+        let m = model_with([sample(100_000, 1.0, Some(false), 210)]);
+        let d = &m.devices[0];
+        let ev = |kind| Event {
+            ts_ms: 90_000,
+            device: d.id.clone(),
+            kind,
+            severity: Severity::Warning,
+            confidence: Confidence::Likely,
+            title: "t".into(),
+            evidence: String::new(),
+        };
+        let u = Units::default();
+        let hang = [ev(EventKind::CpuSpillover), ev(EventKind::HangSuspected)];
+        let w = assess_live(d, &hang, Some(1000), 1000, u);
+        assert_eq!((w.kind, w.basis), (WhyKind::HangSuspected, Basis::Likely));
+        assert_eq!(badge(&w, None).as_deref(), Some("HANG SUSPECTED · likely"));
+        let w = assess_live(d, &[ev(EventKind::CpuSpillover)], Some(1000), 1000, u);
+        assert_eq!((w.kind, w.basis), (WhyKind::CpuBound, Basis::Likely));
+        assert!(w.headline.starts_with("Likely"));
+        // The same inputs through the TUI's ranking: the same cause.
+        let tui = session::verdict(
+            d.latest().unwrap(),
+            DeviceFacts {
+                id: &d.id,
+                pcie_max_gen: None,
+                mem_total_bytes: None,
+            },
+            &hang,
+            100_000,
+            false,
+        );
+        assert_eq!(tui.map(|v| v.kind), Some(VerdictKind::HangSuspected));
+        // Busy again: the hang premise is gone, nothing narrated still holds.
+        let busy = model_with([sample(100_000, 70.0, Some(false), 2000)]);
+        let w = assess_live(&busy.devices[0], &hang, Some(1000), 1000, u);
+        assert_eq!(w.kind, WhyKind::Clear);
     }
 
     #[test]

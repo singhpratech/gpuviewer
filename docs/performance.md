@@ -134,6 +134,34 @@ event derivation, the session ledger and the recorder. The writer shed nothing
 history rings; it reached 546 MiB by minute 11 and stayed flat after (548 MiB at minute
 15), i.e. it is bounded by the live window, not growing.
 
+### The consumers at that scale: tray and GUI
+
+A 16 × 5,000 frame with full (240-char) command lines is one **42 MB** NDJSON line.
+Until grading cycle 3 the tray dropped every child line over 1 MiB — any frame past
+about 4,000 processes — so at this scale the tray went stale and a tray-fed GUI never
+painted. Now (`cargo test --release -p gpuviewer-tray -- --nocapture documented_scale`
+and `cargo test --release -p gpuviewer-gui --bin gpuviewer-gui scale_ -- --nocapture`,
+`crates/gui/src/scale.rs`: 120 frames through `wire::parse_line` + `LiveModel::fold_frame`,
+a tenth of the processes churning every 10 frames), measured 2026-12-10 at load average
+45–65 from other jobs:
+
+| consumer (release) | per 42 MB frame | memory |
+|---|---|---|
+| tray: status fold (`status::parse_line` skips the process arrays) | 20.8 ms | the line itself; viewer queues capped at 192 MiB each |
+| GUI: decode | p50 67–105 ms, p99 102–135 ms (two runs) | |
+| GUI: fold (shared session ledger, per-process sparkline series kept) | p50 62 ms, p99 143 ms; first frame 292 ms decode + fold | RSS 391 MiB after 120 frames |
+
+Before the cycle-3 changes the same GUI run measured decode p50 680 ms / p99 1.7 s (a
+`serde_json::Value` tree, then `from_value`), fold p50 253 ms (the GUI's own ledger copy,
+without the big-frame co-resident fast path), worst frame 2.9 s and RSS 1,130 MiB — a
+frame took longer than the 1 s interval to land. The decode now routes on a skipping
+pass and decodes the typed frame directly; the fold is the shared ledger
+(`gpuviewer_core::session::ledger`); and per-process sparkline points are bounded per
+device (`SERIES_FULL_PROCS`: past 256 processes on a GPU each keeps one point every
+`ceil(n/256)` frames — at 5,000 per GPU, one every 20 s), while the GUI, which never draws
+them, keeps none. The load average during these runs was 45–65, so read the tails as
+contention.
+
 ## Disk
 
 `cargo test --release -p gpuviewer-history --test db_growth -- --ignored --nocapture`

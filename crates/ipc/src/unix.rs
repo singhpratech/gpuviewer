@@ -89,6 +89,16 @@ pub(crate) fn prepare_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Something sits at `dir` that is not a directory owned by `uid` (a plain file, a
+/// symlink, another user's directory) — or it cannot even be inspected. Absent is not
+/// squatted: it will be created.
+pub(crate) fn squatted(dir: &Path, uid: u32) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) => !(md.is_dir() && md.uid() == uid),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 pub(crate) fn is_private_dir(dir: &Path, uid: u32) -> bool {
     std::fs::symlink_metadata(dir)
         .map(|d| d.is_dir() && d.uid() == uid && d.mode() & 0o077 == 0)
@@ -104,8 +114,12 @@ pub(crate) fn open_private_file(path: &Path, access: Access) -> io::Result<File>
         Access::Replace => o.write(true).create(true).truncate(false),
         Access::Read => o.read(true),
     };
+    // O_NONBLOCK: opening a FIFO planted at the path would otherwise block forever (a
+    // read-only open waits for a writer) before the regular-file check below could
+    // refuse it — a GUI polling for a raise request hung. On the regular files we
+    // accept, O_NONBLOCK changes nothing (reads, writes and flock ignore it).
     o.mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let f = o.open(path)?;
     let md = f.metadata()?;
     if md.uid() != euid() || !md.is_file() {

@@ -21,7 +21,10 @@ pub fn info_rows(app: &App) -> (String, Vec<(&'static str, String)>) {
         return (
             format!("{} · recorded", d.name),
             vec![
-                ("device", d.device_id.0.clone()),
+                (
+                    "device",
+                    gpuviewer_core::printable(&d.device_id.0).into_owned(),
+                ),
                 ("vendor", format!("{:?}", d.vendor)),
                 (
                     "memory",
@@ -53,7 +56,7 @@ pub fn info_rows(app: &App) -> (String, Vec<(&'static str, String)>) {
     (
         d.name.clone(),
         vec![
-            ("device", d.id.0.clone()),
+            ("device", gpuviewer_core::printable(&d.id.0).into_owned()),
             (
                 "vendor · backend",
                 format!(
@@ -112,7 +115,7 @@ pub fn event_rows(app: &App, e: &Event) -> (String, Vec<(&'static str, String)>)
                 .find(|d| d.device_id == e.device)
                 .map(|d| d.name.clone())
         })
-        .unwrap_or_else(|| e.device.0.clone());
+        .unwrap_or_else(|| gpuviewer_core::printable(&e.device.0).into_owned());
     let kind = serde_json::to_value(e.kind)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))

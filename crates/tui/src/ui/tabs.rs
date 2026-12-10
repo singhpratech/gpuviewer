@@ -127,7 +127,7 @@ pub(super) fn tab_at(app: &App, shared: &Shared, area: Rect, x: u16) -> Option<u
 /// The strip as one line, plus each drawn tab's `(index, start, end)` column span
 /// (relative to the strip's left edge, end exclusive).
 fn strip(app: &App, shared: &Shared, width: usize) -> (Line<'static>, Vec<(usize, usize, usize)>) {
-    let now = gpuviewer_core::now_ms();
+    let now = app.now();
     // Per tab: (index chip, LOST flag, badge) — everything except the name.
     struct Tab<'a> {
         chip: String,

@@ -175,7 +175,7 @@ pub fn live(app: &App) -> Dash {
         .enumerate()
         .map(|(i, d)| {
             let s = d.latest();
-            let w = why::assess(d, cadence, interval, units);
+            let w = why::assess_live(d, &m.events, cadence, interval, units);
             let t1 = s.map_or(0, |s| s.ts_ms);
             Card {
                 idx: i,
@@ -200,7 +200,7 @@ pub fn live(app: &App) -> Dash {
     let Some(d) = m.devices.get(sel) else {
         return Dash::empty(cards);
     };
-    let w = why::assess(d, cadence, interval, units);
+    let w = why::assess_live(d, &m.events, cadence, interval, units);
     let s = d.latest().cloned().unwrap_or_default();
     let has = d.latest().is_some();
     let readings = live_readings(d, &s, has, units, pal);

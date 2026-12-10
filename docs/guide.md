@@ -172,6 +172,11 @@ there is missing here):
   and the whole path of a webhook URL on `hooks.slack.com`, `discord.com`,
   `discordapp.com`, `canary.discord.com`, `ptb.discord.com`, `outlook.office.com`,
   `webhook.office.com`, `hooks.zapier.com`, `maker.ifttt.com` or `api.telegram.org`.
+- **Streaming keys.** The stream key of a live-streaming URL: the last path segment of
+  `rtmp`, `rtmps`, `rtmpe`, `rtmpt`, `rtmpte` and `rtmpts` URLs
+  (`ffmpeg … -f flv rtmp://a.rtmp.youtube.com/live2/***`; an application name alone,
+  `rtmp://host/live`, stays), the `streamid` (and any secret-named) query value of `srt`
+  and `rist` URLs, and bare Twitch keys (`live_` + channel id + key → `live_***`).
 - **Tool password flags.** `-p` of `mysql`, `mysqldump`, `mysqladmin`, `mysqlimport`,
   `mysqlshow`, `mariadb`, `mariadb-dump` and `sshpass` (attached too: `-pHUNTER2`);
   `-a` of `redis-cli`/`valkey-cli`; `-U user%pw` of `smbclient`; `curl -u`/`-U`/`--user`/

@@ -62,6 +62,14 @@ jobs:
       - if: runner.os == 'Linux'
         name: Scale harness (release)
         run: cargo test --release -p gpuviewer-tui --bin gpuviewer scale_ -- --nocapture
+      # The consumer side of the same scale: the tray folds and forwards a 16 × 5,000
+      # frame (a ~42 MB line), and the GUI decodes and folds 120 of them, each within
+      # the 1 s interval (crates/gui/src/scale.rs; ignored in debug for the same reason).
+      - if: runner.os == 'Linux'
+        name: Scale harness, tray + GUI consumers (release)
+        run: |
+          cargo test --release -p gpuviewer-tray -- --nocapture documented_scale
+          cargo test --release -p gpuviewer-gui --bin gpuviewer-gui scale_ -- --nocapture
 
       # Ground truth on the macOS leg: run the REAL Apple backend (Tier A Metal, Tier B
       # IOKit, Tier C IOReport) as its own step with --nocapture, so the log shows what it
@@ -100,7 +108,13 @@ jobs:
       # Linux-only. `--list` includes ignored tests (the GUI screenshot dump, db_growth,
       # real_enospc). RAISE a floor when tests land; never lower one without a recorded
       # reason in this comment. Re-counted the same way after the cycle-2 lane merge
-      # (2026-12-10); no_network is a Linux-only /proc probe.
+      # (2026-12-10); no_network is a Linux-only /proc probe. Cycle 3 raised core (+7:
+      # streaming-key redaction, the shared ledger, text cleaning), packaging (+1 unix
+      # fork-lock guard), ipc (+1 unix squatted state dir), tray (+3, +1 unix scale
+      # forward), GUI (+2) and added code_quality (unsafe inventory, line budget, no net);
+      # then the break-it cases: TUI bin +2 (OS-version readers; Linux capture trees),
+      # ipc +1 unix (take_raise vs hostile request files); core +1 and GUI +1 for the
+      # shared "why" verdict.
       - name: Test-count floors (every target, every OS)
         shell: bash
         run: |
@@ -126,21 +140,22 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 281   188  165  -p gpuviewer-core --lib
+          floor 289   196  173  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
           floor  62    59   62  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
-          floor 272   260  261  -p gpuviewer-tui --bin gpuviewer
+          floor 274   261  262  -p gpuviewer-tui --bin gpuviewer
           floor   6     6    6  -p gpuviewer-tui --test ndjson_contract
           floor  28    23   25  -p gpuviewer-tui --test launch_artifacts
-          floor  27    17   26  -p gpuviewer-tui --test packaging
+          floor  28    17   27  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
-          floor  18    14   18  -p gpuviewer-ipc
-          floor  80    65   80  -p gpuviewer-tray
-          floor 175   161  173  -p gpuviewer-gui --bin gpuviewer-gui
+          floor   3     3    3  -p gpuviewer-tui --test code_quality
+          floor  20    14   20  -p gpuviewer-ipc
+          floor  84    68   84  -p gpuviewer-tray
+          floor 178   164  176  -p gpuviewer-gui --bin gpuviewer-gui
           floor   3     -    -  -p gpuviewer-gui --test no_display
 
       # The Homebrew tap's bump script (staged in packaging/homebrew-tap until the owner
@@ -265,9 +280,15 @@ jobs:
 
   # Miri on every push over the pure parsers (the same selection deep-checks ran nightly,
   # plus redaction, the PCIe cadence rule, terminal sanitizing, and the parsers that live
-  # in the tray/GUI/TUI binaries: NDJSON status folding, the GUI wire decoder and settings
-  # file, config.toml and the time specs). FFI-backed tests cannot run under Miri — see
-  # docs/architecture.md "Deep checks".
+  # in the tray/TUI binaries: NDJSON status folding, config.toml and the time specs).
+  # FFI-backed tests cannot run under Miri — see docs/architecture.md "Deep checks".
+  # NOT the GUI's wire decoder or settings file: the gpuviewer-gui test binary cannot
+  # start under Miri at all — tiny-xlib (in iced's winit graph) runs a `ctor` at load
+  # that dlopen()s libX11, which Miri does not support (checked 2026-12-10:
+  # `cargo +nightly miri test -p gpuviewer-gui --bin gpuviewer-gui -- wire::` aborts with
+  # "can't call foreign function `dlopen`" before any test runs). Those two parsers are
+  # covered by their fixed-seed fuzz tests and the `ndjson_frame`/`gui_settings`
+  # cargo-fuzz targets instead.
   miri:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -383,8 +404,11 @@ jobs:
         name: GUI window mapped + tray on D-Bus (Xvfb, dbus-run-session)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb xdotool x11-utils dbus libxkbcommon-x11-0
+          sudo apt-get install -y -qq xvfb xdotool x11-utils dbus libxkbcommon-x11-0 strace
           tools/smoke-launch.sh target/debug
+      - if: runner.os == 'Linux'
+        name: No network, traced (strace -f over collector, doctor, GUI + child, tray + child)
+        run: tools/trace-no-inet.sh target/debug
       - if: runner.os != 'Linux'
         name: GUI and tray prove a window, an icon and a stop mark on the native desktop
         shell: bash

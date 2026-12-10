@@ -69,8 +69,17 @@ impl Db {
         })
     }
 
+    // Every string loaded from a recording is cleaned here, at the boundary: a `.gpvr`
+    // is made to be passed around, and a `\n` or a bidi override in a name or title
+    // would forge or reorder text inside a row ([`gpuviewer_core::printable`]). Ids stay
+    // as stored — they are the keys the next query uses.
+
     pub fn devices(&self) -> Vec<DeviceRow> {
-        self.store.devices().unwrap_or_default()
+        let mut rows = self.store.devices().unwrap_or_default();
+        for d in &mut rows {
+            gpuviewer_core::make_printable(&mut d.name);
+        }
+        rows
     }
 
     /// `[earliest bucket, end of latest bucket]` across both tiers.
@@ -109,11 +118,15 @@ impl Db {
     }
 
     pub fn events(&self, from: u64, to: u64) -> Vec<Event> {
-        self.store.events_between(from, to).unwrap_or_default()
+        let mut events = self.store.events_between(from, to).unwrap_or_default();
+        events.iter_mut().for_each(Event::make_printable);
+        events
     }
 
     pub fn processes_at(&self, dev: &DeviceId, at: u64) -> Vec<ProcessRollup> {
-        self.store.processes_at(dev, at).unwrap_or_default()
+        let mut rows = self.store.processes_at(dev, at).unwrap_or_default();
+        rows.iter_mut().for_each(clean_process);
+        rows
     }
 
     /// The recorded run of `pid` on `dev` that contains (or is nearest to) `around_ms`:
@@ -129,6 +142,8 @@ impl Db {
                 around_ms.saturating_add(RETAIN_10S_MS),
             )
             .unwrap_or_default();
+        let mut rows = rows;
+        rows.iter_mut().for_each(clean_process);
         split_runs(rows)
             .into_iter()
             .min_by_key(|run| {
@@ -148,6 +163,13 @@ impl Db {
     pub fn coresident(&self, dev: &DeviceId, pid: u32, from: u64, to: u64) -> Option<usize> {
         self.store.coresident_pids(dev, pid, from, to).ok()
     }
+}
+
+/// A recorded process row's display strings made printable (see [`Db::devices`]).
+fn clean_process(r: &mut ProcessRollup) {
+    gpuviewer_core::make_printable(&mut r.name);
+    gpuviewer_core::make_printable_opt(&mut r.container);
+    gpuviewer_core::make_printable_opt(&mut r.cmdline);
 }
 
 /// A recycled pid is a new run: split where the name changes or the pid was absent for

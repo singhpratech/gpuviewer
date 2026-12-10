@@ -28,6 +28,9 @@ path = "src/main.rs"
 # toolchain (libsqlite3-sys never enters its graph).
 [dependencies]
 gpuviewer-ipc.workspace = true
+# The de traits only (no derive): `status::parse_line` skips every device's `processes`
+# without materializing it (a 16 GPU × 5,000 process frame is tens of MB).
+serde = { version = "1", default-features = false, features = ["std"] }
 serde_json.workspace = true
 
 # DECISION (2026-12-08): no WebKit anywhere. Tauri was rejected for the GUI over the

@@ -42,6 +42,8 @@ mod manual;
 #[cfg(test)]
 mod polish_tests;
 #[cfg(test)]
+mod scale;
+#[cfg(test)]
 mod snapshots;
 #[cfg(test)]
 mod torture;

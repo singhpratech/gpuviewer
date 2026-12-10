@@ -16,7 +16,7 @@
 //! instead of waiting up to a backed-off 10 s tick), then every line after.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +25,13 @@ use std::time::Duration;
 /// 1 Hz frames plus their events; bounded so one stuck viewer costs at most this many
 /// frames of memory.
 pub const QUEUE_LINES: usize = 64;
+/// Bytes queued per subscriber (line bytes not yet written to it) before it counts as
+/// slow and is dropped. [`QUEUE_LINES`] alone bounds memory only while lines are small:
+/// at the documented scale (16 GPUs × 5,000 processes) a frame is tens of MB, and 64 of
+/// them queued behind one stuck viewer would pin gigabytes. Three maximal lines: the
+/// connect-time hello + latest frame always fit, and a viewer about three max-size
+/// frames behind is dropped (it reconnects onto the newest frame).
+pub const QUEUE_BYTES: usize = 3 * crate::supervisor::MAX_LINE_BYTES;
 /// A single write blocked this long ends the subscriber (its socket buffer is full and
 /// it is not reading).
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,6 +50,8 @@ type Line = Arc<[u8]>;
 
 struct Sub {
     tx: SyncSender<Line>,
+    /// Bytes handed to this subscriber's queue and not yet written out.
+    pending: Arc<AtomicUsize>,
     /// Set when the hub drops this subscriber, so its writer stops after the write in
     /// progress instead of draining a backlog the viewer will never read in time.
     dropped: Arc<AtomicBool>,
@@ -60,6 +69,7 @@ struct State {
 pub struct Hub {
     hello: Line,
     queue: usize,
+    queue_bytes: usize,
     write_timeout: Duration,
     state: Mutex<State>,
 }
@@ -98,9 +108,18 @@ impl Hub {
             hello: hello.into(),
             // Room for the hello and the latest frame on connect.
             queue: queue.max(2),
+            queue_bytes: QUEUE_BYTES,
             write_timeout,
             state: Mutex::new(State::default()),
         })
+    }
+
+    /// The same hub with a per-subscriber byte budget other than [`QUEUE_BYTES`] (tests).
+    #[cfg(test)]
+    pub fn with_byte_budget(hello: Vec<u8>, queue_bytes: usize) -> Arc<Self> {
+        let mut hub = Self::with_limits(hello, QUEUE_LINES, WRITE_TIMEOUT);
+        Arc::get_mut(&mut hub).expect("fresh").queue_bytes = queue_bytes;
+        hub
     }
 
     pub fn write_timeout(&self) -> Duration {
@@ -130,15 +149,26 @@ impl Hub {
             st.latest_frame = Some(Arc::clone(&line));
         }
         let mut slow = 0;
-        st.subs.retain(|s| match s.tx.try_send(Arc::clone(&line)) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
+        let budget = self.queue_bytes;
+        let len = line.len();
+        st.subs.retain(|s| {
+            // Over its byte budget = as slow as a full line queue.
+            if s.pending.load(Ordering::SeqCst).saturating_add(len) > budget {
                 s.dropped.store(true, Ordering::SeqCst);
                 slow += 1;
-                false
+                return false;
             }
-            // Its writer already ended (the viewer hung up, or a write timed out).
-            Err(TrySendError::Disconnected(_)) => false,
+            s.pending.fetch_add(len, Ordering::SeqCst);
+            match s.tx.try_send(Arc::clone(&line)) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    s.dropped.store(true, Ordering::SeqCst);
+                    slow += 1;
+                    false
+                }
+                // Its writer already ended (the viewer hung up, or a write timed out).
+                Err(TrySendError::Disconnected(_)) => false,
+            }
         });
         st.dropped_slow += slow;
     }
@@ -154,12 +184,18 @@ impl Hub {
         let (tx, rx) = mpsc::sync_channel::<Line>(self.queue);
         // Under the lock, before the subscriber is visible to `publish`: the hello and
         // the latest frame are first, and no line can overtake them.
-        let _ = tx.try_send(Arc::clone(&self.hello));
+        let pending = Arc::new(AtomicUsize::new(0));
+        if tx.try_send(Arc::clone(&self.hello)).is_ok() {
+            pending.fetch_add(self.hello.len(), Ordering::SeqCst);
+        }
         if let Some(f) = &st.latest_frame {
-            let _ = tx.try_send(Arc::clone(f));
+            if tx.try_send(Arc::clone(f)).is_ok() {
+                pending.fetch_add(f.len(), Ordering::SeqCst);
+            }
         }
         let dropped = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&dropped);
+        let written = Arc::clone(&pending);
         let spawned = std::thread::Builder::new()
             .name("tray-subscriber".into())
             .spawn(move || {
@@ -171,13 +207,18 @@ impl Hub {
                         flag.store(true, Ordering::SeqCst);
                         break;
                     }
+                    written.fetch_sub(line.len(), Ordering::SeqCst);
                 }
                 // `sink` drops here: the viewer sees EOF and may reconnect.
             });
         if spawned.is_err() {
             return false;
         }
-        st.subs.push(Sub { tx, dropped });
+        st.subs.push(Sub {
+            tx,
+            pending,
+            dropped,
+        });
         true
     }
 
@@ -295,6 +336,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Cycle 3: with frames of tens of MB (the documented scale), 64 queued lines behind
+    /// one stuck viewer would pin gigabytes. A subscriber past its BYTE budget is dropped
+    /// like one past its line count; a healthy one beside it keeps every line.
+    #[test]
+    fn a_subscriber_over_its_byte_budget_is_dropped() {
+        let hub = Hub::with_byte_budget(HELLO.to_vec(), 10_000);
+        let release = Arc::new(AtomicBool::new(false));
+        assert!(hub.subscribe(StuckSink(Arc::clone(&release))));
+        let healthy = sub(&hub);
+        let big = format!(
+            "{{\"v\":1,\"type\":\"frame\",\"pad\":\"{}\"}}",
+            "x".repeat(3_000)
+        );
+        // The healthy viewer drains as it goes (its writer thread has finished each
+        // write before the next publish), so it never nears the budget.
+        let drained = |rx: &Receiver<Vec<u8>>| {
+            assert_eq!(next(rx), format!("{big}\n"));
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(next(&healthy), String::from_utf8_lossy(HELLO));
+        for _ in 0..3 {
+            hub.publish(big.as_bytes(), Kind::Frame);
+            drained(&healthy);
+        }
+        assert_eq!(hub.subscribers(), 2, "three 3 KB lines fit 10 KB");
+        hub.publish(big.as_bytes(), Kind::Frame);
+        assert_eq!(hub.subscribers(), 1, "the fourth is over budget: dropped");
+        assert_eq!(hub.dropped_slow(), 1);
+        drained(&healthy);
+        for _ in 0..10 {
+            hub.publish(big.as_bytes(), Kind::Frame);
+            drained(&healthy);
+        }
+        assert_eq!(hub.subscribers(), 1);
+        release.store(true, Ordering::SeqCst);
     }
 
     /// A viewer that stops reading is dropped once its queue fills — and publishing

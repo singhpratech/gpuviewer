@@ -76,6 +76,18 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
+    fn make_printable(&mut self) {
+        for s in [
+            &mut self.vendor,
+            &mut self.backend,
+            &mut self.driver_version,
+            &mut self.process_hint,
+            &mut self.source_caveat,
+        ] {
+            gpuviewer_core::make_printable_opt(s);
+        }
+    }
+
     pub fn vendor(&self) -> Vendor {
         match self.vendor.as_deref() {
             Some("nvidia") => Vendor::Nvidia,
@@ -97,10 +109,73 @@ pub enum Line {
     Ignored,
 }
 
+/// The routing keys of a line, everything else skipped.
+#[derive(Deserialize)]
+struct Envelope {
+    #[serde(default)]
+    v: Option<u64>,
+    #[serde(default, rename = "type")]
+    ty: Option<String>,
+}
+
 /// Route and decode one NDJSON line. Never panics, never errors: anything that is not a
 /// v1 frame or a known v1 event is [`Line::Ignored`].
 pub fn parse_line(line: &str) -> Line {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+    let line = line.trim();
+    // Fast path: one cheap routing pass (every other key skipped by the tokenizer,
+    // nothing materialized), then a direct typed decode. At the documented scale a frame
+    // is ~42 MB, and building a `Value` tree first and converting it (`from_value`)
+    // doubled the decode on the window's update path. Anything the fast path refuses
+    // (a duplicated key, a wrong-typed `v`) takes the original `Value` route below, so
+    // the fast path never rejects a line the loose route would accept.
+    if let Ok(env) = serde_json::from_str::<Envelope>(line) {
+        if env.v != Some(1) {
+            return Line::Ignored;
+        }
+        match env.ty.as_deref() {
+            Some("frame") => {
+                if let Ok(f) = serde_json::from_str::<Frame>(line) {
+                    return Line::Frame(Box::new(f)).printable();
+                }
+            }
+            Some("event") => {
+                if let Ok(e) = serde_json::from_str::<Event>(line) {
+                    return Line::Event(Box::new(e)).printable();
+                }
+            }
+            _ => return Line::Ignored,
+        }
+    }
+    parse_via_value(line).printable()
+}
+
+impl Line {
+    /// Every display string cleaned at the load boundary ([`gpuviewer_core::printable`]):
+    /// a process name another local user set with `prctl` (`"py\nGPU1 …"`), or a bidi
+    /// override in a device name, must not forge or reorder text inside a row.
+    fn printable(mut self) -> Self {
+        match &mut self {
+            Line::Frame(f) => {
+                for d in &mut f.devices {
+                    gpuviewer_core::make_printable(&mut d.name);
+                    if let Some(info) = &mut d.info {
+                        info.make_printable();
+                    }
+                    for p in d.processes.iter_mut().flatten() {
+                        p.make_printable();
+                    }
+                }
+            }
+            Line::Event(e) => e.make_printable(),
+            Line::Ignored => {}
+        }
+        self
+    }
+}
+
+/// The loose route: a `Value` tree first, then the typed decode.
+fn parse_via_value(line: &str) -> Line {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
         return Line::Ignored;
     };
     if v.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
@@ -170,7 +245,14 @@ pub fn parse_report(stdout: &str) -> Result<Report, String> {
     if v.get("type").and_then(serde_json::Value::as_str) != Some("report") {
         return Err("not a report object".into());
     }
-    serde_json::from_value(v).map_err(|e| format!("report shape: {e}"))
+    let mut r: Report = serde_json::from_value(v).map_err(|e| format!("report shape: {e}"))?;
+    for d in &mut r.devices {
+        gpuviewer_core::make_printable(&mut d.name);
+    }
+    for e in &mut r.events {
+        e.make_printable();
+    }
+    Ok(r)
 }
 
 #[cfg(test)]
@@ -317,7 +399,14 @@ mod tests {
                 }
             }
             let line: String = t.into_iter().collect();
-            match parse_line(&line) {
+            // Differential: whatever the loose `Value` route decodes, the fast path
+            // decodes identically (it may additionally accept an out-of-range number
+            // in a key nobody reads).
+            let (fast, loose) = (parse_line(&line), parse_via_value(line.trim()).printable());
+            if !matches!(loose, Line::Ignored) {
+                assert_eq!(format!("{fast:?}"), format!("{loose:?}"), "{line:?}");
+            }
+            match fast {
                 Line::Frame(f) => m.fold_frame(*f),
                 Line::Event(e) => m.fold_event(*e),
                 Line::Ignored => {}

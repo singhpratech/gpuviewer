@@ -204,7 +204,7 @@ fn populate(collector: &Collector, infos: &[StaticInfo], db: Option<&PathBuf>) {
             }
             if t > 1700 {
                 sh.history.push_sample(&info.id, s.clone());
-                sh.ledger.observe(i, &s, &procs);
+                sh.ledger.observe(&i, &s, &procs);
                 sh.latest[i] = Some(s);
                 sh.processes[i] = procs;
             }
@@ -574,7 +574,7 @@ fn mash_with(seed: u64, n: usize, events: usize, viewer: bool) {
                     if let Some(s) = sh.latest[i].clone() {
                         let mut s = s;
                         s.ts_ms = ts + step as u64;
-                        sh.ledger.observe(i, &s, &p);
+                        sh.ledger.observe(&i, &s, &p);
                     }
                 }
                 let id = sh.infos[i].id.clone();

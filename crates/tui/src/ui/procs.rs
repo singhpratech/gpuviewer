@@ -4,7 +4,7 @@
 //! popup (`Space`). Columns degrade on narrow panes by dropping the least important ones
 //! first; anything cut off says "+N more".
 
-use gpuviewer_core::{fmt_bytes, now_ms, StaticInfo};
+use gpuviewer_core::{fmt_bytes, StaticInfo};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -457,7 +457,7 @@ pub(super) fn render_processes(
             .map(|s| {
                 format!(
                     "last data {} ago",
-                    fmt_span(gpuviewer_core::now_ms().saturating_sub(s.ts_ms))
+                    fmt_span(app.now().saturating_sub(s.ts_ms))
                 )
             })
             .unwrap_or_else(|| "no data this session".into());
@@ -522,7 +522,7 @@ fn render_live_and_exited(
     rows: &ProcRows,
     replay: bool,
 ) {
-    let now = now_ms();
+    let now = app.now();
     let sel = rows.position(app.procs.selected);
     let n_live = rows.live.len();
     let fits = area.height >= EXITED_MIN_PANE_H;
@@ -1035,7 +1035,7 @@ pub(super) fn render_proc_popup(f: &mut Frame, app: &App, shared: &Shared) {
         ""
     };
     block = block.title(format!(" {} · pid {}{tag} ", d.row.name, d.row.key.pid));
-    let lines = detail_lines(&d, width.saturating_sub(2), now_ms());
+    let lines = detail_lines(&d, width.saturating_sub(2), app.now());
     let area = popup_area(full, width, &lines);
     f.render_widget(Clear, area);
     f.render_widget(

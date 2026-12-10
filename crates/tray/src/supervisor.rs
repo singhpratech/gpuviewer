@@ -359,9 +359,10 @@ fn spawn_child(
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Line) => {
                         let mut kind = crate::broadcast::Kind::NotV1;
-                        set(&status, |s| {
-                            kind = s.apply_line(&String::from_utf8_lossy(&line))
-                        });
+                        // Parsed OUTSIDE the status lock: a frame at the documented
+                        // scale is tens of MB, and the tray's UI reads the status.
+                        let parsed = crate::status::parse_line(&String::from_utf8_lossy(&line));
+                        set(&status, |s| kind = s.apply_parsed(parsed.as_ref()));
                         // Outside the status lock; never blocks (bounded per-viewer
                         // queues), so a slow viewer can never back-pressure the child.
                         // An over-long line is never forwarded: it was dropped whole.
@@ -413,11 +414,16 @@ fn spawn_child(
     })
 }
 
-/// The longest line the tray holds from its child (stdout or stderr). A real NDJSON
-/// frame is a few KiB even at 16 GPUs with long process lists; 1 MiB is far past any
-/// honest line, and the cap keeps a child that never writes a newline (a bug, a hostile
-/// `--gpuviewer` binary) from growing the reader's buffer without bound.
-pub const MAX_LINE_BYTES: usize = 1 << 20;
+/// The longest line the tray holds from its child (stdout or stderr). Sized from the
+/// documented scale, not from a typical frame: a frame carries EVERY attached process,
+/// ~300 bytes each with a short command line and ~550 with a full
+/// 240-char-capped one (core `CMDLINE_MAX_CHARS`), so 16 GPUs × 5,000 processes is
+/// ~25–45 MB (`a_documented_scale_frame_is_folded_and_forwarded` builds one and checks
+/// it fits with room to spare). The old 1 MiB cap silently dropped every frame past
+/// ~4,000 processes — the tray went stale and a tray-fed GUI never painted. The cap
+/// still keeps a child that never writes a newline (a bug, a hostile `--gpuviewer`
+/// binary) from growing the reader's buffer without bound.
+pub const MAX_LINE_BYTES: usize = 64 << 20;
 
 /// What [`read_line_bounded`] read.
 #[derive(Debug, PartialEq, Eq)]
@@ -569,7 +575,9 @@ mod line_tests {
             vec![(LineRead::TooLong(5), Vec::new())]
         );
         let note = too_long_note("stdout", 2_000_000);
-        assert!(note.contains("2000000-byte") && note.contains("stdout") && note.contains("1 MiB"));
+        assert!(
+            note.contains("2000000-byte") && note.contains("stdout") && note.contains("64 MiB")
+        );
     }
 }
 
@@ -828,6 +836,65 @@ while :; do sleep 0.05; done
             );
             assert_eq!(s.collector, Collector::Running);
         }
+        sup.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cycle 3 (row 4/6): the documented scale — 16 GPUs × 5,000 processes, full command
+    /// lines — is one ~45 MB frame line. The old 1 MiB cap dropped every frame past
+    /// ~4,000 processes whole: the tray went stale and a tray-fed GUI never painted. The
+    /// frame must be folded (16 GPU rows) and reach a viewer byte for byte.
+    #[test]
+    fn a_documented_scale_frame_is_folded_and_forwarded() {
+        let _serial = serial();
+        let dir = scratch("sup-scale");
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = crate::status::tests::documented_scale_frame(16, 5_000, 2);
+        let path = dir.join("frame.ndjson");
+        std::fs::write(&path, format!("{big}\n")).unwrap();
+        let bin = fake_gpuviewer(
+            &dir,
+            &format!(
+                "trap 'exit 0' TERM\necho '{FRAME}'\ncat '{f}'\n\
+                 while :; do sleep 0.05; done\n",
+                f = path.display()
+            ),
+        );
+        use crate::broadcast::Sink;
+        struct Chan(mpsc::Sender<Vec<u8>>);
+        impl Sink for Chan {
+            fn write_bounded(&mut self, b: &[u8]) -> std::io::Result<()> {
+                self.0
+                    .send(b.to_vec())
+                    .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let hub = Hub::new(b"{\"v\":1,\"type\":\"hello\"}\n".to_vec());
+        let (tx, rx) = mpsc::channel();
+        assert!(hub.subscribe(Chan(tx)));
+        let status = Arc::new(Mutex::new(Status::default()));
+        let b = bin.clone();
+        let sup = Supervisor::start(
+            Options::default(),
+            Arc::clone(&status),
+            Some(Arc::clone(&hub)),
+            move || Some(b.clone()),
+        );
+        wait_for(&status, "the documented-scale frame folded", |s| {
+            s.frames >= 2
+        });
+        {
+            let s = status.lock().unwrap();
+            assert_eq!(s.gpus.len(), 16, "every GPU row from the big frame");
+            assert_eq!(s.last_frame_ms, Some(2));
+            assert!(s.notice.is_none(), "nothing was discarded: {:?}", s.notice);
+        }
+        let seen: Vec<Vec<u8>> = (0..3)
+            .map(|_| rx.recv_timeout(Duration::from_secs(30)).unwrap())
+            .collect();
+        assert_eq!(seen[1], format!("{FRAME}\n").into_bytes());
+        assert_eq!(seen[2].len(), big.len() + 1, "forwarded whole");
+        assert!(seen[2] == format!("{big}\n").into_bytes(), "byte for byte");
         sup.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

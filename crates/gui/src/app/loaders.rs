@@ -218,7 +218,7 @@ impl App {
         rows.iter()
             .position(|d| d.device_id == *id)
             .map(|i| format!("GPU{i} {}", rows[i].name))
-            .unwrap_or_else(|| id.0.clone())
+            .unwrap_or_else(|| gpuviewer_core::printable(&id.0).into_owned())
     }
 
     pub(super) fn export(&mut self) -> Task<Message> {

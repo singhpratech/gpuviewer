@@ -1010,9 +1010,9 @@ impl Collector {
             // A real session asks the OS whether a process that left the GPU exited;
             // a mock's pids are simulated and must never be looked up.
             ledger: if mock {
-                crate::proc_ledger::ProcLedger::new(n)
+                crate::proc_ledger::ProcLedger::default()
             } else {
-                crate::proc_ledger::ProcLedger::new(n)
+                crate::proc_ledger::ProcLedger::default()
                     .with_liveness_probe(gpuviewer_core::proc_signal::still_running)
             },
         }));
@@ -1061,7 +1061,7 @@ impl Collector {
                                     // Same lie, same rule — keep the last good list.
                                     if let Some(procs) = &fd.processes {
                                         sh.processes[i] = procs.clone();
-                                        sh.ledger.observe(i, sample, procs);
+                                        sh.ledger.observe(&i, sample, procs);
                                     }
                                 }
                             }
@@ -1198,7 +1198,7 @@ impl Collector {
                 stopped: None,
                 lost: vec![None; n],
                 host: None,
-                ledger: crate::proc_ledger::ProcLedger::new(n),
+                ledger: crate::proc_ledger::ProcLedger::default(),
             })),
             paused: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
