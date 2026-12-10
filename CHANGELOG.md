@@ -72,10 +72,11 @@ tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over on
   VRAM). NDJSON `info.limits`. Every per-process "—" carries its reason (process popup,
   `--once`, `doctor`, GUI record).
 - TUI: the process popup charts CPU and host memory too, shows host memory, video engines,
-  parent and the signals you sent; `m` marks several processes for one `K`; `K` → `m`
-  offers SIGHUP/SIGUSR1/SIGUSR2/SIGSTOP/SIGCONT; `e` in the detail shows the process's
-  environment (your own processes only, redacted, never recorded); a first-run note in
-  replay/timeline while the recording is young; the info panel scrolls (wheel, ↑↓, Tab).
+  parent and the signals you sent; `m` marks several processes for one `K` (or `!`); `!`
+  sends SIGHUP/SIGUSR1/SIGUSR2/SIGSTOP/SIGCONT (a separate prompt from `K`, same guards;
+  unix only); `e` in the detail shows the process's environment (your own processes only,
+  redacted, never recorded); a first-run note in replay/timeline while the recording is
+  young; the info panel scrolls (wheel, ↑↓, Tab).
 - GUI: one window per user (a second launch raises it, `--about` opens About in it); wheel
   zoom / drag pan on the timeline, Shift+←→ pan, clickable report events and chart dots;
   TUI-parity keys (`/ S R x u Space a d f e i p q`); the tray menu's "About gpuviewer".
