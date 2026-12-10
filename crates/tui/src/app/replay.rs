@@ -281,7 +281,7 @@ impl App {
         if !self.history_hint {
             return None;
         }
-        let now = self.fixed_now.unwrap_or_else(now_ms);
+        let now = self.now();
         let start = match recorded_since {
             None => "Nothing recorded yet".to_string(),
             Some(t) if now.saturating_sub(t) < YOUNG_HISTORY_MS => {

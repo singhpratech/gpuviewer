@@ -85,6 +85,56 @@ fn viewer(db: &Path) -> App {
     App::viewer(collector, store, "golden.gpvr".into())
 }
 
+/// A LIVE session over the mock's three devices: ten minutes of seeded ticks folded into
+/// the shared state exactly as the collector folds them (ring, latest, process lists,
+/// ledger, derived events), with "now" pinned half a second after the last tick — so
+/// the live dashboard and the overview render the same bytes at any time of day.
+fn live_app() -> App {
+    use gpuviewer_core::mock::MockBackend;
+    use gpuviewer_core::{EventEngine, GpuBackend};
+    let mut mock = MockBackend::new();
+    let mut engine = EventEngine::new();
+    let infos: Vec<StaticInfo> = mock
+        .devices()
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            engine.register_device(id.clone(), format!("GPU{i}"));
+            mock.static_info(&id).unwrap()
+        })
+        .collect();
+    let collector = Collector::stationary(infos.clone(), None);
+    let mut last = T0;
+    {
+        let mut sh = collector.shared.lock().unwrap();
+        sh.mock = true;
+        for k in 0..600u64 {
+            let ts = T0 + k * 1000;
+            last = ts;
+            let ticks = mock.tick_at(ts);
+            let mut events = Vec::new();
+            for (i, (id, sample, procs)) in ticks.iter().enumerate() {
+                events.extend(engine.observe(
+                    id,
+                    sample,
+                    Some(procs.as_slice()),
+                    infos[i].mem_total_bytes,
+                    infos[i].temp_slowdown_c,
+                ));
+                sh.history.push_sample(id, sample.clone());
+                sh.ledger.observe(&i, sample, procs);
+                sh.latest[i] = Some(sample.clone());
+                sh.processes[i] = procs.clone();
+            }
+            sh.history.push_events(events);
+            sh.tick_seq += 1;
+        }
+    }
+    let mut app = App::new(collector);
+    app.fixed_now = Some(last + 500);
+    app
+}
+
 /// Every golden screen as (name, rendered text).
 fn screens() -> Vec<(&'static str, String)> {
     let dir = std::env::temp_dir().join(format!("gpuviewer-goldens-{}", std::process::id()));
@@ -125,6 +175,20 @@ fn screens() -> Vec<(&'static str, String)> {
     out.push(("replay-young", render(&mut app, 144, 32)));
     app.handle_key(KeyCode::Char('t'));
     out.push(("timeline-young", render(&mut app, 144, 32)));
+
+    // Live: the dashboard and the 'o' overview over a pinned clock.
+    let mut app = live_app();
+    let live = render(&mut app, 144, 32);
+    // Pinned means pinned: a render a moment later is the same bytes.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    assert_eq!(
+        render(&mut app, 144, 32),
+        live,
+        "the live golden read the wall clock"
+    );
+    out.push(("live", live));
+    app.handle_key(KeyCode::Char('o'));
+    out.push(("overview", render(&mut app, 144, 32)));
     let _ = std::fs::remove_dir_all(&dir);
     out
 }

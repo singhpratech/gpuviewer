@@ -407,7 +407,7 @@ pub(super) fn render_overview(f: &mut Frame, app: &App, shared: &Shared) {
     };
     let (start, end) = visible_cards(n, app.selected, inner.height as usize, card_h);
     let scrolling = start > 0 || end < n;
-    let now = gpuviewer_core::now_ms();
+    let now = app.now();
 
     let mut lines: Vec<Line> = Vec::new();
     if scrolling {

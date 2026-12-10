@@ -47,6 +47,16 @@ fn screens() -> Vec<(&'static str, crate::app::App)> {
         }),
         ("process-record", app_on(Screen::Record, false)),
         ("overview", app_on(Screen::Overview, false)),
+        ("settings", {
+            // The footer prints paths: pin them (the fixture db lives under a per-run
+            // temp dir; the binaries are found or not depending on the build).
+            let mut a = app_on(Screen::Settings, false);
+            a.db_path = Some(PathBuf::from("/data/gpuviewer/history-mock.db"));
+            a.gpuviewer_bin = Some(PathBuf::from("/opt/gpuviewer/gpuviewer"));
+            a.tray_bin = Some(PathBuf::from("/opt/gpuviewer/gpuviewer-tray"));
+            a
+        }),
+        ("report", app_on(Screen::Report, false)),
     ]
 }
 
@@ -71,7 +81,10 @@ fn gui_goldens_child() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures = Vec::new();
     let mut checked = 0;
-    for (name, app) in screens() {
+    let mut unrecorded = Vec::new();
+    let screens = screens();
+    let total = screens.len();
+    for (name, app) in screens {
         let snap = render(&app, &[]);
         // iced_test names the file `<stem>-<renderer>.sha256`.
         let stem = dir.join(format!("{name}-{arch}.golden"));
@@ -82,7 +95,7 @@ fn gui_goldens_child() {
             continue;
         }
         if !file.exists() {
-            eprintln!("GUI golden {name}: no hash recorded for {arch} yet — skipped");
+            unrecorded.push(name);
             continue;
         }
         checked += 1;
@@ -98,12 +111,25 @@ fn gui_goldens_child() {
             ));
         }
     }
+    // A platform is all-or-nothing: once ANY screen has a hash here, a screen without one
+    // is a failure, never a quiet skip (a new screen must be recorded with the rest).
+    if checked > 0 && !unrecorded.is_empty() {
+        failures.push(format!(
+            "{unrecorded:?}: no hash recorded for {arch} while {checked} other screen(s) have \
+             one — record them with UPDATE_GOLDENS=1"
+        ));
+    } else if checked == 0 && !update {
+        eprintln!("GUI goldens: no hashes recorded for {arch} yet — all {total} skipped");
+    }
     assert!(
         failures.is_empty(),
         "GUI goldens changed (UPDATE_GOLDENS=1 cargo test -p gpuviewer-gui goldens to accept):\n{}",
         failures.join("\n")
     );
-    eprintln!("GUI goldens: {checked} screen(s) compared on {arch}");
+    if checked > 0 {
+        assert_eq!(checked, total, "every screen is compared on {arch}");
+    }
+    eprintln!("GUI goldens: {checked} of {total} screen(s) compared on {arch}");
 }
 
 /// `(stem handed to iced_test, the PNG it actually writes)` for a mismatching screen:
@@ -137,7 +163,12 @@ fn gui_goldens_match() {
     ])
     .env(CHILD_ENV, "1")
     .env("TZ", "UTC")
-    .env("ICED_TEST_BACKEND", "tiny-skia");
+    .env("ICED_TEST_BACKEND", "tiny-skia")
+    // The settings screen prints the config-file path: one fixed home on every OS.
+    .env("XDG_CONFIG_HOME", "/home/user/.config")
+    .env("HOME", "/home/user")
+    .env("APPDATA", "C:\\Users\\user\\AppData\\Roaming")
+    .env("USERPROFILE", "C:\\Users\\user");
     if cfg!(target_os = "linux") {
         // fontconfig with one empty font dir: no system font can reach a pixel.
         let dir =

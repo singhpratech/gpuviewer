@@ -162,9 +162,6 @@ pub struct Ledger<K> {
     /// The probe [`Ledger::observe`] uses. `None` = never ask the OS (tests, mock and
     /// replay sessions).
     probe: Option<LivenessProbe>,
-    /// Keep per-process sparkline series (the TUI's popup draws them; the GUI's views
-    /// read the recording instead, so it turns them off).
-    series: bool,
 }
 
 impl<K> Default for Ledger<K> {
@@ -173,7 +170,6 @@ impl<K> Default for Ledger<K> {
             devs: HashMap::new(),
             exited: VecDeque::new(),
             probe: None,
-            series: true,
         }
     }
 }
@@ -183,12 +179,6 @@ impl<K: DevKey> Ledger<K> {
     /// running.
     pub fn with_liveness_probe(mut self, probe: LivenessProbe) -> Self {
         self.probe = Some(probe);
-        self
-    }
-
-    /// Keep no per-process series (a frontend that never draws them).
-    pub fn without_series(mut self) -> Self {
-        self.series = false;
         self
     }
 
@@ -223,7 +213,6 @@ impl<K: DevKey> Ledger<K> {
         let frame_no = st.frames;
         st.frames += 1;
         let stride = pids.len().div_ceil(SERIES_FULL_PROCS).max(1) as u64;
-        let series_on = self.series;
         // The first OTHERS_CAP (+1) pids of this frame, for the co-resident fast path.
         let big_frame = pids.len() > OTHERS_CAP;
         let (head, head_plus): (BTreeSet<u32>, BTreeSet<u32>) = if big_frame {
@@ -313,8 +302,7 @@ impl<K: DevKey> Ledger<K> {
             }
             // One point per frame even if a backend lists a pid twice in one frame; one
             // per `stride` frames on a crowded device (its first sighting always).
-            if series_on
-                && rec.series.back().is_none_or(|b| b.ts_ms != ts)
+            if rec.series.back().is_none_or(|b| b.ts_ms != ts)
                 && (rec.series.is_empty() || frame_no.is_multiple_of(stride))
             {
                 rec.series.push_back(ProcPoint::of(ts, p));

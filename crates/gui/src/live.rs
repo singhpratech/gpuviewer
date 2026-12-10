@@ -175,10 +175,9 @@ impl Default for LiveModel {
             deltas: VecDeque::new(),
             announced_cadence_ms: None,
             frames: 0,
-            // No per-process sparkline series: no GUI view draws them (the process record
-            // reads the recording), and at the documented scale they were the GUI's
-            // largest allocation.
-            ledger: Ledger::default().without_series(),
+            // Per-process series feed the process table's sparklines; at the documented
+            // scale the ledger thins them (SERIES_FULL_PROCS), which bounds the memory.
+            ledger: Ledger::default(),
             child_recording: ChildRecording::default(),
         }
     }

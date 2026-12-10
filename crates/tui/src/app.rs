@@ -414,7 +414,8 @@ pub struct App {
     /// Replay/timeline may show the first-run note ([`Self::young_history_note`]);
     /// off in the file viewer — a recording is what it is.
     pub(crate) history_hint: bool,
-    /// Pins "now" for the first-run note (golden snapshots); `None` = the wall clock.
+    /// Pins "now" for every clock the renderer reads (golden snapshots); `None` = the
+    /// wall clock. Read it through [`App::now`].
     pub(crate) fixed_now: Option<u64>,
     /// The recording file this session is pinned to (`gpuviewer view`); `Some` means there
     /// is no live source behind the UI, so the app never leaves replay.
@@ -491,6 +492,13 @@ pub fn is_ctrl_c(code: KeyCode, modifiers: KeyModifiers) -> bool {
 }
 
 impl App {
+    /// "Now" for rendering: the pinned clock in golden snapshots, else the wall clock.
+    /// Every live-relative window, age and staleness label reads this, so a golden of
+    /// the live screens is the same bytes at any time of day.
+    pub(crate) fn now(&self) -> u64 {
+        self.fixed_now.unwrap_or_else(now_ms)
+    }
+
     pub fn new(collector: Collector) -> Self {
         Self {
             selected: 0,

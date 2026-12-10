@@ -63,7 +63,7 @@ pub(super) fn render_charts(
         );
     }
 
-    let now_ms = gpuviewer_core::now_ms() as f64;
+    let now_ms = app.now() as f64;
 
     // Once the collector is dead — or THIS device stopped answering (device_lost) —
     // these headlines describe a frozen snapshot, not the present — tag them the way

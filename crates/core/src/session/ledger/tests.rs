@@ -179,8 +179,4 @@ fn series_memory_is_bounded_per_device_at_scale() {
             "n={n}: the series still spans the window ({span} ms)"
         );
     }
-    // A frontend that never draws series keeps none.
-    let mut l: Ledger<usize> = Ledger::default().without_series();
-    l.observe(&0, &s(1_000, None), &[p(1, Some(1))]);
-    assert!(l.live(&0, 1).unwrap().series.is_empty());
 }
