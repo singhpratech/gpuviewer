@@ -610,7 +610,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   never stolen, end-to-end over a real socket), and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
   flake — any new test that execs a file it just wrote needs the same care).
-- The GUI (`crates/gui`, 121 tests on Linux; CI floor 104 = Windows — `--list` counts
+- The GUI (`crates/gui`, 131 tests on Linux incl. `no_display`; CI floor 113 = Windows — `--list` counts
   the ignored screenshot dump and the ignored golden child; `tests/no_display.rs` runs the real binary with no/an
   unreachable display): NDJSON folding, live source (hello match rules, foreign/loose
   endpoints refused, flavor-mismatch fallback, own-child→tray handover and back), ledger,
@@ -693,13 +693,13 @@ not a `default-members` entry (so bare `cargo run -- …` still means `gpuviewer
 builds don't compile it) — a bare `cargo test` silently skips the tray's and GUI's tests (the
 GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
-lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 41,
-intel_fixtures 53, nvml_stub_loader 3, registry_dedupe 7, enumerated via `cargo test --test
-<t> -- --list`), a floor for every other target too (core lib 218, history lib 57,
-hostile_gpvr 4, tui bin 216, ndjson_contract 4, launch_artifacts 25, packaging 16, ipc 5,
+lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 47,
+intel_fixtures 60, nvml_stub_loader 5, registry_dedupe 7, enumerated via `cargo test --test
+<t> -- --list`), a floor for every other target too (core lib 248, history lib 61,
+hostile_gpvr 4, tui bin 233, ndjson_contract 5, launch_artifacts 26, packaging 16, ipc 11,
 db_growth 1, real_enospc 1, gui no_display 2),
-and every leg checks the tray's test count ≥ 63, the GUI's ≥ 89 and the ipc crate's ≥ 3 (the
-Windows counts; Linux enumerates 77, 106 and 5); the Linux leg mounts a 4 MiB tmpfs and runs
+and every leg checks the tray's test count ≥ 63, the GUI's ≥ 113 and the ipc crate's ≥ 3 (the
+Windows counts; Linux enumerates 77, 131 and 11); the Linux leg mounts a 4 MiB tmpfs and runs
 the ignored `real_enospc` test (a REAL full disk: Degraded → Recovered, file intact); the macOS leg also runs `apple_backend_real` as its own
 `--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them
 without a recorded reason. Three more jobs: `msrv` (`cargo +1.95.0 check --workspace
