@@ -630,7 +630,7 @@ fn the_header_width_and_auto_dpi_follow_the_scale() {
     app.fixed_now = Some(1);
     app.settings.ui_scale_pct = 200;
     // A 1440 px (OS-logical) window at 200% is 720 layout units wide.
-    let _ = app.update(Message::Resized(720.0));
+    let _ = app.update(Message::Resized(720.0, 600.0));
     assert_eq!(app.layout_width(), 720.0);
     assert_eq!(app.win_w, 1440.0);
     // The display: OS scale 1, a monitor iced measured at 1920 layout px while the app

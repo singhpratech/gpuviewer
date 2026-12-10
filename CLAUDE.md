@@ -332,8 +332,15 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   Ctrl+1–4 screens, bare digits = GPU; chart zoom/pan; the end-process confirm through
   `gpuviewer_core::proc_signal::send`; 320×240 usable; every "+N more"; auto DPI).
   `pace.rs` batches quiet live frames (≥3 s apart while every device is <5% util with an
-  unchanged process set, or always off the dashboards) and doubles as the heartbeat —
-  every frame is still folded, only redraws are coalesced (idle CPU). The chart caches
+  unchanged process set, or always off the dashboards; on the CPU renderer busy frames
+  too, 2–5 s by window size — `App::cpu_hold_ms`, captioned) and doubles as the heartbeat —
+  every frame is still folded, only redraws are coalesced (idle CPU). On tiny-skia the
+  partial redraw is slower than a whole one and lossy at its edges, so
+  `App::window_style` nudges the background by a sub-pixel amount per live delivery
+  (`renderer::full_redraw_background` = a whole redraw, same 8-bit color); and a
+  tiny-skia window casts no shadows (`theme::SHADOWS`, off when
+  `renderer::draws_with_tiny_skia` and in the test binary — tiny-skia blends shadows
+  unclipped), while wgpu keeps them. The chart caches
   its static layer in a `canvas::Cache` keyed by `TimeChart::content_key`. Fonts: bundled Fira Sans SemiBold + Fira Mono (OFL, `crates/gui/fonts/`).
   The header's recording pill derives from the db itself (fresh 10s rows within ~90s) plus
   the lock holder note: it credits `gpuviewer-tray` only when the note says so (a TUI that

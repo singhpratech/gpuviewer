@@ -13,8 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// not repaint — the whole box plus its 16 px blur — and within seconds an open About
 /// box or shortcut list sat under black blocks (checklist 7.2/7.4). iced_test draws
 /// each frame whole, once, which is why no snapshot saw it; `tools/smoke-launch.sh`
-/// checks the real window. wgpu clips correctly and keeps the shadow.
-static SHADOWS: AtomicBool = AtomicBool::new(true);
+/// checks the real window, and `checklist2_tests` replays that partial-redraw path
+/// offscreen. wgpu clips correctly and keeps the shadow.
+///
+/// The TEST binary starts with shadows off: it renders what a tiny-skia window shows (CI
+/// pins `ICED_TEST_BACKEND=tiny-skia`, and the damage-path regression needs exactly that
+/// window's styles), and a process-wide switch flipped by one test would race the others.
+static SHADOWS: AtomicBool = AtomicBool::new(!cfg!(test));
 
 /// Turn the drop shadow on or off for this process (`main`, before the window opens).
 pub fn set_shadows(on: bool) {
@@ -294,8 +299,12 @@ impl Pal {
     }
 
     pub fn tooltip(&self) -> impl Fn(&Theme) -> container::Style {
+        self.tooltip_with(float_shadow(SHADOWS.load(Ordering::Relaxed)))
+    }
+
+    /// [`Pal::tooltip`] with an explicit shadow (tests pin both looks without the switch).
+    pub fn tooltip_with(&self, shadow: Shadow) -> impl Fn(&Theme) -> container::Style {
         let p = *self;
-        let shadow = float_shadow(SHADOWS.load(Ordering::Relaxed));
         move |_| container::Style {
             background: Some(Background::Color(if p.dark {
                 hex(0x1c2128)
@@ -493,7 +502,7 @@ mod tests {
 
     /// Checklist 7.2/7.4: with shadows off a floating box carries no shadow at all —
     /// iced_tiny_skia skips its unclipped shadow pass only when the colour's alpha is 0 —
-    /// and the default (wgpu, and the iced_test snapshots and goldens) keeps it.
+    /// and a wgpu window, given the shadow, keeps it.
     #[test]
     fn shadows_off_means_no_shadow_pass() {
         let off = float_shadow(false);
@@ -505,13 +514,14 @@ mod tests {
         let on = float_shadow(true);
         assert!(on.color.a > 0.0 && on.blur_radius > 0.0);
         assert!(
-            SHADOWS.load(Ordering::Relaxed),
-            "shadows are on unless main turns them off"
+            !SHADOWS.load(Ordering::Relaxed),
+            "the test binary draws as the tiny-skia window does"
         );
-        let tip = Pal::DARK.tooltip()(&Theme::Dark);
+        assert_eq!(Pal::DARK.tooltip()(&Theme::Dark).shadow, off);
+        let tip = Pal::DARK.tooltip_with(on)(&Theme::Dark);
         assert_eq!(
             tip.shadow, on,
-            "the floating-box style draws the switch's shadow"
+            "the floating-box style draws the shadow it is given (wgpu)"
         );
     }
 }

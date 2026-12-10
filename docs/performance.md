@@ -385,16 +385,55 @@ after a 20 s warm-up, load average 29–41 from other jobs, one run each; "force
 
 (The 31 MiB run had `ICED_BACKEND=tiny-skia` set, so no probe ran; the probe leaves the
 Vulkan drivers loaded, which is the rest of the RSS.) Read honestly: with no hardware
-renderer only the real 1440×900 run is under 2% of a core. A 4K window, and any window
-over the busy mock whose every reading changes each second, redraws most of its pixels
-on the CPU every second and costs more. The under-2% figures for those cases are the
-NVIDIA-rendered rows above (0.78% at 1440×900, 1.71% at 4K, real data). A mock run with a
+renderer only the real 1440×900 run was under 2% of a core. A 4K window, and any window
+over the busy mock whose every reading changes each second, redrew most of its pixels
+on the CPU every second and cost more.
+
+**The CPU renderer, made cheap (checklist cycle 2, 2026-12-10).** Two findings and two
+changes:
+
+- *iced_tiny_skia's partial redraw is the expensive path.* Its window compositor redraws
+  only the rectangles that changed, each one clipped through a mask. Over the busy mock
+  about two thirds of the window changes per live frame, and that partial redraw cost
+  more than redrawing the whole window: 66.4 ms vs 24.0 ms at 1440×940, 257.4 ms vs
+  62.0 ms at 2880×1880 (median of 30 live frames, `ICED_TEST_BACKEND=tiny-skia cargo test
+  --release -p gpuviewer-gui -- --ignored bench_cpu_render --nocapture`, the same box
+  under load ~30). It was also lossy: a dialog's drop shadow is drawn with no clip mask,
+  which is what blackened the `?` list and the About box within seconds. A tiny-skia
+  window now casts no shadows (`theme::SHADOWS`), and its window background moves by a
+  sub-pixel amount on every live delivery (`App::window_style` →
+  `renderer::full_redraw_background`; the table below was measured with a one-8-bit-step
+  move, which makes the compositor do exactly the same work): a changed background makes
+  it redraw the whole window, so each live frame takes the cheap, exact path. wgpu always redraws
+  the whole window, so it is unaffected.
+- *On the CPU renderer busy frames are batched too* (`pace.rs`, `App::cpu_hold_ms`): the
+  window redraws at most every 2 s up to ~2 Mpx and proportionally longer above, capped
+  at 5 s (a 4K window). Every frame is still folded on arrival and events still show at
+  once; the chart caption says "CPU renderer: redrawn every N s", and the STALE check
+  allows for the hold. A hardware renderer is not batched.
+
+After both, same box (NVIDIA still in its error state: tiny-skia chosen automatically,
+stderr confirmed), `tools/bench-gui.sh 60 <size>` on a private Xvfb (1920×1080 screen for
+1440×900, 3840×2160 for 4K, which the GUI's auto-DPI draws at ×2), 20 s warm-up, then
+60 s of GUI-process CPU (utime+stime, its collector child excluded), load average 28–30
+from other jobs. Before = the cycle-1 build, measured the same hour:
+
+| data | window | before | after |
+|---|---|---|---|
+| real (Intel i915 iGPU) | 1440×900 | 1.22% | 0.70% |
+| real | 2880×1880 (4K, auto ×2) | 3.95% | 1.23% |
+| `--mock` (3 busy simulated GPUs) | 1440×900 | 7.92% | 0.95% |
+| `--mock` | 2880×1880 (4K, auto ×2) | 34.33–41.65% | 1.53% |
+
+The NVIDIA-rendered rows above remain the hardware-renderer numbers; a mock run with a
 hardware renderer is still owed.
 
-**tiny-skia with full redraws (2026-12-10, later the same day).** tiny-skia's damage-only
-redraws left the `?` list, the About box and the young-history banner corrupt within
-seconds of live updates, so every updated frame is now redrawn whole
-(`renderer::full_redraw_background`). Re-measured after that change with the same
+**A variant measured the same day: a whole redraw on EVERY update, no CPU-renderer
+batching.** Developed in parallel with the change above, this variant nudged the
+background on every update (hover and clicks included), not only on live deliveries, and
+did not hold busy frames. The merged build keeps the batching and redraws whole only per
+live delivery; these rows are kept because they were measured, not because they describe
+the shipped build. Measured with the same
 `tools/bench-gui.sh` (60 s after a 20 s warm-up, `ICED_BACKEND=tiny-skia`, one run each,
 load average 24–34 from other jobs; real data = the Intel iGPU only, NVIDIA still in its
 error state), as the script printed each row:
@@ -406,9 +445,8 @@ error state), as the script printed each row:
 | `--mock` | 1440×900 (1920×1080) | 2.25% | 31.4 MiB |
 | `--mock` | 1440×900 requested (3840×2160) | 2.98% | 46.9 MiB |
 
-None is above the damage-tracked numbers in the table before it; the load differed
-between the two sessions, so read this as "full redraws did not make it worse", not as a
-saving.
+None is above the damage-tracked "before" numbers; the load differed between the
+sessions, so read this as "full redraws did not make it worse", not as a saving.
 
 ## Run it yourself
 

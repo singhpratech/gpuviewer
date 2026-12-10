@@ -30,6 +30,66 @@ pub(crate) fn na_why(
     s
 }
 
+/// Why a RECORDED reading is empty — the replay hero, its legend's "—" and the Timeline
+/// strips all say this one text. A recording keeps neither the backend nor the absence
+/// cause, so the reason comes from the same GPU's live backend when it is connected now:
+/// the cause it observes on its latest sample, else its structural one (an i915 iGPU:
+/// "integrated GPU: no VRAM", util behind fdinfo privileges). When that GPU reports the
+/// reading NOW, its present cause cannot explain the past, and when it is not connected
+/// there is no one to ask — both say so instead of guessing a driver limitation.
+pub(crate) fn recorded_why(
+    app: &App,
+    dev: &gpuviewer_core::DeviceId,
+    metric: &str,
+    key: &str,
+) -> String {
+    let Some(d) = app.model.devices.iter().find(|d| d.id == *dev) else {
+        return format!(
+            "No {metric} reading was recorded for this GPU here. The recording does not keep \
+             why, and the GPU is not connected now to ask."
+        );
+    };
+    if d.latest().is_some_and(|s| reports(s, key)) {
+        return format!(
+            "No {metric} reading was recorded here. This GPU reports it now; the recording \
+             does not keep why it was missing then."
+        );
+    }
+    na_why(
+        d.info.backend.as_deref(),
+        metric,
+        key,
+        d.info.source_caveat.as_deref(),
+        d.latest(),
+    )
+}
+
+/// The hero metric's `(name in a reason, absence-table key)` — the pairs the live
+/// readings pass to [`na_why`].
+pub(crate) fn recorded_metric(m: Metric) -> (&'static str, &'static str) {
+    match m {
+        Metric::Util => ("utilization", "util"),
+        Metric::Vram => ("memory use", "vram used"),
+        Metric::Power => ("board power", "power"),
+        Metric::Temp => ("temperature", "temp"),
+        Metric::Clock => ("shader clock", "sm clock"),
+        Metric::Fan => ("fan", "fan"),
+    }
+}
+
+/// Whether `s` carries the reading the absence table calls `key` (the hero's six).
+fn reports(s: &DynamicSample, key: &str) -> bool {
+    match key {
+        "util" => s.util_pct.is_some(),
+        "vram used" => s.mem_used_bytes.is_some(),
+        "power" => s.power_mw.is_some(),
+        "temp" => s.temp_c.is_some(),
+        "sm clock" => s.sm_clock_mhz.is_some(),
+        "fan" => s.fan_pct.is_some(),
+        _ => false,
+    }
+}
+
 /// The backend observed that this GPU is integrated (no PCIe link of its own).
 pub(crate) fn integrated(s: &DynamicSample) -> bool {
     s.absence_cause("pcie_gen") == Some(gpuviewer_core::absence::cause::INTEGRATED)

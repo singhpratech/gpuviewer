@@ -9,20 +9,22 @@
 use iced::Color;
 use wgpu::DeviceType;
 
-/// The window background for the `n`th style evaluation: `base`, nudged by an amount far
-/// below one 8-bit step, alternating between two values on odd and even `n`.
+/// The window background for the `n`th live delivery (`App::window_style`): `base`,
+/// nudged by an amount far below one 8-bit step, alternating between two values on odd
+/// and even `n`.
 ///
 /// WHY: iced 0.14's tiny-skia compositor redraws only the regions it computes as
-/// damaged between frames (`iced_tiny_skia::window::compositor::present`), and with a
-/// layered overlay or a translucent panel on screen that partial redraw repainted the
-/// layers below and NOT the overlay over them — within seconds of live updates the `?`
+/// damaged between frames (`iced_tiny_skia::window::compositor::present`). That partial
+/// path is lossy — a quad's drop shadow is blended with no clip mask, and antialiased
+/// edges land on pixels it never cleared, so within seconds of live updates the `?`
 /// list, the About box and the young-history banner carried dark bands and holes (the
-/// same build on wgpu stayed clean). The compositor falls back to a FULL redraw whenever
-/// the background color differs from the previous frame's, and iced re-evaluates the
-/// style once per update (`State::synchronize`), so alternating the background by a
-/// sub-pixel amount makes every updated frame a full, correct one. Both values round
-/// (and truncate) to the same 8-bit color, so nothing visible changes. wgpu redraws
-/// everything every frame anyway, so it costs nothing there.
+/// same build on wgpu stayed clean) — and with most of the window changing per live
+/// frame it is also SLOWER than a whole redraw (`checklist2_tests::bench_cpu_render`).
+/// The compositor falls back to a FULL redraw whenever the background color differs
+/// from the previous frame's, so alternating it by a sub-pixel amount on every live
+/// delivery makes each live frame a full, correct one; hover-only redraws keep the
+/// cheap partial path. Both values round (and truncate) to the same 8-bit color, so
+/// nothing visible changes. wgpu redraws everything every frame anyway.
 pub fn full_redraw_background(base: Color, n: u64) -> Color {
     // The channel with the most headroom below 1.0 takes the nudge: +0.1 and +0.2 of
     // an 8-bit step above its exact level stay inside that step whether the rasterizer

@@ -34,6 +34,8 @@ pub use shortcuts::*;
 mod recording;
 pub use recording::*;
 
+pub(crate) mod redraw;
+
 /// Set when a `--smoke-exit-after` run closes without having proven what it exists to
 /// prove (a window the window manager opened, and at least one live frame); `main` then
 /// exits 1 instead of 0 — an exit code alone used to pass a run that showed nothing.
@@ -308,8 +310,8 @@ pub enum Message {
         scale_then: f32,
     },
     Nav(Screen),
-    /// The window was resized to this logical width.
-    Resized(f32),
+    /// The window was resized to this logical size (width, height).
+    Resized(f32, f32),
     SelectDevice(usize),
     /// A card in the COLLAPSED rail: select that GPU and expand the rail (the owner's
     /// call — a collapsed card opens the list, on top of the chevron). `narrow` as in
@@ -471,10 +473,6 @@ pub type DeviceRows = Vec<(DeviceId, Vec<SampleRollup>)>;
 pub const REPORT_MAX_AGE_MS: u64 = 60_000;
 
 pub struct App {
-    /// How many times iced evaluated the window style (once per update): alternates the
-    /// background by a sub-pixel amount so tiny-skia redraws every updated frame whole
-    /// (`renderer::full_redraw_background`).
-    pub style_frames: std::cell::Cell<u64>,
     pub opts: Options,
     pub settings: Settings,
     pub system_dark: bool,
@@ -531,6 +529,9 @@ pub struct App {
     /// The window's logical width (resize events), which the header's layout follows.
     /// Starts at the opening size main.rs requests.
     pub win_w: f32,
+    /// The window's logical height, likewise: with the width, what a whole redraw
+    /// costs the CPU renderer (`cpu_hold_ms`).
+    pub win_h: f32,
     /// Tests pin the wall clock.
     pub fixed_now: Option<u64>,
     last_db_poll: u64,
@@ -569,6 +570,11 @@ pub struct App {
     pub pace: crate::pace::Pace,
     /// The last live delivery was a held batch (the chart caption says so).
     pub paced: bool,
+    /// The window draws with iced's CPU renderer (tiny-skia: `renderer.rs` chose it, or
+    /// `ICED_BACKEND` asked for it) — every redraw is rasterized on the CPU.
+    pub cpu_render: bool,
+    /// Live deliveries so far: its parity nudges the window background (`window_style`).
+    pub repaint_epoch: u64,
 }
 
 /// The live child's restart policy: a child that ended — crashed, or never started — is
@@ -684,8 +690,8 @@ impl App {
             env_view: None,
             all_gpus: false,
             win_w: crate::WINDOW_SIZE.0,
+            win_h: crate::WINDOW_SIZE.1,
             fixed_now: None,
-            style_frames: std::cell::Cell::new(0),
             last_db_poll: 0,
             child_restart: ChildRestart::default(),
             shown: Shown::default(),
@@ -705,6 +711,10 @@ impl App {
             window_id: None,
             pace: crate::pace::Pace::default(),
             paced: false,
+            cpu_render: crate::renderer::draws_with_tiny_skia(
+                std::env::var("ICED_BACKEND").ok().as_deref(),
+            ),
+            repaint_epoch: 0,
         }
     }
 
@@ -750,13 +760,6 @@ impl App {
             ThemePref::Dark => true,
             ThemePref::Light => false,
         })
-    }
-
-    /// The next style evaluation's index ([`App::style_frames`], post-incremented).
-    pub fn next_style_frame(&self) -> u64 {
-        let n = self.style_frames.get();
-        self.style_frames.set(n.wrapping_add(1));
-        n
     }
 
     pub fn interval_ms(&self) -> u64 {
@@ -851,7 +854,8 @@ impl App {
             // `listen` only sees keys no widget captured, so typing in the process filter
             // never navigates. Ctrl+, (Cmd+, on macOS) opens Settings, as in most apps.
             keyboard::listen().filter_map(shortcuts::key_message),
-            iced::window::resize_events().map(|(_, size)| Message::Resized(size.width)),
+            iced::window::resize_events()
+                .map(|(_, size)| Message::Resized(size.width, size.height)),
             iced::system::theme_changes()
                 .map(|m| Message::SystemDark(m == iced::theme::Mode::Dark)),
             // The OS scale and the monitor, for the automatic interface scale: asked when
@@ -887,12 +891,20 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
+        if matches!(
+            &msg,
+            Message::Feed(Feed::Line(crate::wire::Line::Frame(_)) | Feed::Batch(_))
+        ) {
+            self.repaint_epoch = self.repaint_epoch.wrapping_add(1);
+        }
         let task = self.dispatch(msg);
-        // The live feed's pacer holds quiet frames harder on screens with no live chart.
+        // The live feed's pacer holds quiet frames harder on screens with no live chart,
+        // and — on the CPU renderer — busy ones too (`cpu_hold_ms`).
         self.pace.set(match self.screen {
             Screen::Live | Screen::Overview => crate::pace::Mode::Live,
             _ => crate::pace::Mode::Background,
         });
+        self.pace.set_cpu_hold(self.cpu_hold_ms());
         task
     }
 

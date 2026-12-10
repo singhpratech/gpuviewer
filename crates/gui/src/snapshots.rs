@@ -461,7 +461,10 @@ fn honesty_affordances_render() {
 
 #[test]
 fn dashboard_renders_the_story() {
-    let app = app_on(Screen::Live, false);
+    let mut app = app_on(Screen::Live, false);
+    // The rail's note follows the tray launch (checklist2_tests covers every outcome):
+    // here the tray started, so the window says closing it keeps recording.
+    app.tray = Some(crate::procs::TrayLaunch::Started);
     assert!(app.model.devices.len() == 3);
     let w = crate::why::assess(
         &app.model.devices[0],

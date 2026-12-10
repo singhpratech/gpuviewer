@@ -382,32 +382,73 @@ pub fn unmonitored_cards(app: &App, collapsed: bool) -> Option<El<'_>> {
 
 /// The note under the rail: who records, and whether closing this window stops it —
 /// true to what is actually running. With "Keep recording in the tray" on, the claim
-/// that the tray records is made only while the database itself says a recording is
-/// landing (the header pill's [`RecStatus`], which reads fresh rows and the lock-holder
-/// note): a tray that serves ANOTHER database (single instance per flavor — a
-/// `--db history-demo.db` window beside the mock tray recording `history-mock.db`)
-/// leaves this one unrecorded, and the note says so instead of promising the tray.
+/// that the tray records needs both halves of the evidence:
+/// - the tray LAUNCH: a tray that was not found or failed to start records nothing (the
+///   setting only says who SHOULD record), and before our launch answers the note says
+///   the tray is being started — never that it records — unless the database already
+///   answers (fresh tray rows, or nothing recording it);
+/// - the DATABASE itself (the header pill's [`RecStatus`], which reads fresh rows and the
+///   lock-holder note): a tray that serves ANOTHER database (single instance per flavor —
+///   a `--db history-demo.db` window beside the mock tray recording `history-mock.db`)
+///   leaves this one unrecorded, and a TUI that holds the lock is named.
 pub fn recording_note(app: &App) -> String {
     use crate::app::RecStatus;
+    use crate::procs::TrayLaunch;
     use gpuviewer_history::store::TRAY_RECORDER;
+    const TRAY_RECORDS: &str =
+        "Closing this window keeps recording in the tray. Quit from the tray icon.";
     if !app.tray_owns_recording() {
         return if app.tray_running() {
-            "gpuviewer-tray is still running and keeps recording in the background (Settings can quit it)."
+            "gpuviewer-tray is still running and keeps recording in the background (Settings \
+             can quit it)."
         } else {
-            "Recording runs in this window's collector (no tray): it stops when the window closes."
+            "Recording runs in this window's collector (no tray): it stops when the window \
+             closes."
         }
         .into();
     }
-    match &app.rec {
-        RecStatus::Recording {
-            holder: Some(h), ..
-        } if h != TRAY_RECORDER => format!(
-            "{h} is recording this database (it holds the recording lock); closing this \
-             window does not stop it."
-        ),
-        RecStatus::Recording { .. } | RecStatus::Starting(_) => {
-            "Closing this window keeps recording in the tray. Quit from the tray icon.".into()
+    if let RecStatus::Recording {
+        holder: Some(h), ..
+    } = &app.rec
+    {
+        if h != TRAY_RECORDER {
+            return format!(
+                "{h} is recording this database (it holds the recording lock); closing this \
+                 window does not stop it."
+            );
         }
+    }
+    if !app.tray_running() {
+        match &app.tray {
+            Some(TrayLaunch::NotFound) => {
+                return "Not recording: gpuviewer-tray was not found (next to this app or on \
+                        PATH); this window shows live data only."
+                    .into()
+            }
+            Some(TrayLaunch::Failed(e)) => {
+                return format!(
+                    "Not recording: gpuviewer-tray did not start ({}); this window shows live \
+                     data only.",
+                    crate::fmt::ellipsize(e, 120)
+                )
+            }
+            // Our launch has not answered yet: the tray is being started — unless the
+            // evidence already answers (rows landing from the tray, our stream coming
+            // from it, or nothing recording this database: all said below).
+            None if !matches!(app.rec, RecStatus::Off(_) | RecStatus::Recording { .. })
+                && !matches!(
+                    app.live_source,
+                    Some(crate::livesource::LiveSource::Tray { .. })
+                ) =>
+            {
+                return "Starting gpuviewer-tray to record in the background…".into()
+            }
+            None => {}
+            Some(TrayLaunch::Started | TrayLaunch::AlreadyRunning) => {}
+        }
+    }
+    match &app.rec {
+        RecStatus::Recording { .. } | RecStatus::Starting(_) => TRAY_RECORDS.into(),
         RecStatus::Unknown => "Checking who records this database…".into(),
         // No row yet: the tray we stream from is starting its recorder; any other
         // source has not shown that anything will record this database.
@@ -417,7 +458,7 @@ pub fn recording_note(app: &App) -> String {
                 Some(crate::livesource::LiveSource::Tray { .. })
             ) =>
         {
-            "Closing this window keeps recording in the tray. Quit from the tray icon.".into()
+            TRAY_RECORDS.into()
         }
         RecStatus::Paused(_) | RecStatus::Off(_) => {
             let why = match &app.live_source {
