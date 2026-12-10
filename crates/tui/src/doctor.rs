@@ -210,10 +210,17 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
     writeln!(
         out,
         "  GPU{i}  {}  [{}]  via {}",
-        info.name, info.id, info.backend
+        // Driver-reported strings, flattened per field (the final pass keeps '\n').
+        gpuviewer_core::printable(&info.name),
+        gpuviewer_core::printable(&info.id.0),
+        info.backend
     )?;
     if let Some(v) = &info.driver_version {
-        writeln!(out, "        driver        {v}")?;
+        writeln!(
+            out,
+            "        driver        {}",
+            gpuviewer_core::printable(v)
+        )?;
     }
     if let Some(t) = info.mem_total_bytes {
         writeln!(
@@ -233,7 +240,11 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
                 writeln!(out, "          why         {}: {why}", metrics.join(", "))?;
             }
             if let Some(engines) = &s.engines {
-                let names: Vec<&str> = engines.iter().map(|e| e.name.as_str()).collect();
+                let flat: Vec<std::borrow::Cow<'_, str>> = engines
+                    .iter()
+                    .map(|e| gpuviewer_core::printable(&e.name))
+                    .collect();
+                let names: Vec<&str> = flat.iter().map(|n| n.as_ref()).collect();
                 writeln!(out, "        engines       {}", list_or_none(&names))?;
             }
             if info.vendor == Vendor::Apple {
