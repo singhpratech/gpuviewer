@@ -909,14 +909,17 @@ pub fn confirm_sigs(sig: Sig) -> Vec<Sig> {
     }
 }
 
-/// The confirm dialog's width for a window `win_w` layout px wide: 520, less on a window
-/// too narrow for it (the modal's margins and padding stay on screen).
+/// The confirm dialog's width for a window `win_w` layout px wide: [`CONFIRM_W`], less on
+/// a window too narrow for it (the modal's margins and padding stay on screen).
 pub fn confirm_width(win_w: f32) -> f32 {
     (win_w - 88.0).clamp(160.0, CONFIRM_W)
 }
 
-/// The confirm dialog's content width on a roomy window.
-pub const CONFIRM_W: f32 = 520.0;
+/// The confirm dialog's content width on a roomy window: Cancel plus the three unix
+/// signal buttons measure ~525 px in the bundled Fira Sans (13 px, padding 14, spacing
+/// 8), so 520 wrapped "Force kill" to a second row; 600 keeps them on one with room.
+/// Pinned by `the_end_process_confirm_is_a_centred_dialog` (every button on Cancel's row).
+pub const CONFIRM_W: f32 = 600.0;
 
 /// What runs before anything is sent, stated for THIS row and OS: the start-time check
 /// only when the row knew the start time (Windows/macOS rows carry it since 0.3.0; a

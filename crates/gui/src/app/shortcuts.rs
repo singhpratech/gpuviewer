@@ -101,7 +101,8 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     K_ENTRY,
     (
         "+ −  ·  Ctrl+0",
-        "zoom the chart · reset (also: Ctrl+wheel, drag, double-click)",
+        "zoom the chart (Live keeps following now) · reset (also: Ctrl+wheel, drag, \
+         double-click)",
     ),
     (
         "t · r · o",

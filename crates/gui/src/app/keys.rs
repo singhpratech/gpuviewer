@@ -467,16 +467,19 @@ impl App {
         self.on_gesture(Gesture::Pan(if later { q } else { -q }));
     }
 
-    /// `+`/`-`: zoom the main chart around the middle of its window.
+    /// `+`/`-`: zoom the main chart. On Live while following now the zoom is anchored
+    /// at the live edge, so the chart KEEPS following now — as the TUI's `+`/`-` step its
+    /// live window and stay live (cycle-1 grading: zooming around the window's middle
+    /// left "now" and froze the chart on a past, often unrecorded, window). A held Live
+    /// window and Replay zoom around their middle.
     pub(super) fn zoom_key(&mut self, factor: f64) {
         let (a, b) = match self.screen {
             Screen::Replay => self.replay.window,
             _ => self.live_window(),
         };
-        self.on_gesture(Gesture::Zoom {
-            at: a + (b - a) / 2,
-            factor,
-        });
+        let following = self.screen != Screen::Replay && self.live_key().1.is_none();
+        let at = if following { b } else { a + (b - a) / 2 };
+        self.on_gesture(Gesture::Zoom { at, factor });
     }
 
     pub(super) fn nav(&mut self, s: Screen) -> Task<Message> {

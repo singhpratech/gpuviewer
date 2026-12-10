@@ -198,7 +198,7 @@ jobs:
           floor   3     3    3  -p gpuviewer-tui --test code_quality
           floor  47    41   47  -p gpuviewer-ipc
           floor  64    48   64  -p gpuviewer-tray
-          floor 188   174  186  -p gpuviewer-gui --bin gpuviewer-gui
+          floor 194   180  192  -p gpuviewer-gui --bin gpuviewer-gui
           floor   4     -    -  -p gpuviewer-gui --test no_display
           floor   2     2    2  -p gpuviewer-gui --test closed_stdout
 

@@ -338,7 +338,8 @@ secrets redacted). `?` lists them all, plus the TUI keys the window does not bin
 (`T` tree, `m` marks, `!` other signals — the window has them on a process's right-click menu, `c`/`v` chart style, `F2`/`C` column setup, `z` full-width table) —
 derived from the TUI's own key map, so a new TUI key without an answer fails a test.
 `gpuviewer-gui --about` opens on the About box. The main chart
-zooms with Ctrl+wheel (⌘+wheel on macOS; at the cursor) or `+`/`-` — a plain wheel
+zooms with Ctrl+wheel (⌘+wheel on macOS; at the cursor) or `+`/`-` (on Live they keep
+following now, like the TUI's) — a plain wheel
 scrolls the page, and zooms only after a click on the chart — drag selects a span, shift- or
 middle-drag pans, and a double-click or Ctrl+0 resets; a window older than this session
 reads the recording's rollups. A process row's right-click menu (or **Actions…**, or `K`)

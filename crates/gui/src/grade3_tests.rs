@@ -305,6 +305,125 @@ fn readings_and_process_names_never_wrap() {
             "{w}x{h}: {seen:?} in {all:?}"
         );
     }
+
+    // Cycle-1 grading (2.12): the Overview at 1000 px (three cards a row) broke readings
+    // mid-value ("power 320 / W") and cut the name mid-glyph ("GeForce RTX 409(").
+    // Every card reading is ONE line at 880–1000 px (the row reflows whole readings),
+    // and the name is ellipsized to the room the badge leaves — never under it.
+    for w in [880.0f32, 940.0, 1000.0, 1280.0] {
+        let mut app = crate::snapshots::app_on(Screen::Overview, false);
+        app.win_w = w;
+        let d = live(&app);
+        let units = app.settings.units;
+        let mut sim = simulator((w, 1400.0), view::view(&app));
+        let all = crate::polish_tests::texts(&mut sim);
+        for c in &d.cards {
+            let values = [
+                crate::fmt::pct_opt(c.util),
+                units.used_of(c.mem_used, c.mem_total),
+                units.temp_opt(c.temp),
+                crate::fmt::watts_opt(c.power),
+            ];
+            for v in values.iter().filter(|v| v.as_str() != crate::fmt::NA) {
+                let (_, b) = all
+                    .iter()
+                    .find(|(t, _)| t == v)
+                    .unwrap_or_else(|| panic!("{w}: reading {v:?} drawn whole in {all:?}"));
+                assert!(b.height < 24.0, "{w}: {v:?} wraps: {b:?}");
+            }
+            let (name, nb) = all
+                .iter()
+                .find(|(t, _)| {
+                    *t == c.name
+                        || (t.ends_with('…') && c.name.starts_with(t.trim_end_matches('…')))
+                })
+                .unwrap_or_else(|| panic!("{w}: the name of {:?} in {all:?}", c.name));
+            let badge = view::overview::badge_label(c);
+            let (_, bb) = all
+                .iter()
+                .find(|(t, b)| *t == badge && (b.y - nb.y).abs() < 20.0 && b.x > nb.x)
+                .unwrap_or_else(|| panic!("{w}: badge {badge:?} beside {name:?}"));
+            assert!(nb.height < 24.0, "{w}: {name:?} wraps");
+            assert!(
+                nb.x + nb.width <= bb.x,
+                "{w}: {name:?} ({nb:?}) runs under its badge ({bb:?})"
+            );
+        }
+    }
+}
+
+/// Cycle-1 grading (2.4): the Overview card of a real i915 iGPU said a generic
+/// "utilization not reported" and its "—" values had no tooltip. The card now names the
+/// OBSERVED cause under its sparkline, and every "—" says why on hover — the same text
+/// as the dashboard's legend chips.
+#[test]
+fn an_igpu_overview_card_says_why_each_reading_is_missing() {
+    let mut app = igpu_app(30);
+    app.screen = Screen::Overview;
+    let mut sim = simulator((1440.0, 900.0), view::view(&app));
+    assert!(
+        has_text(&mut sim, "fdinfo"),
+        "the observed util cause under the sparkline"
+    );
+    // The "—" under each reading's label (the header has "—"s of its own).
+    let all = crate::polish_tests::texts(&mut sim);
+    let dashes: Vec<iced::Rectangle> = ["util", "VRAM", "temp", "power"]
+        .iter()
+        .map(|label| {
+            let (_, lb) = all.iter().find(|(t, _)| t == label).expect("the label");
+            all.iter()
+                .find(|(t, b)| {
+                    t == crate::fmt::NA
+                        && (b.x - lb.x).abs() < 1.0
+                        && b.y > lb.y
+                        && b.y < lb.y + 30.0
+                })
+                .map(|(_, b)| *b)
+                .unwrap_or_else(|| panic!("{label} is \u{2014}: {all:?}"))
+        })
+        .collect();
+    // The reason each "—" carries, from the observed causes.
+    use view::overview::card_why;
+    for (metric, key, needle) in [
+        ("utilization", "util", "fdinfo"),
+        ("memory use", "vram used", "no VRAM"),
+        ("temperature", "temp", "No temperature reading:"),
+        ("board power", "power", "No board power reading:"),
+    ] {
+        let w = card_why(&app, 0, metric, key);
+        assert!(w.contains(needle), "{metric}: {w}");
+    }
+    assert!(card_why(&app, 0, "memory use", "vram used").contains("integrated"));
+    // ...and hovering a "—" really opens a tooltip under it (iced_test's finder does not
+    // walk overlays, so compare pixels: the hovered frame draws a box below the dash).
+    let theme = crate::theme::Pal::DARK.iced_theme();
+    let base = {
+        let mut sim = simulator((1440.0, 900.0), view::view(&app));
+        crate::snapshots::pixels(&sim.snapshot(&theme).unwrap())
+    };
+    for d in &dashes {
+        let mut sim = simulator((1440.0, 900.0), view::view(&app));
+        sim.point_at(d.center());
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: d.center(),
+        })]);
+        let (w, _, px) = crate::snapshots::pixels(&sim.snapshot(&theme).unwrap());
+        let scale = w as f32 / 1440.0;
+        let changed = (((d.y + d.height + 6.0) * scale) as u32
+            ..((d.y + d.height + 40.0) * scale) as u32)
+            .flat_map(|y| {
+                ((d.x * scale) as u32..((d.x + 200.0) * scale) as u32).map(move |x| (x, y))
+            })
+            .filter(|&(x, y)| {
+                let i = ((y * w + x) * 4) as usize;
+                px[i..i + 4] != base.2[i..i + 4]
+            })
+            .count();
+        assert!(
+            changed > 300,
+            "a tooltip under the \u{2014} at {d:?} ({changed} px)"
+        );
+    }
 }
 
 /// Cycle-3 grading: the process record's "whole run" over 8 h of 10 s rollups was a

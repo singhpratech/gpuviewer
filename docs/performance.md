@@ -365,6 +365,30 @@ whatever the layer's size. The bigger hero chart adds rasterizer work only. On a
 work runs on the GPU, not the CPU. The idle numbers in the table above (NVIDIA rendering) are the ones
 to compare against until the 4K run is redone on working hardware.
 
+**No hardware adapter: the CPU renderer (2026-12-10).** Since this date the GUI asks wgpu
+which adapters it has before opening the window (`crates/gui/src/renderer.rs`); when
+every one is a software rasterizer (llvmpipe/lavapipe, SwiftShader, WARP) it uses iced's
+own CPU renderer, tiny-skia, instead (an explicit `ICED_BACKEND` still wins; stderr says
+"no hardware GPU adapter to draw with; using the tiny-skia renderer"). Same box, same
+state as above (no hardware rendering possible), `tools/bench-gui.sh` on Xvfb, 40–60 s
+after a 20 s warm-up, load average 29–41 from other jobs, one run each; "forced wgpu" is
+`ICED_BACKEND=wgpu`, i.e. the old behavior:
+
+| data | window | forced wgpu (llvmpipe) | tiny-skia (the new default here) |
+|---|---|---|---|
+| real (Intel i915 iGPU; NVIDIA in its error state) | 1440×900 | 5.25%, 235 MiB | 1.30–1.55%, 133–134 MiB |
+| real | 2880×1880 (4K, auto ×2) | — | 4.35%, 155 MiB |
+| `--mock` (3 busy simulated GPUs) | 1440×900 | 14.97% | 7.62–9.62%, 31–133 MiB |
+| `--mock` | 2880×1880 (4K, auto ×2) | 59.98%, 369 MiB | 42.18%, 154 MiB |
+
+(The 31 MiB run had `ICED_BACKEND=tiny-skia` set, so no probe ran; the probe leaves the
+Vulkan drivers loaded, which is the rest of the RSS.) Read honestly: with no hardware
+renderer only the real 1440×900 run is under 2% of a core. A 4K window, and any window
+over the busy mock whose every reading changes each second, redraws most of its pixels
+on the CPU every second and costs more. The under-2% figures for those cases are the
+NVIDIA-rendered rows above (0.78% at 1440×900, 1.71% at 4K, real data). A mock run with a
+hardware renderer is still owed.
+
 ## Run it yourself
 
 ```sh

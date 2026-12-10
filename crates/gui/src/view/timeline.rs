@@ -14,6 +14,9 @@ use crate::chart::{auto_range, Fmt, Marker, Series, TimeChart};
 use crate::fmt;
 use crate::history;
 
+/// The Timeline header fits on one line from this layout width.
+pub const TL_HEAD_WIDE_W: f32 = 940.0;
+
 /// The first-run note ([`App::young_history_note`]) as a highlighted strip.
 pub fn young_note(app: &App, note: String) -> El<'_> {
     let pal = app.pal();
@@ -74,18 +77,17 @@ pub fn view(app: &App) -> El<'_> {
             .on_press(m)
             .into()
     };
-    let head = row![
-        semi("Timeline", 18.0, pal.text),
-        mono(
-            if t1 > t0 {
-                format!("{} → {}", fmt::date_hm(t0), fmt::date_hm(t1))
-            } else {
-                String::new()
-            },
-            12.0,
-            pal.muted
-        ),
-        Space::new().width(Length::Fill),
+    let title = semi("Timeline", 18.0, pal.text);
+    let span = mono(
+        if t1 > t0 {
+            format!("{} → {}", fmt::date_hm(t0), fmt::date_hm(t1))
+        } else {
+            String::new()
+        },
+        12.0,
+        pal.muted,
+    );
+    let controls = row![
         nav("← earlier", Message::TlPan(-1)),
         nav("later →", Message::TlPan(1)),
         nav("now", Message::TlNow),
@@ -93,6 +95,25 @@ pub fn view(app: &App) -> El<'_> {
     ]
     .spacing(10)
     .align_y(Alignment::Center);
+    // One line on a wide window; below [`TL_HEAD_WIDE_W`] the controls get a line of
+    // their own and wrap (the zoom ladder below the pan buttons on a phone-sized window)
+    // — one squeezed row pushed "later", "now" and every rung off a 320 px window.
+    let head: El<'_> = if app.layout_width() >= TL_HEAD_WIDE_W {
+        row![title, span, Space::new().width(Length::Fill), controls]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        column![
+            row![title, span]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .wrap(),
+            controls.wrap().vertical_spacing(8),
+        ]
+        .spacing(8)
+        .into()
+    };
 
     let mut body = column![head].spacing(14);
     if app.db.is_none() {
