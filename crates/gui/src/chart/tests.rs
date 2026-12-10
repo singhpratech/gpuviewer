@@ -791,3 +791,52 @@ fn a_click_on_an_event_dot_reaches_its_event() {
         Some(N::G(Gesture::Select(..)))
     ));
 }
+
+/// Cycle-2 grading: at 320×240 the empty note "Nothing recorded in this window" ran over
+/// the "50%" and "0M" axis labels. The note wraps inside the plot, and an empty chart
+/// draws no y labels: the left gutter stays blank.
+#[test]
+fn an_empty_note_stays_inside_a_small_plot() {
+    use crate::app::Message;
+    let size = Size::new(240.0, 120.0);
+    let mut c: TimeChart<Message> = TimeChart::new(0, 900_000, Pal::DARK, Units::default());
+    c.y_labels = true;
+    c.axis = true;
+    c.series.push(Series::line(
+        "util",
+        Pal::DARK.util,
+        pts(&[(1000, None)]),
+        0.0,
+        100.0,
+        Fmt::Pct,
+    ));
+    c.empty_note = Some("This GPU reports none of the shown readings: utilization".into());
+    let (map, (w, h, px)) = render_chart(c, size);
+    let scale = w as f32 / size.width;
+    let gutter = ((map.plot.x - 1.0) * scale) as u32;
+    let bg = &px[0..4];
+    let mut ink = 0;
+    for y in 0..((map.plot.y + map.plot.height) * scale) as u32 {
+        for x in 0..gutter {
+            let i = ((y * w + x) * 4) as usize;
+            if &px[i..i + 4] != bg {
+                ink += 1;
+            }
+        }
+    }
+    assert!(h > 0);
+    assert_eq!(
+        ink, 0,
+        "nothing drawn in the left gutter (plot from {})",
+        map.plot.x
+    );
+    // The note IS drawn (inside the plot).
+    let inside = (0..h)
+        .flat_map(|y| (gutter + 4..w - 4).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let i = ((y * w + x) * 4) as usize;
+            px[i] > 90 && px[i + 1] > 90 && px[i + 2] > 90
+        })
+        .count();
+    assert!(inside > 50, "the note's glyphs are in the plot: {inside}");
+}

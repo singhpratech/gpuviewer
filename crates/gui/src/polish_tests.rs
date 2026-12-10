@@ -443,3 +443,121 @@ fn a_report_event_row_rewinds_to_it() {
         .into_messages()
         .any(|m| matches!(m, Message::Rewind(Some(d), t) if d == ev.device && t == ev.ts_ms)));
 }
+
+/// Every visible text on screen: `(content, bounds)`.
+fn texts(sim: &mut iced_test::Simulator<'_, Message>) -> Vec<(String, iced::Rectangle)> {
+    use iced_test::selector::Candidate;
+    let mut out = Vec::new();
+    let _ = sim.find(|c: Candidate<'_>| {
+        if let Candidate::Text {
+            content,
+            bounds,
+            visible_bounds: Some(v),
+            ..
+        } = c
+        {
+            if v.height > 0.0 && !content.trim().is_empty() {
+                out.push((content.to_string(), bounds));
+            }
+        }
+        None::<()>
+    });
+    out
+}
+
+/// Cycle-2 grading: collapsing the drawer left the bottom ~27-40% of the window empty —
+/// the hero kept its share. Closed, the chart takes the freed height: the drawer's line
+/// ends up near the bottom of the window.
+#[test]
+fn a_closed_drawer_gives_its_room_to_the_chart() {
+    let (w, h) = crate::snapshots::SNAP_SIZE;
+    let mut app = crate::snapshots::app_on(Screen::Live, false);
+    let mut sim = crate::snapshots::simulator((w, h), crate::view::view(&app));
+    let open = text_bounds(&mut sim, "Processes & events").unwrap();
+    drop(sim);
+    let _ = app.update(Message::ToggleDrawer { small: false });
+    assert!(!app.settings.drawer_open);
+    let mut sim = crate::snapshots::simulator((w, h), crate::view::view(&app));
+    let shut = text_bounds(&mut sim, "Processes & events").unwrap();
+    assert!(
+        shut.y > open.y + 80.0,
+        "the chart grew: drawer line {} → {}",
+        open.y,
+        shut.y
+    );
+    assert!(
+        shut.y + shut.height >= h * 0.88 && shut.y + shut.height <= h,
+        "the drawer line sits near the bottom ({} of {h}), not a third up the window",
+        shut.y
+    );
+}
+
+/// The overview's "IDLE · low-power cadence" badge wrapped mid-word inside its pill and
+/// made its card taller than the neighbour. A badge is one line however narrow.
+#[test]
+fn a_badge_never_wraps() {
+    use crate::view::widgets::{badge_text, pill};
+    let pal = crate::theme::Pal::DARK;
+    let label = "IDLE · low-power cadence";
+    let el: crate::view::widgets::El<'_> = iced::widget::container(pill(
+        badge_text(label, 11.0, pal.muted),
+        pal.raised,
+        pal.muted,
+        None,
+    ))
+    .width(110)
+    .into();
+    let mut sim = crate::snapshots::simulator((300.0, 120.0), el);
+    let b = text_bounds(&mut sim, label).expect("the badge");
+    assert!(b.height < 20.0, "one line: {b:?}");
+}
+
+/// The toast covered the feed's text ("SIGTERM from gpu[toast]"). It is now a line
+/// under the header: no other text on screen shares its box.
+#[test]
+fn a_toast_covers_no_text() {
+    let mut app = crate::snapshots::app_on(Screen::Live, false);
+    let msg = "Sent SIGTERM to pid 4521 (python) — it may take a moment to exit";
+    app.toast = Some((msg.into(), false, app.now()));
+    let mut sim = crate::snapshots::simulator(crate::snapshots::SNAP_SIZE, crate::view::view(&app));
+    let all = texts(&mut sim);
+    let toast = all
+        .iter()
+        .find(|(c, _)| c == msg)
+        .map(|(_, b)| *b)
+        .expect("the toast");
+    for (c, b) in &all {
+        if c != msg && c != "Dismiss" {
+            assert!(
+                b.intersection(&toast)
+                    .is_none_or(|i| i.width * i.height < 1.0),
+                "the toast covers {c:?}"
+            );
+        }
+    }
+}
+
+/// The header's pills mixed monospace ("Simulated data", "live via tray") and sans
+/// ("Recording · 6h kept") in one row. They share one proportional face now: a
+/// monospace 12 px label would be 0.6 em × its length wide.
+#[test]
+fn the_header_pills_share_one_proportional_face() {
+    let mut app = crate::snapshots::app_on(Screen::Live, false);
+    app.live_source = Some(crate::livesource::LiveSource::Tray {
+        pid: Some(1),
+        interval_ms: None,
+    });
+    let mut sim = crate::snapshots::simulator(crate::snapshots::SNAP_SIZE, crate::view::view(&app));
+    let all = texts(&mut sim);
+    let mut seen = 0;
+    for (c, b) in &all {
+        let pill = c == "Simulated data" || c.starts_with("Recording ·") || c == "live via tray";
+        if pill {
+            seen += 1;
+            let mono_w = c.chars().count() as f32 * 12.0 * 0.6;
+            assert!(b.width < mono_w * 0.92, "{c:?} is proportional: {b:?}");
+            assert!(b.height < 18.0, "{c:?} at 12 px on one line");
+        }
+    }
+    assert_eq!(seen, 3, "all three pills found: {all:?}");
+}

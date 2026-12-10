@@ -50,6 +50,18 @@ pub fn mono_b<'a>(s: impl text::IntoFragment<'a>, size: f32, color: Color) -> te
     text(s).size(size).color(color).font(MONO_MED)
 }
 
+/// A status badge's label: medium mono on ONE line. Inside a pill a wrapped label broke
+/// mid-word ("low-" / "power cadence") and made its card taller than its neighbours.
+pub fn badge_text<'a>(s: impl text::IntoFragment<'a>, size: f32, color: Color) -> text::Text<'a> {
+    mono_b(s, size, color).wrapping(text::Wrapping::None)
+}
+
+/// A header pill's label. Every pill in the header uses this one face (semibold sans,
+/// 12 px, one line): they used to mix monospace and sans in one row.
+pub fn pill_text<'a>(s: impl text::IntoFragment<'a>, color: Color) -> text::Text<'a> {
+    semi(s, 12.0, color).wrapping(text::Wrapping::None)
+}
+
 /// Section label: "DEVICES".
 pub fn eyebrow<'a>(s: &str, pal: Pal) -> El<'a> {
     semi(s.to_uppercase(), 12.0, pal.muted).into()

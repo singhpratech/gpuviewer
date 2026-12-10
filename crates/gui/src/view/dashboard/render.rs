@@ -16,6 +16,18 @@ pub fn hero_chart_height(body_h: f32) -> f32 {
     (window_h * HERO_SHARE - 130.0).clamp(160.0, 1400.0)
 }
 
+/// The hero chart's height when the drawer is CLOSED: what the body leaves after the
+/// hero's own rows (header, legend, caption, sparklines; [`HERO_ROWS_H`]), the details
+/// row and the drawer's summary line — the chart takes the room the drawer gave up
+/// instead of leaving the bottom third of the window empty.
+pub fn hero_chart_height_drawer_closed(body_h: f32, details_h: f32) -> f32 {
+    (body_h - HERO_ROWS_H - details_h).clamp(160.0, 2000.0)
+}
+
+/// The hero's rows other than the chart, plus the page padding and the closed drawer's
+/// line (an upper bound: the legend may take two rows).
+pub const HERO_ROWS_H: f32 = 340.0;
+
 /// About how tall the details row will draw at `body_w`: one 34 px line per ~170 px
 /// chips' worth of width (they wrap). 0 without details.
 pub fn details_height(n: usize, body_w: f32) -> f32 {
@@ -53,6 +65,8 @@ pub(super) fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
             main = main.push(collector_down_banner(app, msg));
         }
     }
+    let small = size.height < DRAWER_AUTO_COLLAPSE_H;
+    let drawer_shut = !drawer_open(app.settings.drawer_open, small, app.drawer_small_open);
     if has_device {
         let rail_w = if collapsed { RAIL_W_COLLAPSED } else { RAIL_W };
         main = main.push(if compact {
@@ -65,14 +79,17 @@ pub(super) fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
         } else {
             // The details row lives inside the hero's share: the chart gives up its
             // height, so the drawer below never moves for it.
-            let h = (hero_chart_height(size.height) - details_height(d.details.len(), size.width))
-                .max(160.0);
+            let details = details_height(d.details.len(), size.width);
+            let h = if drawer_shut {
+                hero_chart_height_drawer_closed(size.height, details)
+            } else {
+                (hero_chart_height(size.height) - details).max(160.0)
+            };
             hero(app, d, h, size.width < 1280.0)
         });
     } else if d.replay_at.is_none() {
         main = main.push(waiting(app));
     }
-    let small = size.height < DRAWER_AUTO_COLLAPSE_H;
     main = main.push(drawer(app, d, size.width < 1100.0, small));
     row![
         side,
@@ -368,7 +385,7 @@ pub(super) fn rail<'a>(app: &'a App, d: &Dash, collapsed: bool, narrow: bool) ->
         .spacing(7);
         if let Some((b, lvl)) = &c.badge {
             let (bg, fg) = badge_colors(*lvl, pal);
-            body = body.push(pill(mono_b(b.clone(), 10.0, fg), bg, fg, None));
+            body = body.push(pill(badge_text(b.clone(), 10.0, fg), bg, fg, None));
         }
         col = col.push(
             button(body)

@@ -32,38 +32,17 @@ pub fn view(app: &App) -> El<'_> {
     };
     // The header adapts to the window width (two rows below HEADER_WIDE_W).
     // In layout units: the interface scale shrinks the room the header gets.
-    let page = column![header(app, app.layout_width()), body];
+    // A toast is a line in the page under the header, not an overlay: anchored in a
+    // corner it covered the feed's text ("SIGTERM from gpu[toast]").
+    let mut page = column![header(app, app.layout_width())];
+    if let Some((msg, err, _)) = &app.toast {
+        page = page.push(toast(app, msg.clone(), *err));
+    }
+    let page = page.push(body);
     let mut layers = stack![container(page)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(pal.ground())];
-    if let Some((msg, err, _)) = &app.toast {
-        layers = layers.push(
-            container(
-                container(
-                    row![
-                        t(
-                            msg.clone(),
-                            13.0,
-                            if *err { pal.red_text } else { pal.text }
-                        ),
-                        button(t("Dismiss", 12.0, pal.link))
-                            .style(pal.link_btn())
-                            .on_press(Message::DismissToast),
-                    ]
-                    .spacing(14)
-                    .align_y(Alignment::Center),
-                )
-                .padding([10, 14])
-                .style(pal.tooltip()),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(20)
-            .align_x(iced::alignment::Horizontal::Right)
-            .align_y(iced::alignment::Vertical::Bottom),
-        );
-    }
     if app.shortcuts_open {
         layers = layers.push(shortcuts_overlay(app));
     }
@@ -76,6 +55,25 @@ pub fn view(app: &App) -> El<'_> {
         layers = layers.push(modal(app, procs::menu(app, k)));
     }
     layers.into()
+}
+
+/// The toast line: the notice, and Dismiss (it also clears itself after 8 s).
+fn toast(app: &App, msg: String, err: bool) -> El<'_> {
+    let pal = app.pal();
+    container(
+        row![
+            t(msg, 13.0, if err { pal.red_text } else { pal.text }).width(Length::Fill),
+            button(t("Dismiss", 12.0, pal.link))
+                .style(pal.link_btn())
+                .on_press(Message::DismissToast),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 16])
+    .width(Length::Fill)
+    .style(pal.banner(if err { pal.red } else { pal.util }, false))
+    .into()
 }
 
 /// A dialog over a dimmed page: clicks outside it close it (and never reach the page).
@@ -286,7 +284,7 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     let mut pills: Vec<El<'_>> = Vec::new();
     if app.model.is_simulated() {
         pills.push(tip(
-            pill(mono_b("Simulated data", 11.0, pal.purple), Pal::alpha(pal.purple, 0.14), pal.purple, None),
+            pill(pill_text("Simulated data", pal.purple), Pal::alpha(pal.purple, 0.14), pal.purple, None),
             "Running against the mock backend (--mock or no GPU found). Recorded to the separate mock database."
                 .into(),
             pal,
@@ -300,7 +298,7 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     {
         pills.push(tip(
             pill(
-                mono_b(src.label(), 11.0, pal.muted),
+                pill_text(src.label(), pal.muted),
                 pal.raised,
                 pal.muted,
                 Some(pal.border),
@@ -311,7 +309,7 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     }
     if app.screen == Screen::Replay {
         pills.push(pill(
-            mono_b("REPLAY", 11.0, pal.amber),
+            pill_text("REPLAY", pal.amber),
             Pal::alpha(pal.amber, 0.14),
             pal.amber,
             None,
@@ -321,7 +319,7 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     if app.screen != Screen::Replay {
         if let Some(stale) = app.model.stale_for(now, app.interval_ms()) {
             pills.push(tip(
-                pill(mono_b(format!("STALE {}", fmt::dur(stale)), 11.0, pal.red_text), Pal::alpha(pal.red, 0.14), pal.red_text, None),
+                pill(pill_text(format!("STALE {}", fmt::dur(stale)), pal.red_text), Pal::alpha(pal.red, 0.14), pal.red_text, None),
                 "No frame from the collector for longer than its stall threshold (max(3×cadence, 5s)). \
                  Numbers on screen are the last ones received."
                     .into(),
@@ -376,7 +374,7 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     };
     let rec = tip(
         container(
-            row![dot(rec_dot, 8.0), t(rec_text, 12.0, pal.text)]
+            row![dot(rec_dot, 8.0), pill_text(rec_text, pal.text)]
                 .spacing(6)
                 .align_y(Alignment::Center),
         )

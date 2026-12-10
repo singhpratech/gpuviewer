@@ -1,7 +1,7 @@
 //! "All GPUs": one card per device with its why-badge and a 5-minute util sparkline.
 //! Click a card to open that device's dashboard.
 
-use iced::widget::{button, canvas, column, grid, row, scrollable, Space};
+use iced::widget::{button, canvas, column, container, grid, row, scrollable, Space};
 use iced::{Alignment, Length};
 
 use super::dashboard;
@@ -45,19 +45,19 @@ pub fn view(app: &App) -> El<'_> {
                     Level::Warning => (Pal::alpha(pal.amber, 0.14), pal.amber),
                     _ => (pal.raised, pal.muted),
                 };
-                pill(mono_b(b.clone(), 11.0, fg), bg, fg, None)
+                pill(badge_text(b.clone(), 11.0, fg), bg, fg, None)
             }
             // Green "OK" only for an OBSERVED all-clear (the same rule as the rail's
             // dot): a source that cannot see throttling, or a device with no sample
             // yet, gets a neutral badge that says so.
             None if c.clear => pill(
-                mono_b("OK", 11.0, pal.green),
+                badge_text("OK", 11.0, pal.green),
                 Pal::alpha(pal.green, 0.12),
                 pal.green,
                 None,
             ),
             None => pill(
-                mono_b(no_verdict(c), 11.0, pal.muted),
+                badge_text(no_verdict(c), 11.0, pal.muted),
                 pal.raised,
                 pal.muted,
                 None,
@@ -66,8 +66,14 @@ pub fn view(app: &App) -> El<'_> {
         let body = column![
             row![
                 idx_badge(c.idx, dimc(vendor_color(c.vendor, pal)), pal),
-                semi(fmt::ellipsize(&c.name, 34), 15.0, dimc(pal.text)),
-                Space::new().width(Length::Fill),
+                // The name takes what the badge leaves, on one line (clipped, never
+                // pushing the badge onto two lines).
+                container(
+                    semi(fmt::ellipsize(&c.name, 34), 15.0, dimc(pal.text))
+                        .wrapping(iced::widget::text::Wrapping::None)
+                )
+                .width(Length::Fill)
+                .clip(true),
                 badge,
             ]
             .spacing(10)

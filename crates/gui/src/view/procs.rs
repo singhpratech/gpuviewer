@@ -228,10 +228,27 @@ pub fn visible_keys(app: &App) -> Vec<ProcKey> {
 }
 
 const W_PID: f32 = 62.0;
-const W_USER: f32 = 84.0;
-/// Mono 13 px characters that fit [`W_USER`] after its padding. A longer user name is
-/// ellipsized with the full name on hover — it used to run into the VRAM column.
-const USER_CHARS: usize = 9;
+/// The User column fits the longest name listed, between these many mono 13 px
+/// characters ("User" itself, and a cap). A longer name is ellipsized with the full name
+/// on hover — it used to run into the VRAM column; a fixed 9 cut "paprat…" beside a
+/// Process column with hundreds of spare pixels.
+const USER_CHARS_MIN: usize = 5;
+pub const USER_CHARS_MAX: usize = 16;
+
+/// Characters the User column shows for these names.
+pub fn user_chars<'u>(names: impl Iterator<Item = &'u str>) -> usize {
+    names
+        .map(|n| n.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(USER_CHARS_MIN, USER_CHARS_MAX)
+}
+
+/// The User column's width for `chars` characters: Fira Mono advances 0.6 em, plus the
+/// cell's padding.
+pub fn user_width(chars: usize) -> f32 {
+    (chars as f32 * 13.0 * 0.6 + 14.0).ceil()
+}
 const W_NUM: f32 = 78.0;
 const W_SPARK: f32 = 104.0;
 
@@ -325,10 +342,17 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
             None => container(b).width(Length::Fill).into(),
         }
     };
+    let user_n = user_chars(
+        tb.rows
+            .iter()
+            .take(MAX_ROWS)
+            .filter_map(|r| r.user.as_deref()),
+    );
+    let w_user = user_width(user_n);
     let header = row![
         head_cell("PID", Col::Pid, Some(W_PID)),
         head_cell("Process", Col::Process, None),
-        head_cell("User", Col::User, Some(W_USER)),
+        head_cell("User", Col::User, Some(w_user)),
         head_cell(
             if exited_tab { "Peak VRAM" } else { "VRAM" },
             Col::Vram,
@@ -409,12 +433,12 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
             .width(Length::Fill)
             .padding([0, 6]),
             match r.user.as_deref() {
-                Some(u) if u.chars().count() > USER_CHARS => container(tip(
-                    mono(fmt::ellipsize(u, USER_CHARS), 13.0, pal.text),
+                Some(u) if u.chars().count() > user_n => container(tip(
+                    mono(fmt::ellipsize(u, user_n), 13.0, pal.text),
                     u.to_string(),
                     pal,
                 ))
-                .width(W_USER)
+                .width(w_user)
                 .padding([0, 6])
                 .into(),
                 _ => cell(
@@ -424,7 +448,7 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
                     } else {
                         user_why
                     },
-                    W_USER,
+                    w_user,
                 ),
             },
             container(match r.vram {
@@ -775,10 +799,27 @@ mod tests {
     /// User column, or it overprints VRAM (seen on a real 12-character login).
     #[test]
     fn a_long_user_name_fits_its_column() {
-        assert!(USER_CHARS as f32 * 13.0 * 0.6 + 12.0 <= W_USER);
-        let shown = crate::fmt::ellipsize("averylongloginname", USER_CHARS);
-        assert_eq!(shown.chars().count(), USER_CHARS);
+        for n in USER_CHARS_MIN..=USER_CHARS_MAX {
+            assert!(n as f32 * 13.0 * 0.6 + 12.0 <= user_width(n));
+        }
+        let n = user_chars(["averylongloginnameindeed"].into_iter());
+        assert_eq!(n, USER_CHARS_MAX, "capped");
+        let shown = crate::fmt::ellipsize("averylongloginnameindeed", n);
+        assert_eq!(shown.chars().count(), n);
         assert!(shown.ends_with('…'));
+    }
+
+    /// Cycle-2 grading: a 12-character login was cut to "paprat…" by a fixed 9-char
+    /// column while the Process column had hundreds of spare pixels. The column now
+    /// fits the longest listed name (up to the cap); a list of short names keeps it narrow.
+    #[test]
+    fn the_user_column_fits_the_longest_name() {
+        let n = user_chars(["root", "papapratlinux", "alice"].into_iter());
+        assert_eq!(n, "papapratlinux".len());
+        assert_eq!(crate::fmt::ellipsize("papapratlinux", n), "papapratlinux");
+        assert_eq!(user_chars(["ab"].into_iter()), USER_CHARS_MIN);
+        assert_eq!(user_chars(std::iter::empty()), USER_CHARS_MIN);
+        assert!(user_width(USER_CHARS_MIN) < 60.0);
     }
 
     #[test]
