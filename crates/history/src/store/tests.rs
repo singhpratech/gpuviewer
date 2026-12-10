@@ -550,3 +550,52 @@ fn process_buckets_and_coresident_pids() {
         .unwrap()
         .is_empty());
 }
+
+/// Cycle-2 grading: a recording made before capture redacted process names can hold a
+/// setproctitle name that is a whole command line; `export` (with or without
+/// `--keep-cmdline`) re-redacts every copied name so the shared file stays clean.
+#[test]
+fn export_redacts_legacy_process_names() {
+    let scratch = Scratch::new();
+    let (mut store, _) = SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
+    let dev = DeviceId("gpu0".into());
+    let row = |pid: u32, name: &str| ProcessRollup {
+        device_id: dev.clone(),
+        bucket_ms: 10_000,
+        pid,
+        name: name.into(),
+        kind: ProcessKind::Compute,
+        mem_max: Some(1),
+        util_avg: None,
+        cpu_avg: None,
+        container: None,
+        cmdline: None,
+    };
+    store
+        .insert_process_rollups(&[
+            row(
+                1,
+                "train --api-key=LEAK1 hf_LEAK2abcdefghijklmnopqrstuvwxyz",
+            ),
+            row(2, "Web Content"),
+        ])
+        .unwrap();
+    for keep in [false, true] {
+        let out = scratch.path.with_extension(format!("names-{keep}.gpvr"));
+        let _ = std::fs::remove_file(&out);
+        store.export_to(&out, 0, 100_000, keep).unwrap();
+        let gpvr = SqliteStore::open_readonly(&out).unwrap();
+        let mut names: Vec<String> = [1, 2]
+            .iter()
+            .map(|&pid| {
+                gpvr.process_buckets(&dev, pid, 0, 100_000).unwrap()[0]
+                    .name
+                    .clone()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Web Content", "train --api-key=*** hf_***"]);
+        drop(gpvr);
+        let _ = std::fs::remove_file(&out);
+    }
+}

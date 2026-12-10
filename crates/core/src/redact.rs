@@ -1,0 +1,697 @@
+//! Secret redaction for process command lines and names, on every OS.
+//!
+//! Capture (the Linux backends, via `proc_meta`) redacts what it records, and `export`
+//! re-applies [`redact_process_name`] to every process name it copies, so a recording
+//! made before a redaction rule existed still leaves the machine clean. A heuristic by
+//! nature: `export` additionally drops command lines unless `--keep-cmdline`.
+
+/// Longest command line kept, in chars. The table truncates anyway; this bounds what a
+/// `--json` consumer and the history db carry for a process with a 100 KB argv.
+pub const CMDLINE_MAX_CHARS: usize = 240;
+
+/// Argument-name fragments whose VALUE is redacted ("--hf-token=…", "--password …",
+/// "AWS_SECRET_ACCESS_KEY=…", "--key …", "--cookie …"). Deliberately broad: redacting a
+/// harmless `--keyframe-interval` costs a little readability, while leaking a token into
+/// a recording someone later exports is the kind of mistake a tool earns distrust for.
+const SECRET_HINTS: &[&str] = &[
+    "token",
+    "secret",
+    "pass",
+    "pwd",
+    "key",
+    "auth",
+    "credential",
+    "private",
+    "bearer",
+    "cookie",
+    "session",
+    "signature",
+    "cert",
+    "jwt",
+];
+
+/// Whole name SEGMENTS (split on `-`, `_`, `.`) that mark a secret but are too short to
+/// match as substrings without redacting half of every ML command line (`--sigma` must
+/// stay readable; `--sig`, `sig=` and `GITHUB_PAT=` are signatures and tokens).
+const SECRET_NAMES: &[&str] = &["sig", "pw", "pat", "sas", "otp", "pin"];
+
+/// HTTP auth schemes: the word AFTER one of these is a credential (`Bearer eyJ…`,
+/// `-H "Authorization: Basic dXNlcjpwYXNz"`, `Token abc`).
+const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "token", "digest", "apikey"];
+
+/// Programs whose short password flag takes an ATTACHED value (`mysql -pHUNTER2`,
+/// `sshpass -pHUNTER2`) or a separate one (`redis-cli -a HUNTER2`). `(program, flag,
+/// attached)`: with `attached`, `-pVALUE` is redacted to `-p***`; a bare flag always
+/// redacts the next word.
+const SHORT_PASSWORD_FLAGS: &[(&str, &str, bool)] = &[
+    ("mysql", "-p", true),
+    ("mysqldump", "-p", true),
+    ("mysqladmin", "-p", true),
+    ("mysqlimport", "-p", true),
+    ("mysqlshow", "-p", true),
+    ("mariadb", "-p", true),
+    ("mariadb-dump", "-p", true),
+    ("sshpass", "-p", true),
+    ("redis-cli", "-a", false),
+    ("valkey-cli", "-a", false),
+    ("smbclient", "-U", false),
+    // curl's `-u`/`-U` take `user:password`; attached (`-ualice:pw`) is valid curl.
+    ("curl", "-u", true),
+    ("curl", "-U", true),
+    ("curl", "--user", false),
+    ("curl", "--proxy-user", false),
+    ("wget", "--password", false),
+    // openssl: `-k PASS` / `-K HEXKEY` (enc); `-pass`/`-passin`/`-passout` are already
+    // caught by the "pass" hint.
+    ("openssl", "-k", false),
+    ("openssl", "-K", false),
+];
+
+/// Container CLIs whose `-p` is a PASSWORD only under `login` (`docker login -u me -p
+/// PASS`); everywhere else `-p` publishes a port (`docker run -p 8080:80`) and stays.
+const LOGIN_CLIS: &[&str] = &[
+    "docker", "podman", "nerdctl", "buildah", "skopeo", "helm", "az",
+];
+
+/// CLIs whose `login` subcommand takes the credential as a POSITIONAL word (`wandb login
+/// <40-hex key>`, `wandb login --relogin <key>`): every non-flag word after `login` is
+/// redacted. (Their `--token`/`--key` flags are already caught by [`SECRET_HINTS`].)
+const POSITIONAL_LOGIN_CLIS: &[&str] = &["wandb", "huggingface-cli", "hf", "replicate"];
+
+/// Vendor token prefixes recognised ANYWHERE in a word, with the minimum length of the
+/// `[A-Za-z0-9_-]` run that must follow before it counts as a token: a bare
+/// `hf_…`/`ghp_…`/`sk-…` pasted as a positional argument has no secret-looking flag in
+/// front of it. The prefix stays (it says what kind of credential was there); the rest
+/// becomes `***`. The minimums keep ordinary words readable: `sk-learn`, `hf_hub`,
+/// `AKIA` in prose. Longest prefixes first (`sk-ant-` before `sk-`). `AKIA` (an AWS
+/// access key id) must be followed by exactly 16 upper-case letters/digits.
+const VENDOR_TOKENS: &[(&str, usize)] = &[
+    ("github_pat_", 20),
+    // Stripe live/test secret and restricted keys.
+    ("sk_live_", 16),
+    ("sk_test_", 16),
+    ("rk_live_", 16),
+    ("rk_test_", 16),
+    // Groq, npm, PyPI upload tokens, Replicate.
+    ("gsk_", 20),
+    ("npm_", 30),
+    ("pypi-", 20),
+    ("r8_", 20),
+    // Google API keys: `AIza` + 35 chars.
+    ("AIza", 35),
+    ("sk-ant-", 20),
+    ("sk-proj-", 20),
+    ("sk-", 20),
+    ("hf_", 20),
+    ("ghp_", 20),
+    ("gho_", 20),
+    ("ghu_", 20),
+    ("ghs_", 20),
+    ("ghr_", 20),
+    ("glpat-", 20),
+    ("xoxb-", 10),
+    ("xoxa-", 10),
+    ("xoxp-", 10),
+    ("xapp-", 10),
+    ("xoxe-", 10),
+    ("xoxs-", 10),
+    // xAI, Grafana service-account tokens, DigitalOcean personal/OAuth/refresh tokens.
+    ("xai-", 20),
+    ("glsa_", 20),
+    ("dop_v1_", 40),
+    ("doo_v1_", 40),
+    ("dor_v1_", 40),
+    ("AKIA", 16),
+];
+
+/// A SendGrid API key at the start of `rest`: `SG.` + a ≥16-char run + `.` + a ≥16-char
+/// run (the dots keep it out of the generic [`VENDOR_TOKENS`] shape). Returns its length.
+fn sendgrid_at(rest: &str) -> Option<usize> {
+    let tail = rest.strip_prefix("SG.")?;
+    let a = tail.find(|c: char| !token_char(c)).unwrap_or(tail.len());
+    let after = tail[a..].strip_prefix('.')?;
+    let b = after.find(|c: char| !token_char(c)).unwrap_or(after.len());
+    (a >= 16 && b >= 16).then_some(3 + a + 1 + b)
+}
+
+/// A Telegram bot token at the start of `rest`: a 6–12 digit bot id, `:`, and a ≥30-char
+/// secret run. Returns `(id + colon len, secret len)` — the bot id stays readable.
+fn telegram_at(rest: &str) -> Option<(usize, usize)> {
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if !(6..=12).contains(&digits) {
+        return None;
+    }
+    let tail = rest[digits..].strip_prefix(':')?;
+    let run = tail.find(|c: char| !token_char(c)).unwrap_or(tail.len());
+    (run >= 30).then_some((digits + 1, run))
+}
+
+/// A bare JWT at the start of `rest`: three `.`-separated base64url segments, the first
+/// starting `eyJ` (a base64'd `{"`). Returns the length of the whole token. Minimum
+/// segment lengths keep an `eyJ…` that is not a JWT (a dotted file name) readable.
+fn jwt_at(rest: &str) -> Option<usize> {
+    if !rest.starts_with("eyJ") {
+        return None;
+    }
+    let run = rest
+        .find(|c: char| !(token_char(c) || c == '.'))
+        .unwrap_or(rest.len());
+    let segs: Vec<&str> = rest[..run].split('.').collect();
+    (segs.len() == 3 && segs[0].len() >= 10 && segs[1].len() >= 10).then_some(run)
+}
+
+/// A 40-hex-digit word: the shape of a Weights & Biases API key. Redacted only when the
+/// word before it names wandb (`wandb login <key>`, `--wandb <key>`, `--wandb-key <key>`)
+/// — a bare 40-hex word is far more often a git commit id.
+fn is_hex40(word: &str) -> bool {
+    word.len() == 40 && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// The `(prefix len, run len)` of a [`VENDOR_TOKENS`] token starting at `rest`, if any.
+fn vendor_token_at(rest: &str) -> Option<(usize, usize)> {
+    VENDOR_TOKENS.iter().find_map(|(prefix, min)| {
+        let tail = rest.strip_prefix(prefix)?;
+        let run = tail.find(|c: char| !token_char(c)).unwrap_or(tail.len());
+        let ok = if *prefix == "AKIA" {
+            run == 16
+                && tail[..run]
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        } else {
+            run >= *min
+        };
+        ok.then_some((prefix.len(), run))
+    })
+}
+
+/// Redact every [`VENDOR_TOKENS`] token inside `word`, keeping its prefix. A prefix only
+/// counts at a token boundary — word start or after a non-token char (`=`, `:`, `/`,
+/// `@`) — so the `sk-` inside `task-…` is not a token. `None` when nothing changed.
+fn redact_vendor_tokens(word: &str) -> Option<String> {
+    let mut out = String::with_capacity(word.len());
+    let mut changed = false;
+    let mut prev_is_token_char = false;
+    let mut rest = word;
+    while let Some(c) = rest.chars().next() {
+        if !prev_is_token_char {
+            if let Some(len) = jwt_at(rest) {
+                out.push_str("eyJ***");
+                rest = &rest[len..];
+                changed = true;
+                prev_is_token_char = true;
+                continue;
+            }
+            if let Some(len) = sendgrid_at(rest) {
+                out.push_str("SG.***");
+                rest = &rest[len..];
+                changed = true;
+                prev_is_token_char = true;
+                continue;
+            }
+            if let Some((plen, run)) = vendor_token_at(rest).or_else(|| telegram_at(rest)) {
+                out.push_str(&rest[..plen]);
+                out.push_str("***");
+                rest = &rest[plen + run..];
+                changed = true;
+                prev_is_token_char = true;
+                continue;
+            }
+        }
+        out.push(c);
+        prev_is_token_char = token_char(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    changed.then_some(out)
+}
+
+/// Hosts whose URL PATH is itself the credential: anyone holding a Slack/Discord/Teams
+/// webhook URL can post as it. The path is replaced, the host kept for context.
+const WEBHOOK_HOSTS: &[&str] = &[
+    "hooks.slack.com",
+    "discord.com",
+    "discordapp.com",
+    "canary.discord.com",
+    "ptb.discord.com",
+    "outlook.office.com",
+    "webhook.office.com",
+    "hooks.zapier.com",
+    "maker.ifttt.com",
+    "api.telegram.org",
+];
+
+fn looks_secret(name: &str) -> bool {
+    let n = name
+        .trim_start_matches('-')
+        .trim_end_matches(':')
+        .to_ascii_lowercase();
+    SECRET_HINTS.iter().any(|h| n.contains(h))
+        || n.split(['-', '_', '.'])
+            .any(|seg| SECRET_NAMES.contains(&seg))
+}
+
+/// Whole name segments that make a POSITIONAL word a secret's name (the `NAME VALUE`
+/// form). Stricter than [`SECRET_HINTS`]' substring match, because a positional word is
+/// far more often data: `keypoint_rcnn` must not swallow the word after it.
+const SECRET_WORDS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "pass",
+    "pwd",
+    "key",
+    "apikey",
+    "auth",
+    "credential",
+    "credentials",
+    "cookie",
+    "jwt",
+    "sig",
+    "pw",
+    "pat",
+    "otp",
+];
+
+/// A bare identifier word (letters, digits, `_`, `-`; no `.` or `/`, so `key_points.py`
+/// and `models/keyframes` stay paths) with a [`SECRET_WORDS`] segment: `aws_secret_access_key`,
+/// `password`, `GITHUB_TOKEN`.
+fn is_secret_identifier(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && word.to_ascii_lowercase().split(['-', '_']).any(|seg| {
+            SECRET_WORDS.contains(&seg.trim_end_matches('s')) || SECRET_WORDS.contains(&seg)
+        })
+}
+
+fn is_auth_scheme(word: &str) -> bool {
+    AUTH_SCHEMES.contains(&word.to_ascii_lowercase().as_str())
+}
+
+/// Redact a URL's secrets: `user:pass@` userinfo, the whole path on a webhook host, and
+/// the value of any secret-looking query parameter (`?token=…`, `&sig=…`,
+/// `X-Amz-Signature=…`). Returns `None` when the word is not a URL.
+fn redact_url(word: &str) -> Option<String> {
+    let (scheme, rest) = word.split_once("://")?;
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((_, h)) => ("***@", h),
+        None => ("", authority),
+    };
+    let host_lc = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let is_webhook = WEBHOOK_HOSTS
+        .iter()
+        .any(|w| host_lc == *w || host_lc.ends_with(&format!(".{w}")));
+    let path = if is_webhook && !path.is_empty() {
+        "/***".to_string()
+    } else if let Some((p, query)) = path.split_once('?') {
+        let q: Vec<String> = query
+            .split('&')
+            .map(|kv| match kv.split_once('=') {
+                Some((k, _)) if looks_secret(k) => format!("{k}=***"),
+                _ => kv.to_string(),
+            })
+            .collect();
+        format!("{p}?{}", q.join("&"))
+    } else {
+        path.to_string()
+    };
+    Some(format!("{scheme}://{userinfo}{host}{path}"))
+}
+
+/// Characters that end an UNQUOTED value inside a word (`a=1;AccountKey=…;b=2`,
+/// `f(api_key=…,x=1)`, `?token=…&page=2`).
+fn ends_inner_value(c: char) -> bool {
+    matches!(c, ';' | ',' | '&' | ')' | '}' | ']' | '\'' | '"')
+}
+
+/// Redact every secret-named `key=value` INSIDE a word, not just one at its start: the
+/// value of `api_key='…'` in `client=OpenAI(api_key='…')` (keyed on `client` by a split
+/// at the first `=`), `AccountKey=…` in an Azure `;`-separated connection string,
+/// `token=…` in a comma list. The key is the `[A-Za-z0-9_.-]` run before each `=`; a
+/// quoted value runs to its closing quote, an unquoted one to [`ends_inner_value`].
+/// `None` when nothing changed.
+fn redact_inner_assignments(word: &str) -> Option<String> {
+    let key_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut scan = 0;
+    while let Some(off) = word[scan..].find('=') {
+        let eq = scan + off;
+        // Key chars are ASCII, so the run's first byte is a char boundary even when a
+        // multi-byte char sits right before it.
+        let kstart = word[..eq]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| key_char(c))
+            .last()
+            .map_or(eq, |(i, _)| i);
+        scan = eq + 1;
+        if kstart == eq || !looks_secret(&word[kstart..eq]) {
+            continue;
+        }
+        let mut vstart = eq + 1;
+        let vend = match word[vstart..].chars().next() {
+            Some(q @ ('\'' | '"')) => {
+                vstart += 1;
+                word[vstart..].find(q).map_or(word.len(), |p| vstart + p)
+            }
+            _ => word[vstart..]
+                .find(ends_inner_value)
+                .map_or(word.len(), |p| vstart + p),
+        };
+        if vend > vstart && &word[vstart..vend] != "***" {
+            out.push_str(&word[copied..vstart]);
+            out.push_str("***");
+            copied = vend;
+        }
+        scan = scan.max(vend);
+    }
+    (copied > 0).then(|| {
+        out.push_str(&word[copied..]);
+        out
+    })
+}
+
+/// Redact `user:password@host` userinfo outside a URL: Go/MySQL DSNs
+/// (`app:pw@tcp(db:3306)/x`), `--database=root:pw@localhost/x`. The password is the text
+/// between the segment's first `:` and the `@`; the `@` must be followed by something
+/// host-like. Image digests (`nginx:1.25@sha256:…`) are not userinfo. `None` when
+/// nothing changed.
+fn redact_userinfo(word: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, _) in word.match_indices('@') {
+        if at < copied {
+            continue;
+        }
+        let after = &word[at + 1..];
+        let host_like = after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '(' || c == '[');
+        if !host_like
+            || ["sha256:", "sha384:", "sha512:"]
+                .iter()
+                .any(|d| after.starts_with(d))
+        {
+            continue;
+        }
+        let seg_start = word[..at]
+            .rfind(['=', '\'', '"', ',', ';', '(', '/', '@'])
+            .map_or(0, |p| p + 1)
+            .max(copied);
+        let seg = &word[seg_start..at];
+        if let Some(colon) = seg.find(':') {
+            if colon + 1 < seg.len() && &seg[colon + 1..] != "***" {
+                out.push_str(&word[copied..seg_start + colon + 1]);
+                out.push_str("***");
+                copied = at;
+            }
+        }
+    }
+    (copied > 0).then(|| {
+        out.push_str(&word[copied..]);
+        out
+    })
+}
+
+/// Interpreters and launchers that run a script named by a LATER argument: the CLI that
+/// decides how the arguments read (`wandb login KEY`) is then the first non-flag word
+/// after them (`python3 ~/.local/bin/wandb login KEY`, `python -m wandb login KEY`,
+/// `env WANDB_MODE=x wandb login KEY`).
+fn is_interpreter(base: &str) -> bool {
+    let b = base.trim_end_matches(".exe");
+    let versioned = |prefix: &str| {
+        b.strip_prefix(prefix)
+            .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    };
+    versioned("python")
+        || versioned("pypy")
+        || matches!(
+            b,
+            "pythonw" | "node" | "ruby" | "perl" | "bash" | "sh" | "env"
+        )
+}
+
+/// The index of the word naming the effective program: argv0, or — when argv0 is an
+/// [`is_interpreter`] — the first later word that is neither a flag nor an `env`
+/// assignment. Falls back to 0.
+fn program_index(args: &[String]) -> usize {
+    if !is_interpreter(&args[0].to_ascii_lowercase()) {
+        return 0;
+    }
+    args.iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, a)| !a.starts_with('-') && !a.contains('='))
+        .map_or(0, |(i, _)| i)
+}
+
+/// A process NAME made safe to record and show. A process that rewrites its argv[0]
+/// (setproctitle, `exec -a`, prctl) can make its "name" its whole command line —
+/// `train --api-key=… hf_…` — and the name reaches history, NDJSON viewers and every
+/// `.gpvr` (where `export` strips only the cmdline). The name goes through exactly the
+/// command-line rules ([`parse_cmdline`]), minus the argv0 basename (`kworker/0:1` is a
+/// name, not a path): words that are not secrets stay, so `Web Content` and
+/// `GPU Process` still read as themselves; tabs/newlines collapse to single spaces.
+/// Empty or all-whitespace in → empty out.
+pub fn redact_process_name(raw: &str) -> String {
+    let mut words = words_of(raw);
+    if words.is_empty() {
+        return String::new();
+    }
+    redact_args(&mut words);
+    join_capped(&words)
+}
+
+/// A Linux argv[0] as a process name (NVML's process name is argv[0]): redacted like
+/// [`redact_process_name`], then its FIRST word reduced to a basename — a later
+/// argument's '/' must not pick the cut (`/usr/bin/python3 /x/y --k=…` once read
+/// `y --k=…`).
+pub fn argv0_process_name(raw: &str) -> String {
+    let name = redact_process_name(raw);
+    let (first, rest) = name.split_once(' ').unwrap_or((&name, ""));
+    let base = first
+        .rsplit('/')
+        .next()
+        .filter(|b| !b.is_empty())
+        .unwrap_or(first);
+    if rest.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} {rest}")
+    }
+}
+
+/// Every whitespace/control-separated word of `s`, in order.
+fn words_of(s: &str) -> Vec<String> {
+    s.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Words joined with single spaces, capped at [`CMDLINE_MAX_CHARS`] with an ellipsis.
+fn join_capped(args: &[String]) -> String {
+    let joined = args.join(" ");
+    if joined.chars().count() > CMDLINE_MAX_CHARS {
+        let cut: String = joined.chars().take(CMDLINE_MAX_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        joined
+    }
+}
+
+/// Turn a raw NUL-separated `/proc/<pid>/cmdline` into a display string: argv0 reduced
+/// to its basename and secrets redacted to `***`, length capped. `None` for an empty
+/// command line (kernel threads, zombies).
+///
+/// What is redacted (the documented patterns — a heuristic, so `export` additionally
+/// drops command lines by default):
+/// - the value of a flag or `KEY=value` whose name contains a [`SECRET_HINTS`] fragment
+///   or is a [`SECRET_NAMES`] word (`--hf-token=…`, `--password …`, `--key …`,
+///   `AWS_SECRET_ACCESS_KEY=…`, `sig=…`), including `Name: value` header words;
+/// - the word after an HTTP auth scheme (`Authorization: Bearer …`, `Basic …`);
+/// - tool-specific password flags ([`SHORT_PASSWORD_FLAGS`]: `mysql -pPASS`,
+///   `redis-cli -a PASS`, `curl -u user:pass` / `--user user:pass`, `openssl -k PASS`;
+///   `-p PASS` of `docker`/`podman`/`nerdctl`… only under `login` — elsewhere `-p` is a
+///   port);
+/// - bare vendor tokens anywhere in a word ([`VENDOR_TOKENS`]: `hf_…`, `ghp_…`/`gho_…`,
+///   `github_pat_…`, `sk-…`/`sk-ant-…`, `sk_live_…`/`rk_live_…`, `xox[abpes]-…`, `AKIA…`,
+///   `AIza…`, `glpat-…`, `gsk_…`, `npm_…`, `pypi-…`, `r8_…`), prefix kept, and bare JWTs
+///   (`eyJ….….…` → `eyJ***`);
+/// - the positional value after a secret NAME word (`aws configure set
+///   aws_secret_access_key X`, [`SECRET_WORDS`]), every positional word after `login` for
+///   [`POSITIONAL_LOGIN_CLIS`] (`wandb login KEY`), `az login -p PASS`, and a 40-hex
+///   W&B key after a word naming wandb (`--wandb KEY`);
+/// - URL userinfo (`scheme://user:pass@host`), secret-looking query parameters, and the
+///   whole path of a webhook URL ([`WEBHOOK_HOSTS`]);
+/// - secret-named `key=value` pairs INSIDE a word ([`redact_inner_assignments`]), DSN
+///   userinfo outside a URL ([`redact_userinfo`]), SendGrid and Telegram bot tokens;
+/// - the CLI an interpreter runs decides the CLI rules (`python3 …/wandb login KEY`).
+pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    // Every argv element is split into whitespace-separated words. A process that
+    // rewrites its title (setproctitle: gunicorn, celery, Ray workers, postgres) leaves
+    // its WHOLE command line in argv[0] as one space-separated string — taken as one
+    // opaque "program name", it skipped redaction entirely (`--api-key=…` leaked into the
+    // recording and exports) and its "basename" was cut at the last '/' of some later
+    // argument. Words are joined with single spaces below anyway, so splitting changes
+    // nothing for an ordinary argv except collapsing tabs/newlines that would break a row.
+    let mut args: Vec<String> = text.split('\0').flat_map(words_of).collect();
+    if args.is_empty() {
+        return None;
+    }
+    if let Some(base) = args[0].rsplit('/').next() {
+        args[0] = base.to_string();
+    }
+    redact_args(&mut args);
+    Some(join_capped(&args))
+}
+
+/// The redaction rules of [`parse_cmdline`] applied in place to a non-empty word list.
+fn redact_args(args: &mut [String]) {
+    // The program whose flags decide what is a secret: argv0, or the script an
+    // interpreter runs (`python3 …/bin/wandb login KEY`).
+    let prog_at = program_index(args);
+    let prog = args[prog_at]
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    let mut short_flags: Vec<(&str, bool)> = SHORT_PASSWORD_FLAGS
+        .iter()
+        .filter(|(p, _, _)| prog == *p)
+        .map(|(_, f, attached)| (*f, *attached))
+        .collect();
+    let login_at = args
+        .iter()
+        .skip(prog_at + 1)
+        .position(|a| a == "login")
+        .map(|i| i + prog_at + 1);
+    if LOGIN_CLIS.contains(&prog.as_str()) && login_at.is_some() {
+        short_flags.push(("-p", true));
+    }
+    let positional_login = POSITIONAL_LOGIN_CLIS
+        .contains(&prog.as_str())
+        .then_some(login_at)
+        .flatten();
+    let mut redact_next = false;
+    // The program word is checked too: a secret-shaped `KEY=value` is redacted wherever
+    // it sits (a real program is never named `token=…`).
+    for i in 0..args.len() {
+        let a = args[i].clone();
+        if redact_next {
+            // `Authorization: Bearer xyz` — the header name armed the redaction, but the
+            // next word is the scheme; keep the scheme readable and redact the credential.
+            if !is_auth_scheme(&a) {
+                args[i] = "***".into();
+                // `Bearer password X`: a redacted word that was itself a secret's NAME
+                // still owns the word after it.
+                redact_next = i + 1 < args.len() && is_secret_identifier(&a);
+            }
+            continue;
+        }
+        // `wandb login <key>`: positional words after `login` are the credential.
+        if positional_login.is_some_and(|l| i > l) && !a.starts_with('-') {
+            args[i] = "***".into();
+            continue;
+        }
+        // A W&B key after a word naming wandb (`--wandb <key>`).
+        if i > 0 && is_hex40(&a) && args[i - 1].to_ascii_lowercase().contains("wandb") {
+            args[i] = "***".into();
+            continue;
+        }
+        if i > prog_at {
+            if let Some((flag, attached)) = short_flags.iter().find(|(f, _)| a.starts_with(f)) {
+                if a == *flag {
+                    redact_next = true;
+                    continue;
+                }
+                if *attached {
+                    args[i] = format!("{flag}***");
+                    continue;
+                }
+                // Long-flag `--user=alice:pw` form.
+                if flag.starts_with("--") && a[flag.len()..].starts_with('=') {
+                    args[i] = format!("{flag}=***");
+                    continue;
+                }
+            }
+        }
+        if is_auth_scheme(&a) && i + 1 < args.len() {
+            redact_next = true;
+            continue;
+        }
+        if let Some(url) = redact_url(&a) {
+            args[i] = url;
+            continue;
+        }
+        if let Some((k, _)) = a.split_once('=') {
+            if looks_secret(k) {
+                args[i] = format!("{k}=***");
+                continue;
+            }
+        } else if a.starts_with('-') && looks_secret(&a) {
+            redact_next = true;
+            continue;
+        } else if i > 0 && a.ends_with(':') && looks_secret(&a) {
+            // A header word: `Authorization: …`, `X-Api-Key: …`, `Cookie: …`.
+            redact_next = true;
+            continue;
+        } else if i > 0
+            && i + 1 < args.len()
+            && is_secret_identifier(&a)
+            && !args[i + 1].starts_with('-')
+        {
+            // A positional secret NAME followed by its value: `aws configure set
+            // aws_secret_access_key X`, `vault write … password X`, `gh secret set TOKEN X`.
+            redact_next = true;
+            continue;
+        } else if let Some((k, v)) = a.split_once(':') {
+            // `Authorization:Bearer` glued, or `X-Api-Key:abc`.
+            if i > 0 && !v.is_empty() && !k.contains('/') && looks_secret(k) {
+                if is_auth_scheme(v) {
+                    args[i] = format!("{k}:{v}");
+                    redact_next = true;
+                } else {
+                    args[i] = format!("{k}:***");
+                }
+                continue;
+            }
+        }
+    }
+    // Last passes: secret assignments and userinfo INSIDE a word, then bare vendor
+    // tokens wherever they survived (a positional `hf_…`, an `OPENAI=sk-…` whose name
+    // gave no hint, a token inside a header value).
+    for a in args.iter_mut() {
+        for pass in [
+            redact_inner_assignments,
+            redact_userinfo,
+            redact_vendor_tokens,
+        ] {
+            if let Some(r) = pass(a) {
+                *a = r;
+            }
+        }
+    }
+}
+
+/// Fixed-seed corpus + fuzz suite: every documented leak shape is redacted, ordinary
+/// command lines stay readable, and nothing panics on hostile bytes.
+#[cfg(test)]
+mod tests;

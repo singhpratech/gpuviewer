@@ -301,9 +301,10 @@ fn gpu_name(root: &Path, dev_path: &Path) -> String {
 /// placeholder when even that is unreadable.
 fn comm_name(root: &Path, pid: u32) -> String {
     if let Ok(comm) = fs::read_to_string(root.join(format!("proc/{pid}/comm"))) {
-        let comm = comm.trim();
+        // A comm set through prctl may hold spaces, a newline or a secret-shaped word.
+        let comm = crate::proc_meta::redact_process_name(&comm);
         if !comm.is_empty() {
-            return comm.to_string();
+            return comm;
         }
     }
     format!("pid {pid}")

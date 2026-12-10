@@ -49,6 +49,7 @@ pub mod proc_meta;
 pub mod proc_signal;
 // The vendor readings both front ends show (info panel, GUI chips), formatted once.
 pub mod readings;
+pub mod redact;
 pub mod session;
 pub mod text;
 // Deliberately no target_os fence (unlike the design §9 sketch): the module's
