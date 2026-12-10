@@ -1,0 +1,458 @@
+use super::*;
+
+fn pts(v: &[(u64, Option<f64>)]) -> Vec<Pt> {
+    v.iter().map(|&(t, v)| Pt::new(t, v)).collect()
+}
+
+/// Break-it (time): a window starting at the u64 edge overflowed `t0 + 1`.
+#[test]
+fn a_window_at_the_u64_edge_never_overflows() {
+    let c = TimeChart::<()>::new(u64::MAX, u64::MAX, Pal::DARK, Units::default());
+    assert!(c.t1 > c.t0);
+    let c = TimeChart::<()>::new(0, 0, Pal::DARK, Units::default());
+    assert_eq!((c.t0, c.t1), (0, 1));
+}
+
+#[test]
+fn lines_break_on_none_and_on_gaps_longer_than_the_bridge() {
+    let p = pts(&[
+        (0, Some(1.0)),
+        (1000, Some(2.0)),
+        (2000, None),
+        (3000, Some(3.0)),
+        (3000 + GAP_BRIDGE_MS, Some(4.0)), // exactly the bridge: still joined
+        (3000 + 2 * GAP_BRIDGE_MS + 1, Some(5.0)), // longer: a hole
+    ]);
+    let segs = segments(&p, GAP_BRIDGE_MS);
+    assert_eq!(segs.len(), 3);
+    assert_eq!(segs[0], vec![(0, 1.0), (1000, 2.0)]);
+    assert_eq!(segs[1].len(), 2);
+    assert_eq!(segs[2], vec![(3000 + 2 * GAP_BRIDGE_MS + 1, 5.0)]);
+    // NaN is not a reading either.
+    assert_eq!(
+        segments(&pts(&[(0, Some(f64::NAN))]), GAP_BRIDGE_MS).len(),
+        0
+    );
+}
+
+#[test]
+fn hatching_stays_inside_its_hole() {
+    let r = Rectangle {
+        x: 300.0,
+        y: 20.0,
+        width: 40.0,
+        height: 100.0,
+    };
+    let lines = hatch_lines(r, 7.0);
+    assert!(
+        lines.len() >= 15,
+        "a narrow tall hole is still covered: {}",
+        lines.len()
+    );
+    let inside = |p: Point| {
+        p.x >= r.x - 1e-3
+            && p.x <= r.x + r.width + 1e-3
+            && p.y >= r.y - 1e-3
+            && p.y <= r.y + r.height + 1e-3
+    };
+    assert!(
+        lines.iter().all(|&(a, b)| inside(a) && inside(b)),
+        "never leaks out of the hole"
+    );
+    assert!(hatch_lines(Rectangle { width: 0.0, ..r }, 7.0).is_empty());
+}
+
+#[test]
+fn holes_cover_unrecorded_edges_and_gaps() {
+    let h = holes(&[100_000, 110_000, 200_000], 0, 260_000, GAP_BRIDGE_MS);
+    assert_eq!(
+        h,
+        vec![(0, 100_000), (110_000, 200_000), (200_000, 260_000)]
+    );
+    assert_eq!(holes(&[], 0, 10, GAP_BRIDGE_MS), vec![(0, 10)]);
+    assert!(holes(&[0, 10_000, 20_000], 0, 20_000, GAP_BRIDGE_MS).is_empty());
+}
+
+#[test]
+fn throttle_shading_is_observed_true_only() {
+    let f = [
+        (0, Some(false)),
+        (1000, Some(true)),
+        (2000, Some(true)),
+        (3000, None), // blind: ends the span, never extends it
+        (4000, Some(true)),
+        (60_000, Some(false)), // too far: the span does not bridge
+    ];
+    assert_eq!(
+        throttle_spans(&f, GAP_BRIDGE_MS),
+        vec![(1000, 3000), (4000, 4000)]
+    );
+    assert!(throttle_spans(&[(0, None), (1, None)], GAP_BRIDGE_MS).is_empty());
+    assert_eq!(
+        merge_spans(vec![(10, 20), (0, 10), (30, 40)]),
+        vec![(0, 20), (30, 40)]
+    );
+}
+
+#[test]
+fn y_scaling_is_nice_and_mapping_is_inverted() {
+    assert_eq!(nice_ceil(87.0), 100.0);
+    assert_eq!(nice_ceil(160.0), 200.0);
+    assert_eq!(nice_ceil(2.2), 2.5);
+    assert_eq!(nice_ceil(0.0), 1.0);
+    assert_eq!(
+        auto_range([148_000.0, 150_000.0].into_iter(), 0.0, 1.0, 1.1),
+        (0.0, 200_000.0)
+    );
+    assert_eq!(
+        auto_range(std::iter::empty(), 0.0, 100.0, 1.0),
+        (0.0, 100.0)
+    );
+    let m = Map {
+        t0: 0,
+        t1: 100,
+        plot: Rectangle::new(Point::new(10.0, 0.0), Size::new(100.0, 50.0)),
+    };
+    assert_eq!(m.x(0), 10.0);
+    assert_eq!(m.x(100), 110.0);
+    assert_eq!(m.y(0.0, 0.0, 100.0), 50.0, "zero at the bottom");
+    assert_eq!(m.y(100.0, 0.0, 100.0), 0.0);
+    assert_eq!(m.y(250.0, 0.0, 100.0), 0.0, "clamped, never drawn outside");
+    assert_eq!(m.t_at(60.0), 50);
+}
+
+/// A multi-series chart: each series keeps its own y-range, a second, differently
+/// scaled series gets the right axis, and a reference line is drawn in the scale it
+/// names — never in whichever series happens to be first.
+#[test]
+fn independent_scales_get_their_own_axis_and_refs() {
+    let mut c: TimeChart<()> = TimeChart::new(0, 100, Pal::DARK, Units::default());
+    c.y_labels = true;
+    c.series.push(Series::line(
+        "util",
+        Pal::DARK.util,
+        vec![],
+        0.0,
+        100.0,
+        Fmt::Pct,
+    ));
+    assert!(c.right_axis().is_none(), "one series: one axis");
+    c.series.push(Series::line(
+        "power",
+        Pal::DARK.amber,
+        vec![],
+        0.0,
+        200_000.0,
+        Fmt::Watts,
+    ));
+    assert_eq!(c.right_axis().map(|s| s.label.as_str()), Some("power"));
+    let limit = RefLine {
+        v: 150_000.0,
+        color: Pal::DARK.muted,
+        dash: Dash::Dashed,
+        label: String::new(),
+        scale: Some((0.0, 200_000.0)),
+    };
+    assert_eq!(limit.range(c.series.first()), Some((0.0, 200_000.0)));
+    let bare = RefLine {
+        scale: None,
+        ..limit
+    };
+    assert_eq!(bare.range(c.series.first()), Some((0.0, 100.0)));
+    assert_eq!(bare.range(None), None);
+    let narrow = c.layout(Size::new(500.0, 100.0)).plot.width;
+    c.y_labels = false;
+    assert!(
+        c.layout(Size::new(500.0, 100.0)).plot.width > narrow,
+        "the right axis takes a gutter"
+    );
+}
+
+#[test]
+fn hover_reads_exact_values_and_says_why_when_absent() {
+    let mut c: TimeChart<()> = TimeChart::new(0, 100_000, Pal::DARK, Units::default());
+    c.series.push(Series::line(
+        "util",
+        Pal::DARK.util,
+        pts(&[(10_000, Some(42.0)), (11_000, None)]),
+        0.0,
+        100.0,
+        Fmt::Pct,
+    ));
+    c.holes = vec![(50_000, 90_000)];
+    let at10 = c.tooltip_lines(10_200, None);
+    assert!(at10[1].0.ends_with("42%"), "{at10:?}");
+    let at11 = c.tooltip_lines(11_000, None);
+    assert!(at11[1].0.contains("not reported"), "{at11:?}");
+    let hole = c.tooltip_lines(70_000, None);
+    assert!(hole[1].0.contains("not recorded"), "{hole:?}");
+    assert_eq!(nearest(&c.series[0].pts, 30_000, 5000), None);
+}
+
+/// Review regression: at 320×240 the middle tick's "09:17" ran into "09:25 now".
+#[test]
+fn time_labels_never_overlap() {
+    // The 320×240 chart (plot 112..265): "09:10", "09:17", "09:25 now" (63 px).
+    let narrow = [(112.0, 147.0), (170.5, 205.5), (202.0, 265.0)];
+    assert_eq!(keep_labels(&narrow), vec![true, false, true]);
+    // Room for all of them.
+    let wide = [(0.0, 35.0), (282.5, 317.5), (537.0, 600.0)];
+    assert_eq!(keep_labels(&wide), vec![true, true, true]);
+    // So narrow even the first collides with the last: the last ("now") wins.
+    assert_eq!(keep_labels(&[(0.0, 35.0), (-3.0, 60.0)]), vec![false, true]);
+    assert!(keep_labels(&[]).is_empty());
+    // Kept labels never overlap, whatever the layout.
+    let mut x: u64 = 0x9e37_79b9;
+    for _ in 0..500 {
+        let mut ext = Vec::new();
+        for _ in 0..(x % 7 + 1) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let l = (x % 600) as f32;
+            ext.push((l, l + 20.0 + (x % 50) as f32));
+        }
+        let keep = keep_labels(&ext);
+        let kept: Vec<_> = ext.iter().zip(&keep).filter(|(_, k)| **k).collect();
+        for (i, a) in kept.iter().enumerate() {
+            for b in &kept[i + 1..] {
+                assert!(a.0 .1 <= b.0 .0 || b.0 .1 <= a.0 .0, "{ext:?} {keep:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn gesture_math_zooms_at_the_cursor_and_never_past_now() {
+    let h = 3_600_000;
+    // Zoom in 2x with the cursor at 3/4 of the window: that moment stays at 3/4.
+    let (a, b) = apply_gesture(
+        (h, 2 * h),
+        Gesture::Zoom {
+            at: h + 3 * h / 4,
+            factor: 0.5,
+        },
+        10 * h,
+    )
+    .unwrap();
+    assert_eq!(b - a, h / 2);
+    assert_eq!((h + 3 * h / 4 - a) * 4, 3 * (b - a));
+    // Never narrower than MIN_SPAN_MS, never wider than MAX_SPAN_MS.
+    let (a, b) = apply_gesture(
+        (0, h),
+        Gesture::Zoom {
+            at: 0,
+            factor: 1e-9,
+        },
+        h,
+    )
+    .unwrap();
+    assert_eq!(b - a, MIN_SPAN_MS);
+    let (a, b) = apply_gesture((0, h), Gesture::Zoom { at: 0, factor: 1e9 }, u64::MAX).unwrap();
+    assert_eq!(b - a, MAX_SPAN_MS);
+    // NaN/negative factors are ignored, not propagated.
+    assert_eq!(
+        apply_gesture(
+            (h, 2 * h),
+            Gesture::Zoom {
+                at: h,
+                factor: f64::NAN
+            },
+            3 * h
+        ),
+        Some((h, 2 * h))
+    );
+    // Zooming out at the right edge slides back instead of showing the future.
+    let (a, b) = apply_gesture(
+        (h, 2 * h),
+        Gesture::Zoom {
+            at: 2 * h,
+            factor: 2.0,
+        },
+        2 * h,
+    )
+    .unwrap();
+    assert_eq!((a, b), (0, 2 * h));
+    // Select in either direction; a sliver widens to MIN_SPAN_MS around its middle.
+    assert_eq!(
+        apply_gesture((0, 4 * h), Gesture::Select(3 * h, h), 4 * h),
+        Some((h, 3 * h))
+    );
+    let (a, b) = apply_gesture((0, 4 * h), Gesture::Select(h, h + 2), 4 * h).unwrap();
+    assert_eq!(b - a, MIN_SPAN_MS);
+    assert!(a <= h && b >= h + 2);
+    // Pan keeps the span; it stops at 0 and at the edge.
+    assert_eq!(
+        apply_gesture((h, 2 * h), Gesture::Pan(-(h as i64) / 2), 3 * h),
+        Some((h / 2, 3 * h / 2))
+    );
+    assert_eq!(
+        apply_gesture((h, 2 * h), Gesture::Pan(-10 * h as i64), 3 * h),
+        Some((0, h))
+    );
+    assert_eq!(
+        apply_gesture((h, 2 * h), Gesture::Pan(10 * h as i64), 3 * h),
+        Some((2 * h, 3 * h))
+    );
+    assert_eq!(apply_gesture((h, 2 * h), Gesture::Reset, 3 * h), None);
+}
+
+#[derive(Debug, PartialEq)]
+enum M {
+    G(Gesture),
+    Click(u64),
+}
+
+fn gesture_chart() -> TimeChart<M> {
+    let mut c: TimeChart<M> = TimeChart::new(0, 100_000, Pal::DARK, Units::default());
+    c.on_gesture = Some(Box::new(M::G));
+    c
+}
+
+fn msg(a: Option<canvas::Action<M>>) -> Option<M> {
+    a.and_then(|a| a.into_inner().0)
+}
+
+const B: Rectangle = Rectangle {
+    x: 0.0,
+    y: 0.0,
+    width: 102.0,
+    height: 60.0,
+};
+
+fn at(x: f32) -> mouse::Cursor {
+    mouse::Cursor::Available(Point::new(x, 20.0))
+}
+
+fn moved(x: f32) -> Event {
+    Event::Mouse(mouse::Event::CursorMoved {
+        position: Point::new(x, 20.0),
+    })
+}
+
+const PRESS: Event = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+const RELEASE: Event = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+/// The main chart's mouse model: the wheel zooms at the cursor, a drag selects the
+/// range to zoom to, shift-drag and middle-drag pan, double-click resets — and on the
+/// replay chart a plain click still moves the cursor.
+#[test]
+fn mouse_gestures_publish_zoom_select_pan_and_reset() {
+    let c = gesture_chart();
+    let mut s = ChartState::default();
+    // The plot is 100 px wide (2 px right gutter): x=50 is t=50 s.
+    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+    });
+    assert_eq!(
+        msg(c.handle(&mut s, &wheel, B, at(50.0))),
+        Some(M::G(Gesture::Zoom {
+            at: 50_000,
+            factor: 0.8
+        }))
+    );
+    assert_eq!(msg(c.handle(&mut s, &wheel, B, at(500.0))), None, "outside");
+    // Drag-select 20 → 60 px.
+    assert!(msg(c.handle(&mut s, &PRESS, B, at(20.0))).is_none());
+    let _ = c.handle(&mut s, &moved(40.0), B, at(40.0));
+    let _ = c.handle(&mut s, &moved(60.0), B, at(60.0));
+    assert_eq!(
+        msg(c.handle(&mut s, &RELEASE, B, at(60.0))),
+        Some(M::G(Gesture::Select(20_000, 60_000)))
+    );
+    // Shift-drag pans: dragging right by 10 px shows 10 s earlier.
+    let _ = c.handle(
+        &mut s,
+        &Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::SHIFT,
+        )),
+        B,
+        at(50.0),
+    );
+    assert!(msg(c.handle(&mut s, &PRESS, B, at(50.0))).is_none());
+    assert_eq!(
+        msg(c.handle(&mut s, &moved(60.0), B, at(60.0))),
+        Some(M::G(Gesture::Pan(-10_000)))
+    );
+    assert_eq!(msg(c.handle(&mut s, &RELEASE, B, at(60.0))), None);
+    let _ = c.handle(
+        &mut s,
+        &Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::empty(),
+        )),
+        B,
+        at(50.0),
+    );
+    // Middle-drag pans too.
+    let mid = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle));
+    let _ = c.handle(&mut s, &mid, B, at(50.0));
+    assert_eq!(
+        msg(c.handle(&mut s, &moved(45.0), B, at(45.0))),
+        Some(M::G(Gesture::Pan(5_000)))
+    );
+    let _ = c.handle(
+        &mut s,
+        &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle)),
+        B,
+        at(45.0),
+    );
+    // Double-click resets.
+    let mut s = ChartState::default();
+    let _ = c.handle(&mut s, &PRESS, B, at(30.0));
+    let _ = c.handle(&mut s, &RELEASE, B, at(30.0));
+    assert_eq!(
+        msg(c.handle(&mut s, &PRESS, B, at(30.0))),
+        Some(M::G(Gesture::Reset))
+    );
+    // Replay: a click (no drag) moves the cursor, on release.
+    let mut r = gesture_chart();
+    r.on_click = Some(Box::new(M::Click));
+    let mut s = ChartState::default();
+    assert!(msg(r.handle(&mut s, &PRESS, B, at(25.0))).is_none());
+    assert_eq!(
+        msg(r.handle(&mut s, &RELEASE, B, at(25.0))),
+        Some(M::Click(25_000))
+    );
+    // A chart without gestures ignores the wheel (the page scrolls instead).
+    let plain: TimeChart<M> = TimeChart::new(0, 100_000, Pal::DARK, Units::default());
+    assert!(plain
+        .handle(&mut ChartState::default(), &wheel, B, at(50.0))
+        .is_none());
+}
+
+/// The static layer is cached: the same content is never re-tessellated (hover only
+/// redraws the overlay), and any change to what it draws invalidates it.
+#[test]
+fn the_static_layer_is_rebuilt_only_when_its_content_changes() {
+    let mk = |last: f64| {
+        let mut c: TimeChart<()> = TimeChart::new(0, 100_000, Pal::DARK, Units::default());
+        c.series.push(Series::line(
+            "util",
+            Pal::DARK.util,
+            pts(&[(10_000, Some(1.0)), (20_000, Some(last))]),
+            0.0,
+            100.0,
+            Fmt::Pct,
+        ));
+        c
+    };
+    let s = ChartState::default();
+    let size = Size::new(300.0, 80.0);
+    assert!(mk(5.0).stale_cache(&s, size), "first draw builds");
+    assert!(
+        !mk(5.0).stale_cache(&s, size),
+        "a rebuilt view with the same data reuses it"
+    );
+    assert!(mk(6.0).stale_cache(&s, size), "a new value invalidates");
+    assert!(!mk(6.0).stale_cache(&s, size));
+    assert!(
+        mk(6.0).stale_cache(&s, Size::new(301.0, 80.0)),
+        "a resize too"
+    );
+    let mut light = mk(6.0);
+    light.pal = Pal::LIGHT;
+    assert!(
+        light.stale_cache(&s, Size::new(301.0, 80.0)),
+        "a theme switch too"
+    );
+}

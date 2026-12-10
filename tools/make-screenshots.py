@@ -4,7 +4,7 @@
 Stdlib only. Two steps, both reproducible:
 
   1. Dump the real `ui::render` output for the seeded 8h demo recording, cell by cell
-     (symbol, fg, bg, modifiers), with the on-demand test in crates/tui/src/app.rs:
+     (symbol, fg, bg, modifiers), with the on-demand test in crates/tui/src/app/tests.rs:
 
        GPV_SHOTS_DIR=/tmp/shots \\
          cargo test -p gpuviewer-tui --bin gpuviewer -- --ignored screenshot_dump

@@ -18,114 +18,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use gpuviewer_core::{DynamicSample, ProcessSample};
 
-/// How much per-pid VRAM/util history the ledger keeps: the popup's sparkline window.
-pub const SERIES_WINDOW_MS: u64 = 10 * 60_000;
-/// Most exited processes remembered; older ones are counted, never silently lost.
-pub const EXITED_CAP: usize = 50;
 /// An exited process keeps its sparkline series this long after it left; afterwards only
 /// its summary row (exit time, seen-for, peak VRAM, energy) is kept.
 pub const EXITED_DETAIL_KEEP_MS: u64 = 10 * 60_000;
-/// A frame-to-frame interval longer than this is never integrated: the collector backs
-/// off to at most 10s, so a longer gap is a pause, a suspend, or a stalled probe —
-/// unobserved time, counted as such rather than bridged with an invented power level.
-pub const ENERGY_MAX_INTERVAL_MS: u64 = 15_000;
-/// Distinct co-resident pids remembered per process (the count saturates beyond this).
-const OTHERS_CAP: usize = 256;
 
-const MJ_PER_WH: f64 = 3_600_000.0;
-
-/// One observation of a process: the popup's sparkline points.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ProcPoint {
-    pub ts_ms: u64,
-    pub mem: Option<u64>,
-    pub util: Option<f32>,
-}
-
-/// The device's power state at one frame — all the energy integration needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PowerPoint {
-    pub ts_ms: u64,
-    pub power_mw: Option<u32>,
-    pub energy_mj: Option<u64>,
-}
-
-impl PowerPoint {
-    pub fn of(s: &DynamicSample) -> Self {
-        Self {
-            ts_ms: s.ts_ms,
-            power_mw: s.power_mw,
-            energy_mj: s.energy_mj,
-        }
-    }
-}
-
-/// Device energy over one frame-to-frame interval.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum IntervalEnergy {
-    /// Millijoules the DEVICE drew over the interval, from its power readings.
-    Measured(f64),
-    /// Millijoules from the device's cumulative energy counter — used only where power
-    /// was unread at an end, and labeled, because the two can disagree (an RTX 4090
-    /// Laptop's NVML counter ran at ~31 W while its power reading said ~7 W).
-    Counter(f64),
-    /// Power was not observable at both ends (or the interval was too long to bridge).
-    Unobserved,
-}
-
-/// Device energy between two frames: the trapezoid of the two power readings — the
-/// same source the power chart draws and replay's 10s averages integrate, so live,
-/// replay and the chart agree — else the cumulative energy counter's delta when both
-/// frames carry it (and it did not reset). Anything else — a missing reading at either
-/// end, a zero or over-long interval — is [`IntervalEnergy::Unobserved`], never zero.
-pub fn interval_energy(prev: &PowerPoint, cur: &PowerPoint) -> IntervalEnergy {
-    let dt = cur.ts_ms.saturating_sub(prev.ts_ms);
-    if dt == 0 || dt > ENERGY_MAX_INTERVAL_MS {
-        return IntervalEnergy::Unobserved;
-    }
-    if let (Some(a), Some(b)) = (prev.power_mw, cur.power_mw) {
-        // mW × ms = µJ; /1000 → mJ.
-        return IntervalEnergy::Measured((a as f64 + b as f64) / 2.0 * dt as f64 / 1000.0);
-    }
-    match (prev.energy_mj, cur.energy_mj) {
-        // A counter that went backwards was reset (driver reload): unobserved.
-        (Some(a), Some(b)) if b >= a => IntervalEnergy::Counter((b - a) as f64),
-        _ => IntervalEnergy::Unobserved,
-    }
-}
-
-/// Device energy accumulated over the intervals a process was attached.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct EnergyTally {
-    /// Integrated DEVICE energy in millijoules; `None` until at least one interval had
-    /// observable power — an unobservable device reads "—", never "0 Wh".
-    pub mj: Option<f64>,
-    /// Attached time whose device power could not be observed (or bridged).
-    pub unobserved_ms: u64,
-    /// Other pids seen on the same device while this process was there.
-    pub others: BTreeSet<u32>,
-    /// More than [`OTHERS_CAP`] distinct co-residents: the count is a floor.
-    pub others_saturated: bool,
-    /// Some intervals came from the energy counter (power was unread there).
-    pub from_counter: bool,
-}
-
-impl EnergyTally {
-    pub fn add(&mut self, e: IntervalEnergy, dt_ms: u64) {
-        match e {
-            IntervalEnergy::Measured(mj) => self.mj = Some(self.mj.unwrap_or(0.0) + mj),
-            IntervalEnergy::Counter(mj) => {
-                self.mj = Some(self.mj.unwrap_or(0.0) + mj);
-                self.from_counter = true;
-            }
-            IntervalEnergy::Unobserved => self.unobserved_ms += dt_ms,
-        }
-    }
-
-    pub fn wh(&self) -> Option<f64> {
-        self.mj.map(|mj| mj / MJ_PER_WH)
-    }
-}
+pub use gpuviewer_core::session::{
+    interval_energy, EnergyTally, PowerPoint, ProcPoint, EXITED_CAP, OTHERS_CAP, SERIES_WINDOW_MS,
+};
 
 /// Everything the session knows about one process on one device.
 #[derive(Clone, Debug, PartialEq)]
@@ -348,6 +247,7 @@ impl ProcLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpuviewer_core::session::IntervalEnergy;
 
     fn sample(ts_ms: u64, power_mw: Option<u32>) -> DynamicSample {
         DynamicSample {

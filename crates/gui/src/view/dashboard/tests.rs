@@ -1,0 +1,101 @@
+use super::*;
+use crate::app::Shown;
+
+#[test]
+fn the_hero_is_about_half_the_window() {
+    // 980 px window → ~920 px body: the chart gets 980 × 0.55 − 130 ≈ 409 px.
+    let h = hero_chart_height(920.0);
+    assert!((400.0..420.0).contains(&h), "{h}");
+    assert_eq!(hero_chart_height(1.0), 160.0, "never collapses to nothing");
+    assert!(hero_chart_height(2100.0) > hero_chart_height(920.0));
+}
+
+#[test]
+fn shown_series_toggle_promote_and_sole() {
+    let mut s = Shown::default();
+    assert!(s.has(Metric::Util) && s.has(Metric::Vram) && !s.has(Metric::Power));
+    assert_eq!(s.sole(), None);
+    s.toggle(Metric::Vram);
+    assert_eq!(s.sole(), Some(Metric::Util));
+    s.toggle(Metric::Power);
+    assert!(s.has(Metric::Power));
+    let p = Shown::only(Metric::Fan);
+    assert_eq!(p.sole(), Some(Metric::Fan));
+    for m in Metric::ALL {
+        assert_eq!(p.has(m), m == Metric::Fan);
+    }
+}
+
+#[test]
+fn a_dot_is_green_only_for_an_observed_all_clear() {
+    let pal = Pal::DARK;
+    let mut c = Card {
+        idx: 0,
+        name: String::new(),
+        vendor: Vendor::Nvidia,
+        util: None,
+        temp: None,
+        power: None,
+        mem_used: None,
+        mem_total: None,
+        badge: None,
+        clear: false,
+        lost: false,
+        spark: Vec::new(),
+    };
+    assert_eq!(c.dot(pal), pal.muted, "unobservable is not all-clear");
+    c.clear = true;
+    assert_eq!(c.dot(pal), pal.green);
+    c.lost = true;
+    assert_eq!(c.dot(pal), pal.muted);
+    c.badge = Some(("THERMAL THROTTLE".into(), Level::Critical));
+    assert_eq!(c.dot(pal), pal.red);
+}
+
+/// A "—" tooltip names the cause the backend OBSERVED this tick (shipped over NDJSON
+/// in the sample's `absence` map) — an Intel GT asleep in RC6 is not "no clock file
+/// on this kernel" — and falls back to the structural reason without one.
+#[test]
+fn dash_tooltips_use_the_observed_cause() {
+    let mut s = DynamicSample::default();
+    s.note_absent("sm_clock_mhz", gpuviewer_core::absence::cause::GT_ASLEEP);
+    let observed = na_why(
+        Some("intel"),
+        "the shader clock",
+        "sm clock",
+        None,
+        Some(&s),
+    );
+    assert!(observed.contains("RC6"), "{observed}");
+    let structural = na_why(
+        Some("intel"),
+        "the shader clock",
+        "sm clock",
+        None,
+        Some(&DynamicSample::default()),
+    );
+    assert!(
+        structural.contains("actual-frequency file") && !structural.contains("RC6"),
+        "{structural}"
+    );
+}
+
+/// The vendor readings reach the dashboard: the mock NVIDIA device's BAR1 and clocks
+/// (from the same rows as the TUI info panel), each a read-only details chip; a
+/// rare-hardware reading it does not report (MIG, NVLink) adds no "—" chip.
+#[test]
+fn vendor_readings_are_legend_chips() {
+    let app = crate::snapshots::app_on(Screen::Live, false);
+    let d = live(&app);
+    let chip = |l: &str| d.details.iter().find(|r| r.label == l);
+    let bar1 = chip("BAR1").expect("the BAR1 chip");
+    assert!(bar1.metric.is_none() && bar1.value.is_some(), "{bar1:?}");
+    assert!(bar1.sub.contains("not VRAM"));
+    assert!(chip("clocks").and_then(|r| r.value.clone()).is_some());
+    assert!(chip("MIG").is_none() && chip("NVLink").is_none());
+    // The legend keeps the core seven (the cards index into them); the vendor
+    // readings sit in the details row under the chart, never pushing it down.
+    assert_eq!(d.readings.len(), 7);
+    assert_eq!(d.readings[0].label, "Util");
+    assert_eq!(d.readings[5].label, "Fan");
+}

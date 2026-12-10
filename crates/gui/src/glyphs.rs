@@ -99,6 +99,7 @@ fn every_ui_glyph_is_in_a_bundled_font() {
                 "snapshots.rs",
                 "goldens.rs",
                 "glyphs.rs",
+                "tests.rs",
             ]
             .contains(&name.as_str())
             {

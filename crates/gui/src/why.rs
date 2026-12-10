@@ -6,6 +6,7 @@
 
 use crate::fmt::{self, Units};
 use crate::live::Device;
+use gpuviewer_core::{session, ThrottleReasons};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -51,11 +52,13 @@ pub struct Why {
 
 /// The PCIe-link inference's load rule (same as `events.rs` `pcie_link_events`): ≥50%
 /// busy, unbroken, for a minute.
-pub const PCIE_LOAD_PCT: f32 = 50.0;
-pub const PCIE_LOAD_MS: u64 = 60_000;
-/// VRAM-pressure rule (same thresholds as the engine's `vram_pressure`).
-pub const VRAM_FRAC: f64 = 0.85;
-pub const VRAM_SLOPE_PER_MIN: f64 = 16.0 * 1024.0 * 1024.0;
+/// The constants ARE the engine's (`core::session` re-exports them), so the pill can
+/// never apply a different rule than the event it summarizes.
+pub const PCIE_LOAD_PCT: f32 = session::PCIE_BUSY_UTIL_PCT;
+pub const PCIE_LOAD_MS: u64 = session::PCIE_DEGRADED_MIN_MS;
+/// VRAM-pressure rule (the engine's `vram_pressure` thresholds).
+pub const VRAM_FRAC: f64 = session::VRAM_PRESSURE_FRAC;
+pub const VRAM_SLOPE_PER_MIN: f64 = session::VRAM_MIN_SLOPE_BYTES_PER_MIN;
 
 /// Assess one device. `cadence_ms` is the observed frame cadence, `interval_ms` the
 /// configured one (their ratio is the idle backoff).
@@ -285,20 +288,17 @@ fn sustained_load_since(d: &Device, now: u64) -> Option<u64> {
     start.filter(|&t| now.saturating_sub(t) >= PCIE_LOAD_MS)
 }
 
-/// The short card badge for a verdict (`None` = nothing worth a badge).
-pub fn badge(w: &Why) -> Option<String> {
+/// The short card badge for a verdict (`None` = nothing worth a badge). A throttle
+/// verdict uses the TUI's ranked text from the asserted bits (`throttle`, the sample the
+/// verdict was assessed on): "HW SLOWDOWN +1", never a guess parsed from the headline.
+pub fn badge(w: &Why, throttle: Option<&ThrottleReasons>) -> Option<String> {
     match w.kind {
         WhyKind::Lost => Some("LOST".into()),
-        WhyKind::Throttle => {
-            let h = w.headline.to_uppercase();
-            Some(if h.contains("THERMAL") {
-                "THERMAL THROTTLE".into()
-            } else if h.contains("POWER CAP") {
-                "POWER CAP".into()
-            } else {
-                "THROTTLING".into()
-            })
-        }
+        WhyKind::Throttle => Some(
+            throttle
+                .and_then(session::throttle_badge)
+                .unwrap_or_else(|| "THROTTLING".into()),
+        ),
         WhyKind::PcieBelowMax => Some("PCIe BELOW MAX · likely".into()),
         WhyKind::VramPressure => Some("VRAM FILLING · likely".into()),
         WhyKind::IdleBackoff => Some("IDLE · low-power cadence".into()),
@@ -318,6 +318,23 @@ mod tests {
             m.fold_frame(frame(s.ts_ms, Some(s), Some(vec![])));
         }
         m
+    }
+
+    /// The card badge ranks the asserted bits like the TUI's overview: a hardware
+    /// slowdown beside a power cap reads "HW SLOWDOWN +1" — it used to read "POWER CAP",
+    /// parsed from the headline, hiding the louder cause and the second bit.
+    #[test]
+    fn the_card_badge_ranks_the_asserted_bits_like_the_tui() {
+        let m = model_with([sample(0, 95.0, Some(true), 1800)]);
+        let w = assess(&m.devices[0], Some(1000), 1000, Units::default());
+        assert_eq!(w.kind, WhyKind::Throttle);
+        let t = ThrottleReasons {
+            hw_slowdown: true,
+            power_cap: true,
+            ..Default::default()
+        };
+        assert_eq!(badge(&w, Some(&t)).as_deref(), Some("HW SLOWDOWN +1"));
+        assert_eq!(badge(&w, None).as_deref(), Some("THROTTLING"));
     }
 
     #[test]
@@ -348,7 +365,10 @@ mod tests {
         );
         assert!(w.detail.contains("slowdown at 87 °C"), "{}", w.detail);
         assert_eq!(w.onset_ms, Some(30_000));
-        assert_eq!(badge(&w).as_deref(), Some("THERMAL THROTTLE"));
+        assert_eq!(
+            badge(&w, m.devices[0].latest().and_then(|s| s.throttle.as_ref())).as_deref(),
+            Some("THERMAL THROTTLE")
+        );
     }
 
     #[test]
@@ -356,7 +376,7 @@ mod tests {
         let m = model_with([sample(0, 95.0, None, 2000)]);
         let w = assess(&m.devices[0], None, 1000, Units::default());
         assert_eq!(w.kind, WhyKind::Unobservable);
-        assert!(badge(&w).is_none());
+        assert!(badge(&w, None).is_none());
         let m = model_with([sample(0, 95.0, Some(false), 2000)]);
         assert_eq!(
             assess(&m.devices[0], None, 1000, Units::default()).kind,
@@ -424,6 +444,6 @@ mod tests {
         m.devices[0].lost_since = Some(5000);
         let w = assess(&m.devices[0], None, 1000, Units::default());
         assert_eq!((w.kind, w.level), (WhyKind::Lost, Level::Critical));
-        assert_eq!(badge(&w).as_deref(), Some("LOST"));
+        assert_eq!(badge(&w, None).as_deref(), Some("LOST"));
     }
 }

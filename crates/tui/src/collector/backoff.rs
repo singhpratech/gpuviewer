@@ -1,0 +1,175 @@
+//! The adaptive idle cadence: what counts as idle (incl. Intel's util-less fallback) and
+//! how far the interval stretches (tested constants — change with `ui/footer.rs`).
+
+use super::*;
+
+/// Whether a single device's frame reads as idle for the adaptive-backoff decision. Pure so
+/// the backoff state machine is unit-tested without a tick loop.
+///
+/// `util_pct`, when reported, is authoritative: below the threshold AND no attached process
+/// itself showing real GPU use → idle. When the device CANNOT report utilization — Intel
+/// never does (the device-level PMU needs root/CAP_PERFMON; intel.rs hardcodes honest
+/// `None`), so the old "None → not idle" rule pinned the whole loop at full cadence forever
+/// on any machine containing such a device, killing the bottom #1291 mitigation exactly
+/// where it matters (docs/research/06-production-platform-deepdive.md, "cross-cutting
+/// defect") — fall back to activity signals the device DOES report, via
+/// [`util_less_activity`]. With no signal at all the device is backoff-eligible: unknown
+/// must not mean "busy". The worry behind the old rule — backing off through a throttle
+/// onset — is covered by the fallback: an onset asserts a throttle reason and moves clocks,
+/// both of which snap the cadence back. No utilization value is fabricated anywhere;
+/// absence stays absence in everything rendered or recorded.
+///
+/// A failed probe (`sample` = `None`) still reads as NOT idle: that is a fault to watch at
+/// full rate, not an unknown-but-quiet device.
+pub fn device_is_idle(
+    prev: Option<&DynamicSample>,
+    sample: Option<&DynamicSample>,
+    procs: &[ProcessSample],
+) -> bool {
+    let Some(s) = sample else { return false };
+    // An attached process provably computing holds full cadence regardless of how (or
+    // whether) the device-level story is told.
+    if procs
+        .iter()
+        .any(|p| p.util_pct.map(|u| u >= IDLE_UTIL_PCT).unwrap_or(false))
+    {
+        return false;
+    }
+    match s.util_pct {
+        Some(util) => util < IDLE_UTIL_PCT,
+        None => !util_less_activity(prev, s),
+    }
+}
+
+/// Activity signals for a device that cannot report utilization. Every check is a genuine
+/// observation already carried by the model — nothing here invents a util number.
+pub(super) fn util_less_activity(prev: Option<&DynamicSample>, s: &DynamicSample) -> bool {
+    // Video engines busy: encode/decode is real work even with zero 3D/compute load.
+    if s.encoder_pct.map(|u| u >= IDLE_UTIL_PCT).unwrap_or(false)
+        || s.decoder_pct.map(|u| u >= IDLE_UTIL_PCT).unwrap_or(false)
+    {
+        return true;
+    }
+    // An asserted throttle reason means the device is being limited, hence working.
+    // (`None` — throttle unobservable on this source — asserts nothing either way.)
+    if s.throttle.is_some_and(|t| t.any()) {
+        return true;
+    }
+    // The remaining signals are deltas against the last good sample; with no baseline yet
+    // there is nothing to compare (the streak threshold absorbs the first tick anyway).
+    let Some(p) = prev else { return false };
+    // VRAM moved since we last looked: something allocated or freed.
+    if let (Some(a), Some(b)) = (p.mem_used_bytes, s.mem_used_bytes) {
+        if a.abs_diff(b) >= IDLE_MEM_DELTA_BYTES {
+            return true;
+        }
+    }
+    // Clocks moved past wobble — or the device left a parked state where the actual
+    // frequency reads as absent (Intel act-freq is None inside RC6): it woke up to work.
+    match (p.sm_clock_mhz, s.sm_clock_mhz) {
+        (Some(a), Some(b)) => a.abs_diff(b) > IDLE_CLOCK_JITTER_MHZ,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// A device counts as idle below this util (device or any process). Matches the "low-power
+/// cadence" wedge: a desktop GPU at <5% with nothing computing is genuinely asleep.
+pub(super) const IDLE_UTIL_PCT: f32 = 5.0;
+
+/// VRAM movement between consecutive good samples below this is allocator churn (a desktop
+/// compositor recycles small buffers constantly), not activity worth full cadence.
+pub(super) const IDLE_MEM_DELTA_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Clock movement at or below this is sensor wobble around a parked frequency. Any real
+/// load (or throttle onset) shifts clocks by hundreds of MHz, so the signal still catches
+/// a wake-up within one tick.
+pub(super) const IDLE_CLOCK_JITTER_MHZ: u32 = 25;
+
+/// Consecutive all-idle ticks before the cadence stretches.
+pub const BACKOFF_AFTER_IDLE_TICKS: u32 = 60;
+
+/// Idle cadence is this multiple of the configured interval, capped at [`BACKOFF_CAP`].
+pub(super) const BACKOFF_MULTIPLIER: u32 = 5;
+pub(super) const BACKOFF_CAP: Duration = Duration::from_secs(10);
+
+/// The effective sleep for the next loop iteration given how many consecutive all-idle ticks
+/// have elapsed. ANY non-idle tick resets `idle_streak` to 0 ([`Backoff::observe`]'s job),
+/// which snaps the cadence back to the configured interval instantly. Pure for unit testing.
+///
+/// WHY this exists (CLAUDE.md / bottom #1291): polling has side effects — NVIDIA temp polling
+/// keeps GPUs awake and AMD GRBM register reads break GFXOFF. On a genuinely idle GPU the
+/// fast 1 Hz cadence is pure harm: it prevents the deep sleep states it is trying to observe.
+/// Stretching to 5× (≤10s) once a GPU has sat idle a full minute lets it sleep while still
+/// catching a wake-up within one stretched tick.
+pub fn effective_interval(interval: Duration, idle_streak: u32) -> Duration {
+    if idle_streak >= BACKOFF_AFTER_IDLE_TICKS {
+        (interval * BACKOFF_MULTIPLIER).min(BACKOFF_CAP)
+    } else {
+        interval
+    }
+}
+
+/// The adaptive-backoff state machine: consecutive all-idle ticks stretch the cadence
+/// ([`effective_interval`]); any non-idle tick snaps it back instantly. Owns the
+/// previous-sample baseline that [`device_is_idle`]'s util-less fallback diffs against —
+/// kept off `Shared` so the whole policy is a plain value a scripted-stream test drives
+/// without threads, locks, or a clock. The footer never lies about the result: it renders
+/// the same `effective_interval_ms` atomic the loop actually sleeps on.
+pub struct Backoff {
+    /// `--no-backoff` → false: always the configured interval, streak irrelevant.
+    pub(super) enabled: bool,
+    pub(super) interval: Duration,
+    /// Consecutive all-idle ticks; any non-idle tick resets it to 0.
+    pub(super) idle_streak: u32,
+    /// Last good sample per device (collection order) — the delta baseline. Carried across
+    /// failed-probe ticks: "VRAM moved since we last could look" is still activity.
+    pub(super) prev: Vec<Option<DynamicSample>>,
+}
+
+impl Backoff {
+    pub fn new(enabled: bool, interval: Duration, devices: usize) -> Self {
+        Self {
+            enabled,
+            interval,
+            idle_streak: 0,
+            prev: vec![None; devices],
+        }
+    }
+
+    /// Fold one tick's frame in; returns the sleep before the next tick.
+    pub fn observe(&mut self, frame: &Frame) -> Duration {
+        let mut all_idle = true;
+        for (i, fd) in frame.devices.iter().enumerate() {
+            let prev = self.prev.get(i).and_then(Option::as_ref);
+            // Unobservable processes fall back to an empty slice for the IDLE decision
+            // only: device_is_idle reads process util as one activity signal among
+            // several, and an absent list must not by itself vote "busy" (which would
+            // pin a genuinely idle GPU at full poll rate) nor "idle" on its own — the
+            // device-level signals still decide. Nothing here is narrated or persisted.
+            let procs = fd.processes.as_deref().unwrap_or(&[]);
+            if !device_is_idle(prev, fd.sample.as_ref(), procs) {
+                all_idle = false;
+            }
+            if let (Some(slot), Some(s)) = (self.prev.get_mut(i), &fd.sample) {
+                *slot = Some(s.clone());
+            }
+        }
+        if !self.enabled {
+            return self.interval;
+        }
+        if all_idle {
+            self.idle_streak = self.idle_streak.saturating_add(1);
+        } else {
+            self.idle_streak = 0;
+        }
+        effective_interval(self.interval, self.idle_streak)
+    }
+
+    /// A paused tick observes nothing: do not let the idle streak grow (it would back off
+    /// on resume against stale state) and poll the pause flag at the configured interval.
+    pub fn skip(&mut self) -> Duration {
+        self.idle_streak = 0;
+        self.interval
+    }
+}

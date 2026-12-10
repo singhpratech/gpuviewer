@@ -16,6 +16,7 @@
 //! bar only draws against a reported total (no fabricated scale); a device list longer
 //! than the screen scrolls with "+N more above/below" markers, never a silent cut.
 
+use gpuviewer_core::session::{throttle_badge, VRAM_PRESSURE_FRAC};
 use gpuviewer_core::{fmt_bytes, DynamicSample, Event, EventKind, StaticInfo};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -92,21 +93,8 @@ pub(crate) fn why_badge(
 ) -> Option<WhyBadge> {
     let s = sample?;
 
-    if let Some(t) = s.throttle.filter(|t| t.any()) {
-        // Most-explanatory first: heat and hardware slowdown are louder causes than a
-        // power cap, which is routine on many boards under load.
-        let ranked = [
-            (t.thermal, "THERMAL THROTTLE"),
-            (t.hw_slowdown, "HW SLOWDOWN"),
-            (t.power_cap, "POWER CAP"),
-            (t.sync_boost, "SYNC BOOST"),
-            (t.other, "THROTTLE (other)"),
-        ];
-        let active: Vec<&str> = ranked.iter().filter(|(on, _)| *on).map(|r| r.1).collect();
-        let text = match active.len() {
-            1 => active[0].to_string(),
-            n => format!("{} +{}", active[0], n - 1),
-        };
+    // The ranked text is shared with the GUI's card badge (`core::session`).
+    if let Some(text) = s.throttle.as_ref().and_then(throttle_badge) {
         return Some(WhyBadge {
             text,
             kind: BadgeKind::Fact,
@@ -143,7 +131,7 @@ pub(crate) fn why_badge(
     let vram_high = s
         .mem_used_bytes
         .zip(info.mem_total_bytes.filter(|t| *t > 0))
-        .is_some_and(|(u, t)| u as f64 / t as f64 >= 0.85);
+        .is_some_and(|(u, t)| u as f64 / t as f64 >= VRAM_PRESSURE_FRAC);
     if narrated(EventKind::VramPressure) && vram_high {
         return likely("VRAM pressure");
     }

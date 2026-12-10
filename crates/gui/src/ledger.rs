@@ -17,88 +17,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use gpuviewer_core::{DeviceId, DynamicSample, ProcessSample};
 
-/// Per-pid VRAM/util history kept for the sparkline column ("Last 10 min").
-pub const SERIES_WINDOW_MS: u64 = 10 * 60_000;
-/// Most exited processes remembered; older ones are counted ("+N older not kept").
-pub const EXITED_CAP: usize = 50;
-/// Never integrate an interval longer than this: the collector backs off to at most 10s,
-/// so a longer gap is a pause/suspend/stall — unobserved, not bridged.
-pub const ENERGY_MAX_INTERVAL_MS: u64 = 15_000;
-const OTHERS_CAP: usize = 256;
-const MJ_PER_WH: f64 = 3_600_000.0;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ProcPoint {
-    pub ts_ms: u64,
-    pub mem: Option<u64>,
-    pub util: Option<f32>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PowerPoint {
-    pub ts_ms: u64,
-    pub power_mw: Option<u32>,
-    pub energy_mj: Option<u64>,
-}
-
-impl PowerPoint {
-    pub fn of(s: &DynamicSample) -> Self {
-        Self {
-            ts_ms: s.ts_ms,
-            power_mw: s.power_mw,
-            energy_mj: s.energy_mj,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum IntervalEnergy {
-    Measured(f64),
-    Counter(f64),
-    Unobserved,
-}
-
-/// Trapezoid of the two power readings, else the counter delta, else unobserved.
-pub fn interval_energy(prev: &PowerPoint, cur: &PowerPoint) -> IntervalEnergy {
-    let dt = cur.ts_ms.saturating_sub(prev.ts_ms);
-    if dt == 0 || dt > ENERGY_MAX_INTERVAL_MS {
-        return IntervalEnergy::Unobserved;
-    }
-    if let (Some(a), Some(b)) = (prev.power_mw, cur.power_mw) {
-        return IntervalEnergy::Measured((a as f64 + b as f64) / 2.0 * dt as f64 / 1000.0);
-    }
-    match (prev.energy_mj, cur.energy_mj) {
-        (Some(a), Some(b)) if b >= a => IntervalEnergy::Counter((b - a) as f64),
-        _ => IntervalEnergy::Unobserved,
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct EnergyTally {
-    /// `None` until one interval had observable power: unreadable reads "—", not 0 Wh.
-    pub mj: Option<f64>,
-    pub unobserved_ms: u64,
-    pub others: BTreeSet<u32>,
-    pub others_saturated: bool,
-    pub from_counter: bool,
-}
-
-impl EnergyTally {
-    pub fn add(&mut self, e: IntervalEnergy, dt_ms: u64) {
-        match e {
-            IntervalEnergy::Measured(mj) => self.mj = Some(self.mj.unwrap_or(0.0) + mj),
-            IntervalEnergy::Counter(mj) => {
-                self.mj = Some(self.mj.unwrap_or(0.0) + mj);
-                self.from_counter = true;
-            }
-            IntervalEnergy::Unobserved => self.unobserved_ms += dt_ms,
-        }
-    }
-
-    pub fn wh(&self) -> Option<f64> {
-        self.mj.map(|mj| mj / MJ_PER_WH)
-    }
-}
+pub use gpuviewer_core::session::{
+    interval_energy, EnergyTally, PowerPoint, ProcPoint, EXITED_CAP, OTHERS_CAP, SERIES_WINDOW_MS,
+};
 
 /// Identity of one process run on one device: a recycled pid is a different run.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

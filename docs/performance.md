@@ -69,7 +69,7 @@ a 95-tick `--json` capture taken then ran every frame at the 1 s cadence. During
 read 0% throughout: a 150 s `--json` capture taken right after it shows 59 frames at
 1 s, then every frame at 5 s (`cadence_ms` in the stream). The second-phase difference
 between the runs is mostly that. The threshold is a documented, tested constant
-(`collector.rs IDLE_UTIL_PCT`); the mock-backed numbers in the [guide](guide.md) show
+(`collector/backoff.rs IDLE_UTIL_PCT`); the mock-backed numbers in the [guide](guide.md) show
 the fully backed-off steady state.
 
 ## At scale (simulated)

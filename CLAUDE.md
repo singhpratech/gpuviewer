@@ -153,6 +153,19 @@ dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented
 
 ## Workspace layout
 
+File-size rule (0.3.0 refactor): no PRODUCTION source file over ~1200 lines (test suites
+such as `collector/tests.rs` may be longer — one file per suite). A big module is a
+directory module — `foo.rs` keeps the types and the core loop, `foo/<concern>.rs` holds
+the rest (`use super::*;`, items `pub(super)`, re-exported by `pub use <concern>::*`), and
+its unit tests live in `foo/tests.rs` (`#[cfg(test)] mod tests;`). So: tui
+`collector/{narrate,sink,backoff,lifecycle,tests,scale}.rs`, `app/{run,term,replay,procs,
+tests}.rs`, `main.rs` + `cli.rs`/`ndjson.rs`/`report.rs`/`subcommands.rs`,
+`ui/charts/panes.rs`; history `store/{open,migrate,rows,lock,tests}.rs`; core
+`amd/{gpu_metrics,board,fdinfo}.rs`, `intel/fdinfo.rs`, `apple/{parse,metal,cf,iokit,
+ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
+`app/{keys,shortcuts,feed,update,loaders}.rs`, `view/dashboard/{render,readings,tracks}.rs`,
+`chart/program.rs`. Module PATHS did not change (`apple::parse`, `collector::scale`, …).
+
 - `crates/core` — model (`model.rs`), `GpuBackend` trait + registry (`backend.rs`), event
   derivation (`events.rs`), mock simulation (`mock.rs`), host CPU/RAM (`host.rs` —
   `HostSampler` takes a root dir; Linux `/proc/stat` CPU% (None on the first sample) and
@@ -163,7 +176,12 @@ dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented
   Linux backends), `readings.rs` (the vendor readings — clocks, PCIe traffic, BAR1, GTT,
   ECC, retired pages, remapped rows, media, RC6, MIG, NVLink — as label/value/note rows
   filtered by `absence::applies`; ONE source for the TUI info panel and the GUI details
-  row; `scope_backend` maps a mock device to the vendor it plays), the NVIDIA Xid kernel-log reader (`kmsg.rs` — pure `parse_xid` on every OS,
+  row; `scope_backend` maps a mock device to the vendor it plays), `session.rs` (session logic BOTH
+  frontends share, no UI deps: the per-process "device energy while it ran" primitives —
+  `PowerPoint`, `interval_energy`, `EnergyTally`, the ledger caps — and `throttle_badge`
+  plus the event-engine thresholds the why badges re-check; the TUI `proc_ledger.rs` and
+  GUI `ledger.rs` keep only their own bookkeeping on top. In core, not a new crate: both
+  frontends already depend on core for the types it is written over, and it adds no dep), the NVIDIA Xid kernel-log reader (`kmsg.rs` — pure `parse_xid` on every OS,
   a non-blocking `/dev/kmsg` `XidWatcher` on Linux that starts at the buffer END; needs
   CAP_SYSLOG under `dmesg_restrict=1`, otherwise off and reported by `doctor`), and
   the vendor backends: `nvidia.rs` (NVML, Linux+Windows), `amd.rs`/`intel.rs` (Linux
@@ -266,7 +284,8 @@ dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented
   child records instead, and the tray stream is never used).
   History screens open the db READ-ONLY via `gpuviewer_history` (`history.rs`) and load
   into `App` in `update` — views never query. Report/export shell out to `gpuviewer
-  report --json` / `gpuviewer export`. Pure modules (`why.rs` banner logic, `ledger.rs`,
+  report --json` / `gpuviewer export`. Pure modules (`why.rs` banner logic — its thresholds
+  and the card's ranked throttle badge come from `core::session`, `ledger.rs`,
   `chart.rs` geometry, `live.rs` folding) carry the unit tests; `snapshots.rs` renders every
   screen with iced_test over the seeded mock sims (CI pins `ICED_TEST_BACKEND=tiny-skia`);
   `ux_tests.rs` pins the round-4 contract (keyboard/focus model shared with the TUI —
