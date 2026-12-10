@@ -9,7 +9,7 @@ use crate::settings::Settings;
 use crate::snapshots::{fixture, last_frame};
 
 /// An app over the fixture's recording that has received NO frames yet.
-fn fresh_app() -> App {
+pub(crate) fn fresh_app() -> App {
     let f = fixture();
     let opts = Options {
         mock: true,
@@ -22,7 +22,7 @@ fn fresh_app() -> App {
     app
 }
 
-fn frame_msg(fr: crate::wire::Frame) -> Message {
+pub(crate) fn frame_msg(fr: crate::wire::Frame) -> Message {
     Message::Feed(crate::procs::Feed::Line(crate::wire::Line::Frame(
         Box::new(fr),
     )))

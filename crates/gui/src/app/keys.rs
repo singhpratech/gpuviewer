@@ -352,6 +352,7 @@ impl App {
                 }
             }
             Screen::Live => self.refresh_range(true),
+            Screen::Overview => self.refresh_overview(true),
             _ => {}
         }
         Task::none()

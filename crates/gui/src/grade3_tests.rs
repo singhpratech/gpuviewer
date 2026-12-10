@@ -488,3 +488,66 @@ fn the_single_window_lock_is_per_database() {
         lock_path(state, true)
     );
 }
+
+/// Cycle-3 grading: the overview cards' "utilization, last 5 min" showed only this
+/// window's own minute and left the rest blank — neither drawn nor hatched. The cards
+/// now read the recording behind the window (as the hero does) and hatch only time no
+/// row covers.
+#[test]
+fn overview_sparklines_reach_into_the_recording() {
+    use crate::chart::Pt;
+    use crate::view::overview::{spark_series, SPARK_MS};
+    // Unit: rows before the live samples are drawn; an uncovered stretch is a hole.
+    let dev = DeviceId("d".into());
+    let (t0, t1) = (1_000_000u64, 1_000_000 + SPARK_MS);
+    let live: Vec<Pt> = (0..60)
+        .map(|i| Pt::new(t1 - 59_000 + i * 1000, Some(50.0)))
+        .collect();
+    let mut rows: Vec<SampleRollup> = (0..12)
+        .map(|k| null_row(&dev, t0 + 60_000 + k * 10_000))
+        .collect();
+    for r in &mut rows {
+        r.util_avg = Some(30.0);
+    }
+    let (pts, holes, _) = spark_series(&live, Some(&rows), t0, t1);
+    assert!(pts.len() == live.len() + rows.len());
+    assert!(
+        holes.iter().any(|&(a, b)| a == t0 && b > t0 + 50_000),
+        "the first minute is unrecorded: {holes:?}"
+    );
+    assert!(
+        holes
+            .iter()
+            .any(|&(a, b)| a > t0 + 150_000 && b <= t1 - 58_000),
+        "between the rows and the session: {holes:?}"
+    );
+    // No readable recording: only gaps inside the session are hatched, never before it.
+    let (pts, holes, _) = spark_series(&live, None, t0, t1);
+    assert_eq!(pts.len(), live.len());
+    assert!(holes.iter().all(|&(a, _)| a >= live[0].t), "{holes:?}");
+
+    // App: opening the overview loads every device's rows, and the GPU0 card's series
+    // starts before this window's first live frame.
+    // A window that has received ONE frame (just opened) over the fixture's recording.
+    let mut app = crate::polish_tests::fresh_app();
+    let _ = app.update(crate::polish_tests::frame_msg(
+        crate::snapshots::last_frame(),
+    ));
+    let _ = app.update(Message::Nav(Screen::Overview));
+    let (_, all) = app
+        .overview_rows
+        .clone()
+        .expect("loaded from the recording");
+    assert_eq!(all.len(), app.model.devices.len());
+    let d = crate::view::dashboard::live(&app);
+    let c = &d.cards[0];
+    let t1 = app.model.last_frame_ms.unwrap();
+    let (pts, _, _) = spark_series(&c.spark, Some(&all[0].1), t1 - SPARK_MS, t1);
+    let first_live = c.spark.first().unwrap().t;
+    assert!(
+        pts.iter().any(|p| p.t < first_live && p.v.is_some()),
+        "recorded utilization before the session is drawn"
+    );
+    let mut sim = simulator(SNAP_SIZE, view::view(&app));
+    assert!(has_text(&mut sim, "All GPUs") || has_text(&mut sim, "GPU"));
+}

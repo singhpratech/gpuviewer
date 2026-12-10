@@ -511,6 +511,9 @@ pub struct App {
     pub notes: Vec<String>,
     pub rec: RecStatus,
     pub range_cache: RangeCache,
+    /// The overview cards' recorded 10 s rows for their 5-minute window, per device, and
+    /// when they were read (`None` = not loaded: no database). Loaded by `update`.
+    pub overview_rows: Option<(u64, Vec<(DeviceId, Vec<SampleRollup>)>)>,
     pub replay: Replay,
     pub timeline: Timeline,
     pub report: ReportState,
@@ -688,6 +691,7 @@ impl App {
             rail_narrow_open: false,
             drawer_small_open: false,
             details_open: false,
+            overview_rows: None,
             tray_lock: None,
             tray_state: None,
             focus: Focus::Procs,
@@ -1155,6 +1159,9 @@ impl App {
             self.refresh_rec_status();
             if self.screen == Screen::Live {
                 self.refresh_range(false);
+            }
+            if self.screen == Screen::Overview {
+                self.refresh_overview(false);
             }
             if self.screen == Screen::Report && self.report_stale() {
                 task = self.load_report();
