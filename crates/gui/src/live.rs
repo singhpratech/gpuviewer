@@ -238,7 +238,12 @@ impl LiveModel {
                 Some(s) => {
                     d.missed = 0;
                     if let Some(procs) = &w.processes {
-                        self.ledger.observe(&d.id, &s, procs);
+                        // A simulated device's pids are made up: never asked about.
+                        let probe = (!d.is_simulated()).then_some(
+                            gpuviewer_core::proc_signal::still_running
+                                as crate::ledger::LivenessProbe,
+                        );
+                        self.ledger.observe_probed(&d.id, &s, procs, probe);
                     }
                     d.processes = w.processes;
                     d.fold_sample(s);

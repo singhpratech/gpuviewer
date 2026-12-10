@@ -21,6 +21,8 @@ pub enum ProcCol {
     User,
     Kind,
     Mem,
+    /// GPU buffers in system RAM (integrated GPUs) — never VRAM.
+    SysMem,
     Util,
     Cpu,
     Enc,
@@ -31,13 +33,14 @@ pub enum ProcCol {
 
 impl ProcCol {
     /// Default order = the 0.2 table's display order.
-    pub const ALL: [ProcCol; 12] = [
+    pub const ALL: [ProcCol; 13] = [
         ProcCol::Pid,
         ProcCol::Gpu,
         ProcCol::Name,
         ProcCol::User,
         ProcCol::Kind,
         ProcCol::Mem,
+        ProcCol::SysMem,
         ProcCol::Util,
         ProcCol::Cpu,
         ProcCol::Enc,
@@ -55,6 +58,7 @@ impl ProcCol {
             ProcCol::User => "user",
             ProcCol::Kind => "type",
             ProcCol::Mem => "mem",
+            ProcCol::SysMem => "gpu_sysmem",
             ProcCol::Util => "util",
             ProcCol::Cpu => "cpu",
             ProcCol::Enc => "enc",
@@ -77,6 +81,7 @@ impl ProcCol {
             ProcCol::User => "owning user (live only)",
             ProcCol::Kind => "compute / graphics / both",
             ProcCol::Mem => "GPU memory",
+            ProcCol::SysMem => "GPU memory in system RAM (integrated GPUs, live)",
             ProcCol::Util => "GPU utilization",
             ProcCol::Cpu => "CPU, % of one core",
             ProcCol::Enc => "video encoder (live, when reported)",

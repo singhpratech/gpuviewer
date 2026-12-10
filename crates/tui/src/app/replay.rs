@@ -99,12 +99,21 @@ impl App {
         };
         let mut from_ms = to_ms.saturating_sub(zoom.span_ms);
         let mut clamped = false;
+        let mut recorded_from_ms = from_ms;
         if let Some((earliest, _)) = self.recorded_range() {
             // `earliest <= to_ms`: a recording that starts after "now" (the clock
             // stepped back) must not drag the window start past its end.
             if earliest > from_ms && earliest <= to_ms {
                 from_ms = earliest;
                 clamped = true;
+                // The footer's "(N recorded)" counts from the first recorded 10s
+                // bucket, not the minute floor `earliest` (MIN across tiers) is.
+                recorded_from_ms = self
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.earliest_recorded_ms().ok().flatten())
+                    .filter(|&e| e >= earliest && e <= to_ms)
+                    .unwrap_or(earliest);
             }
         }
         from_ms -= from_ms % zoom.tier.width_ms();
@@ -132,6 +141,7 @@ impl App {
             to_ms,
             tier: zoom.tier,
             clamped,
+            recorded_from_ms,
             samples,
             events,
         });

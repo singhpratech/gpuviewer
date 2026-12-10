@@ -1,6 +1,6 @@
 //! The process pane — the task manager that remembers: an interactive table (live and
 //! replay) with a stable-by-pid selection (`j`/`k`), a cycled sort (`S`), a filter (`/`),
-//! the all-GPUs list (`u`), the recently-exited section (`x`), and the per-process detail
+//! the all-GPUs list (`u`), the left-the-GPU section (`x`), and the per-process detail
 //! popup (`Space`). Columns degrade on narrow panes by dropping the least important ones
 //! first; anything cut off says "+N more".
 
@@ -26,6 +26,7 @@ pub(super) enum Col {
     User,
     Kind,
     Mem,
+    SysMem,
     Util,
     Cpu,
     Enc,
@@ -33,6 +34,7 @@ pub(super) enum Col {
     Host,
     Runtime,
     Gone,
+    Fate,
     SeenFor,
     Peak,
 }
@@ -46,13 +48,15 @@ impl Col {
             Col::User => "user",
             Col::Kind => "type",
             Col::Mem => "mem",
+            Col::SysMem => "gpu (RAM)",
             Col::Util => "util",
             Col::Cpu => "cpu",
             Col::Enc => "enc",
             Col::Dec => "dec",
             Col::Host => "host mem",
             Col::Runtime => "runtime",
-            Col::Gone => "gone by",
+            Col::Gone => "left by",
+            Col::Fate => "process",
             Col::SeenFor => "seen for",
             Col::Peak => "peak mem",
         }
@@ -105,13 +109,14 @@ fn proc_col(c: Col) -> Option<ProcCol> {
         Col::User => ProcCol::User,
         Col::Kind => ProcCol::Kind,
         Col::Mem => ProcCol::Mem,
+        Col::SysMem => ProcCol::SysMem,
         Col::Util => ProcCol::Util,
         Col::Cpu => ProcCol::Cpu,
         Col::Enc => ProcCol::Enc,
         Col::Dec => ProcCol::Dec,
         Col::Host => ProcCol::Host,
         Col::Runtime => ProcCol::Runtime,
-        Col::Gone | Col::SeenFor | Col::Peak => return None,
+        Col::Gone | Col::Fate | Col::SeenFor | Col::Peak => return None,
     })
 }
 
@@ -145,6 +150,11 @@ fn table_columns(rows: &[ProcRow], all_gpus: bool, replay: bool) -> Vec<(Col, u1
         if rows.iter().any(|r| r.host_mem.is_some()) {
             v.push((Col::Host, 9, NAME_PREF));
         }
+        // An integrated GPU's buffers live in system RAM: their own column, never "mem"
+        // (VRAM) — and only when some row carries it.
+        if rows.iter().any(|r| r.sysmem.is_some()) {
+            v.push((Col::SysMem, 9, NAME_MIN));
+        }
         if rows.iter().any(|r| r.enc.is_some() || r.dec.is_some()) {
             v.push((Col::Enc, 4, NAME_PREF));
             v.push((Col::Dec, 4, NAME_PREF));
@@ -169,6 +179,7 @@ fn exited_columns(all_gpus: bool) -> Vec<(Col, u16, u16)> {
     let mut v = vec![
         (Col::Pid, 7, NAME_MIN),
         (Col::Gone, 8, NAME_MIN),
+        (Col::Fate, 7, NAME_MIN),
         (Col::SeenFor, 8, NAME_MIN),
         (Col::Peak, 9, NAME_MIN),
     ];
@@ -213,6 +224,7 @@ fn cell(c: Col, r: &ProcRow, now: u64) -> String {
         Col::User => r.user.clone().unwrap_or_else(|| "—".into()),
         Col::Kind => r.kind.label().to_string(),
         Col::Mem => fmt_opt_bytes(r.mem),
+        Col::SysMem => fmt_opt_bytes(r.sysmem),
         Col::Util => fmt_opt_pct(r.util),
         Col::Cpu => fmt_opt_pct(r.cpu),
         Col::Enc => fmt_opt_pct(r.enc),
@@ -226,11 +238,22 @@ fn cell(c: Col, r: &ProcRow, now: u64) -> String {
             .exit
             .map(|e| fmt_clock(e.gone_ms))
             .unwrap_or_else(|| "—".into()),
+        Col::Fate => fate(r.exit.and_then(|e| e.still_running)).into(),
         Col::SeenFor => r
             .exit
             .map(|e| fmt_span(e.seen_for_ms))
             .unwrap_or_else(|| "—".into()),
         Col::Peak => fmt_opt_bytes(r.exit.and_then(|e| e.peak_mem)),
+    }
+}
+
+/// What became of a process that left the GPU, per the OS: leaving the GPU is not
+/// exiting (a released context keeps running). "—" when the OS cannot tell.
+pub(super) fn fate(still_running: Option<bool>) -> &'static str {
+    match still_running {
+        Some(true) => "running",
+        Some(false) => "exited",
+        None => "—",
     }
 }
 
@@ -377,7 +400,7 @@ pub(super) fn render_processes(
 }
 
 /// The pane split: the live table's area and — when there are exits and room — the
-/// recently-exited section's. Shared by the renderer and the mouse hit-test.
+/// left-the-GPU section's. Shared by the renderer and the mouse hit-test.
 pub(super) fn split_exited(area: Rect, rows: &ProcRows) -> (Rect, Option<Rect>) {
     if rows.exited.is_empty() || area.height < EXITED_MIN_PANE_H {
         return (area, None);
@@ -419,7 +442,7 @@ pub(super) fn proc_row_at(
     None
 }
 
-/// The live table plus — when there are exits and room — the recently-exited section
+/// The live table plus — when there are exits and room — the left-the-GPU section
 /// under it. The selection spans both lists (live rows first).
 fn render_live_and_exited(
     f: &mut Frame,
@@ -441,7 +464,7 @@ fn render_live_and_exited(
             "pane too short"
         };
         block = block.title_bottom(Line::styled(
-            format!(" {hidden} exited ({why}) "),
+            format!(" {hidden} left the GPU ({why}) "),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -459,7 +482,7 @@ fn render_live_and_exited(
     if let Some(ex_a) = ex_a {
         let mut ex_block = Block::default()
             .borders(Borders::ALL)
-            .title(" recently exited · this session ");
+            .title(" left the GPU · this session ");
         if rows.exited_older > 0 {
             ex_block = ex_block.title_bottom(Line::styled(
                 format!(" +{} older ", rows.exited_older),
@@ -638,7 +661,12 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
             };
             let mut s = format!("{first} {} · seen for {}", fmt_clock(a), fmt_span(b - a));
             if let Some(e) = r.exit {
-                s.push_str(&format!(" · gone by {}", fmt_clock(e.gone_ms)));
+                s.push_str(&format!(" · left by {}", fmt_clock(e.gone_ms)));
+                s.push_str(match e.still_running {
+                    Some(true) => " · process still running (it released the GPU)",
+                    Some(false) => " · process exited",
+                    None => "",
+                });
             }
             if d.before_session {
                 s.push_str(" (already running when gpuviewer started)");
@@ -667,6 +695,15 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
             fmt_opt_bytes(d.peak_mem)
         )),
     ]));
+    if let Some(b) = r.sysmem {
+        lines.push(Line::from(vec![
+            label("sys RAM"),
+            Span::raw(format!(
+                "{now_word} {} · GPU mem (system RAM), not VRAM",
+                fmt_bytes(b)
+            )),
+        ]));
+    }
     lines.push(Line::from(vec![
         label("util"),
         Span::raw(format!(
@@ -675,6 +712,15 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
             fmt_opt_pct(r.cpu)
         )),
     ]));
+    // Why each "—" is a dash for THIS process (live): the source's observed cause first.
+    let note_w = usize::from(inner_w.saturating_sub(9)).max(10);
+    for (k, (col, why)) in d.why.iter().enumerate() {
+        let text = format!("{col}: {why}");
+        for (j, part) in wrap_words(&text, note_w).into_iter().enumerate() {
+            let lbl = if k == 0 && j == 0 { "why —" } else { "" };
+            lines.push(Line::from(vec![label(lbl), Span::styled(part, dim)]));
+        }
+    }
 
     // Sparklines: the scale is always stated — the device total when known, else the
     // process's own observed peak (named as such).
@@ -717,6 +763,25 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
     }
     lines.push(Line::from(energy_text(d)));
     lines
+}
+
+/// Greedy word wrap to `width` columns (a word longer than the width stands alone).
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for w in text.split_whitespace() {
+        if !cur.is_empty() && cur.chars().count() + 1 + w.chars().count() > width {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(w);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// The process detail popup (`Space`), drawn over everything. Live popups are rebuilt
@@ -796,6 +861,7 @@ mod tests {
             exit: None,
             ppid: None,
             host_mem: None,
+            sysmem: None,
             enc: None,
             dec: None,
             depth: 0,
@@ -915,6 +981,7 @@ mod tests {
             seen_for_ms: 0,
             peak_mem: None,
             before_session: false,
+            still_running: Some(true),
         });
         let text: String = detail_lines(&d, 80, 0)
             .iter()
@@ -924,6 +991,66 @@ mod tests {
         assert!(text.contains("last — · peak — (observed)"), "{text}");
         assert!(text.contains("command line not captured"), "{text}");
         assert!(text.contains("start time unreadable"), "{text}");
+        // Left the GPU but still running: never called an exit.
+        d.first_seen_ms = Some(0);
+        d.last_seen_ms = Some(1_000);
+        let text: String = detail_lines(&d, 120, 0)
+            .iter()
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        assert!(text.contains("process still running"), "{text}");
+        assert!(!text.contains("exited"), "{text}");
+        assert_eq!(super::fate(Some(false)), "exited");
+        assert_eq!(super::fate(None), "—");
         assert!(!text.contains(" 0%") && !text.contains("0 MiB"), "{text}");
+    }
+
+    /// Cycle-2 grading: the popup's "util now —" never said why, and an iGPU process's
+    /// system-RAM GPU memory was never shown. The live detail now carries one reason per
+    /// "—" (NVML's "no sample since the last tick" here), and system RAM is its own line.
+    #[test]
+    fn popup_says_why_each_dash_and_shows_system_ram_apart_from_vram() {
+        use gpuviewer_core::absence::{cause, proc_absent_reasons};
+        let mut p = gpuviewer_core::ProcessSample {
+            pid: 1,
+            mem_bytes: Some(1 << 30),
+            ..Default::default()
+        };
+        p.note_absent("util_pct", cause::NO_UTIL_SAMPLE);
+        let mut d = detail();
+        d.why = proc_absent_reasons("nvidia", gpuviewer_core::Vendor::Nvidia, &p);
+        let text: String = detail_lines(&d, 80, 0)
+            .iter()
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        assert!(text.contains("why —"), "{text}");
+        assert!(text.contains("util: no NVML utilization sample"), "{text}");
+        assert!(!text.contains("sys RAM"), "{text}");
+
+        let mut d = detail();
+        d.row.sysmem = Some(384 << 20);
+        let text: String = detail_lines(&d, 80, 0)
+            .iter()
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        assert!(
+            text.contains("sys RAM  now 384 MiB · GPU mem (system RAM), not VRAM"),
+            "{text}"
+        );
+        // The table grows the column only when a row carries it.
+        let mut r = row();
+        assert!(
+            !names_of(&table_columns(std::slice::from_ref(&r), false, false))
+                .contains(&Col::SysMem)
+        );
+        r.sysmem = Some(384 << 20);
+        assert!(
+            names_of(&table_columns(std::slice::from_ref(&r), false, false)).contains(&Col::SysMem)
+        );
+        assert_eq!(cell(Col::SysMem, &r, 0), "384 MiB");
+    }
+
+    fn names_of(cols: &[(Col, u16, u16)]) -> Vec<Col> {
+        cols.iter().map(|c| c.0).collect()
     }
 }

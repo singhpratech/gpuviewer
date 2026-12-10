@@ -163,6 +163,20 @@ pub fn start_ms(pid: u32) -> Option<u64> {
     imp::start_ms(pid)
 }
 
+/// Whether the process that a row knew as `pid` (started at `expected_start_ms`) is
+/// still running — the difference between "left the GPU" and "exited". `Some(true)`:
+/// the same pid with the same OS start time is alive (it only released its GPU
+/// context). `Some(false)`: the pid is gone, or now names a DIFFERENT process (recycled
+/// — the original exited). `None`: cannot tell (start time never known, or unreadable
+/// here) — never guessed either way.
+pub fn still_running(pid: u32, expected_start_ms: Option<u64>) -> Option<bool> {
+    let want = expected_start_ms?;
+    if pid == 0 {
+        return None;
+    }
+    imp::still_running(pid, want)
+}
+
 /// What pins the target on this host (cached after the first call).
 pub fn guard() -> Guard {
     static GUARD: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
@@ -195,6 +209,23 @@ mod imp {
     pub(super) fn start_ms(pid: u32) -> Option<u64> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         start_ms_of(&stat)
+    }
+
+    pub(super) fn still_running(pid: u32, want: u64) -> Option<bool> {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // A zombie has exited; only its parent has not reaped it yet.
+            if matches!(proc_meta::parse_stat_state(&stat), Some('Z' | 'X')) {
+                return Some(false);
+            }
+            return start_ms_of(&stat).map(|now| now == want);
+        }
+        // Unreadable: `kill(pid, 0)` answers ESRCH only when no such process exists
+        // (EPERM = it exists but is not ours) — unaffected by `hidepid`.
+        let raw = libc::pid_t::try_from(pid).ok()?;
+        // SAFETY: signal 0 delivers nothing; kill(2) only checks the pid's existence.
+        let rc = unsafe { libc::kill(raw, 0) };
+        let esrch = rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        esrch.then_some(false)
     }
 
     fn start_ms_of(stat: &str) -> Option<u64> {
@@ -403,6 +434,18 @@ mod imp {
         bsdinfo(pid).map(|(_, ms)| ms)
     }
 
+    pub(super) fn still_running(pid: u32, want: u64) -> Option<bool> {
+        if let Some(now) = start_ms(pid) {
+            return Some(now == want);
+        }
+        // ESRCH only when no such process exists (EPERM = someone else's).
+        let raw = libc::pid_t::try_from(pid).ok()?;
+        // SAFETY: signal 0 delivers nothing; kill(2) only checks the pid's existence.
+        let rc = unsafe { libc::kill(raw, 0) };
+        let esrch = rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        esrch.then_some(false)
+    }
+
     pub(super) fn probe_guard() -> Guard {
         Guard::StartTimeCheck
     }
@@ -545,6 +588,17 @@ mod imp {
         created_ms(&open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?)
     }
 
+    pub(super) fn still_running(pid: u32, want: u64) -> Option<bool> {
+        match open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+            // A process object outlives its exit while any handle is open: ask it.
+            Ok(h) if !alive(&h) => Some(false),
+            Ok(h) => created_ms(&h).map(|now| now == want),
+            // No such pid.
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => Some(false),
+            Err(_) => None,
+        }
+    }
+
     pub(super) fn probe_guard() -> Guard {
         Guard::Handle
     }
@@ -595,6 +649,9 @@ mod imp {
         Outcome::Unsupported
     }
     pub(super) fn start_ms(_pid: u32) -> Option<u64> {
+        None
+    }
+    pub(super) fn still_running(_pid: u32, _want: u64) -> Option<bool> {
         None
     }
     pub(super) fn probe_guard() -> Guard {
@@ -682,6 +739,30 @@ mod linux_tests {
             .arg("30")
             .spawn()
             .expect("spawn sleep")
+    }
+
+    /// "Left the GPU" vs "exited": a live process with its own start time is still
+    /// running; a different start time is a recycled pid (the original exited); a
+    /// zombie and a reaped pid have exited; an unknown start time is never guessed.
+    #[test]
+    fn still_running_tells_detached_from_exited() {
+        let mut child = spawn_sleep();
+        let pid = child.id();
+        let start = start_ms(pid).expect("own child's start time");
+        assert_eq!(still_running(pid, Some(start)), Some(true));
+        assert_eq!(still_running(pid, Some(start + 10_000)), Some(false));
+        assert_eq!(still_running(pid, None), None, "no start time = can't tell");
+        child.kill().unwrap();
+        // Killed but not yet reaped: a zombie has exited.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(still_running(pid, Some(start)), Some(false), "zombie");
+        child.wait().unwrap();
+        assert_eq!(still_running(pid, Some(start)), Some(false), "reaped");
+        assert_eq!(proc_meta_state("1 (a) b) S 0"), Some('S'));
+    }
+
+    fn proc_meta_state(stat: &str) -> Option<char> {
+        crate::proc_meta::parse_stat_state(stat)
     }
 
     /// A recycled pid (start time no longer matches the row) is refused and the process

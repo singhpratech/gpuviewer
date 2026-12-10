@@ -847,3 +847,74 @@ fn v031_additive_fields_validate_and_are_documented() {
         );
     }
 }
+
+/// Cycle-2 grading (metrics coverage): the once-read NVIDIA/AMD limits, the encoder
+/// statistics, the clocks-event counters, an iGPU process's system-RAM GPU memory and
+/// the per-process absence causes are on the wire — documented in the spec, validated
+/// by the schema, and a shape the schema must refuse is refused.
+#[test]
+fn v031_limits_encoder_clocks_event_and_process_causes_are_on_the_wire() {
+    let lines = run_once();
+    let frame: Value = serde_json::from_str(&lines[0]).unwrap();
+    let nv = &frame["devices"][0];
+    // The mock NVIDIA board's limits, as its real counterpart reports them.
+    let l = &nv["info"]["limits"];
+    assert_eq!(l["temp_target_c"], 83.0);
+    assert_eq!(l["power_limit_min_mw"], 150_000);
+    assert_eq!(l["persistence_mode"], false);
+    assert_eq!(l["compute_mode"], "default");
+    assert!(l["temp_crit_c"].is_null(), "amdgpu-only threshold: {l}");
+    // AMD: crit and emergency under their own names, never the slowdown knee.
+    let al = &frame["devices"][1]["info"]["limits"];
+    assert_eq!(al["temp_crit_c"], 100.0);
+    assert_eq!(al["temp_shutdown_c"], 105.0);
+    // Encoder: 0 sessions is a reading; no fps/latency to average.
+    let s = &nv["sample"];
+    assert_eq!(s["encoder_sessions"], 0);
+    assert!(s["encoder_fps"].is_null() && s["encoder_latency_us"].is_null());
+    assert!(s["clocks_event"]["sw_power_cap_pct"].is_number(), "{s}");
+    // Every process carries the key; null where the source has no system-RAM region.
+    for d in frame["devices"].as_array().unwrap() {
+        for p in d["processes"].as_array().unwrap() {
+            assert!(p.get("gpu_sysmem_bytes").is_some(), "{p}");
+        }
+    }
+
+    let schema = schema::Schema::load();
+    let mut f = frame.clone();
+    f["devices"][0]["sample"]["clocks_event"]["sw_power_cap_pct"] = serde_json::json!(140.0);
+    assert!(
+        schema.validate(&f).is_err(),
+        "a share over 100 must not validate"
+    );
+    let mut f = frame.clone();
+    f["devices"][0]["info"]["limits"]["persistence_mode"] = serde_json::json!("yes");
+    assert!(schema.validate(&f).is_err(), "persistence is a bool");
+    let mut f = frame.clone();
+    f["devices"][2]["processes"][0]["gpu_sysmem_bytes"] = serde_json::json!(402_653_184u64);
+    f["devices"][2]["processes"][0]["absence"] = serde_json::json!({"mem_bytes": "integrated"});
+    if let Err(errs) = schema.validate(&f) {
+        panic!("an iGPU process line violates the schema: {errs:#?}");
+    }
+
+    let spec = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/spec/ndjson-v1.md"
+    ))
+    .unwrap();
+    for k in [
+        "limits",
+        "encoder_sessions",
+        "encoder_fps",
+        "encoder_latency_us",
+        "clocks_event",
+        "gpu_sysmem_bytes",
+        "temp_target_c",
+        "temp_shutdown_c",
+        "temp_crit_c",
+        "persistence_mode",
+        "compute_mode",
+    ] {
+        assert!(spec.contains(&format!("`{k}`")), "spec must document {k}");
+    }
+}

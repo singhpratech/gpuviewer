@@ -271,11 +271,17 @@ pub(super) fn info_lines(
         row("fan", fan),
     ];
     // The vendor rows, shared with the GUI: only what this source could ever report.
+    let scope = gpuviewer_core::readings::scope_backend(&info.backend, info.vendor);
     if let Some(s) = s {
-        let scope = gpuviewer_core::readings::scope_backend(&info.backend, info.vendor);
         for r in gpuviewer_core::readings::vendor_rows(scope, s, &fmt_bytes) {
             lines.push(row(r.label, r.value.unwrap_or_else(|| "—".into())));
         }
+    }
+    // The once-read limits and thresholds (power-limit range, target / shutdown /
+    // critical temperatures, top clocks, persistence / compute mode) — static, so shown
+    // in replay too.
+    for r in gpuviewer_core::readings::limit_rows(scope, &info.limits) {
+        lines.push(row(r.label, r.value.unwrap_or_else(|| "—".into())));
     }
     let note_w = text_w.saturating_sub(LABEL_W);
     for (l, text) in [
@@ -301,11 +307,23 @@ pub(super) fn info_lines(
     }
     // Why each "—" above is a dash: the source's structural reason, grouped. A dash
     // with no reason reads as a broken device; this says which absences are normal.
-    if let Some(s) = s {
-        for (k, (why, metrics)) in gpuviewer_core::absence::absent_grouped(&info.backend, s)
-            .into_iter()
-            .enumerate()
-        {
+    let mut groups: Vec<(String, Vec<&'static str>)> = s
+        .map(|s| {
+            gpuviewer_core::absence::absent_grouped(&info.backend, s)
+                .into_iter()
+                .map(|(why, m)| (why.to_string(), m))
+                .collect()
+        })
+        .unwrap_or_default();
+    // The static facts' "—" reasons ("slowdown at" included), grouped the same way.
+    for (m, why) in gpuviewer_core::absence::static_absent_with_reasons(&info.backend, info) {
+        match groups.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, ms)) => ms.push(m),
+            None => groups.push((why, vec![m])),
+        }
+    }
+    {
+        for (k, (why, metrics)) in groups.into_iter().enumerate() {
             let text = format!("{}: {why}", metrics.join(", "));
             for (j, part) in wrap(&text, note_w).into_iter().enumerate() {
                 let lbl = if k == 0 && j == 0 { "why —" } else { "" };
@@ -362,9 +380,21 @@ pub(super) fn recorded_lines(x: &SampleExtras) -> Vec<Line<'static>> {
     out
 }
 
+/// The panel's scroll state: the first line shown, and whether it has focus (↑↓ scroll
+/// it then — the hint says so; otherwise it says how to get there).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Scroll {
+    pub(super) offset: u16,
+    pub(super) focused: bool,
+}
+
 /// Draw the panel. [`Freshness::Replay`] hides the live readings (they are not recorded)
 /// and says so, showing instead what the recording kept at the cursor (`recorded`); a
-/// frozen freshness (paused/lost/stopped) tags the title and dims them.
+/// frozen freshness (paused/lost/stopped) tags the title and dims them. A list taller
+/// than the panel SCROLLS (every reading and every "—" reason stays reachable — a cut
+/// list with "+N more" hid most absence reasons on a real NVIDIA board at 160×50); the
+/// last row then says where the view is and how to move it. Returns the largest useful
+/// scroll offset, for the keys to clamp against.
 pub(super) fn render_info(
     f: &mut Frame,
     area: Rect,
@@ -372,11 +402,24 @@ pub(super) fn render_info(
     sample: Option<&DynamicSample>,
     recorded: Option<&SampleExtras>,
     fresh: Freshness,
-) {
+    scroll: Scroll,
+) -> u16 {
     let replay = fresh == Freshness::Replay;
-    let block = Block::default()
+    // Focused: the same "▸" mark and cyan border the other panes use.
+    let mark = if scroll.focused { " ▸" } else { "" };
+    let mut block = Block::default()
         .borders(Borders::ALL)
-        .title(Line::styled(fresh.title(), fresh.title_style()));
+        .title(Line::from(vec![
+            Span::styled(mark, Style::default().fg(Color::Cyan)),
+            Span::styled(fresh.title(), fresh.title_style()),
+        ]));
+    if scroll.focused {
+        block = block.border_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -419,17 +462,43 @@ pub(super) fn render_info(
     if let Some(x) = recorded.filter(|_| replay) {
         lines.extend(recorded_lines(x));
     }
-    // A clipped list says how much it hides.
+    // Taller than the panel: show a window of `h - 1` lines and a status row saying
+    // which lines these are and how to scroll — never a silent cut.
     let h = inner.height as usize;
-    if lines.len() > h && h > 0 {
-        let hidden = lines.len() - (h - 1);
-        lines.truncate(h - 1);
-        lines.push(Line::styled(
-            format!("+{hidden} more (taller terminal)"),
+    let mut max_scroll = 0;
+    if lines.len() > h && h > 1 {
+        let body = h - 1;
+        let total = lines.len();
+        max_scroll = total - body;
+        let off = (scroll.offset as usize).min(max_scroll);
+        let below = total - off - body;
+        let mut view: Vec<Line> = lines.into_iter().skip(off).take(body).collect();
+        let how = if scroll.focused {
+            "↑↓ scroll"
+        } else {
+            "Tab here, ↑↓ to scroll"
+        };
+        let arrows = match (off > 0, below > 0) {
+            (true, true) => "↑↓ ",
+            (true, false) => "↑ ",
+            (false, true) => "↓ ",
+            (false, false) => "",
+        };
+        view.push(Line::styled(
+            format!(
+                "{arrows}lines {}–{} of {total} · +{} more · {how}",
+                off + 1,
+                off + body,
+                off + below
+            ),
             Style::default().fg(Color::DarkGray),
         ));
+        lines = view;
+    } else if lines.len() > h && h == 1 {
+        lines.truncate(1);
     }
     f.render_widget(Paragraph::new(lines), inner);
+    u16::try_from(max_scroll).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]
@@ -462,13 +531,24 @@ mod tests {
             source_caveat: None,
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         }
     }
 
     fn render_panel(info: &StaticInfo, s: Option<&DynamicSample>, w: u16, h: u16) -> String {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render_info(f, f.area(), info, s, None, Freshness::Current))
-            .unwrap();
+        t.draw(|f| {
+            render_info(
+                f,
+                f.area(),
+                info,
+                s,
+                None,
+                Freshness::Current,
+                super::Scroll::default(),
+            );
+        })
+        .unwrap();
         t.backend().to_string()
     }
 
@@ -577,6 +657,7 @@ mod tests {
             power_limit_mw: Some(450_000),
             pcie_max_gen: Some(4),
             pcie_max_width: Some(16),
+            limits: Default::default(),
             source_caveat: Some("unified-memory working-set budget, not VRAM".into()),
             process_hint: Some("your processes only".into()),
             backend: "nvidia".into(),
@@ -614,9 +695,9 @@ mod tests {
         // An observed zero is a real zero (and the unread half stays a dash).
         assert!(screen.contains("ECC           uncorr 0 · —"), "{screen}");
 
-        // Too short: the cut is counted.
+        // Too short: the cut is counted and says how to scroll to it.
         let short = render_panel(&info, Some(&s), 46, 8);
-        assert!(short.contains("more (taller terminal)"), "{short}");
+        assert!(short.contains("more · Tab here"), "{short}");
     }
 
     #[test]
@@ -658,6 +739,58 @@ mod tests {
         );
         app.handle_key(KeyCode::Char('i'));
         assert!(!draw(&app).contains("info (i close)"));
+
+        // Cycle-2 grading: at 160×50 on a real NVIDIA board the panel ended in "+26 more
+        // (taller terminal)" with no way to reach them — most "why —" reasons were
+        // unreachable. It scrolls now: 'i' focuses it, ↓ walks to the last line.
+        let short = |app: &App| {
+            let mut t = Terminal::new(TestBackend::new(200, 24)).unwrap();
+            {
+                let sh = shared.lock().unwrap();
+                t.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
+            }
+            t.backend().to_string()
+        };
+        app.handle_key(KeyCode::Char('i'));
+        assert_eq!(app.focus, crate::app::Focus::Info, "'i' focuses the panel");
+        let top = short(&app);
+        assert!(top.contains("↓ lines 1–"), "{top}");
+        let max = app.info_max_scroll.get();
+        assert!(max > 0, "the list is taller than a 24-row terminal");
+        for _ in 0..(max + 5) {
+            app.handle_key(KeyCode::Down);
+        }
+        assert_eq!(app.info_scroll, max, "clamped at the end, never past it");
+        let bottom = short(&app);
+        assert!(
+            bottom.contains("↑ lines") && !bottom.contains("↓ lines"),
+            "{bottom}"
+        );
+        assert!(
+            bottom.contains("why —") || bottom.contains("procs note"),
+            "{bottom}"
+        );
+        app.handle_key(KeyCode::Up);
+        assert_eq!(
+            app.info_scroll,
+            max - 1,
+            "↑ moves at once after over-scrolling"
+        );
+        // Tab cycles processes → story → info; closing hands focus back.
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, crate::app::Focus::Procs);
+        app.handle_key(KeyCode::Tab);
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, crate::app::Focus::Info);
+        app.handle_key(KeyCode::Char('i'));
+        assert_eq!(app.focus, crate::app::Focus::Procs);
+        app.handle_key(KeyCode::Tab);
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(
+            app.focus,
+            crate::app::Focus::Procs,
+            "no info stop while closed"
+        );
 
         // Esc closes an open panel instead of quitting; with it closed Esc quits again.
         app.handle_key(KeyCode::Char('i'));
@@ -778,8 +911,18 @@ mod tests {
         let info = bare_info();
         let draw = |x: Option<&SampleExtras>| {
             let mut t = Terminal::new(TestBackend::new(60, 40)).unwrap();
-            t.draw(|f| render_info(f, f.area(), &info, None, x, Freshness::Replay))
-                .unwrap();
+            t.draw(|f| {
+                render_info(
+                    f,
+                    f.area(),
+                    &info,
+                    None,
+                    x,
+                    Freshness::Replay,
+                    Default::default(),
+                );
+            })
+            .unwrap();
             t.backend().to_string()
         };
         let x = SampleExtras {
@@ -812,8 +955,18 @@ mod tests {
         };
         let dimmed = |fresh: Freshness| {
             let mut t = Terminal::new(TestBackend::new(46, 30)).unwrap();
-            t.draw(|f| render_info(f, f.area(), &info, Some(&s), None, fresh))
-                .unwrap();
+            t.draw(|f| {
+                render_info(
+                    f,
+                    f.area(),
+                    &info,
+                    Some(&s),
+                    None,
+                    fresh,
+                    Default::default(),
+                );
+            })
+            .unwrap();
             let buf = t.backend().buffer().clone();
             let (x, y) = (0..buf.area.height)
                 .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))

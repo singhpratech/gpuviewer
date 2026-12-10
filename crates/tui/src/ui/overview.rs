@@ -553,6 +553,7 @@ mod tests {
             source_caveat: None,
             pcie_max_gen: Some(4),
             pcie_max_width: Some(16),
+            limits: Default::default(),
         }
     }
 

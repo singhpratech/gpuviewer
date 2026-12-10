@@ -293,6 +293,11 @@ pub struct TimelineWindow {
     /// True when `from_ms` was pulled in to the start of recorded history — the requested
     /// zoom is wider than the recording, and the UI must show the actual span.
     pub clamped: bool,
+    /// The earliest recorded bucket when `clamped` (else `from_ms`), BEFORE `from_ms` was
+    /// aligned down to the tier width. The "(N recorded)" footer measures from here: the
+    /// aligned start can sit up to 50 s before anything was recorded at the 1m tier, and
+    /// counting that slack as "recorded" overstated the coverage.
+    pub recorded_from_ms: u64,
     /// Rollups per device across `[from_ms, to_ms]`, oldest first; indexed like
     /// `Shared::infos`.
     pub samples: Vec<Vec<SampleRollup>>,
@@ -319,13 +324,18 @@ pub enum Focus {
     #[default]
     Procs,
     Story,
+    /// The `i` info panel, while open: ↑↓ scroll it (it lists every reading and every
+    /// "—" with its reason — longer than most terminals are tall).
+    Info,
 }
 
 impl Focus {
-    pub fn toggled(self) -> Self {
+    /// The next pane for Tab: processes → story → (info, while open) → processes.
+    pub fn next(self, info_open: bool) -> Self {
         match self {
             Focus::Procs => Focus::Story,
-            Focus::Story => Focus::Procs,
+            Focus::Story if info_open => Focus::Info,
+            Focus::Story | Focus::Info => Focus::Procs,
         }
     }
 }
@@ -421,6 +431,11 @@ pub struct App {
     pub notice: Option<String>,
     /// Lines scrolled off the top of the help overlay.
     pub help_scroll: u16,
+    /// First line of the info panel shown (↑↓ while it has focus; the wheel over it).
+    pub info_scroll: u16,
+    /// The largest useful `info_scroll`, as the renderer last measured it — the keys
+    /// clamp against it so over-scrolling never makes ↑ feel stuck.
+    pub info_max_scroll: std::cell::Cell<u16>,
     /// Paint colors (`false` under `NO_COLOR` / `--color never`: the renderer moves the
     /// meaning of color onto bold/reverse/dim instead).
     pub color: bool,
@@ -488,6 +503,8 @@ impl App {
             signal_confirm: None,
             notice: None,
             help_scroll: 0,
+            info_scroll: 0,
+            info_max_scroll: std::cell::Cell::new(0),
             color: true,
             mouse: true,
             last_area: Rect::new(0, 0, FALLBACK_SIZE.0, FALLBACK_SIZE.1),
@@ -753,6 +770,28 @@ impl App {
         match self.focus {
             Focus::Procs => self.move_proc_selection(delta as isize),
             Focus::Story => self.move_story_selection(delta),
+            Focus::Info => self.scroll_info(delta),
+        }
+    }
+
+    /// Scroll the info panel by `delta` lines, clamped to what the last render had.
+    pub(crate) fn scroll_info(&mut self, delta: i64) {
+        let max = self.info_max_scroll.get();
+        self.info_scroll = self
+            .info_scroll
+            .saturating_add_signed(delta.clamp(-1000, 1000) as i16)
+            .min(max);
+    }
+
+    /// `i`: open the info panel focused (↑↓ scroll it at once), or close it and hand
+    /// focus back to the processes.
+    fn toggle_info(&mut self) {
+        self.info_open = !self.info_open;
+        self.info_scroll = 0;
+        if self.info_open {
+            self.focus = Focus::Info;
+        } else if self.focus == Focus::Info {
+            self.focus = Focus::Procs;
         }
     }
 
@@ -878,6 +917,10 @@ impl App {
                 self.focus = Focus::Procs;
                 self.process_scroll(d)
             }
+            (Hit::Info, d) => {
+                self.focus = Focus::Info;
+                self.scroll_info(d)
+            }
             // A click selects the row under the pointer — the same state the keys drive.
             (Hit::Story(Some(i)), 0) => {
                 self.focus = Focus::Story;
@@ -911,11 +954,11 @@ impl App {
         }
         match code {
             // An open info panel is closed by Esc first — Esc never quits past a panel.
-            KeyCode::Esc if self.info_open => self.info_open = false,
+            KeyCode::Esc if self.info_open => self.toggle_info(),
             KeyCode::Char('q') | KeyCode::Esc => return KeyOutcome::Quit,
             KeyCode::Right | KeyCode::Char('d' | ']') => self.step_gpu(1),
             KeyCode::Left | KeyCode::Char('a' | '[') => self.step_gpu(-1),
-            KeyCode::Tab | KeyCode::BackTab => self.focus = self.focus.toggled(),
+            KeyCode::Tab | KeyCode::BackTab => self.focus = self.focus.next(self.info_open),
             KeyCode::Char('p') => {
                 let p = &self.collector.paused;
                 p.store(!p.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -950,7 +993,7 @@ impl App {
             KeyCode::Char('c') => self.chart_style = self.chart_style.toggled(),
             KeyCode::Char('f') => self.cycle_story_filter(),
             KeyCode::Char('o') => self.overview = true,
-            KeyCode::Char('i') => self.info_open = !self.info_open,
+            KeyCode::Char('i') => self.toggle_info(),
             KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
             KeyCode::Char('v') => self.chart_panel = self.layout.next_panel(self.chart_panel),
             KeyCode::F(2) | KeyCode::Char('C') => self.open_setup(),
@@ -1054,7 +1097,7 @@ impl App {
             }
             KeyCode::Char(']') => self.step_gpu(1),
             KeyCode::Char('[') => self.step_gpu(-1),
-            KeyCode::Tab | KeyCode::BackTab => self.focus = self.focus.toggled(),
+            KeyCode::Tab | KeyCode::BackTab => self.focus = self.focus.next(self.info_open),
             KeyCode::Up => self.move_focused(-1),
             KeyCode::Down => self.move_focused(1),
             KeyCode::Char('w') => self.move_story_selection(-1),
@@ -1079,7 +1122,7 @@ impl App {
             KeyCode::Char('e') => self.open_event_popup(),
             KeyCode::Char('c') => self.chart_style = self.chart_style.toggled(),
             KeyCode::Char('f') => self.cycle_story_filter(),
-            KeyCode::Char('i') => self.info_open = !self.info_open,
+            KeyCode::Char('i') => self.toggle_info(),
             KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
             KeyCode::Char('v') => self.chart_panel = self.layout.next_panel(self.chart_panel),
             KeyCode::F(2) | KeyCode::Char('C') => self.open_setup(),

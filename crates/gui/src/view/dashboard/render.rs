@@ -682,7 +682,7 @@ pub fn drawer_summary(app: &App, d: &Dash) -> String {
                 )
             });
             format!(
-                "{running} running · {exited} exited · {} events in range",
+                "{running} running · {exited} left the GPU · {} events in range",
                 d.events_in_range
             )
         }

@@ -59,6 +59,8 @@ fn proc(util: Option<f32>) -> ProcessSample {
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        gpu_sysmem_bytes: None,
+        absence: None,
     }
 }
 
@@ -234,6 +236,7 @@ fn a_signal_note_reaches_the_exit_narration() {
                 source_caveat: None,
                 pcie_max_gen: None,
                 pcie_max_width: None,
+                limits: Default::default(),
             })
         }
         fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {

@@ -34,6 +34,7 @@ impl<F: Fn(u32) -> bool + Send> GpuBackend for PanickyBackend<F> {
             source_caveat: None,
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         })
     }
     fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {
@@ -292,6 +293,7 @@ impl<F: Fn(u32) -> bool + Send> GpuBackend for FlakyBackend<F> {
             source_caveat: None,
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         })
     }
     fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {

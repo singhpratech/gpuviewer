@@ -1,4 +1,4 @@
-//! The process manager: Running / Recently exited, filter, sortable columns, row
+//! The process manager: Running / Left the GPU, filter, sortable columns, row
 //! selection (click), the process record (double-click or Enter).
 
 use gpuviewer_core::proc_signal::{Guard, Sig};
@@ -106,13 +106,22 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
             ProcTab::Running => {
                 for r in led.running(&d.id) {
                     let p = &r.sample;
+                    let mut tag = tag_of(p.kind, p.container.as_deref());
+                    // An integrated GPU's buffers live in system RAM: named as such,
+                    // never put in the VRAM column.
+                    if let Some(b) = p.gpu_sysmem_bytes {
+                        tag.push_str(&format!(
+                            " · GPU mem (system RAM) {}",
+                            app.settings.units.bytes(b)
+                        ));
+                    }
                     rows.push(Row {
                         key: Some(r.key()),
                         live: real,
                         open: Some(Message::OpenProc(r.key())),
                         pid: p.pid,
                         cmd: p.cmdline.clone().unwrap_or_else(|| p.name.clone()),
-                        tag: tag_of(p.kind, p.container.as_deref()),
+                        tag,
                         user: p.user.clone(),
                         vram: p.mem_bytes,
                         gpu: p.util_pct,
@@ -137,9 +146,10 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
                         pid: p.pid,
                         cmd: p.cmdline.clone().unwrap_or_else(|| p.name.clone()),
                         tag: format!(
-                            "{} · gone by {}",
+                            "{} · left the GPU by {}{}",
                             tag_of(p.kind, p.container.as_deref()),
-                            fmt::clock(e.gone_ms)
+                            fmt::clock(e.gone_ms),
+                            crate::ledger::fate_label(e.still_running)
                         ),
                         user: p.user.clone(),
                         vram: e.rec.peak_mem,
@@ -260,7 +270,7 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
                 .style(pal.seg(!exited_tab))
                 .on_press(Message::ProcTab(ProcTab::Running)),
                 button(semi(
-                    format!("Recently exited · {}", tb.exited),
+                    format!("Left the GPU · {}", tb.exited),
                     13.0,
                     if exited_tab { pal.text } else { pal.muted }
                 ))
@@ -499,7 +509,7 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         } else if !app.filter.is_empty() {
             "No process matches the filter."
         } else if exited_tab {
-            "Nothing has exited since this window opened."
+            "Nothing has left the GPU since this window opened."
         } else {
             "No process is attached to this GPU."
         };

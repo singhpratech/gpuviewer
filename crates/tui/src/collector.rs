@@ -990,7 +990,14 @@ impl Collector {
             stopped: None,
             lost: vec![None; n],
             host: None,
-            ledger: crate::proc_ledger::ProcLedger::new(n),
+            // A real session asks the OS whether a process that left the GPU exited;
+            // a mock's pids are simulated and must never be looked up.
+            ledger: if mock {
+                crate::proc_ledger::ProcLedger::new(n)
+            } else {
+                crate::proc_ledger::ProcLedger::new(n)
+                    .with_liveness_probe(gpuviewer_core::proc_signal::still_running)
+            },
         }));
         let paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));

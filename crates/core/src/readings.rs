@@ -13,7 +13,7 @@
 //!   decode COMBINED and says so; MIG is device-level only.
 
 use crate::absence;
-use crate::model::{DynamicSample, Vendor};
+use crate::model::{ClocksEventTime, DeviceLimits, DynamicSample, Vendor};
 
 /// The backend name whose rows a device gets: its own, except the mock — which
 /// simulates all three vendors under one backend name — scoped to the vendor it plays,
@@ -97,6 +97,146 @@ fn pair(a: Option<String>, b: Option<String>, sep: &str) -> Option<String> {
     Some(format!("{}{sep}{}", d(a), d(b)))
 }
 
+/// NVML's encoder statistics: the session count is the reading; the fps / latency
+/// averages exist only while a session runs (0 sessions → none to average, never "0 fps").
+fn encoder_value(s: &DynamicSample) -> Option<String> {
+    let n = s.encoder_sessions?;
+    let mut v = format!("{n} session{}", if n == 1 { "" } else { "s" });
+    if let Some(f) = s.encoder_fps {
+        v.push_str(&format!(" · {f} fps"));
+    }
+    if let Some(l) = s.encoder_latency_us {
+        v.push_str(&format!(" · {l} µs"));
+    }
+    Some(v)
+}
+
+/// The clocks-event shares: each reason that held the clocks for part of the interval,
+/// or "not held" when every READ counter stayed flat (unread ones are named "—").
+fn clocks_event_value(c: &ClocksEventTime) -> Option<String> {
+    if c.is_empty() {
+        return None;
+    }
+    let parts = [
+        ("SW power cap", c.sw_power_cap_pct),
+        ("sync boost", c.sync_boost_pct),
+        ("SW thermal", c.sw_thermal_pct),
+        ("HW thermal", c.hw_thermal_pct),
+        ("HW power brake", c.hw_power_brake_pct),
+    ];
+    let held: Vec<String> = parts
+        .iter()
+        .filter_map(|(n, v)| v.filter(|p| *p >= 0.5).map(|p| format!("{n} {p:.0}%")))
+        .collect();
+    Some(if held.is_empty() {
+        "not held this interval".into()
+    } else {
+        held.join(" · ")
+    })
+}
+
+/// The once-read limits and thresholds ([`crate::model::DeviceLimits`]) as rows, in
+/// [`absence::STATIC_TABLE`] order minus "slowdown at" (front ends show that beside the
+/// temperatures). `key` is the static metric name: ask
+/// [`absence::why_static_absent_in`] for a `None` value's reason. Only facts `backend`
+/// could ever report get a row.
+pub fn limit_rows(backend: &str, l: &DeviceLimits) -> Vec<VendorRow> {
+    let c = |v: Option<f32>| v.map(|t| format!("{t:.0}°C"));
+    let w = |mw: u32| format!("{:.0} W", f64::from(mw) / 1000.0);
+    let mhz = |v: Option<u32>| v.map(|m| format!("{m} MHz"));
+    // Labels fit the TUI's 13-column label gutter; `key` keeps the full metric name.
+    let short = |key: &'static str| match key {
+        "max operating temp" => "max op temp",
+        "junction critical" => "jct critical",
+        "junction shutdown" => "jct shutdown",
+        "default power limit" => "default limit",
+        "power limit range" => "limit range",
+        "max video clock" => "max video clk",
+        "persistence mode" => "persistence",
+        k => k,
+    };
+    let row = |key: &'static str, value: Option<String>, note: &'static str| VendorRow {
+        label: short(key),
+        key,
+        value,
+        note,
+        rare: false,
+    };
+    let range = match (l.power_limit_min_mw, l.power_limit_max_mw) {
+        (None, None) => None,
+        (a, b) => Some(format!(
+            "{} – {}",
+            a.map(w).unwrap_or_else(|| "—".into()),
+            b.map(w).unwrap_or_else(|| "—".into())
+        )),
+    };
+    let all = [
+        row(
+            "target temp",
+            c(l.temp_target_c),
+            "boost targets this temperature",
+        ),
+        row(
+            "max operating temp",
+            c(l.temp_max_op_c),
+            "highest temperature for normal operation",
+        ),
+        row(
+            "mem max temp",
+            c(l.temp_mem_max_op_c),
+            "memory sensor limit",
+        ),
+        row("critical at", c(l.temp_crit_c), "hwmon temp*_crit (edge)"),
+        row(
+            "shutdown at",
+            c(l.temp_shutdown_c),
+            "the GPU powers off at this temperature",
+        ),
+        row(
+            "junction critical",
+            c(l.temp_junction_crit_c),
+            "hotspot sensor",
+        ),
+        row(
+            "junction shutdown",
+            c(l.temp_junction_shutdown_c),
+            "hotspot sensor",
+        ),
+        row("mem critical", c(l.temp_mem_crit_c), "memory sensor"),
+        row("mem shutdown", c(l.temp_mem_shutdown_c), "memory sensor"),
+        row(
+            "default power limit",
+            l.power_limit_default_mw.map(w),
+            "the board's default cap",
+        ),
+        row("power limit range", range, "the cap can be set within this"),
+        row(
+            "max mem clock",
+            mhz(l.max_mem_clock_mhz),
+            "hardware maximum",
+        ),
+        row(
+            "max video clock",
+            mhz(l.max_video_clock_mhz),
+            "hardware maximum",
+        ),
+        row(
+            "persistence mode",
+            l.persistence_mode
+                .map(|p| if p { "on" } else { "off" }.to_string()),
+            "driver stays loaded with no client",
+        ),
+        row(
+            "compute mode",
+            l.compute_mode.clone(),
+            "who may create contexts",
+        ),
+    ];
+    all.into_iter()
+        .filter(|r| absence::static_applies(backend, r.key))
+        .collect()
+}
+
 /// The vendor rows for `backend`'s sample `s`, in display order. `bytes` formats a byte
 /// count in the caller's unit (the GUI honors its binary/decimal setting).
 pub fn vendor_rows(
@@ -125,6 +265,20 @@ pub fn vendor_rows(
                 " · ",
             ),
             note: "20 ms device-side sample",
+            rare: false,
+        },
+        VendorRow {
+            label: "encoder",
+            key: "encoder sessions",
+            value: encoder_value(s),
+            note: "NVENC sessions · average fps / latency while one runs",
+            rare: false,
+        },
+        VendorRow {
+            label: "clocks held",
+            key: "clocks-event time",
+            value: s.clocks_event.as_ref().and_then(clocks_event_value),
+            note: "share of the interval each reason held the clocks down",
             rare: false,
         },
         VendorRow {
@@ -286,6 +440,8 @@ mod tests {
             [
                 "clocks",
                 "PCIe traffic",
+                "encoder",
+                "clocks held",
                 "BAR1",
                 "ECC",
                 "retired pages",
@@ -295,7 +451,7 @@ mod tests {
             ]
         );
         // The mock simulates all three vendors under one backend name.
-        assert_eq!(labels("mock").len(), 11);
+        assert_eq!(labels("mock").len(), 13);
     }
 
     /// Unread is `None` (the caller draws "—" with its reason) — never a zero; half of a
@@ -371,6 +527,94 @@ mod tests {
         assert_eq!(scope_backend("mock", Vendor::Intel), "intel");
         assert_eq!(scope_backend("mock", Vendor::Unknown), "mock");
         assert_eq!(scope_backend("amd", Vendor::Nvidia), "amd");
+    }
+
+    /// Cycle-2 grading: encoder statistics and the clocks-event counters had no row.
+    /// 0 sessions shows no fps/latency (nothing to average, never "0 fps"); flat
+    /// counters read "not held", never a blank.
+    #[test]
+    fn encoder_and_clocks_event_rows_never_invent_a_zero() {
+        let mut s = DynamicSample {
+            encoder_sessions: Some(0),
+            clocks_event: Some(ClocksEventTime {
+                sw_power_cap_pct: Some(0.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rows = vendor_rows("nvidia", &s, &b);
+        let get =
+            |rows: &[VendorRow], k: &str| rows.iter().find(|r| r.key == k).unwrap().value.clone();
+        assert_eq!(
+            get(&rows, "encoder sessions").as_deref(),
+            Some("0 sessions")
+        );
+        assert_eq!(
+            get(&rows, "clocks-event time").as_deref(),
+            Some("not held this interval")
+        );
+        s.encoder_sessions = Some(1);
+        s.encoder_fps = Some(60);
+        s.encoder_latency_us = Some(900);
+        s.clocks_event = Some(ClocksEventTime {
+            sw_power_cap_pct: Some(25.0),
+            hw_thermal_pct: Some(3.0),
+            ..Default::default()
+        });
+        let rows = vendor_rows("nvidia", &s, &b);
+        assert_eq!(
+            get(&rows, "encoder sessions").as_deref(),
+            Some("1 session · 60 fps · 900 µs")
+        );
+        assert_eq!(
+            get(&rows, "clocks-event time").as_deref(),
+            Some("SW power cap 25% · HW thermal 3%")
+        );
+        // NVIDIA-only: not a row on AMD.
+        assert!(!vendor_rows("amd", &s, &b)
+            .iter()
+            .any(|r| r.key == "encoder sessions"));
+    }
+
+    /// Limits rows: formatted, scoped to the vendor, every key with a static reason.
+    #[test]
+    fn limit_rows_format_and_scope() {
+        let mut info = crate::model::StaticInfo {
+            id: crate::DeviceId("x".into()),
+            vendor: Vendor::Nvidia,
+            name: "x".into(),
+            backend: "nvidia".into(),
+            mem_total_bytes: None,
+            power_limit_mw: None,
+            max_sm_clock_mhz: None,
+            temp_slowdown_c: None,
+            driver_version: None,
+            process_hint: None,
+            source_caveat: None,
+            pcie_max_gen: None,
+            pcie_max_width: None,
+            limits: Default::default(),
+        };
+        info.limits.power_limit_min_mw = Some(5_000);
+        info.limits.power_limit_max_mw = Some(175_000);
+        info.limits.temp_target_c = Some(87.0);
+        info.limits.persistence_mode = Some(true);
+        let rows = limit_rows("nvidia", &info.limits);
+        let get = |k: &str| rows.iter().find(|r| r.key == k).unwrap().value.clone();
+        assert_eq!(get("power limit range").as_deref(), Some("5 W – 175 W"));
+        assert_eq!(get("target temp").as_deref(), Some("87°C"));
+        assert_eq!(get("persistence mode").as_deref(), Some("on"));
+        assert_eq!(get("shutdown at"), None);
+        assert!(!rows.iter().any(|r| r.key == "critical at"), "amdgpu-only");
+        for r in &rows {
+            assert!(r.label.chars().count() < 14, "{} too long", r.label);
+            if r.value.is_none() {
+                assert!(!absence::why_static_absent_in("nvidia", r.key, &info.limits).is_empty());
+            }
+        }
+        let amd = limit_rows("amd", &info.limits);
+        assert!(amd.iter().any(|r| r.key == "junction shutdown"));
+        assert!(!amd.iter().any(|r| r.key == "compute mode"));
     }
 
     /// Every row's key is a metric the absence table knows, so a "—" always has a reason.

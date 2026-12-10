@@ -7,7 +7,10 @@ new captures taken per kernel/driver release.
 
 - `amd-rx7900xtx-kernel6.8/` — models a Radeon RX 7900 XTX (Navi 31, `1002:744c` rev
   `c8`) on the in-tree amdgpu driver around kernel 6.8: full sysfs device metrics, hwmon
-  (edge/junction/mem temps in milli-°C, power in µW, fan RPM + max), `pp_dpm_*` DPM
+  (edge/junction/mem temps in milli-°C, power in µW, fan RPM + max; per-channel
+  `temp*_crit` / `temp*_emergency` thresholds and `power1_cap_default/_min/_max` — the
+  labels put "junction" on temp1 and "edge" on temp2, so a by-number threshold reader
+  swaps them), `pp_dpm_*` DPM
   tables with a '*'-marked current level, a libdrm `amdgpu.ids` name database, and a
   `/proc` tree with DRM fdinfo clients using the pre-6.13-deprecation `drm-memory-*`
   keys plus `drm-pdev` and per-engine busy-ns. pid 4521 (python3) holds two fds on the

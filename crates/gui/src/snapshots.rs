@@ -46,6 +46,7 @@ fn info_of(s: &StaticInfo) -> DeviceInfo {
         temp_slowdown_c: s.temp_slowdown_c,
         pcie_max_gen: s.pcie_max_gen,
         pcie_max_width: s.pcie_max_width,
+        limits: s.limits.clone(),
         process_hint: s.process_hint.clone(),
         source_caveat: s.source_caveat.clone(),
     }
@@ -651,7 +652,7 @@ fn dashboard_light_theme_and_other_devices() {
     assert!(!app.range_cache.rows.is_empty());
     render(&app, &["Util", "VRAM", "Simulated data"]);
     let _ = app.update(Message::ProcTab(crate::app::ProcTab::Exited));
-    render(&app, &["Recently exited"]);
+    render(&app, &["Left the GPU"]);
 }
 
 #[test]

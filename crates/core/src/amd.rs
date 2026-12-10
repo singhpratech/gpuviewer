@@ -31,8 +31,8 @@ use std::path::{Path, PathBuf};
 use crate::absence::cause;
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
-    now_ms, DeviceId, DynamicSample, ProcessKind, ProcessSample, StaticInfo, ThrottleReasons,
-    Vendor,
+    now_ms, DeviceId, DeviceLimits, DynamicSample, ProcessKind, ProcessSample, StaticInfo,
+    ThrottleReasons, Vendor,
 };
 
 mod fdinfo;
@@ -161,6 +161,60 @@ fn labeled_temp_millic(hwmon: &Path, label: &str) -> Option<i64> {
         }
         read_parse(&hwmon.join(format!("{stem}_input")))
     })
+}
+
+/// A labeled channel's hwmon threshold `tempN_<suffix>` (milli-°C) in °C: `crit` or
+/// `emergency`. The edge channel falls back to an unlabeled `temp1` exactly like
+/// [`pick_temp`] does; a value outside a physical range (amdgpu writes 0 or a sentinel
+/// for an unset limit on some ASICs) is no reading.
+fn labeled_threshold_c(hwmon: &Path, label: &str, suffix: &str) -> Option<f32> {
+    let mut names: Vec<String> = fs::read_dir(hwmon)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    let stem = names
+        .iter()
+        .find_map(|name| {
+            let stem = name.strip_suffix("_label")?;
+            (stem.starts_with("temp") && read_trim(&hwmon.join(name)).as_deref() == Some(label))
+                .then(|| stem.to_string())
+        })
+        .or_else(|| {
+            (label == "edge" && !hwmon.join("temp1_label").exists()).then(|| "temp1".to_string())
+        })?;
+    let millic: i64 = read_parse(&hwmon.join(format!("{stem}_{suffix}")))?;
+    let c = millic as f32 / 1000.0;
+    (c > 0.0 && c < 200.0).then_some(c)
+}
+
+/// The once-read limits ([`DeviceLimits`]): hwmon's critical (`temp*_crit`) and ASIC
+/// shutdown (`temp*_emergency`) thresholds per channel (amdgpu docs, "hwmon
+/// interfaces"), the `power1_cap_default/_min/_max` range (µW), and the top
+/// `pp_dpm_mclk` level.
+fn device_limits(dev_path: &Path, hwmon: Option<&Path>) -> DeviceLimits {
+    let mut l = DeviceLimits {
+        max_mem_clock_mhz: fs::read_to_string(dev_path.join("pp_dpm_mclk"))
+            .ok()
+            .as_deref()
+            .and_then(dpm_max_mhz),
+        ..Default::default()
+    };
+    let Some(h) = hwmon else {
+        return l;
+    };
+    l.temp_crit_c = labeled_threshold_c(h, "edge", "crit");
+    l.temp_shutdown_c = labeled_threshold_c(h, "edge", "emergency");
+    l.temp_junction_crit_c = labeled_threshold_c(h, "junction", "crit");
+    l.temp_junction_shutdown_c = labeled_threshold_c(h, "junction", "emergency");
+    l.temp_mem_crit_c = labeled_threshold_c(h, "mem", "crit");
+    l.temp_mem_shutdown_c = labeled_threshold_c(h, "mem", "emergency");
+    let cap = |f: &str| read_parse::<u64>(&h.join(f)).and_then(uw_to_mw);
+    l.power_limit_default_mw = cap("power1_cap_default");
+    l.power_limit_min_mw = cap("power1_cap_min");
+    l.power_limit_max_mw = cap("power1_cap_max");
+    l
 }
 
 /// A labeled channel's temperature, °C ("junction" → `temp_junction_c`, "mem" →
@@ -490,10 +544,12 @@ impl GpuBackend for AmdBackend {
                 .ok()
                 .as_deref()
                 .and_then(dpm_max_mhz),
-            // hwmon's temp1_crit is the shutdown-adjacent critical point, not the knee
-            // where the SMU starts pulling clocks — claiming it as the slowdown threshold
-            // would mis-narrate throttle events. Honest absence until the gpu_metrics
-            // decoder provides the real limit.
+            // amdgpu exposes no slowdown knee. Its hwmon thresholds are temp*_crit (the
+            // critical point) and temp*_emergency (ASIC shutdown, per the amdgpu hwmon
+            // docs) — neither is where the SMU starts pulling clocks, so claiming one as
+            // the slowdown threshold would mis-narrate throttle events. Both are read
+            // into `limits` under their own names ("critical at", "shutdown at"), and
+            // "slowdown at" carries an absence reason naming them.
             temp_slowdown_c: None,
             // amdgpu is an in-tree driver: its version IS the running kernel's, and says
             // so (a hardware report needs it to place a reading against a kernel gate).
@@ -513,6 +569,7 @@ impl GpuBackend for AmdBackend {
             // (`slot_link`). `None` when that topology cannot be walked.
             pcie_max_gen: d.slot.as_ref().and_then(|l| l.max_gen),
             pcie_max_width: d.slot.as_ref().and_then(|l| l.max_width),
+            limits: device_limits(p, d.hwmon.as_deref()),
         })
     }
 
@@ -601,6 +658,10 @@ impl GpuBackend for AmdBackend {
             rc6_pct: None,
             mig: None,
             nvlink: None,
+            encoder_sessions: None,
+            encoder_fps: None,
+            encoder_latency_us: None,
+            clocks_event: None,
             absence: None,
         };
         if media_pct.is_some() {
@@ -697,6 +758,8 @@ impl GpuBackend for AmdBackend {
                 host_mem_bytes: None,
                 enc_pct: None,
                 dec_pct: None,
+                gpu_sysmem_bytes: None,
+                absence: None,
             });
         }
         // Drop watermarks for pids that vanished from this device (exited processes).
@@ -714,6 +777,7 @@ impl GpuBackend for AmdBackend {
                 p.cmdline = crate::proc_meta::cmdline_of(p.pid);
                 (p.user, p.start_ms) = self.pids.identity(p.pid);
                 (p.ppid, p.host_mem_bytes) = crate::proc_meta::host_of(p.pid);
+                crate::proc_meta::note_proc_absences(p);
             }
         }
 

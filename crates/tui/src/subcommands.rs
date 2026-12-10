@@ -311,5 +311,6 @@ pub(super) fn static_info_from_row(d: DeviceRow) -> StaticInfo {
         source_caveat: None,
         pcie_max_gen: None,
         pcie_max_width: None,
+        limits: Default::default(),
     }
 }

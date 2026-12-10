@@ -9,10 +9,14 @@
 //!   energy is not measurable, so this is only ever presented as "device energy while it
 //!   ran", with the other processes that shared the device counted alongside,
 //!
-//! and moves a process to the recently-exited list (newest first, capped) the frame it
-//! is no longer in the list. Everything here is what THIS session observed: a process
-//! already attached at the first observation is flagged `before_session`, so nothing
-//! downstream may present its first sighting as its start.
+//! and moves a process to the "left the GPU" list (newest first, capped) the frame it is
+//! no longer in the list. Leaving the GPU is not exiting: a process that only released
+//! its GPU context keeps running, so each entry carries what the OS says about the
+//! process ([`ExitedRecord::still_running`], via an injected liveness probe), and the
+//! same identity re-attaching moves the record back to the live list instead of leaving
+//! a stale "gone" row beside the live one. Everything here is what THIS session
+//! observed: a process already attached at the first observation is flagged
+//! `before_session`, so nothing downstream may present its first sighting as its start.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -59,6 +63,26 @@ pub struct ExitedRecord {
     /// The frame at which it was first observed GONE — it left somewhere between
     /// `rec.last_seen_ms` and this.
     pub gone_ms: u64,
+    /// What the OS says about the PROCESS (not its GPU use): `Some(true)` = the same
+    /// process (pid + start time) is still running — it only released the GPU;
+    /// `Some(false)` = it exited; `None` = cannot tell (no start time, no probe, or a
+    /// mock session). Re-checked each frame while `Some(true)`.
+    pub still_running: Option<bool>,
+}
+
+/// Asks the OS whether `(pid, start_ms)` is still the same running process
+/// ([`gpuviewer_core::proc_signal::still_running`] in a real session).
+pub type LivenessProbe = fn(u32, Option<u64>) -> Option<bool>;
+
+/// The same process identity: pid plus the OS start time when both sides know it, else
+/// the name (a recycled pid with an unknown start is only matched by name).
+fn same_identity(a: &ProcessSample, b: &ProcessSample) -> bool {
+    a.pid == b.pid
+        && match (a.start_ms, b.start_ms) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => a.name == b.name,
+            _ => false,
+        }
 }
 
 /// See the module docs.
@@ -71,6 +95,8 @@ pub struct ProcLedger {
     exited_dropped: Vec<usize>,
     seen_first: Vec<bool>,
     prev: Vec<Option<PowerPoint>>,
+    /// `None` = never ask the OS (tests, mock and replay sessions).
+    probe: Option<LivenessProbe>,
 }
 
 impl ProcLedger {
@@ -78,6 +104,12 @@ impl ProcLedger {
         let mut l = Self::default();
         l.grow(devices);
         l
+    }
+
+    /// Ask `probe` whether a process that left the GPU is still running.
+    pub fn with_liveness_probe(mut self, probe: LivenessProbe) -> Self {
+        self.probe = Some(probe);
+        self
     }
 
     fn grow(&mut self, devices: usize) {
@@ -118,7 +150,12 @@ impl ProcLedger {
             .collect();
         for pid in gone {
             if let Some(rec) = live.remove(&pid) {
-                self.exited.push_front(ExitedRecord { rec, gone_ms: ts });
+                let still_running = self.probe.and_then(|f| f(pid, rec.sample.start_ms));
+                self.exited.push_front(ExitedRecord {
+                    rec,
+                    gone_ms: ts,
+                    still_running,
+                });
                 if self.exited.len() > EXITED_CAP {
                     if let Some(old) = self.exited.pop_back() {
                         if let Some(n) = self.exited_dropped.get_mut(old.rec.dev) {
@@ -130,6 +167,20 @@ impl ProcLedger {
         }
 
         for p in procs {
+            // The same process re-attaching after it left the GPU (a context released
+            // and re-created) is ONE process: its record moves back to the live list,
+            // so it is never listed as gone while it is on the GPU again.
+            if let std::collections::btree_map::Entry::Vacant(slot) = live.entry(p.pid) {
+                if let Some(i) = self
+                    .exited
+                    .iter()
+                    .position(|e| e.rec.dev == dev && same_identity(&e.rec.sample, p))
+                {
+                    if let Some(e) = self.exited.remove(i) {
+                        slot.insert(e.rec);
+                    }
+                }
+            }
             // A fresh record already holds this frame's sample; cloning it a second time
             // doubled the first tick's cost (80,000 processes × five strings at scale).
             let mut fresh = false;
@@ -212,6 +263,12 @@ impl ProcLedger {
             if ts.saturating_sub(e.gone_ms) > EXITED_DETAIL_KEEP_MS && !e.rec.series.is_empty() {
                 e.rec.series = VecDeque::new();
             }
+            // A detached process may exit later: re-ask while it was still running.
+            if e.rec.dev == dev && e.still_running == Some(true) {
+                e.still_running = self
+                    .probe
+                    .and_then(|f| f(e.rec.sample.pid, e.rec.sample.start_ms));
+            }
         }
         self.seen_first[dev] = true;
         self.prev[dev] = Some(point);
@@ -273,6 +330,59 @@ mod tests {
             power_mw,
             energy_mj,
         }
+    }
+
+    /// Cycle-2 grading: a process that only released its GPU context was listed as
+    /// "recently exited · gone by" — even while the same pid was in the live list again.
+    /// Now: the OS is asked (still running vs exited), and re-attaching moves the record
+    /// back to live, keeping its first sighting.
+    #[test]
+    fn left_the_gpu_is_not_exited_and_reattach_returns_to_live() {
+        fn probe(pid: u32, start: Option<u64>) -> Option<bool> {
+            match (pid, start) {
+                (_, None) => None,
+                (1, _) => Some(true),
+                _ => Some(false),
+            }
+        }
+        let with_start = |pid: u32| ProcessSample {
+            start_ms: Some(5_000),
+            ..proc(pid, 1 << 20)
+        };
+        let mut l = ProcLedger::new(1).with_liveness_probe(probe);
+        l.observe(
+            0,
+            &sample(1_000, None),
+            &[with_start(1), with_start(2), proc(3, 1)],
+        );
+        l.observe(0, &sample(2_000, None), &[]);
+        let states: Vec<(u32, Option<bool>)> = l
+            .exited()
+            .map(|e| (e.rec.sample.pid, e.still_running))
+            .collect();
+        assert!(states.contains(&(1, Some(true))), "{states:?}");
+        assert!(states.contains(&(2, Some(false))), "{states:?}");
+        assert!(states.contains(&(3, None)), "no start time: never guessed");
+
+        // pid 1 re-attaches: back in the live list, no longer listed as gone, and its
+        // first sighting is the original one.
+        l.observe(0, &sample(3_000, None), &[with_start(1)]);
+        assert!(l.exited().all(|e| e.rec.sample.pid != 1));
+        assert_eq!(l.live(0, 1).unwrap().first_seen_ms, 1_000);
+        // A recycled pid (different start time) is a different process: pid 2's exit
+        // stays, and the newcomer is a fresh record.
+        let recycled = ProcessSample {
+            start_ms: Some(9_000),
+            ..proc(2, 1)
+        };
+        l.observe(0, &sample(4_000, None), &[with_start(1), recycled]);
+        assert!(l.exited().any(|e| e.rec.sample.pid == 2));
+        assert_eq!(l.live(0, 2).unwrap().first_seen_ms, 4_000);
+        // Without a probe (mock/replay) nothing is claimed either way.
+        let mut bare = ProcLedger::new(1);
+        bare.observe(0, &sample(1_000, None), &[with_start(1)]);
+        bare.observe(0, &sample(2_000, None), &[]);
+        assert_eq!(bare.exited().next().unwrap().still_running, None);
     }
 
     #[test]

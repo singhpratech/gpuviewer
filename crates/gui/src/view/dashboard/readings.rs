@@ -67,6 +67,32 @@ pub(super) fn vendor_readings(
     out
 }
 
+/// The once-read limits and thresholds (power-limit range, target / shutdown / critical
+/// temperatures, top clocks, persistence / compute mode) as detail chips — the same rows
+/// the TUI info panel and `doctor` print (`gpuviewer_core::readings::limit_rows`), each
+/// "—" with its reason (`why_static_absent_in`). Static: no "frozen" tag needed.
+pub(super) fn limit_readings(d: &Device, pal: Pal) -> Vec<Reading> {
+    let backend = d.info.backend.as_deref().unwrap_or("");
+    let scope = gpuviewer_core::readings::scope_backend(backend, d.info.vendor());
+    gpuviewer_core::readings::limit_rows(scope, &d.info.limits)
+        .into_iter()
+        .map(|r| Reading {
+            metric: None,
+            label: r.label,
+            why: format!(
+                "No {} reading: {}.",
+                r.key,
+                gpuviewer_core::absence::why_static_absent_in(backend, r.key, &d.info.limits)
+            ),
+            value: r.value,
+            sub: r.note.into(),
+            color: pal.muted,
+            area: false,
+            hot: false,
+        })
+        .collect()
+}
+
 /// The replay chips for what schema v5 keeps per bucket (the ECC counters, retired pages,
 /// remapped rows, BAR1/GTT peaks) — only the ones the bucket actually holds: a pre-v5
 /// recording or a source without them adds no chip (never a zero for "not recorded").
@@ -226,10 +252,12 @@ pub(super) fn live_readings(
                 if let Some(mt) = s.temp_mem_c {
                     v.push(format!("mem {}", bare_temp(units, mt)));
                 }
-                match d.info.temp_slowdown_c {
-                    Some(sd) => v.push(format!("slowdown {}", bare_temp(units, sd))),
-                    None if v.is_empty() => v.push("slowdown not reported".into()),
-                    None => {}
+                match (d.info.temp_slowdown_c, d.info.limits.temp_crit_c) {
+                    (Some(sd), _) => v.push(format!("slowdown {}", bare_temp(units, sd))),
+                    // amdgpu has no slowdown knee: its critical threshold, named as such.
+                    (None, Some(c)) => v.push(format!("critical {}", bare_temp(units, c))),
+                    (None, None) if v.is_empty() => v.push("slowdown not reported".into()),
+                    (None, None) => {}
                 }
                 v.join(" · ")
             },

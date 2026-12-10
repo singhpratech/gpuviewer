@@ -73,7 +73,7 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
                 .map(|w| {
                     format!(
                         " ({} recorded)",
-                        fmt_span(w.to_ms.saturating_sub(w.from_ms))
+                        fmt_span(w.to_ms.saturating_sub(w.recorded_from_ms))
                     )
                 })
                 .unwrap_or_default();
@@ -180,6 +180,7 @@ pub(super) fn context_hint(app: &App) -> &'static str {
             " · ↑↓ move · Enter detail · S/R sort · / filter · K end · Tab → story"
         }
         Focus::Procs => " · ↑↓ select a process · Tab → story",
+        Focus::Info => " · ↑↓ scroll info · Tab → processes · i close",
     }
 }
 

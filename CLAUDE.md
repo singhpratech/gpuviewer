@@ -418,7 +418,8 @@ so NOT 1-9) · **focus model**: Tab/⇧Tab toggles `App::focus` between the proc
 (procs: select / detail popup; story: select / replay at event), `j``k` are ALWAYS processes
 and `w``s` ALWAYS story; a click/wheel on a pane focuses it, `e` focuses the story · `o`
 overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close — Esc never quits
-there) · `i` info panel (Esc closes it before quitting) · `p` pause · `r` replay · `t`
+there) · `i` info panel (opens focused, ↑↓ scroll it; Tab cycles procs → story → info; Esc
+closes it before quitting) · `p` pause · `r` replay · `t`
 timeline · `c` chart style · `v` chart panel set (the shown ones) · `F2`/`C` setup screen (columns + panels, modal, saves on close) · `+`/`-` live zoom 1m/5m/15m/1h · `f` story
 filter · `?` help. Processes (live+replay, never timeline): `S` sort · `/` filter input ·
 `Space` detail popup (Enter = replay at first sighting) · `x` exited section · `u` all GPUs;
@@ -493,7 +494,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   non-zero at first sight) as Facts, plus five hedged
   Likely inferences with hard-coded thresholds (consts in `events.rs`): VramPressure (≥85% of
   total climbing ≥16 MiB/min over a 180s window), IdleGap (util <10% for ≥10s after ≥30s of
-  ≥50%, with a ≥256 MiB holder attached throughout; narrated at recovery), HangSuspected
+  ≥50%, with a ≥256 MiB holder attached throughout — and, where per-process util is
+  attributed, a holder whose OWN util reached ≥10% before the gap: a ~0% bystander never
+  anchors it; narrated at recovery, or at that holder's exit), HangSuspected
   (device ≤2% + an idle ≥1 GiB holder unbroken for 600s), CpuSpillover (new ≥2 GiB holder, 90s
   window, mean util <15% + mean CPU ≥150% of a core) — all three never count a
   `ProcessKind::Graphics` holder (a compositor holding VRAM is not a stalled job), PcieLinkDegraded (≥50% util unbroken
@@ -708,8 +711,8 @@ not a `default-members` entry (so bare `cargo run -- …` still means `gpuviewer
 builds don't compile it) — a bare `cargo test` silently skips the tray's and GUI's tests (the
 GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
-lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 47,
-intel_fixtures 60, nvml_stub_loader 5, registry_dedupe 7, enumerated via `cargo test --test
+lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 49,
+intel_fixtures 61, nvml_stub_loader 5, registry_dedupe 7, enumerated via `cargo test --test
 <t> -- --list`), a floor for every other target too (core lib 248, history lib 61,
 hostile_gpvr 4, tui bin 233, ndjson_contract 5, launch_artifacts 26, packaging 16, ipc 11,
 db_growth 1, real_enospc 1, gui no_display 2),

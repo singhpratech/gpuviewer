@@ -59,6 +59,8 @@ fn proc_with(
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        gpu_sysmem_bytes: None,
+        absence: None,
     }
 }
 
@@ -446,8 +448,16 @@ fn idle_gap_trace(kind: ProcessKind) -> Vec<Event> {
     let mut engine = EventEngine::new();
     let dev = DeviceId("test".into());
     engine.register_device(dev.clone(), "GPU0".into());
+    // The holder WORKS during the busy run (own util 80%) and idles in the gap.
+    let busy: Vec<ProcessSample> = holder(kind, 1 << 30, None)
+        .into_iter()
+        .map(|p| ProcessSample {
+            util_pct: Some(80.0),
+            ..p
+        })
+        .collect();
     let p = holder(kind, 1 << 30, None);
-    let mut out = drive_opt(&mut engine, &dev, 0..=40_000, Some(80.0), &p);
+    let mut out = drive_opt(&mut engine, &dev, 0..=40_000, Some(80.0), &busy);
     out.extend(drive_opt(&mut engine, &dev, 41_000..=55_000, Some(5.0), &p));
     out.extend(drive_opt(
         &mut engine,
@@ -724,4 +734,167 @@ fn an_exit_after_a_signal_from_gpuviewer_says_so() {
         &[],
     ));
     assert!(out.iter().all(|e| !e.title.contains("SIGKILL")), "{out:#?}");
+}
+
+// ---- idle-gap bystander (cycle-2 grading, reproduced on real hardware: stall2.ndjson) --
+//
+// A training job (own util ~95%) shares the GPU with a bystander holding ≥256 MiB whose
+// own util stays ~0 (a Jupyter kernel, gpuviewer-gui's C+G context). The job stalls,
+// then exits. Before: the exit was never narrated as a stall (the bystander was still
+// attached, so the job was not the "last holder"), and the next recovery narrated the
+// BYSTANDER as "likely a dataloader or checkpoint stall", with a duration running past
+// the job's exit.
+
+fn job(util: Option<f32>) -> ProcessSample {
+    proc_with(4242, "python3", 6 << 30, util, None)
+}
+
+fn bystander() -> ProcessSample {
+    proc_with(777, "jupyter-kernel", 300 << 20, Some(0.0), None)
+}
+
+#[test]
+fn idle_gap_narrates_the_working_job_exit_and_never_blames_a_bystander() {
+    let mut engine = EventEngine::new();
+    let dev = DeviceId("test".into());
+    engine.register_device(dev.clone(), "GPU0".into());
+    let mut out = drive_opt(
+        &mut engine,
+        &dev,
+        0..=40_000,
+        Some(95.0),
+        &[job(Some(95.0)), bystander()],
+    );
+    // The stall: the device idles, the job (no NVML sample = None) stays attached.
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        41_000..=60_000,
+        Some(1.0),
+        &[job(None), bystander()],
+    ));
+    // The job exits; the bystander stays.
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        61_000..=70_000,
+        Some(1.0),
+        &[bystander()],
+    ));
+    // Something else drives util back up later — the bystander must not inherit a stall.
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        71_000..=75_000,
+        Some(90.0),
+        &[bystander()],
+    ));
+    let gaps: Vec<&Event> = out
+        .iter()
+        .filter(|e| e.kind == EventKind::IdleGap)
+        .collect();
+    assert_eq!(gaps.len(), 1, "{gaps:#?}");
+    let g = gaps[0];
+    assert!(g.title.contains("python3 (pid 4242)"), "{}", g.title);
+    assert!(!g.title.contains("jupyter"), "{}", g.title);
+    assert!(g.title.contains("then it exited"), "{}", g.title);
+    assert_eq!(
+        g.ts_ms, 61_000,
+        "the gap ends at the job's exit, not at recovery"
+    );
+    assert!(g.evidence.contains("peaked at 95%"), "{}", g.evidence);
+    assert!(out
+        .iter()
+        .all(|e| !(e.kind == EventKind::IdleGap && e.title.contains("jupyter"))));
+}
+
+/// The bystander alone through a busy run driven by something it does not attribute
+/// (another user's process the scan cannot list): its own util stayed ~0, so a trough
+/// is never its stall.
+#[test]
+fn idle_gap_never_anchors_on_a_holder_whose_own_util_stayed_zero() {
+    let mut engine = EventEngine::new();
+    let dev = DeviceId("test".into());
+    engine.register_device(dev.clone(), "GPU0".into());
+    let b = [bystander()];
+    let mut out = drive_opt(&mut engine, &dev, 0..=40_000, Some(95.0), &b);
+    out.extend(drive_opt(&mut engine, &dev, 41_000..=60_000, Some(1.0), &b));
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        61_000..=65_000,
+        Some(95.0),
+        &b,
+    ));
+    assert_eq!(count(&out, EventKind::IdleGap), 0, "{out:#?}");
+}
+
+/// Without per-process attribution (util None for every process): two holders, one
+/// leaves mid-gap — nobody can tell which was the stalled job, so the recovery stays
+/// silent; with both staying, the narration names BOTH rather than singling one out.
+#[test]
+fn unattributed_idle_gap_never_singles_out_a_possible_bystander() {
+    let dev = DeviceId("test".into());
+    let a = proc_with(1, "trainer", 4 << 30, None, None);
+    let b = proc_with(2, "notebook", 1 << 30, None, None);
+    let mut engine = EventEngine::new();
+    let mut out = drive_opt(
+        &mut engine,
+        &dev,
+        0..=40_000,
+        Some(95.0),
+        &[a.clone(), b.clone()],
+    );
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        41_000..=50_000,
+        Some(1.0),
+        &[a.clone(), b.clone()],
+    ));
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        51_000..=60_000,
+        Some(1.0),
+        std::slice::from_ref(&b),
+    ));
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        61_000..=65_000,
+        Some(95.0),
+        std::slice::from_ref(&b),
+    ));
+    assert_eq!(count(&out, EventKind::IdleGap), 0, "{out:#?}");
+
+    let mut engine = EventEngine::new();
+    let both = [a, b];
+    let mut out = drive_opt(&mut engine, &dev, 0..=40_000, Some(95.0), &both);
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        41_000..=55_000,
+        Some(1.0),
+        &both,
+    ));
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        56_000..=58_000,
+        Some(95.0),
+        &both,
+    ));
+    let g: Vec<&Event> = out
+        .iter()
+        .filter(|e| e.kind == EventKind::IdleGap)
+        .collect();
+    assert_eq!(g.len(), 1);
+    assert!(
+        g[0].title.contains("2 processes stayed attached")
+            && g[0].title.contains("trainer (pid 1)")
+            && g[0].title.contains("notebook (pid 2)"),
+        "{}",
+        g[0].title
+    );
 }

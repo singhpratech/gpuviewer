@@ -298,3 +298,37 @@ fn driver_model_classification_handles_mcdm_and_query_failure() {
         DriverModelClass::Wddm
     );
 }
+
+/// Cycle-2 grading: NVML's clocks-event duration counters (nvidia-smi's "Clocks Event
+/// Reasons Counters") were never read. They are cumulative ns; the sample carries each
+/// reason's share of the interval. A counter that went backwards (driver reload) or is
+/// unread at either end is no reading, never a negative or a guess.
+#[test]
+fn clocks_event_counters_become_interval_shares() {
+    use super::clocks_event_shares;
+    let prev = [Some(1_000_000_000), Some(0), Some(5), None, Some(9)];
+    // 1 s later: 250 ms of SW power cap, none of sync boost, thermal reset to 0.
+    let cur = [Some(1_250_000_000), Some(0), Some(0), Some(7), Some(9)];
+    let t = clocks_event_shares(&prev, &cur, 1000).unwrap();
+    assert_eq!(t.sw_power_cap_pct, Some(25.0));
+    assert_eq!(t.sync_boost_pct, Some(0.0));
+    assert_eq!(t.sw_thermal_pct, None, "backwards counter");
+    assert_eq!(t.hw_thermal_pct, None, "unread at the first end");
+    assert_eq!(t.hw_power_brake_pct, Some(0.0));
+    // Rounding past the interval clamps at 100.
+    let over = [Some(3_000_000_000), Some(0), None, None, None];
+    let t = clocks_event_shares(&prev, &over, 1000).unwrap();
+    assert_eq!(t.sw_power_cap_pct, Some(100.0));
+    // A zero-length interval or nothing readable is no reading at all.
+    assert!(clocks_event_shares(&prev, &cur, 0).is_none());
+    assert!(clocks_event_shares(&[None; 5], &[None; 5], 1000).is_none());
+}
+
+/// NVML threshold slots that read 0 (unset on some boards) are no reading.
+#[test]
+fn unset_thresholds_are_absent() {
+    use super::threshold_c;
+    assert_eq!(threshold_c(87), Some(87.0));
+    assert_eq!(threshold_c(0), None);
+    assert_eq!(threshold_c(u32::MAX), None);
+}

@@ -49,6 +49,7 @@ impl GpuBackend for ScaleBackend {
             source_caveat: None,
             pcie_max_gen: Some(5),
             pcie_max_width: Some(16),
+            limits: Default::default(),
         })
     }
     fn refresh_dynamic(&mut self, dev: &DeviceId) -> Result<DynamicSample, BackendError> {
@@ -95,6 +96,8 @@ impl GpuBackend for ScaleBackend {
                 host_mem_bytes: None,
                 enc_pct: None,
                 dec_pct: None,
+                gpu_sysmem_bytes: None,
+                absence: None,
             })
             .collect())
     }

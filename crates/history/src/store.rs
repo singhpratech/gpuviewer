@@ -929,6 +929,34 @@ impl SqliteStore {
         self.bucket_extreme("MIN")
     }
 
+    /// Start of recorded coverage at the finest resolution the store still holds: the
+    /// oldest 10s bucket when it falls inside the oldest 1m bucket's minute (the usual
+    /// case — every frame is folded into both tiers), else the oldest 1m bucket (the 10s
+    /// rows of that era were pruned; the minute is all that is known). Unlike
+    /// [`Self::earliest_bucket_ms`] — the MIN across tiers, which is always a minute
+    /// floor — this never counts the up-to-50 s before the first frame as recorded.
+    pub fn earliest_recorded_ms(&self) -> Result<Option<u64>, StoreError> {
+        let ten = self.tier_min("samples_10s")?;
+        let one = self.tier_min("samples_1m")?;
+        Ok(match (ten, one) {
+            (Some(t), Some(m)) if t >= m.saturating_add(60_000) => Some(m),
+            (Some(t), Some(m)) => Some(t.max(m)),
+            (t, m) => t.or(m),
+        })
+    }
+
+    fn tier_min(&self, table: &str) -> Result<Option<u64>, StoreError> {
+        let sql = format!(
+            "SELECT MIN(bucket_ms) FROM {table} WHERE typeof(bucket_ms) = 'integer' \
+             AND bucket_ms >= 0 AND bucket_ms <= {}",
+            crate::decode::MAX_TS_MS
+        );
+        let v: Option<i64> = self
+            .conn
+            .query_row(&sql, [], |r| Ok(crate::decode::int(r, 0)))?;
+        Ok(crate::decode::ts_from_i64(v))
+    }
+
     /// Newest bucket across both sample tiers, or `None` if empty.
     pub fn latest_bucket_ms(&self) -> Result<Option<u64>, StoreError> {
         self.bucket_extreme("MAX")

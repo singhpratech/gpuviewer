@@ -76,8 +76,10 @@ and its history behind it.
   (the process's CPU-side resident memory — never GPU memory) wherever `/proc` is
   readable, and `enc`/`dec` (per-process video engine share) on NVIDIA under Linux, the
   one source that attributes them per process. Processes that left
-  the GPU this session stay in a **recently exited** section (`x` toggles it) with when
-  they were gone by, how long they were seen and their peak VRAM. A list cut off by the
+  the GPU this session stay in a **left the GPU** section (`x` toggles it) with when
+  they left, whether the process then exited or is still running (leaving the GPU is
+  not exiting; the same process re-attaching moves back to the live list), how long
+  they were seen and their peak VRAM. A list cut off by the
   pane says "+N more", never stops silently.
 - **Per-process lifetime record.** `Space` opens the detail for the selected row: full
   command line, user, container, start time and runtime, first seen and seen-for, VRAM and
@@ -331,7 +333,9 @@ failed start; `gpuviewer config` prints the effective values and where each came
 — only those two lines change; comments and every other key stay as they were. The
 name column always shows, one chart panel always stays on, and a column still appears
 only where it can carry data (`gpu` in the all-GPUs list, `user`/`runtime` live,
-`host_mem`/`enc`/`dec` when the source reports them).
+`host_mem`/`enc`/`dec`/`gpu_sysmem` when the source reports them). `gpu_sysmem` is an
+integrated GPU's per-process memory in system RAM (Intel fdinfo `system0`, kernel 6.8+;
+xe `system` + `gtt`) — its own column, never counted as VRAM.
 
 **One file for both apps.** The desktop app keeps its settings in the same
 `config.toml`, as `gui_*` keys (`gui_theme`, `gui_interval_ms`, `gui_ui_scale`, …),
@@ -369,11 +373,11 @@ instead of quitting.
 |---|---|
 | `q` / `Esc` | quit (`Esc` first closes the info panel / clears a process filter) |
 | `←` `→` / `a` `d` / `[` `]` | switch device |
-| `Tab` / `Shift-Tab` | move focus between the process list and the story feed (the focused pane's title carries `▸`) |
+| `Tab` / `Shift-Tab` | move focus: process list → story feed → info panel (while open); the focused pane's title carries `▸` |
 | `↑` `↓` | move the selection in the focused pane — the process list by default, like nvtop/htop and the GUI |
 | `0`–`9` | jump to GPU N (the number on its tab) |
 | `o` | multi-GPU overview (`↑` `↓` / `j` `k` select, `Enter` opens, `o` / `Esc` close) |
-| `i` | device info panel |
+| `i` | device info panel — opens focused; `↑↓` (or the wheel over it) scroll every reading and every "—" reason |
 | `p` | pause/resume collection |
 | `w` `s` (any focus), or `↑` `↓` with the story focused | select a story-feed event |
 | `Enter` | story focused: replay at the selected event; processes focused: the process detail |
@@ -397,7 +401,7 @@ instead of quitting.
 | `K` | end the selected live process — confirm with `y` (SIGTERM) or `K` (SIGKILL); only your own processes, and refused if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
 | `/` | filter (name, command line, user, container, pid); `Enter` keeps it, `Esc` clears it |
 | `Space` | process detail; `Enter` there rewinds to its first sighting, `Esc` closes |
-| `x` | show/hide recently exited processes (live) |
+| `x` | show/hide processes that left the GPU (live) |
 | `u` | all GPUs' processes in one list |
 | mouse wheel / click | move the selection / select the row under the pointer |
 
@@ -408,7 +412,7 @@ instead of quitting.
 | `PgUp` / `PgDn` / `A` / `D` | scrub 5m |
 | `Home` / `g` | oldest recorded moment |
 | `End` / `G` | newest recorded moment |
-| `Tab` / `Shift-Tab` | focus the process list ⇄ the story feed |
+| `Tab` / `Shift-Tab` | focus the process list → the story feed → the info panel (while open) |
 | `↑` `↓` (focused pane) / `w` `s` (story) then `Enter` | jump to the selected event (`Enter` on a process opens its detail) |
 | `e` | event detail with raw evidence (`Enter` seeks to it) |
 | `[` `]` / `0`–`9` / `i` / `v` | switch GPU · jump to GPU · info panel · chart panels |

@@ -147,6 +147,40 @@ pub fn cmdline_of(pid: u32) -> Option<String> {
     parse_cmdline(&raw)
 }
 
+/// Record why `p`'s `/proc`-sourced columns are "—" (`ProcessSample::absence`): a
+/// process whose `/proc/<pid>` is not visible here (another user's under `hidepid`, or
+/// gone) is [`crate::absence::cause::PROC_UNREADABLE`] for every such column; a visible
+/// one with no CPU% yet is on its first reading (a rate needs two).
+pub fn note_proc_absences(p: &mut crate::model::ProcessSample) {
+    note_proc_absences_at(std::path::Path::new("/proc"), p);
+}
+
+/// [`note_proc_absences`] against a `/proc`-shaped root (tests).
+pub fn note_proc_absences_at(root: &std::path::Path, p: &mut crate::model::ProcessSample) {
+    use crate::absence::cause;
+    let host_cols = [
+        ("cpu_pct", p.cpu_pct.is_none()),
+        ("user", p.user.is_none()),
+        ("start_ms", p.start_ms.is_none()),
+        ("cmdline", p.cmdline.is_none()),
+        ("host_mem_bytes", p.host_mem_bytes.is_none()),
+    ];
+    if host_cols.iter().all(|(_, missing)| !missing) {
+        return;
+    }
+    let visible = root.join(p.pid.to_string()).join("stat").exists();
+    for (field, missing) in host_cols {
+        if !missing {
+            continue;
+        }
+        if !visible {
+            p.note_absent(field, cause::PROC_UNREADABLE);
+        } else if field == "cpu_pct" {
+            p.note_absent(field, cause::FIRST_SAMPLE);
+        }
+    }
+}
+
 /// Whether `/proc/<pid>/fd/<n>` (`link`) may be a DRM device fd, i.e. its target is a
 /// path under `/dev/`. The per-tick client walk (AMD and Intel) used to read EVERY fd's
 /// fdinfo, which the kernel formats on each read: on a desktop with ~600 processes that
@@ -229,6 +263,13 @@ pub fn parse_passwd(content: &str) -> HashMap<u32, String> {
 pub fn parse_stat_starttime(stat: &str) -> Option<u64> {
     let tail = stat.rsplit_once(')')?.1;
     tail.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// `state` (stat field 3, `R`/`S`/`Z`…) — tail position 0 after the LAST `)` (same
+/// comm-with-parens trap as [`parse_stat_ticks`]).
+pub fn parse_stat_state(stat: &str) -> Option<char> {
+    let tail = stat.rsplit_once(')')?.1;
+    tail.split_whitespace().next()?.chars().next()
 }
 
 /// `ppid` (stat field 4): the parent process id — tail position 1 after the LAST `)`

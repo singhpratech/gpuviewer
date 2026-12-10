@@ -303,6 +303,7 @@ mod tests {
                 source_caveat: None,
                 pcie_max_gen: None,
                 pcie_max_width: None,
+                limits: Default::default(),
             })
             .collect();
         let collector = Collector::stationary(infos, None);
