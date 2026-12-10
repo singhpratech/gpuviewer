@@ -1220,6 +1220,26 @@ fn tap_dispatch_promises_only_what_the_live_tap_does() {
     assert!(staged.contains(manual.split(" -R").next().unwrap()));
     // The release checklist performs the manual dispatch these messages point at.
     assert!(read("docs/release-checklist.md").contains("dispatch the tap's `bump.yml` by hand"));
+    // Checklist cycle 4, row 10.4: the contributor guide said the formula was bumped
+    // "AUTOMATICALLY" and reached `brew upgrade` within a day. It now says what the user
+    // docs say: run by hand on release day, the schedule only a backstop.
+    let guide = read("CLAUDE.md");
+    let tap = &guide[guide
+        .find("The Homebrew tap is a separate repo")
+        .expect("tap paragraph")..];
+    let tap = &tap[..tap
+        .find("`packaging/homebrew-tap/` stages")
+        .expect("paragraph end")];
+    let flat = tap.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !flat.contains("AUTOMATICALLY") && !flat.contains("up to a day"),
+        "{flat}"
+    );
+    assert!(
+        flat.contains("run by hand on release day")
+            && flat.contains("a backstop GitHub may delay or skip"),
+        "{flat}"
+    );
 }
 
 /// Checklist cycle 2: the 0.3.0 release notes (CHANGELOG.md's section is the GitHub
@@ -1877,4 +1897,475 @@ fn no_page_claims_the_idle_backoff_lets_the_gpu_sleep() {
             assert!(!flat.contains(c), "{f} claims an unmeasured effect: {c:?}");
         }
     }
+}
+
+/// One narration shape per alternative: `{}` is a value (one or more characters, never a
+/// line break, an em dash, a parenthesis or a `;` — so a hole cannot swallow an invented
+/// aside), `|` marks where two separate `format!` pieces of the source are joined. Every
+/// literal piece of 3+ characters must appear in one of `src` (string-continuation
+/// folded), so a narration reworded in the code fails here until the docs follow it.
+struct Shape {
+    kind: &'static str,
+    src: &'static [&'static str],
+    title: &'static [&'static str],
+    evidence: &'static [&'static str],
+}
+
+const SHAPES: &[Shape] = &[
+    Shape {
+        kind: "throttle_start",
+        src: &["crates/core/src/events/throttle.rs"],
+        title: &[
+            "{} began throttling ({})| — clocks {}→{} MHz",
+            "{} began throttling ({})",
+        ],
+        evidence: &[
+            "throttle bits: [{}]|; driver reasons: {}|; {}°C vs {}°C slowdown threshold",
+            "throttle bits: [{}]|; {}°C vs {}°C slowdown threshold",
+            "throttle bits: [{}]|; driver reasons: {}",
+            "throttle bits: [{}]",
+        ],
+    },
+    Shape {
+        kind: "throttle_end",
+        src: &["crates/core/src/events/throttle.rs"],
+        title: &["{} stopped throttling| after {}", "{} stopped throttling"],
+        evidence: &[
+            "throttle bits cleared|; clocks recovered to {} MHz under load",
+            "throttle bits cleared|; clocks now {} MHz with the GPU idle ({}% util)",
+            "throttle bits cleared|; clocks now {} MHz ({} MHz at the episode's peak)",
+            "throttle bits cleared|; clocks now {} MHz",
+            "throttle bits cleared",
+        ],
+    },
+    Shape {
+        kind: "power_limit_changed",
+        src: &["crates/core/src/events/device.rs"],
+        title: &[
+            "{} power limit |lowered| {}→{} W",
+            "{} power limit |raised| {}→{} W",
+        ],
+        evidence: &[
+            "enforced power limit read {} mW, now {} mW|; drawing {} W at the change",
+            "enforced power limit read {} mW, now {} mW",
+        ],
+    },
+    Shape {
+        kind: "ecc_error",
+        src: &["crates/core/src/events/device.rs"],
+        title: &[
+            "{} reported {} new uncorrectable ECC memory error|s| ({} since driver load)",
+            "{} reported {} new uncorrectable ECC memory error| ({} since driver load)",
+        ],
+        evidence: &[],
+    },
+    Shape {
+        kind: "pcie_link_degraded",
+        src: &["crates/core/src/events/device.rs"],
+        title: &[
+            "{} PCIe link likely degraded — Gen{}| x{}| under load for {} (supports Gen{})",
+            "{} PCIe link likely degraded — Gen{} under load for {} (supports Gen{})",
+        ],
+        evidence: &[
+            "link generation at or below Gen{} for {} while device util averaged \
+                     {}% (≥{}% every tick); reported maximum Gen{} (width x{} reported max, \
+                     not judged). Links slow down at idle by design, so only a busy GPU is \
+                     judged; a riser, a loose seat, or signal integrity are common causes",
+        ],
+    },
+    Shape {
+        kind: "process_attached",
+        src: &["crates/core/src/events/process.rs"],
+        title: &[
+            "{} (pid {}) attached to {}|, using {}",
+            "{} (pid {}) attached to {}",
+        ],
+        evidence: &["new {} client in process list"],
+    },
+    Shape {
+        kind: "process_exited",
+        src: &["crates/core/src/events/process.rs"],
+        title: &["{} (pid {}) left {}|, freeing {}", "{} (pid {}) left {}"],
+        evidence: &["pid {} no longer in process list; last seen holding {}"],
+    },
+    Shape {
+        kind: "vram_pressure",
+        src: &["crates/core/src/events/vram.rs"],
+        title: &[
+            "{} VRAM {}% and climbing ~{}/min — likely full in ~{} min| (largest holder: {} \
+             pid {})",
+            "{} VRAM {}% and climbing ~{}/min — likely full in ~{} min",
+        ],
+        evidence: &["used {}/{} ({}%); slope +{}/min over last {} min (linear extrapolation)"],
+    },
+    Shape {
+        kind: "idle_gap",
+        src: &[
+            "crates/core/src/events/idle.rs",
+            "crates/core/src/events/process.rs",
+        ],
+        title: &[
+            "{} sat idle {} while |{} (pid {}) stayed attached| — likely a dataloader \
+                  or checkpoint stall",
+        ],
+        evidence: &[
+            "util {}% → mean {}% over {} ({}..{} ms); |{} (pid {}) held {}| (its own util \
+             peaked at {}% before the gap)| for the whole gap",
+            "util {}% → mean {}% over {} ({}..{} ms); |{} (pid {}) held {}| for the whole gap",
+        ],
+    },
+    Shape {
+        kind: "hang_suspected",
+        src: &["crates/core/src/events/hang.rs"],
+        title: &[
+            "{}: {} (pid {}) likely hung — held {} for {} with zero GPU activity, \
+                  process still alive",
+        ],
+        evidence: &[],
+    },
+    Shape {
+        kind: "cpu_spillover",
+        src: &["crates/core/src/events/spillover.rs"],
+        title: &[
+            "{} (pid {}) loaded {} but {} is ~idle while its CPU runs hot — likely \
+                  partial CPU offload (model may not fit in VRAM)",
+        ],
+        evidence: &[],
+    },
+    Shape {
+        kind: "xid_error",
+        src: &["crates/tui/src/collector/narrate.rs"],
+        title: &[
+            "GPU{}| driver reported Xid {}|: {}| ({} pid {})",
+            "GPU{}| driver reported Xid {}|: {}",
+            "GPU{}| driver reported Xid {}| ({} pid {})",
+            "GPU{}| driver reported Xid {}",
+        ],
+        evidence: &[],
+    },
+    Shape {
+        kind: "host_suspended",
+        src: &["crates/tui/src/collector/narrate.rs"],
+        title: &[
+            "host likely asleep for {} ({}–{}) — nothing was recorded; the gap is the \
+                  machine suspended, not the GPU idle",
+        ],
+        evidence: &[],
+    },
+    Shape {
+        kind: "recording_started",
+        src: &["crates/tui/src/collector/narrate.rs"],
+        title: &["recording started — gpuviewer {}"],
+        evidence: &["gpuviewer {}; interval {}; backends: {} ({} {}); db {}"],
+    },
+    Shape {
+        kind: "collector_stall",
+        src: &["crates/tui/src/collector.rs"],
+        title: &[
+            "collection stalled {} — no frames were taken; the data gap is recorded, \
+                  last good frame at {}",
+        ],
+        evidence: &[],
+    },
+];
+
+enum Tok {
+    Lit(String),
+    Hole,
+}
+
+fn shape_tokens(shape: &str) -> Vec<Tok> {
+    let mut out = Vec::new();
+    for (i, lit) in shape.replace('|', "").split("{}").enumerate() {
+        if i > 0 {
+            out.push(Tok::Hole);
+        }
+        if !lit.is_empty() {
+            out.push(Tok::Lit(lit.to_string()));
+        }
+    }
+    out
+}
+
+fn shape_matches(toks: &[Tok], s: &str) -> bool {
+    match toks.first() {
+        None => s.is_empty(),
+        Some(Tok::Lit(l)) => s
+            .strip_prefix(l.as_str())
+            .is_some_and(|r| shape_matches(&toks[1..], r)),
+        Some(Tok::Hole) => {
+            for (i, c) in s.char_indices() {
+                if matches!(c, '—' | '\n' | '(' | ')' | ';') {
+                    return false;
+                }
+                if shape_matches(&toks[1..], &s[i + c.len_utf8()..]) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn matches_any(shapes: &[&str], s: &str) -> bool {
+    shapes.iter().any(|t| shape_matches(&shape_tokens(t), s))
+}
+
+/// Rust source with `\`-newline string continuations folded the way the compiler does.
+fn folded_source(rel: &str) -> String {
+    let src = read(rel).replace("\r\n", "\n");
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src.as_str();
+    while let Some(i) = rest.find("\\\n") {
+        out.push_str(&rest[..i]);
+        rest = rest[i + 2..].trim_start();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Every ``- `[fact]` …`` / ``- `[likely]` …`` bullet (continuation lines joined) and
+/// every `report`-style `HH:MM:SS  LEVEL  [tier]  …` line of a Markdown page.
+fn quoted_narrations(md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = md.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        let bullet = ["- `[fact]` ", "- `[likely]` "]
+            .iter()
+            .find_map(|p| l.strip_prefix(p));
+        if let Some(first) = bullet {
+            let mut q = first.trim().to_string();
+            while i + 1 < lines.len() && lines[i + 1].starts_with("  ") {
+                i += 1;
+                q.push(' ');
+                q.push_str(lines[i].trim());
+            }
+            out.push(q);
+        } else if l.len() > 10 && l.as_bytes()[2] == b':' && l.as_bytes()[5] == b':' {
+            for tier in ["[fact]", "[likely]"] {
+                if let Some(at) = l.find(tier) {
+                    out.push(l[at + tier.len()..].trim().to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// "21.4 GiB" / "41 MiB" in MiB.
+fn mib(s: &str) -> f64 {
+    let (n, unit) = s
+        .trim()
+        .split_once(' ')
+        .unwrap_or_else(|| panic!("size {s:?}"));
+    let n: f64 = n.parse().unwrap_or_else(|_| panic!("size {s:?}"));
+    match unit {
+        "GiB" => n * 1024.0,
+        "MiB" => n,
+        _ => panic!("unit {s:?}"),
+    }
+}
+
+fn between<'a>(s: &'a str, a: &str, b: &str) -> &'a str {
+    let i = s.find(a).unwrap_or_else(|| panic!("{a:?} in {s:?}")) + a.len();
+    let j = s[i..]
+        .find(b)
+        .unwrap_or_else(|| panic!("{b:?} after {a:?} in {s:?}"))
+        + i;
+    &s[i..j]
+}
+
+/// A vram_pressure title + evidence whose numbers agree the way the product computes them
+/// (`session::VramTrend::pressure`: eta = (total − used) / slope, frac = used / total),
+/// allowing only the rounding the narration itself applies.
+fn vram_numbers_agree(title: &str, evidence: &str) -> Result<(), String> {
+    let pct: f64 = between(title, "VRAM ", "% and").parse().unwrap();
+    let slope_t = mib(between(title, "climbing ~", "/min"));
+    let eta: f64 = between(title, "likely full in ~", " min").parse().unwrap();
+    let used = mib(between(evidence, "used ", "/"));
+    let total = mib(between(evidence, "/", " ("));
+    let pct_e: f64 = between(evidence, " (", "%)").parse().unwrap();
+    let slope = mib(between(evidence, "slope +", "/min"));
+    if slope != slope_t {
+        return Err(format!("title slope {slope_t} vs evidence {slope}"));
+    }
+    // used/total are printed to 0.1 GiB (±51.2 MiB each), the slope to 1 MiB (±0.5).
+    let (r_val, r_slope) = (51.2, 0.5);
+    let frac_lo = (used - r_val) / (total + r_val) * 100.0;
+    let frac_hi = (used + r_val) / (total - r_val) * 100.0;
+    if pct_e < frac_lo - 0.05 || pct_e > frac_hi + 0.05 || (pct - pct_e).abs() > 0.5 {
+        return Err(format!("{pct}% / {pct_e}% vs {used}/{total} MiB"));
+    }
+    let eta_lo = (total - used - 2.0 * r_val) / (slope + r_slope);
+    let eta_hi = (total - used + 2.0 * r_val) / (slope - r_slope);
+    if eta < eta_lo - 0.5 || eta > eta_hi + 0.5 {
+        return Err(format!(
+            "ETA ~{eta} min, but (total − used) / slope is {eta_lo:.1}..{eta_hi:.1} min"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_vram_check_rejects_the_old_hero_numbers() {
+    // The pre-fix hero: 2.6 GiB free at 41 MiB/min is ~65 min, not ~26.
+    let ev = "used 21.4 GiB/24.0 GiB (89.2%); slope +41 MiB/min over last 3.0 min (linear \
+              extrapolation)";
+    let bad = "GPU0 VRAM 89% and climbing ~41 MiB/min — likely full in ~26 min";
+    assert!(vram_numbers_agree(bad, ev).is_err());
+    let good = "GPU0 VRAM 89% and climbing ~41 MiB/min — likely full in ~65 min";
+    assert_eq!(vram_numbers_agree(good, ev), Ok(()));
+    // ...and the old wording is not a shape gpuviewer emits.
+    let titles = SHAPES.iter().flat_map(|s| s.title.iter().copied());
+    let all: Vec<&str> = titles.collect();
+    for old in [
+        "GPU0 throttling — thermal",
+        "Throttling ended — clocks recovered",
+        "VRAM likely to run out in ~26 min",
+        "GPU likely starved for 4m12s — dataloader stall",
+        "GPU0 PCIe link likely degraded — Gen1 x16 under load (supports Gen4)",
+        "GPU0 driver reported Xid 79 (Linux, from the kernel log)",
+    ] {
+        assert!(
+            !matches_any(&all, old),
+            "{old:?} must not pass as a narration"
+        );
+    }
+}
+
+/// Checklist row 11.1: the site's hero tape was hand-written, unlabeled data that called
+/// itself "a night that actually happened … because it is a recording", with narrations
+/// gpuviewer never emits ("GPU0 throttling — thermal") and a VRAM ETA of ~26 min where
+/// its own evidence (2.6 GiB free at 41 MiB/min) gives ~65. Now the hero says it is an
+/// illustration; every narration quoted on the site, in the README/guide and in the
+/// launch drafts has a shape the code emits (and those shapes are found in the code); and
+/// the site's numbers agree with each other the way the product computes them.
+#[test]
+fn site_and_draft_narrations_are_gpuviewers_own_words() {
+    // The shapes are the code's: every literal piece is in the cited source.
+    for s in SHAPES {
+        let src: String = s.src.iter().map(|f| folded_source(f)).collect();
+        for shape in s.title.iter().chain(s.evidence) {
+            for piece in shape.split('|').flat_map(|p| p.split("{}")) {
+                if piece.chars().count() >= 3 {
+                    assert!(
+                        src.contains(piece),
+                        "{}: {piece:?} (of {shape:?}) is not in {:?}",
+                        s.kind,
+                        s.src
+                    );
+                }
+            }
+        }
+    }
+
+    // --- the site's hero ----------------------------------------------------------
+    let site = read("docs/index.html").replace("\r\n", "\n");
+    let head = between(&site, "<div class=\"rec-head\">", "</div>");
+    assert!(
+        head.contains("Illustration — a simulated night, not a recording"),
+        "the hero tape must say it is an illustration: {head}"
+    );
+    assert!(
+        !head.contains("Recording<") && !head.contains("recorded<"),
+        "{head}"
+    );
+    for lie in [
+        "actually happened",
+        "because it is a recording",
+        "class=\"live\"",
+    ] {
+        assert!(!site.contains(lie), "site still says {lie:?}");
+    }
+    let script = between(&site, "var EVENTS = [", "\n  ];");
+    let mut events: Vec<(u32, String, String, String)> = Vec::new();
+    for entry in script.split("{ t:").skip(1) {
+        let t: u32 = entry[..entry.find(',').unwrap()].trim().parse().unwrap();
+        let kind = between(entry, "kind: '", "'").to_string();
+        let title = between(entry, "title: '", "'").to_string();
+        let ev = between(entry, "ev: '", "'").to_string();
+        events.push((t, kind, title, ev));
+    }
+    assert!(events.len() >= 6, "{events:?}");
+    for (_, kind, title, ev) in &events {
+        let shape = SHAPES
+            .iter()
+            .find(|s| s.kind == kind.as_str())
+            .unwrap_or_else(|| panic!("site event kind {kind:?} has no shape here"));
+        assert!(
+            matches_any(shape.title, title),
+            "site {kind} title is not gpuviewer's wording: {title:?}"
+        );
+        assert!(
+            matches_any(shape.evidence, ev),
+            "site {kind} evidence is not gpuviewer's wording: {ev:?}"
+        );
+        if kind == "vram_pressure" {
+            vram_numbers_agree(title, ev).unwrap_or_else(|e| panic!("site: {e}"));
+        }
+        if kind == "idle_gap" {
+            // The gap's own span (ms) is the duration both sentences state.
+            let dur = between(title, "sat idle ", " while");
+            assert_eq!(between(ev, " over ", " ("), dur);
+            let (a, b) = between(ev, " (", " ms)").split_once("..").unwrap();
+            let span_s = (b.parse::<u64>().unwrap() - a.parse::<u64>().unwrap()) / 1000;
+            assert_eq!(format!("{}m {}s", span_s / 60, span_s % 60), dur);
+        }
+    }
+    // A throttle episode's stated length is the distance between its two ticks.
+    let at = |k: &str| events.iter().find(|e| e.1 == k).unwrap();
+    let (start, end) = (at("throttle_start"), at("throttle_end"));
+    let held = &end.2[end.2.find(" after ").unwrap() + " after ".len()..];
+    assert_eq!(held, format!("{}m 0s", end.0 - start.0));
+    // The card's static (no-JS) read-back is the event the playhead opens on.
+    let opens: u32 = between(&site, "var at = ", ";").trim().parse().unwrap();
+    let first = events.iter().rev().find(|e| e.0 <= opens).unwrap();
+    assert!(site.contains(&format!("id=\"r-kind\">{}<", first.1)));
+    assert!(site.contains(&format!("id=\"r-title\">{}<", first.2)));
+    assert!(site.contains(&format!("id=\"r-ev\">{}<", first.3)));
+
+    // --- every quoted narration in the docs and the launch drafts -----------------
+    let mut pages: Vec<String> = [
+        "README.md",
+        "docs/guide.md",
+        "crates/gui/README.md",
+        "crates/tray/README.md",
+    ]
+    .map(String::from)
+    .to_vec();
+    for e in std::fs::read_dir(repo().join("docs/launch")).unwrap() {
+        let name = e.unwrap().file_name().into_string().unwrap();
+        pages.push(format!("docs/launch/{name}"));
+    }
+    let titles: Vec<&str> = SHAPES
+        .iter()
+        .flat_map(|s| s.title.iter().copied())
+        .collect();
+    let mut checked = 0;
+    for page in &pages {
+        let md = read(page).replace("\r\n", "\n");
+        let mut quotes = quoted_narrations(&md);
+        if page.starts_with("docs/launch/") {
+            // Prose quotes in the drafts: any "…" holding an em dash is a narration.
+            for q in md.split('"').skip(1).step_by(2) {
+                if q.contains(" — ") && !q.contains('<') {
+                    quotes.push(q.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+            }
+        }
+        for q in quotes {
+            assert!(
+                matches_any(&titles, &q),
+                "{page}: {q:?} is not a narration gpuviewer emits"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 20,
+        "only {checked} quoted narrations found — extraction broke?"
+    );
 }

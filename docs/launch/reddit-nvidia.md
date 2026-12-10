@@ -15,11 +15,11 @@ processes using it, and writes down what happened in plain English:
 - `[fact]` GPU0 began throttling (thermal) — clocks 2520→1815 MHz
 - `[fact]` GPU0 stopped throttling after 1m 31s
 - `[fact]` GPU0 power limit lowered 450→350 W
-- `[likely]` GPU0 PCIe link likely degraded — Gen1 x16 under load (supports Gen4)
-- `[fact]` GPU0 driver reported Xid 79 (Linux, from the kernel log)
+- `[likely]` GPU0 PCIe link likely degraded — Gen1 x16 under load for 1m 0s (supports Gen4)
+- `[fact]` GPU0 driver reported Xid 79: GPU has fallen off the bus (python pid 4521)
 
 Throttle causes come straight from the driver's throttle-reason bits, and they're marked
-as facts. Anything gpuviewer infers is marked "likely" and shows the numbers behind it.
+as facts. Xid errors are read from the kernel log, so that one is Linux-only. Anything gpuviewer infers is marked "likely" and shows the numbers behind it.
 Readings the driver doesn't provide show as "—", never as 0.
 
 Screenshot (simulated data):
