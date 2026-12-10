@@ -37,18 +37,12 @@ pub(crate) fn strip_note(app: &App, dev: &DeviceId, rows: &[SampleRollup]) -> St
     }
     let mut lines =
         vec!["Recorded, but this GPU reported no utilization or memory use here".to_string()];
-    if let Some(d) = app.model.devices.iter().find(|d| d.id == *dev) {
-        use crate::view::dashboard::na_why;
-        let backend = d.info.backend.as_deref();
-        let caveat = d.info.source_caveat.as_deref();
-        lines.push(na_why(backend, "utilization", "util", caveat, d.latest()));
-        lines.push(na_why(
-            backend,
-            "memory use",
-            "vram used",
-            caveat,
-            d.latest(),
-        ));
+    // The per-reading causes only when this GPU is connected now to give one — the SAME
+    // text the replay hero shows for these rows (`recorded_why`).
+    if app.model.devices.iter().any(|d| d.id == *dev) {
+        use crate::view::dashboard::recorded_why;
+        lines.push(recorded_why(app, dev, "utilization", "util"));
+        lines.push(recorded_why(app, dev, "memory use", "vram used"));
     }
     lines.join("\n")
 }

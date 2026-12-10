@@ -18,6 +18,12 @@ pub fn pick(adapters: &[DeviceType]) -> Option<&'static str> {
         .then_some("tiny-skia")
 }
 
+/// Whether an `ICED_BACKEND` value selects iced's CPU renderer (as `choose` sets it, or
+/// as a user typed it — iced accepts both spellings).
+pub fn is_cpu(iced_backend: Option<&str>) -> bool {
+    matches!(iced_backend, Some("tiny-skia" | "tiny_skia"))
+}
+
 /// Set `ICED_BACKEND=tiny-skia` for this process when wgpu sees only software adapters
 /// and the user chose no backend. Called first thing in `main`, before any thread exists
 /// (setting the environment is not thread-safe). Returns what it decided, for the log.
@@ -58,5 +64,13 @@ mod tests {
         ] {
             assert_eq!(pick(&[DeviceType::Cpu, hw]), None, "{hw:?} keeps wgpu");
         }
+    }
+
+    #[test]
+    fn the_cpu_renderer_is_recognised_in_both_spellings() {
+        assert!(is_cpu(pick(&[DeviceType::Cpu])));
+        assert!(is_cpu(Some("tiny_skia")));
+        assert!(!is_cpu(Some("wgpu")));
+        assert!(!is_cpu(None));
     }
 }

@@ -47,6 +47,29 @@ pub const MAX_SPAN_MS: u64 = 30 * 86_400_000;
 const MONO_11_ADVANCE: f32 = 7.0;
 /// A click this close (px, horizontally) to an event marker hits it.
 pub const MARKER_HIT_PX: f32 = 6.0;
+/// The event lane's height under the plot (the dots sit at its middle, 9 px down).
+pub const MARKER_LANE_H: f32 = 18.0;
+/// The least room (px) between the plot and the canvas edge: half the widest stroke the
+/// chart draws, plus a pixel of antialiasing.
+pub const STROKE_ROOM: f32 = 2.0;
+/// A reference line label's backing chip height (10 px mono text).
+pub const REF_LABEL_H: f32 = 13.0;
+
+/// The top of a reference line's label chip for a line at `y`: 2 px above the line, or
+/// 2 px below it when above would cross the plot's top edge (a "limit 450 W" line near
+/// the top of a short plot was cut in half at 320×240); `None` when neither fits inside
+/// the plot — the dashed line still shows, a half label never does.
+pub fn ref_label_top(y: f32, plot: Rectangle) -> Option<f32> {
+    let above = y - 2.0 - REF_LABEL_H;
+    let below = y + 2.0;
+    if above >= plot.y && y <= plot.y + plot.height {
+        Some(above)
+    } else if below >= plot.y && below + REF_LABEL_H <= plot.y + plot.height {
+        Some(below)
+    } else {
+        None
+    }
+}
 /// The least gap between two time labels.
 const LABEL_GAP: f32 = 8.0;
 /// Half the height of a 10 px axis label: the top label (centred on the plot's top
@@ -681,14 +704,19 @@ impl<Message> TimeChart<Message> {
     }
 
     pub(crate) fn layout(&self, size: Size) -> Map {
-        let left = if self.y_labels { 34.0 } else { 0.0 };
+        // Every edge keeps at least `STROKE_ROOM` between the plot and the canvas edge:
+        // a line at the plot's edge is stroked half outside it, and ink outside the canvas
+        // is outside what the CPU renderer's partial redraw clears — a sparkline's dips
+        // left specks under it that no later frame erased.
+        let left = if self.y_labels { 34.0 } else { STROKE_ROOM };
         let right = if self.right_axis().is_some() {
             40.0
         } else {
-            2.0
+            STROKE_ROOM
         };
         let lane = if self.markers.is_empty() { 0.0 } else { 16.0 };
         let axis = if self.axis { 16.0 } else { 0.0 };
+        let bottom = if lane + axis > 0.0 { 0.0 } else { STROKE_ROOM };
         let top = 4.0;
         Map {
             t0: self.t0,
@@ -697,7 +725,7 @@ impl<Message> TimeChart<Message> {
                 x: left,
                 y: top,
                 width: (size.width - left - right).max(1.0),
-                height: (size.height - lane - axis - top).max(1.0),
+                height: (size.height - lane - axis - top - bottom).max(1.0),
             },
         }
     }
@@ -725,8 +753,17 @@ impl<Message> TimeChart<Message> {
             .collect()
     }
 
-    /// The event marker within [`MARKER_HIT_PX`] of `x` (the nearest), inside the window.
-    pub fn marker_at(&self, x: f32, map: &Map) -> Option<&Marker> {
+    /// The event marker under `at`: the pointer in the event lane under the plot (where
+    /// the dots are drawn) and within [`MARKER_HIT_PX`] of a dot horizontally (the
+    /// nearest), inside the window. A point in the plot above is never a dot — with
+    /// dozens of events a test on `x` alone made nearly every click on the live chart
+    /// rewind, though the caption says "click a dot".
+    pub fn marker_at(&self, at: Point, map: &Map) -> Option<&Marker> {
+        let base = map.plot.y + map.plot.height;
+        if !(base..=base + MARKER_LANE_H).contains(&at.y) {
+            return None;
+        }
+        let x = at.x;
         self.markers
             .iter()
             .filter(|m| m.t >= self.t0 && m.t <= self.t1)
@@ -903,19 +940,19 @@ impl<Message> TimeChart<Message> {
                         ..Stroke::default().with_color(r.color).with_width(1.2)
                     },
                 );
-                if !r.label.is_empty() {
+                if let Some(top) = ref_label_top(y, plot).filter(|_| !r.label.is_empty()) {
                     // A backing chip in the background colour: the label stays legible
                     // where a data line crosses it (10 px mono ≈ 6.1 px per char).
                     let w = r.label.chars().count() as f32 * 6.1 + 6.0;
                     let right = plot.x + plot.width - 1.0;
                     frame.fill_rectangle(
-                        Point::new((right - w).max(plot.x), y - 15.0),
-                        Size::new(w.min(plot.width), 13.0),
+                        Point::new((right - w).max(plot.x), top),
+                        Size::new(w.min(plot.width), REF_LABEL_H),
                         Pal::alpha(p.panel, 0.88),
                     );
                     frame.fill_text(Text {
                         content: r.label.clone(),
-                        position: Point::new(plot.x + plot.width - 4.0, y - 3.0),
+                        position: Point::new(plot.x + plot.width - 4.0, top + REF_LABEL_H - 1.0),
                         color: r.color,
                         size: Pixels(10.0),
                         align_x: iced::alignment::Horizontal::Right.into(),

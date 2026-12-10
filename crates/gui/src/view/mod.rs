@@ -411,7 +411,7 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     }
     let now = app.now();
     if app.screen != Screen::Replay {
-        if let Some(stale) = app.model.stale_for(now, app.interval_ms()) {
+        if let Some(stale) = app.model.stale_for(now, app.stale_interval_ms()) {
             pills.push(tip(
                 pill(pill_text(format!("STALE {}", fmt::dur(stale)), pal.red_text), Pal::alpha(pal.red, 0.14), pal.red_text, None),
                 "No frame from the collector for longer than its stall threshold (max(3×cadence, 5s)). \

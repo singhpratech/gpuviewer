@@ -8,6 +8,9 @@
 //!   or below [`QUIET_UTIL_PCT`] and no process came or went — for at least
 //!   [`QUIET_AFTER`] frames in a row, or while the window shows a screen that draws no
 //!   live chart ([`Mode::Background`]).
+//! - On the CPU renderer (tiny-skia, no hardware adapter) busy Live frames are held too,
+//!   for `App::cpu_hold_ms` (2–5 s by window size): every redraw there rasterizes the
+//!   window on the CPU. The chart caption says so, and the STALE check allows for it.
 //! - Nothing is held longer than [`HOLD_MS`] (checked every [`TICK_MS`]), so the newest
 //!   frame on screen is at most `HOLD_MS + TICK_MS` old — inside the 5 s floor of the
 //!   STALE threshold, which therefore still only fires for a collector that went quiet.
@@ -18,7 +21,7 @@
 //! the window redraws, never what it knows.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,11 +52,11 @@ pub enum Mode {
     Background = 1,
 }
 
-/// The window's current [`Mode`], shared with the pacer thread. Deliberately invisible to
-/// `Hash`/`Eq`: it rides along in the subscription key, and changing it must never
-/// restart the collector.
+/// The window's current [`Mode`] and CPU-renderer hold, shared with the pacer thread.
+/// Deliberately invisible to `Hash`/`Eq`: it rides along in the subscription key, and
+/// changing it must never restart the collector.
 #[derive(Clone, Debug, Default)]
-pub struct Pace(Arc<AtomicU8>);
+pub struct Pace(Arc<AtomicU8>, Arc<AtomicU64>);
 
 impl Pace {
     pub fn set(&self, m: Mode) {
@@ -66,6 +69,15 @@ impl Pace {
         } else {
             Mode::Live
         }
+    }
+
+    /// How long busy Live frames may be held (`App::cpu_hold_ms`; 0 = never).
+    pub fn set_cpu_hold(&self, ms: u64) {
+        self.1.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn cpu_hold(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
     }
 }
 
@@ -89,9 +101,22 @@ pub struct Pacer {
     last_delivery: Option<u64>,
     quiet_run: u32,
     last_pids: Option<BTreeSet<(String, u32)>>,
+    /// The CPU renderer's hold for busy Live frames (see [`Pacer::set_cpu_hold`]).
+    cpu_hold_ms: u64,
 }
 
 impl Pacer {
+    /// On the CPU renderer every redraw rasterizes the window on the CPU: hold BUSY Live
+    /// frames too, for up to `ms` (0 = hold only quiet ones). Events still go at once.
+    pub fn set_cpu_hold(&mut self, ms: u64) {
+        self.cpu_hold_ms = ms;
+    }
+
+    /// The longest a frame is held now.
+    fn hold_ms(&self) -> u64 {
+        HOLD_MS.max(self.cpu_hold_ms)
+    }
+
     /// One item from the source at `now_ms`; returns what to deliver now (0, 1 or 2
     /// items: a flushed batch and/or the item itself).
     pub fn push(&mut self, item: Feed, now_ms: u64, mode: Mode) -> Vec<Feed> {
@@ -102,8 +127,9 @@ impl Pacer {
                 let quiet = self.observe(&f);
                 let recent = self
                     .last_delivery
-                    .is_some_and(|t| now_ms.saturating_sub(t) < HOLD_MS);
-                let hold = recent && (mode == Mode::Background || quiet);
+                    .is_some_and(|t| now_ms.saturating_sub(t) < self.hold_ms());
+                let cpu = self.cpu_hold_ms > 0;
+                let hold = recent && (mode == Mode::Background || quiet || cpu);
                 self.held.push(Feed::Line(Line::Frame(f)));
                 if hold {
                     self.held_since.get_or_insert(now_ms);
@@ -127,7 +153,7 @@ impl Pacer {
     pub fn tick(&mut self, now_ms: u64) -> Vec<Feed> {
         if self
             .held_since
-            .is_some_and(|t| now_ms.saturating_sub(t) >= HOLD_MS)
+            .is_some_and(|t| now_ms.saturating_sub(t) >= self.hold_ms())
         {
             return self.flush(now_ms).into_iter().collect();
         }
@@ -212,6 +238,7 @@ pub fn paced_stream(arg: &(ChildSpec, Pace)) -> impl Stream<Item = Feed> + use<>
                     return;
                 }
                 let now = start.elapsed().as_millis() as u64;
+                pacer.set_cpu_hold(pace.cpu_hold());
                 for out in pacer.push(item, now, pace.get()) {
                     if out_tx.unbounded_send(out).is_err() {
                         // The window is gone: dropping the input ends the feed (and the
@@ -349,6 +376,44 @@ mod tests {
         assert_eq!(frames_in(&due), 1, "held at most HOLD_MS");
         assert!(p.tick(6000).is_empty());
         assert!(matches!(p.tick(9000).as_slice(), [Feed::Tick]));
+    }
+
+    /// Checklist 2.8: on the CPU renderer busy Live frames are held too (up to the CPU hold,
+    /// never longer), every frame still arrives in order, and an event still goes at once.
+    #[test]
+    fn the_cpu_renderer_holds_busy_frames_but_never_events() {
+        let mut p = Pacer::default();
+        p.set_cpu_hold(5_000);
+        let mut deliveries = 0;
+        let mut frames = 0;
+        let mut oldest_held = 0u64;
+        for s in 0..60u64 {
+            let now = s * 1000;
+            let mut out = p.push(frame(now, Some(90.0), &[7]), now, Mode::Live);
+            out.extend(p.tick(now + 500));
+            if !out.is_empty() {
+                deliveries += 1;
+            }
+            frames += frames_in(&out);
+            if let Some(t) = p.held_since {
+                oldest_held = oldest_held.max(now + 500 - t);
+            }
+        }
+        frames += frames_in(&p.tick(70_000));
+        assert_eq!(frames, 60, "every busy frame is delivered");
+        assert!(deliveries <= 14, "{deliveries} redraws for 60 busy frames");
+        assert!(oldest_held <= 5_000 + TICK_MS, "held {oldest_held} ms");
+        let ev = p.push(Feed::Note("x".into()), 80_000, Mode::Live);
+        assert!(
+            matches!(ev.last(), Some(Feed::Note(_))),
+            "events are immediate"
+        );
+        // A hardware renderer: busy frames go at once.
+        let mut p = Pacer::default();
+        for s in 0..10u64 {
+            let out = p.push(frame(s * 1000, Some(90.0), &[7]), s * 1000, Mode::Live);
+            assert_eq!(frames_in(&out), 1);
+        }
     }
 
     #[test]

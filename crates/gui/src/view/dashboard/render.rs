@@ -330,14 +330,37 @@ pub(super) fn badge_colors(lvl: Level, pal: Pal) -> (Color, Color) {
 }
 
 /// The note under the rail: who records, and whether closing this window stops it —
-/// true to what is actually running.
-pub fn recording_note(app: &App) -> &'static str {
+/// true to what is actually running. "The tray records" is said only while a tray runs
+/// or our launch of it came back `Started`/`AlreadyRunning`: the setting alone says who
+/// SHOULD record, and a tray that was not found or failed to start records nothing.
+pub fn recording_note(app: &App) -> String {
+    use crate::procs::TrayLaunch;
+    const TRAY_RECORDS: &str =
+        "Closing this window keeps recording in the tray. Quit from the tray icon.";
     if app.tray_owns_recording() {
-        "Closing this window keeps recording in the tray. Quit from the tray icon."
+        if app.tray_running() {
+            return TRAY_RECORDS.into();
+        }
+        match &app.tray {
+            Some(TrayLaunch::Started | TrayLaunch::AlreadyRunning) => TRAY_RECORDS.into(),
+            Some(TrayLaunch::NotFound) => "Not recording: gpuviewer-tray was not found (next \
+                                           to this app or on PATH); this window shows live \
+                                           data only."
+                .into(),
+            Some(TrayLaunch::Failed(e)) => format!(
+                "Not recording: gpuviewer-tray did not start ({}); this window shows live \
+                 data only.",
+                crate::fmt::ellipsize(e, 120)
+            ),
+            None => "Starting gpuviewer-tray to record in the background…".into(),
+        }
     } else if app.tray_running() {
-        "gpuviewer-tray is still running and keeps recording in the background (Settings can quit it)."
+        "gpuviewer-tray is still running and keeps recording in the background (Settings can \
+         quit it)."
+            .into()
     } else {
         "Recording runs in this window's collector (no tray): it stops when the window closes."
+            .into()
     }
 }
 

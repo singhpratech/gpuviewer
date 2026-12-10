@@ -243,7 +243,7 @@ pub fn tile<'a>(
 }
 
 /// Small canvas icons.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
     Logo,
     Gear,
@@ -252,7 +252,7 @@ pub enum Icon {
     Chevron(Dir),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Dir {
     Left,
     Right,
@@ -271,18 +271,38 @@ struct IconProg {
     pal: Pal,
 }
 
+/// An icon's drawing, kept while its look and size stay the same. Redrawn every frame,
+/// an icon was a new primitive each time: the CPU renderer then repainted it as damage,
+/// with damage bounds that leave out the outer half of its strokes — so the header
+/// redrew the logo every live frame and slowly erased the top row of its rim.
+#[derive(Default)]
+pub struct IconCache {
+    cache: canvas::Cache,
+    key: std::cell::Cell<Option<(Icon, Pal, Size)>>,
+}
+
 impl canvas::Program<Message> for IconProg {
-    type State = ();
+    type State = IconCache;
 
     fn draw(
         &self,
-        _: &(),
+        state: &IconCache,
         renderer: &Renderer,
         _: &Theme,
         b: Rectangle,
         _: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut f = Frame::new(renderer, b.size());
+        let key = Some((self.icon, self.pal, b.size()));
+        if state.key.get() != key {
+            state.cache.clear();
+            state.key.set(key);
+        }
+        vec![state.cache.draw(renderer, b.size(), |f| self.paint(f, b))]
+    }
+}
+
+impl IconProg {
+    fn paint(&self, f: &mut Frame, b: Rectangle) {
         let s = b.width / 26.0;
         let p = |x: f32, y: f32| Point::new(x * s, y * s);
         match self.icon {
@@ -399,7 +419,6 @@ impl canvas::Program<Message> for IconProg {
                 );
             }
         }
-        vec![f.into_geometry()]
     }
 }
 

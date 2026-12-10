@@ -378,7 +378,15 @@ pub fn live(app: &App) -> Dash {
             if tier == Tier::TenSec { "10s" } else { "1m" }
         )
     };
-    if app.paced {
+    let cpu_hold = app.cpu_hold_ms();
+    if cpu_hold > 0 {
+        // No hardware renderer: every redraw is rasterized on the CPU, so busy frames are
+        // batched too (pace.rs) — say how often the picture refreshes, and why.
+        source_note.push_str(&format!(
+            " · CPU renderer: redrawn every {} s",
+            cpu_hold.div_ceil(1000)
+        ));
+    } else if app.paced {
         // The pacer is holding quiet frames: say the picture refreshes less often.
         source_note.push_str(" · quiet: redrawn every few seconds");
     }
@@ -468,11 +476,11 @@ pub fn replay(app: &App) -> Dash {
         .flatten()
         .filter(|x| x.bucket_ms + 30_000 >= at);
     let not_rec = "Not recorded at this moment (gpuviewer was not running, or the host slept).";
-    // A recording keeps no backend name, so the reason is the generic "not reported by
-    // this source" rather than a guessed driver.
+    // A recording keeps no backend name and no absence cause: the reason is the one the
+    // same GPU gives live (`recorded_why`, the Timeline's text), never a guessed driver.
     let why_of = |m: &str, key: &str| {
         if row.is_some() {
-            na_why(None, m, key, None, None)
+            recorded_why(app, &dev.device_id, m, key)
         } else {
             not_rec.into()
         }
@@ -564,11 +572,7 @@ pub fn replay(app: &App) -> Dash {
             value: row.as_ref().and_then(|x| x.fan_max_pct).map(fmt::pct),
             sub: "max in the bucket".into(),
             color: pal.cyan,
-            why: if row.is_some() {
-                "No fan reading was recorded (fanless, or not exposed by the driver).".into()
-            } else {
-                not_rec.into()
-            },
+            why: why_of("fan", "fan"),
             area: false,
             hot: false,
         },
@@ -614,7 +618,14 @@ pub fn replay(app: &App) -> Dash {
             fan: opt(readings[5].value.clone()),
         },
     };
-    let tracks = tracks(inputs, app);
+    let mut tracks = tracks(inputs, app);
+    // A chart left empty over recorded rows says why with the reason the Timeline strip
+    // gives for the same rows (the window's, not the cursor bucket's: an empty window is
+    // "Nothing recorded" before this text is ever used).
+    for tr in &mut tracks {
+        let (metric, key) = recorded_metric(tr.metric);
+        tr.empty = recorded_why(app, &dev.device_id, metric, key);
+    }
     let evs: Vec<&Event> = r
         .events
         .iter()

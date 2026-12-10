@@ -314,20 +314,21 @@ fn msg(a: Option<canvas::Action<M>>) -> Option<M> {
     a.and_then(|a| a.into_inner().0)
 }
 
+/// 100 px of plot between the two `STROKE_ROOM` gutters; `at(x)` is x px into the plot.
 const B: Rectangle = Rectangle {
     x: 0.0,
     y: 0.0,
-    width: 102.0,
+    width: 104.0,
     height: 60.0,
 };
 
 fn at(x: f32) -> mouse::Cursor {
-    mouse::Cursor::Available(Point::new(x, 20.0))
+    mouse::Cursor::Available(Point::new(x + STROKE_ROOM, 20.0))
 }
 
 fn moved(x: f32) -> Event {
     Event::Mouse(mouse::Event::CursorMoved {
-        position: Point::new(x, 20.0),
+        position: Point::new(x + STROKE_ROOM, 20.0),
     })
 }
 
@@ -341,7 +342,7 @@ const RELEASE: Event = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::
 fn mouse_gestures_publish_zoom_select_pan_and_reset() {
     let c = gesture_chart();
     let mut s = ChartState::default();
-    // The plot is 100 px wide (2 px right gutter): x=50 is t=50 s.
+    // The plot is 100 px wide: at(50) is t=50 s.
     let wheel = Event::Mouse(mouse::Event::WheelScrolled {
         delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
     });
@@ -775,12 +776,21 @@ fn a_click_on_an_event_dot_reaches_its_event() {
         label: "GPU0 began throttling".into(),
     });
     let m = |a: Option<canvas::Action<N>>| a.and_then(|a| a.into_inner().0);
-    // x=40 is t=40 s (100 px plot); a click 3 px off still hits it.
+    // x=40 is t=40 s (100 px plot); a click 3 px off still hits it — in the event lane
+    // under the plot (60 px chart: 4 px top + 40 px plot, the lane from y=44), where the
+    // dots are drawn. Checklist cycle 2: the same x in the plot above is not a dot.
+    let lane = |x: f32| mouse::Cursor::Available(Point::new(x + STROKE_ROOM, 53.0));
     let mut s = ChartState::default();
-    assert!(m(c.handle(&mut s, &PRESS, B, at(43.0))).is_none());
+    assert!(m(c.handle(&mut s, &PRESS, B, lane(43.0))).is_none());
     assert_eq!(
-        m(c.handle(&mut s, &RELEASE, B, at(43.0))),
+        m(c.handle(&mut s, &RELEASE, B, lane(43.0))),
         Some(N::Marker(40_000))
+    );
+    let mut s = ChartState::default();
+    let _ = c.handle(&mut s, &PRESS, B, at(43.0));
+    assert!(
+        m(c.handle(&mut s, &RELEASE, B, at(43.0))).is_none(),
+        "the plot above a dot"
     );
     // Far from any dot: nothing (no on_click on the live chart).
     let mut s = ChartState::default();

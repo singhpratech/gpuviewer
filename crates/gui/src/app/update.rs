@@ -8,7 +8,10 @@ impl App {
             Message::SystemDark(d) => self.system_dark = d,
             Message::Nav(s) => return self.nav(s),
             // Kept in the OS's logical pixels (iced reports layout units).
-            Message::Resized(w) => self.win_w = w * self.ui_scale(),
+            Message::Resized(w, h) => {
+                self.win_w = w * self.ui_scale();
+                self.win_h = h * self.ui_scale();
+            }
             Message::SelectDevice(i) => {
                 if self.screen == Screen::Replay {
                     self.replay.sel = i;

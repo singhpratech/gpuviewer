@@ -277,11 +277,14 @@ impl Pal {
                 width: 1.0,
                 radius: 8.0.into(),
             },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-                offset: iced::Vector::new(0.0, 6.0),
-                blur_radius: 16.0,
-            },
+            // No drop shadow, on purpose: iced's CPU renderer (tiny-skia, used wherever wgpu
+            // finds no hardware adapter — renderer.rs) draws a quad's shadow WITHOUT its
+            // clip mask (iced_tiny_skia 0.14.1 engine.rs `draw_quad`), so each partial
+            // redraw that touched a dialog re-blended its shadow over pixels it had not
+            // cleared: the ? list and the About box went black within seconds of live
+            // frames. The border and the modal backdrop separate it instead
+            // (checklist2_tests::overlays_survive_partial_redraws_on_the_cpu_renderer).
+            shadow: Shadow::default(),
             ..Default::default()
         }
     }
