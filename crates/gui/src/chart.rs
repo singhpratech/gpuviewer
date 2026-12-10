@@ -300,6 +300,39 @@ pub fn hatch_lines(r: Rectangle, step: f32) -> Vec<(Point, Point)> {
     out
 }
 
+/// Clip a left-to-right polyline to the vertical band `x_lo..=x_hi`: points outside are
+/// dropped and each segment that crosses an edge is cut at it (linear interpolation), so a
+/// line enters the plot at its edge with the slope it has there. `pts` must have
+/// non-decreasing x (time-ordered); y is left alone ([`Map::y`] already clamps it).
+pub fn clip_x(pts: &[Point], x_lo: f32, x_hi: f32) -> Vec<Point> {
+    let mut out = Vec::with_capacity(pts.len());
+    let lerp = |a: Point, b: Point, x: f32| {
+        let f = if b.x == a.x {
+            0.0
+        } else {
+            (x - a.x) / (b.x - a.x)
+        };
+        Point::new(x, a.y + (b.y - a.y) * f)
+    };
+    for (i, &p) in pts.iter().enumerate() {
+        let inside = p.x >= x_lo && p.x <= x_hi;
+        if let Some(&prev) = i.checked_sub(1).and_then(|j| pts.get(j)) {
+            // Entering from the left, or crossing the whole band in one step.
+            if prev.x < x_lo && p.x > x_lo {
+                out.push(lerp(prev, p, x_lo));
+            }
+            if prev.x < x_hi && p.x > x_hi {
+                out.push(lerp(prev, p, x_hi));
+            }
+        }
+        if inside {
+            out.push(p);
+        }
+    }
+    out.dedup_by(|a, b| a.x == b.x && a.y == b.y);
+    out
+}
+
 /// The point nearest `t` within `max_dist` (a hole under the cursor yields `None`).
 pub fn nearest(pts: &[Pt], t: u64, max_dist: u64) -> Option<Pt> {
     let i = pts.partition_point(|p| p.t < t);
@@ -631,73 +664,80 @@ impl<Message> TimeChart<Message> {
             if xb < plot.x || xa > plot.x + plot.width {
                 continue;
             }
+            // A single throttled tick still gets 2 px — inside the plot.
+            let right = plot.x + plot.width;
+            let xb = xb.max(xa + 2.0).min(right);
+            let xa = xa.min(xb - 2.0).max(plot.x);
             frame.fill_rectangle(
                 Point::new(xa, plot.y),
-                Size::new((xb - xa).max(2.0), plot.height),
+                Size::new((xb - xa).max(0.0), plot.height),
                 Pal::alpha(p.red, if p.dark { 0.14 } else { 0.12 }),
             );
         }
-        // Series: every area first, then every line on top — CLIPPED to the plot. The
-        // point filter keeps one point past each edge (so a line enters the plot instead
-        // of starting inside it) and rollup rows can sit before t0; unclipped, lines and
-        // fills ran under the y-axis labels and over the right axis after zoom/pan.
-        frame.with_clip(plot, |f| {
-            // `with_clip` draws in a frame whose origin is the clip's corner.
-            f.translate(iced::Vector::new(-plot.x, -plot.y));
-            for pass in [true, false] {
-                for s in &self.series {
-                    if pass && !s.fill {
+        // Series: every area first, then every line on top — CLIPPED to the plot
+        // analytically ([`clip_x`]). The point filter keeps one point past each edge (so a
+        // line enters the plot instead of starting inside it) and rollup rows can sit
+        // before t0; unclipped, lines and fills ran under the y-axis labels and over the
+        // right axis after zoom/pan. iced's `Frame::with_clip` is NOT used: its draft
+        // frame keeps absolute coordinates on wgpu (a compensating translate shifted every
+        // series 34 px left and 4 px up) and tiny-skia does not honor the clip at all.
+        let (x_lo, x_hi) = (plot.x, plot.x + plot.width);
+        for pass in [true, false] {
+            for s in &self.series {
+                if pass && !s.fill {
+                    continue;
+                }
+                for seg in &segments(&s.pts, s.gap_ms) {
+                    let raw: Vec<Point> = seg
+                        .iter()
+                        .filter(|(t, _)| *t + s.gap_ms >= self.t0 && *t <= self.t1 + s.gap_ms)
+                        .map(|&(t, v)| Point::new(map.x(t), map.y(v, s.lo, s.hi)))
+                        .collect();
+                    // A stroke reaches half its width past its path on a steep segment:
+                    // lines are cut that much inside the plot, areas at its edge.
+                    let inset = if pass { 0.0 } else { s.width / 2.0 };
+                    let pts = clip_x(&raw, x_lo + inset, x_hi - inset);
+                    if pts.is_empty() {
                         continue;
                     }
-                    let segs = segments(&s.pts, s.gap_ms);
-                    for seg in &segs {
-                        let pts: Vec<Point> = seg
-                            .iter()
-                            .filter(|(t, _)| *t + s.gap_ms >= self.t0 && *t <= self.t1 + s.gap_ms)
-                            .map(|&(t, v)| Point::new(map.x(t), map.y(v, s.lo, s.hi)))
-                            .collect();
-                        if pts.is_empty() {
-                            continue;
+                    if pts.len() == 1 {
+                        if !pass {
+                            frame.fill(&Path::circle(pts[0], s.width.max(1.5)), s.color);
                         }
-                        if pts.len() == 1 {
-                            if !pass {
-                                f.fill(&Path::circle(pts[0], s.width.max(1.5)), s.color);
-                            }
-                            continue;
-                        }
-                        if pass {
-                            let base = plot.y + plot.height;
-                            let area = Path::new(|b| {
-                                b.move_to(Point::new(pts[0].x, base));
-                                for q in &pts {
-                                    b.line_to(*q);
-                                }
-                                b.line_to(Point::new(pts[pts.len() - 1].x, base));
-                                b.close();
-                            });
-                            f.fill(&area, Pal::alpha(s.color, if p.dark { 0.13 } else { 0.14 }));
-                            continue;
-                        }
-                        let line = Path::new(|b| {
-                            b.move_to(pts[0]);
-                            for q in &pts[1..] {
+                        continue;
+                    }
+                    if pass {
+                        let base = plot.y + plot.height;
+                        let area = Path::new(|b| {
+                            b.move_to(Point::new(pts[0].x, base));
+                            for q in &pts {
                                 b.line_to(*q);
                             }
+                            b.line_to(Point::new(pts[pts.len() - 1].x, base));
+                            b.close();
                         });
-                        f.stroke(
-                            &line,
-                            Stroke {
-                                line_dash: LineDash {
-                                    segments: s.dash.segments(),
-                                    offset: 0,
-                                },
-                                ..Stroke::default().with_color(s.color).with_width(s.width)
-                            },
-                        );
+                        frame.fill(&area, Pal::alpha(s.color, if p.dark { 0.13 } else { 0.14 }));
+                        continue;
                     }
+                    let line = Path::new(|b| {
+                        b.move_to(pts[0]);
+                        for q in &pts[1..] {
+                            b.line_to(*q);
+                        }
+                    });
+                    frame.stroke(
+                        &line,
+                        Stroke {
+                            line_dash: LineDash {
+                                segments: s.dash.segments(),
+                                offset: 0,
+                            },
+                            ..Stroke::default().with_color(s.color).with_width(s.width)
+                        },
+                    );
                 }
             }
-        });
+        }
         // Reference lines, each in its own series' scale.
         {
             for r in &self.refs {
