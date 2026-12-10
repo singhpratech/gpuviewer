@@ -2,7 +2,7 @@
 //! selection (click), the process record (double-click or Enter).
 
 use gpuviewer_core::proc_signal::{Guard, Sig};
-use iced::widget::{button, column, container, mouse_area, row, text_input, Space};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text_input, Space};
 use iced::{Alignment, Length};
 
 use super::widgets::*;
@@ -439,17 +439,14 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
     );
     let w_user = user_width(user_n);
     let win_w = app.layout_width();
-    let cmd_n = cmd_chars(
-        pane_width(
-            win_w,
-            crate::settings::rail_collapsed(
-                app.settings.rail_collapsed,
-                win_w,
-                app.rail_narrow_open,
-            ),
-        ),
-        w_user,
+    let pane_w = pane_width(
+        win_w,
+        crate::settings::rail_collapsed(app.settings.rail_collapsed, win_w, app.rail_narrow_open),
     );
+    // A pane narrower than the table's floor scrolls the table sideways at the floor's
+    // width (below): squeezed, the Process column was 0 px wide at 320–560 px.
+    let scrolls = pane_w < TABLE_MIN_W;
+    let cmd_n = cmd_chars(pane_w.max(TABLE_MIN_W), w_user);
     let header = row![
         head_cell("PID", Col::Pid, Some(W_PID)),
         head_cell("Process", Col::Process, None),
@@ -640,6 +637,16 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         };
         body = body.push(container(t(msg, 13.0, pal.muted)).padding([10, 6]));
     }
+    let body: El<'a> = if scrolls {
+        scrollable(container(body).width(TABLE_MIN_W - 32.0))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().spacing(4),
+            ))
+            .width(Length::Fill)
+            .into()
+    } else {
+        body.into()
+    };
     let mut foot = match &tb.hint {
         Some(h) => format!("{h}. "),
         None => String::new(),

@@ -18,7 +18,10 @@ use crate::theme::Pal;
 
 mod lane;
 mod program;
+mod refs;
 pub use program::*;
+#[cfg(test)]
+pub use refs::*;
 
 /// Charts never bridge a gap longer than this (the TUI's `GAP_BRIDGE_S`, derived from
 /// the collector's 10s backoff cap).
@@ -53,24 +56,6 @@ pub const MARKER_LANE_PX: f32 = 16.0;
 /// The least room (px) between the plot and the canvas edge: half the widest stroke the
 /// chart draws, plus a pixel of antialiasing.
 pub const STROKE_ROOM: f32 = 2.0;
-/// A reference line label's backing chip height (10 px mono text).
-pub const REF_LABEL_H: f32 = 13.0;
-
-/// The top of a reference line's label chip for a line at `y`: 2 px above the line, or
-/// 2 px below it when above would cross the plot's top edge (a "limit 450 W" line near
-/// the top of a short plot was cut in half at 320×240); `None` when neither fits inside
-/// the plot — the dashed line still shows, a half label never does.
-pub fn ref_label_top(y: f32, plot: Rectangle) -> Option<f32> {
-    let above = y - 2.0 - REF_LABEL_H;
-    let below = y + 2.0;
-    if above >= plot.y && y <= plot.y + plot.height {
-        Some(above)
-    } else if below >= plot.y && below + REF_LABEL_H <= plot.y + plot.height {
-        Some(below)
-    } else {
-        None
-    }
-}
 /// The least gap between two time labels.
 const LABEL_GAP: f32 = 8.0;
 /// Half the height of a 10 px axis label: the top label (centred on the plot's top
@@ -930,46 +915,7 @@ impl<Message> TimeChart<Message> {
                 }
             }
         }
-        // Reference lines, each in its own series' scale.
-        {
-            for r in &self.refs {
-                let Some((lo, hi)) = r.range(self.series.first()) else {
-                    continue;
-                };
-                let y = map.y(r.v, lo, hi);
-                frame.stroke(
-                    &Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y)),
-                    Stroke {
-                        line_dash: LineDash {
-                            segments: r.dash.segments(),
-                            offset: 0,
-                        },
-                        ..Stroke::default().with_color(r.color).with_width(1.2)
-                    },
-                );
-                if let Some(top) = ref_label_top(y, plot).filter(|_| !r.label.is_empty()) {
-                    // A backing chip in the background colour: the label stays legible
-                    // where a data line crosses it (10 px mono ≈ 6.1 px per char).
-                    let w = r.label.chars().count() as f32 * 6.1 + 6.0;
-                    let right = plot.x + plot.width - 1.0;
-                    frame.fill_rectangle(
-                        Point::new((right - w).max(plot.x), top),
-                        Size::new(w.min(plot.width), REF_LABEL_H),
-                        Pal::alpha(p.panel, 0.88),
-                    );
-                    frame.fill_text(Text {
-                        content: r.label.clone(),
-                        position: Point::new(plot.x + plot.width - 4.0, top + REF_LABEL_H - 1.0),
-                        color: r.color,
-                        size: Pixels(10.0),
-                        align_x: iced::alignment::Horizontal::Right.into(),
-                        align_y: alignment::Vertical::Bottom,
-                        font: crate::view::widgets::MONO,
-                        ..Text::default()
-                    });
-                }
-            }
-        }
+        self.draw_refs(frame, map);
         // Baseline.
         let base = plot.y + plot.height;
         frame.stroke(

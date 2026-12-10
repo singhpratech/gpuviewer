@@ -55,6 +55,11 @@ pub fn energy_story(r: &crate::record::RecordData) -> String {
     }
 }
 
+/// The least layout width (px) at which the record header keeps "← Back", "Export .gpvr"
+/// and the rewind button on one line: the page and panel padding (76 px) plus the three
+/// buttons at their full label width (~370 px with the longest "Rewind to HH:MM onset →").
+pub const RECORD_HEAD_WIDE_W: f32 = 520.0;
+
 pub fn view(app: &App) -> El<'_> {
     let pal = app.pal();
     let units = app.settings.units;
@@ -105,31 +110,51 @@ pub fn view(app: &App) -> El<'_> {
             .map(|g| format!(" (left the GPU by {})", fmt::clock(g)))
             .unwrap_or_default()
     );
-    let export = button(semi("Export .gpvr", 13.0, pal.text))
+    // Button labels stay on ONE line: squeezed beside "← Back" on a 320 px window the
+    // rewind label wrapped one word per line and "Rewind" ran past its button's edge.
+    let one = iced::widget::text::Wrapping::None;
+    let export = button(semi("Export .gpvr", 13.0, pal.text).wrapping(one))
         .padding([7, 14])
         .style(pal.ghost())
         .on_press(Message::Export);
     let rewind_dev = r.dev_id.clone();
     let rewind: El<'_> = if app.db.is_some() && !r.session_only {
-        button(semi(format!("{} →", r.rewind_label), 13.0, pal.bg))
+        button(semi(format!("{} →", r.rewind_label), 13.0, pal.bg).wrapping(one))
             .padding([7, 14])
             .style(pal.primary_btn())
             .on_press(Message::Rewind(rewind_dev, r.rewind_ms))
             .into()
     } else {
         tip(
-            button(semi(format!("{} →", r.rewind_label), 13.0, pal.muted))
+            button(semi(format!("{} →", r.rewind_label), 13.0, pal.muted).wrapping(one))
                 .padding([7, 14])
                 .style(pal.ghost()),
             "No recording covers this run, so there is nothing to rewind to (is the tray recording?).".into(),
             pal,
         )
     };
+    // One line on a wide window; below [`RECORD_HEAD_WIDE_W`] the actions get a line of
+    // their own under "← Back" and wrap (rewind under export on a phone-sized window).
+    let actions: El<'_> = if app.layout_width() >= RECORD_HEAD_WIDE_W {
+        row![back, Space::new().width(Length::Fill), export, rewind]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        column![
+            back,
+            row![export, rewind]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(8),
+        ]
+        .spacing(8)
+        .into()
+    };
     let head = container(
         column![
-            row![back, Space::new().width(Length::Fill), export, rewind]
-                .spacing(10)
-                .align_y(Alignment::Center),
+            actions,
             row![semi(r.name.clone(), 22.0, pal.text), state]
                 .spacing(12)
                 .align_y(Alignment::Center),
