@@ -210,6 +210,37 @@ fn tab_moves_focus_and_arrows_select_in_the_focused_pane() {
     assert_eq!(app.sel_event.as_ref(), keys.get(i + 1));
 }
 
+/// Cycle-1 grading (2.7): on Live, `+` zoomed ×0.5 around the window's MIDDLE — it left
+/// "now", froze the chart ("held at …") and on a young session showed an unrecorded
+/// past. Like the TUI's `+`/`-` (which step the live window and stay live), the zoom keys
+/// now keep following now; a real keyboard's Shift+= is the same `+`.
+#[test]
+fn zoom_keys_on_live_keep_following_now() {
+    let mut app = app_on(Screen::Live, false);
+    let (a, b) = app.live_window();
+    let _ = app.update(shifted("=", "+"));
+    assert_eq!(app.live_key().1, None, "'+' keeps following now");
+    let (a2, b2) = app.live_window();
+    assert_eq!(b2, b, "the window still ends at the newest frame");
+    assert_eq!(b2 - a2, (b - a) / 2, "+ halves the window");
+    let _ = app.update(ch("-"));
+    let _ = app.update(ch("-"));
+    assert_eq!(app.live_key().1, None, "'-' keeps following now");
+    assert_eq!(app.live_window().1, b);
+    assert_eq!(app.live_window().1 - app.live_window().0, 2 * (b - a));
+    // A window the user held in the past stays held: the keys zoom around its middle.
+    let _ = app.update(Message::Chart(Gesture::Pan(-3 * 3_600_000)));
+    let held = app.live_window();
+    let _ = app.update(ch("+"));
+    let (h0, h1) = app.live_window();
+    assert!(app.live_key().1.is_some(), "still held");
+    let mid = held.0 + (held.1 - held.0) / 2;
+    assert!(
+        h0 < mid && mid < h1,
+        "zoomed around the held window's middle"
+    );
+}
+
 /// Zoom on the main chart: `+`/`-` and gestures change the window, a pan into the past
 /// beyond the live buffer reads the recording's rollups, ranges and Ctrl+0 reset, and
 /// the zoomed state is shown with its reset.
