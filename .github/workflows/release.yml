@@ -61,6 +61,11 @@ jobs:
             exit 1
           fi
 
+      # The release page's "What's new" comes from CHANGELOG.md; a dry run proves the
+      # section exists before a tag ever needs it.
+      - name: CHANGELOG has a section for this version
+        run: tools/changelog-section.sh "${TAG#v}" > /dev/null
+
       # --verify-tag refuses to create a release if the tag is missing on the remote
       # (guards re-runs after a tag was deleted). Re-runs of a partially-failed
       # pipeline reuse the existing draft instead of failing on "already exists".
@@ -73,7 +78,10 @@ jobs:
             echo "release for $TAG already exists — reusing it (workflow re-run)"
             exit 0
           fi
-          gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file - <<'NOTES'
+          # What's new = CHANGELOG.md's section for this version (the script fails when
+          # there is none), then the install/signing notes below.
+          { echo "## What's new"; tools/changelog-section.sh "${TAG#v}"; echo; cat <<'NOTES'; } > notes.md
+          ## Install
           Every archive and package carries all three programs: `gpuviewer` (terminal UI +
           CLI), `gpuviewer-gui` (desktop window app) and `gpuviewer-tray` (background
           recorder). Homebrew: `brew install singhpratech/tap/gpuviewer`.
@@ -122,6 +130,7 @@ jobs:
           background recorder, and any other arguments go to the CLI
           (`./gpuviewer-*.AppImage report --since 12h`). With no display it starts the TUI.
           NOTES
+          gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file notes.md
 
   linux:
     needs: draft
@@ -283,6 +292,22 @@ jobs:
 
       # Written byte-for-byte in sha256sum format with LF line endings so the file
       # also passes `sha256sum -c` on Linux/macOS (Set-Content would emit CRLF).
+      # The zip's CONTENTS, verified here on the job that built it (a dry run has no
+      # draft for verify-assets to download): the three exes and the Start-menu note at
+      # the zip root, where install.ps1 expects them.
+      - name: Verify the Windows zip
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          $names = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName).Entries | ForEach-Object { $_.FullName }
+          foreach ($want in @('gpuviewer.exe', 'gpuviewer-gui.exe', 'gpuviewer-tray.exe', 'README-windows.txt')) {
+            if ($names -notcontains $want) { throw "$($zip.Name) lacks $want at its root (has: $($names -join ', '))" }
+          }
+          $expect = "gpuviewer-$($env:TAG.TrimStart('v'))-$env:TARGET.zip"
+          if ($zip.Name -ne $expect) { throw "asset name $($zip.Name) != $expect" }
+          Write-Host "verified $($zip.Name): $($names -join ', ')"
+
       - name: Checksums
         shell: pwsh
         run: |
@@ -338,6 +363,10 @@ jobs:
           cd dist
           shasum -a 256 *.tar.gz > "SHA256SUMS-${TARGET}"
 
+      # Verified on the job that built it — a dry run has no draft for verify-assets.
+      - name: Verify macOS assets
+        run: tools/verify-release-assets.sh --only-present dist "${TAG#v}"
+
       - name: Attest build provenance
         if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -353,7 +382,8 @@ jobs:
   # Completeness gate only — it does NOT publish. The release stays a draft and the
   # owner publishes manually after reviewing assets and notes.
   verify-assets:
-    # A dry run has no draft to download; each build job already verified its own assets.
+    # A dry run has no draft to download; each build job (linux, windows, macos) already
+    # verified its own assets.
     if: github.event_name == 'push'
     needs: [linux, windows, macos]
     runs-on: ubuntu-latest

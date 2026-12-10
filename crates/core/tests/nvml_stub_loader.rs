@@ -232,9 +232,11 @@ fn backend_maps_031_metrics_and_names_why_the_rest_are_absent() {
     assert_eq!((s.pcie_tx_kb_s, s.pcie_rx_kb_s), (None, None));
     assert_eq!(s.absence_cause("pcie_tx_kb_s"), Some(cause::OPT_IN));
     assert!(why_absent_in("nvidia", "pcie throughput", &s).contains("--pcie-throughput"));
-    // NOT_SUPPORTED records no cause (the per-metric structural text says it) …
-    assert_eq!(s.absence_cause("fan_pct"), None);
-    // … while a missing entry point is an older driver, not "this board".
+    // NVML counts 0 fans: an OBSERVED cause, for both fan fields.
+    assert_eq!(s.absence_cause("fan_pct"), Some(cause::NO_FAN));
+    assert_eq!(s.absence_cause("fan_rpm"), Some(cause::NO_FAN));
+    assert!(why_absent_in("nvidia", "fan", &s).contains("0 fans"));
+    // A missing entry point is an older driver, not "this board".
     assert_eq!(s.absence_cause("util_pct"), Some(cause::DRIVER_TOO_OLD));
     assert!(why_absent_in("nvidia", "util", &s).contains("older driver"));
 

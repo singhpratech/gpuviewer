@@ -879,6 +879,10 @@ impl App {
                 };
                 let out = proc_signal::send(a.pid, a.start_ms, sig);
                 let err = out != proc_signal::Outcome::Sent;
+                if !err {
+                    // The recording collector narrates the exit with it.
+                    gpuviewer_ipc::signals::record_sent(a.pid, a.start_ms, sig.delivered_name());
+                }
                 self.toast = Some((
                     capitalize(&out.notice(sig, a.pid, &a.name)),
                     err,

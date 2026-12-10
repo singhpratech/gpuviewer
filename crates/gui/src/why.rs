@@ -121,7 +121,14 @@ pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Unit
         }
         let mut temps = Vec::new();
         if let Some(c) = s.temp_c {
-            temps.push(format!("edge {}", units.temp(c)));
+            temps.push(format!(
+                "{} {}",
+                gpuviewer_core::readings::temp_label(
+                    d.info.backend.as_deref().unwrap_or(""),
+                    d.info.vendor()
+                ),
+                units.temp(c)
+            ));
         }
         if let Some(c) = s.temp_junction_c {
             temps.push(format!("junction {}", units.temp(c)));

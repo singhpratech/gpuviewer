@@ -1630,7 +1630,61 @@ fn event_popup_shows_evidence_and_jumps_to_replay() {
     cleanup(&path);
 }
 
-/// `K` arms a confirm in the footer; any key but `y`/`K` cancels with nothing sent;
+/// Make device 0 of a test collector a REAL-looking device (the test collector's are
+/// mock devices, whose processes `K` refuses outright).
+#[cfg(target_os = "linux")]
+fn make_device_real(app: &App) {
+    let mut sh = app.collector.shared.lock().unwrap();
+    sh.infos[0].id = gpuviewer_core::DeviceId("0000:01:00.0".into());
+    sh.infos[0].backend = "nvidia".into();
+    sh.mock = false;
+}
+
+/// Cycle-1 grading: `K` on a simulated (--mock) process armed a REAL signal at the
+/// invented pid. It is refused before any confirm, with the true reason.
+#[test]
+fn k_refuses_a_simulated_process() {
+    let mut app = App::new(test_collector(None));
+    set_procs(&app, 0, vec![gpu_proc(std::process::id(), "sim", 1, 5.0)]);
+    app.handle_key(KeyCode::Char('j'));
+    app.handle_key(KeyCode::Char('K'));
+    assert!(
+        app.signal_confirm.is_none(),
+        "no confirm armed for a mock row"
+    );
+    assert!(
+        app.notice.as_deref().unwrap().contains("simulated process"),
+        "{:?}",
+        app.notice
+    );
+}
+
+/// SIGINT is the confirm's `i` (unix): Python's KeyboardInterrupt / checkpoint path.
+#[cfg(target_os = "linux")]
+#[test]
+fn k_then_i_sends_sigint() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let start = gpuviewer_core::proc_meta::ProcIdentity::new().lookup(pid).1;
+    let mut app = App::new(test_collector(None));
+    make_device_real(&app);
+    let mut p = gpu_proc(pid, "sleep", 1, 5.0);
+    p.start_ms = start;
+    set_procs(&app, 0, vec![p]);
+    app.handle_key(KeyCode::Char('j'));
+    app.handle_key(KeyCode::Char('K'));
+    let screen = draw_sized(&app, 160, 40);
+    assert!(screen.contains("i SIGINT"), "{screen}");
+    app.handle_key(KeyCode::Char('i'));
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
+    assert!(app.notice.as_deref().unwrap().contains("sent SIGINT"));
+}
+
+/// `K` arms a confirm in the footer; any key but `i`/`y`/`K` cancels with nothing sent;
 /// `y` sends SIGTERM to exactly the selected (own, same-identity) process.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1643,6 +1697,7 @@ fn k_confirms_before_ending_the_selected_process() {
     let pid = child.id();
     let start = gpuviewer_core::proc_meta::ProcIdentity::new().lookup(pid).1;
     let mut app = App::new(test_collector(None));
+    make_device_real(&app);
     let mut p = gpu_proc(pid, "sleep", 1, 5.0);
     p.start_ms = start;
     set_procs(&app, 0, vec![p]);

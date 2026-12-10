@@ -47,3 +47,5 @@ winresource = "0.1.31"
 [dev-dependencies]
 iced_test = "=0.14.0"
 rusqlite.workspace = true
+# Decode a rendered snapshot for pixel assertions (already in the lock via iced_test).
+png = "0.18"

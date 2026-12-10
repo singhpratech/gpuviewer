@@ -241,6 +241,10 @@ pub struct Engine {
     /// (backend index, device id, static info)
     devices: Vec<(usize, DeviceId, StaticInfo)>,
     event_engine: EventEngine,
+    /// The state directory whose `signals/` notes say which pids this user ended from
+    /// gpuviewer (`gpuviewer_ipc::signals`); `None` for a simulation (its pids are
+    /// invented, and a real note must never attach to one).
+    signal_dir: Option<PathBuf>,
     /// SQLite recorder, present only when persistence opened successfully (and this
     /// session holds the instance lock). The fold runs on the tick; the writes run on the
     /// recorder's own writer thread, so a large boundary flush never stretches a tick.
@@ -503,6 +507,7 @@ impl Engine {
             backends,
             devices,
             event_engine,
+            signal_dir: (!config.force_mock).then(gpuviewer_ipc::state_dir),
             recorder,
             db_path,
             recorded_by,
@@ -619,6 +624,15 @@ impl Engine {
         // the story feed only see events that travel in a frame.
         if let Some(start) = self.pending_session_start.take() {
             events.push(start);
+        }
+
+        // Signals this user sent from gpuviewer (here or from another gpuviewer process):
+        // the exit they cause is narrated with them.
+        if let Some(dir) = &self.signal_dir {
+            for n in gpuviewer_ipc::signals::read(dir, now_wall) {
+                self.event_engine
+                    .note_signal(n.pid, n.start_ms, &n.sig, n.ts_ms);
+            }
         }
 
         for (di, (bi, id, info)) in self.devices.iter().enumerate() {

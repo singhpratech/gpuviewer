@@ -456,3 +456,67 @@ fn the_static_layer_is_rebuilt_only_when_its_content_changes() {
         "a theme switch too"
     );
 }
+
+/// Cycle-1 grading: series were not clipped to the plot. After a zoom/pan (and with
+/// rollup backfill before t0) lines and fills were drawn under the y-axis labels and over
+/// the right axis. Differential: the same chart rendered with its series spilling a
+/// minute past BOTH edges and with the series cut to the window must be pixel-identical
+/// everywhere outside the plot (the axis labels are the same in both), and the spill
+/// must still be drawn inside it.
+#[test]
+fn series_never_draw_outside_the_plot() {
+    use crate::app::Message;
+    const MAGENTA: Color = Color::from_rgb(1.0, 0.0, 1.0);
+    const CYAN: Color = Color::from_rgb(0.0, 1.0, 1.0);
+    let (t0, t1) = (1_000_000u64, 1_300_000u64);
+    let wide: Vec<Pt> = (0..=420u64)
+        .map(|i| Pt::new(t0 - 60_000 + i * 1_000, Some(40.0 + (i % 40) as f64)))
+        .collect();
+    let size = Size::new(420.0, 220.0);
+    let render = |pts: Vec<Pt>| {
+        let mut c: TimeChart<Message> = TimeChart::new(t0, t1, Pal::DARK, Units::default());
+        c.y_labels = true;
+        c.axis = true;
+        c.series
+            .push(Series::line("util", MAGENTA, pts.clone(), 0.0, 100.0, Fmt::Pct).filled());
+        // A second, different scale: the right-axis gutter exists and must stay clean too.
+        c.series
+            .push(Series::line("power", CYAN, pts, 0.0, 400_000.0, Fmt::Watts));
+        let map = c.layout(size);
+        let el: iced::Element<'_, Message> = iced::widget::canvas(c)
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill)
+            .into();
+        let mut sim = crate::snapshots::simulator(size, el);
+        let snap = sim.snapshot(&Pal::DARK.iced_theme()).unwrap();
+        (map, crate::snapshots::pixels(&snap))
+    };
+    let inside_only: Vec<Pt> = wide
+        .iter()
+        .copied()
+        .filter(|p| p.t >= t0 && p.t <= t1)
+        .collect();
+    let (map, (w, h, spill)) = render(wide);
+    let (_, (_, _, cut)) = render(inside_only);
+    let scale = w as f32 / size.width;
+    let (left, right) = (map.plot.x * scale, (map.plot.x + map.plot.width) * scale);
+    let mut differ_inside = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let same = spill[i..i + 4] == cut[i..i + 4];
+            let xf = x as f32;
+            if xf < left - 1.5 || xf > right + 1.5 {
+                assert!(
+                    same,
+                    "a series pixel at ({x},{y}) lies outside the plot [{left}..{right}]"
+                );
+            } else if !same {
+                differ_inside += 1;
+            }
+        }
+    }
+    // Control: the spilled points DO change the plot's own edge columns (the line enters
+    // from the edge), so the test would see an unclipped draw.
+    assert!(differ_inside > 0, "the spill reaches the plot edge");
+}

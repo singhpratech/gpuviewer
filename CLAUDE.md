@@ -12,7 +12,9 @@ or workflow that commits must be given this rule verbatim in its prompt.
 
 ## What this project is
 
-**gpuviewer** — "the GPU flight recorder": a cross-vendor GPU monitor whose differentiator is
+**gpuviewer** — "the GPU task manager that remembers what happened and tells you why"
+(`gpuviewer_ipc::TAGLINE`, every `--help`'s first line and the deb/rpm descriptions;
+"flight recorder" is the internal name of the wedge, not the tagline): a cross-vendor GPU monitor whose differentiator is
 **persistent history + narrated events** (throttle onset with cause, VRAM→OOM trend with ETA,
 process lifecycle, training idle gaps), not live gauges. The wedge is the replayable timeline:
 "scroll back to 02:14 and see why the run stalled." Read `docs/research/04-synthesis.md` first —
@@ -166,7 +168,12 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
 `app/{keys,shortcuts,feed,update,loaders}.rs`, `view/dashboard/{render,readings,tracks}.rs`,
 `chart/program.rs`. Module PATHS did not change (`apple::parse`, `collector::scale`, …).
 
-- `crates/core` — model (`model.rs`), `GpuBackend` trait + registry (`backend.rs`), event
+- `crates/core` — model (`model.rs`), `GpuBackend` trait + registry (`backend.rs`; a
+  vendor that simply is not here is `BackendError::NoDevices` and stays silent at launch
+  — only real failures print, via `launch_warnings` — while `doctor` lists both),
+  `text.rs` (`printable`/`printable_text`: every human text sink — report, doctor,
+  `--once` — strips C0/C1 controls and bidi overrides from recorded strings, since a
+  `.gpvr` is untrusted), event
   derivation (`events.rs`), mock simulation (`mock.rs`), host CPU/RAM (`host.rs` —
   `HostSampler` takes a root dir; Linux `/proc/stat` CPU% (None on the first sample) and
   MemTotal−MemAvailable; other OSes None — note a `--mock` session still reads the REAL
@@ -199,7 +206,10 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   (`$XDG_RUNTIME_DIR/gpuviewer` else `<tmp>/gpuviewer-<uid>`), `prepare_private_dir` (0700;
   refuses a foreign-owned or non-directory path, tightens our own), `open_private_file`
   (`Access::{Lock,Replace,Read}` — O_NOFOLLOW, 0600, owner check, truncate only after the
-  check), `euid`/`peer_uid` (unix), the Windows SID owner check, and the `Hello` handshake.
+  check), `euid`/`peer_uid` (unix), the Windows SID owner check, the `Hello` handshake,
+  and `signals` — the private note (`<state_dir>/signals/`, 10 min TTL) that the TUI/GUI
+  write after delivering a signal, so the collector's `EventEngine::note_signal` can say
+  "process exited — after you sent SIGTERM from gpuviewer" (start time must match).
 - `crates/history` — `DeviceHistory` ring + `HistoryStore` (events log), plus the shipped
   SQLite tier: `SqliteStore` (`store.rs` — 10s/1m rollups, event log, WAL, retention, `.gpvr`
   export) and `Recorder` (folds frames into buckets; deliberately swallows store errors so a
@@ -339,7 +349,8 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   device energy while attached, recently-exited list capped at 50 — fed by the collector
   beside `Shared::processes`), `proc_view.rs` (process pane state: identity-keyed
   selection, sort + `R` reverse (None still last), `T` ppid tree (`tree_order`, live only),
-  filter, exited/all-GPUs toggles, popup, row building), `K` → confirm → SIGTERM/SIGKILL
+  filter, exited/all-GPUs toggles, popup, row building), `K` → confirm → `i` SIGINT
+  (unix) / `y` SIGTERM / `K` SIGKILL — refused for `--mock` rows (nothing real to end) —
   through `gpuviewer_core::proc_signal::send(pid, expected_start_ms, Sig)` (shared with the
   GUI; refuses pid ≤1/self, a recycled pid (start time no longer matches the row) and any
   process whose REAL owner is not us — even as root/admin; Linux pins the target with a

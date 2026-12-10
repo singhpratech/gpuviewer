@@ -7,8 +7,10 @@
 # $GPUVIEWER_VERSION) -> download the matching artifact AND its SHA256SUMS file ->
 # verify the checksum -> install the binaries into the bin dir (`gpuviewer`, plus
 # `gpuviewer-gui` and `gpuviewer-tray` from 0.3 on) -> tell you if that dir is not on
-# PATH. Nothing else: no sudo, no root, no config files, no launcher entries, no
-# shell-profile edits behind your back.
+# PATH. On Linux it also installs per-user launcher entries (.desktop files) and icons
+# under $XDG_DATA_HOME (default ~/.local/share) so the desktop app appears in your
+# menu — opt out with GPUVIEWER_NO_DESKTOP=1. Nothing else: no sudo, no root, no config
+# files, no shell-profile edits behind your back.
 #
 # Environment overrides:
 #   GPUVIEWER_VERSION   install this tag (e.g. v0.1.0) instead of the latest release

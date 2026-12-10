@@ -36,7 +36,11 @@ fn i915_enumeration_and_static_info() {
     // gt_RP0_freq_mhz (2400) is the hardware max — NOT the gt_max_freq_mhz user cap,
     // which this fixture deliberately sets lower (2000) so reading the wrong file fails.
     assert_eq!(info.max_sm_clock_mhz, Some(2400));
-    assert_eq!(info.driver_version, None);
+    // In-tree driver: the kernel release, labeled with the dialect.
+    assert_eq!(
+        info.driver_version.as_deref(),
+        Some("i915 (in-tree, kernel 6.8.0-40-generic)")
+    );
     // The fixture root has no proc/self/status, so privilege is unknown → the backend
     // must claim incompleteness rather than overpromise.
     assert_eq!(
@@ -1123,11 +1127,11 @@ fn igpu_minimal_everything_optional_is_none() {
 
 #[test]
 fn no_intel_devices_is_a_clean_unavailable() {
-    // The fixtures directory itself has no sys/class/drm — init must report Unavailable,
-    // which the registry treats as a normal skipped backend.
+    // The fixtures directory itself has no sys/class/drm — init must report NoDevices
+    // (no device of this vendor here), which the registry treats as a normal, QUIET skip.
     match IntelBackend::with_root(fixture("")) {
-        Err(e) => assert!(matches!(e, BackendError::Unavailable(_))),
-        Ok(_) => panic!("expected Unavailable for a tree without sys/class/drm"),
+        Err(e) => assert!(matches!(e, BackendError::NoDevices(_))),
+        Ok(_) => panic!("expected NoDevices for a tree without sys/class/drm"),
     }
 }
 

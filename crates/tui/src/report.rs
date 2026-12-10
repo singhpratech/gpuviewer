@@ -51,9 +51,12 @@ pub(super) fn run_report(args: ReportArgs) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("cannot open {} read-only: {e}", path.display()))?;
 
     let report = if args.json {
+        // serde escapes every control character in a string (`\u001b`).
         build_report_json(&store, from, to)?
     } else {
-        build_report(&store, from, to)?
+        // Titles and device names come from the file — a shared `.gpvr` is untrusted, and
+        // an ESC in it must never reach the reader's terminal.
+        gpuviewer_core::printable_text(&build_report(&store, from, to)?).into_owned()
     };
     emit(&report);
     Ok(())
@@ -71,7 +74,8 @@ pub(super) struct ReportDevice {
     pub(super) util_avg_pct: Option<f32>,
     pub(super) util_max_pct: Option<f32>,
     pub(super) temp_max_c: Option<f32>,
-    /// Peak of the per-bucket average memory used, bytes (same as the text digest).
+    /// Peak memory used over the window, bytes: the max of every bucket's MAX (a peak,
+    /// never a peak of averages — that understated a short spike).
     pub(super) mem_max_bytes: Option<u64>,
     /// Rollup buckets in which at least one frame observed throttling. `null` when NO
     /// bucket in the window could observe the throttle bitmask at all (WDDM, Apple, a
@@ -222,10 +226,10 @@ pub(super) fn build_report_json(store: &SqliteStore, from: u64, to: u64) -> Resu
             id: d.device_id.clone(),
             name: d.name.clone(),
             has_samples: !rows.is_empty(),
-            util_avg_pct: mean(rows.iter().filter_map(|r| r.util_avg)),
+            util_avg_pct: util_mean(&rows),
             util_max_pct: rows.iter().filter_map(|r| r.util_max).fold(None, fmax),
             temp_max_c: rows.iter().filter_map(|r| r.temp_max_c).fold(None, fmax),
-            mem_max_bytes: rows.iter().filter_map(|r| r.mem_avg).max(),
+            mem_max_bytes: mem_peak(&rows),
             throttle_buckets: throttle_summary(&rows).0,
             throttle_observed_buckets: throttle_summary(&rows).1,
         });
@@ -309,10 +313,10 @@ pub(super) fn build_report(store: &SqliteStore, from: u64, to: u64) -> Result<St
             out.push_str(&format!("{short} ({}): no samples in window\n", d.name));
             continue;
         }
-        let util_avg = mean(rows.iter().filter_map(|r| r.util_avg));
+        let util_avg = util_mean(&rows);
         let util_max = rows.iter().filter_map(|r| r.util_max).fold(None, fmax);
         let temp_max = rows.iter().filter_map(|r| r.temp_max_c).fold(None, fmax);
-        let mem_max = rows.iter().filter_map(|r| r.mem_avg).max();
+        let mem_max = mem_peak(&rows);
         // `throttle_n` counts throttled raw samples WITHIN one bucket; summing it across
         // rows would report sample counts under a "buckets" label (5x off at 1Hz/10s).
         // Count buckets that saw any throttling, which is what the label promises — and
@@ -385,14 +389,25 @@ pub(super) fn device_labels(
         .collect()
 }
 
-pub(super) fn mean(it: impl Iterator<Item = f32>) -> Option<f32> {
-    let mut sum = 0.0f64;
-    let mut n = 0u32;
-    for v in it {
-        sum += v as f64;
-        n += 1;
+/// The window's mean utilization: each bucket's average weighted by its frame count `n`.
+/// An unweighted mean of bucket averages lets a 1-frame partial bucket (a session's
+/// first or last seconds) count as much as a full one — on a real session it printed 42%
+/// against a true 55.7%. A bucket with `n == 0` (never written) weighs nothing.
+pub(super) fn util_mean(rows: &[gpuviewer_history::SampleRollup]) -> Option<f32> {
+    let (mut sum, mut n) = (0.0f64, 0u64);
+    for r in rows {
+        if let Some(avg) = r.util_avg.filter(|v| v.is_finite()) {
+            sum += avg as f64 * r.n as f64;
+            n += r.n as u64;
+        }
     }
     (n > 0).then(|| (sum / n as f64) as f32)
+}
+
+/// Peak memory used over the window: the max of the buckets' maxima, falling back to a
+/// bucket's average only where its max was never recorded.
+pub(super) fn mem_peak(rows: &[gpuviewer_history::SampleRollup]) -> Option<u64> {
+    rows.iter().filter_map(|r| r.mem_max.or(r.mem_avg)).max()
 }
 
 /// `Option`-aware float max for `fold`.

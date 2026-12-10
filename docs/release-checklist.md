@@ -345,3 +345,32 @@ desktop can show.
   by hand from the tap's Actions tab to skip the wait) installs all three and `brew test`
   passes;
   a browser-downloaded archive runs after `xattr -dr com.apple.quarantine .`.
+
+## Release and launch (in this order — each gates the next)
+
+The launch drafts in `docs/launch/` link the README screenshots and the release page
+through `main`, so nothing is posted until every box above it is ticked.
+
+- [ ] **CI green on the release SHA** — `ci.yml` passed on all three legs (ubuntu,
+  windows, macos-15) including launch-smoke, the per-target test floors, `msrv` and
+  `package`, AND `deep-checks.yml` ran once on it by `workflow_dispatch` (fuzz, Miri,
+  ASan). Link both runs in the release PR.
+- [ ] **Release dry run** — `gh workflow run release.yml -f version=<ver> --ref <branch>`
+  is green: every asset built, packaged and verified (Linux, macOS and Windows jobs each
+  run `verify-release-assets.sh --only-present` on their own assets).
+- [ ] **Merge to main** — the README/site screenshots and docs resolve through `main`.
+- [ ] **Tag** `v<ver>` on the merge commit; `release.yml` builds the draft and
+  `verify-assets` re-verifies it; publish the draft (its notes carry the CHANGELOG
+  section for the tag plus the install/signing notes).
+- [ ] **crates.io** — publish in order: `gpuviewer-core` → `gpuviewer-history` →
+  `gpuviewer-ipc` → `gpuviewer-tui`, `gpuviewer-gui`, `gpuviewer-tray`; then
+  `cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray` on a clean machine.
+- [ ] **Homebrew** — the tap's `bump.yml` moved the formula (dispatch it by hand to skip
+  the daily wait) and its `test.yml` passed; `brew install singhpratech/tap/gpuviewer`.
+- [ ] **Repository metadata** — description = the tagline
+  (`gh repo edit --description "…"`), topics include `gpu`, `gui`, `iced`, `tui`,
+  `monitoring`; the `hardware-report` issue label exists (`gh label create
+  hardware-report`) so the hardware-report template's reports are filterable.
+- [ ] **Launch** — post the drafts in `docs/launch/` (README.md there says where and in
+  which order), after re-reading each against the release: every number and claim must
+  still be true at the tagged SHA.

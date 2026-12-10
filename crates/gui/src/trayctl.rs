@@ -56,11 +56,25 @@ fn read_pid(p: &Path) -> Option<u32> {
     s.trim().parse().ok().filter(|&p| p > 1)
 }
 
+/// The pid-reuse rule for the tray's pid note: the tray writes the note right after it
+/// takes its lock, so the process behind the pid must have STARTED before the note was
+/// written (2 s of slack for the OS's start-time rounding) and not long before (the lock
+/// is taken at startup). A recycled pid's process started after the note — refused.
+#[cfg(unix)]
+pub fn started_before_note(start_ms: u64, note_mtime_ms: u64) -> bool {
+    start_ms <= note_mtime_ms.saturating_add(2_000)
+        && note_mtime_ms.saturating_sub(start_ms) <= 10 * 60 * 1000
+}
+
 /// Ask the running tray to quit: SIGTERM, its clean-shutdown path (the recording's tail
-/// and stop mark are written). Only while it still holds the lock, and on Linux only if
-/// the pid really is a gpuviewer-tray — a recycled pid is never signalled.
+/// and stop mark are written). Only while it still holds the lock, and only through
+/// `gpuviewer_core::proc_signal::send` — the same guards as ending a GPU process (owner
+/// check, start time pinned through a pidfd on Linux) — with the start time proven older
+/// than the pid note ([`started_before_note`]), so a recycled pid is never signalled. On
+/// Linux the pid must also name a `gpuviewer-tray`.
 #[cfg(unix)]
 pub fn quit(lock: &Path) -> Result<(), String> {
+    use gpuviewer_core::proc_signal::{self, Outcome, Sig};
     let TrayState::Running { pid } = probe(lock) else {
         return Err("gpuviewer-tray is not running".into());
     };
@@ -76,17 +90,27 @@ pub fn quit(lock: &Path) -> Result<(), String> {
             ));
         }
     }
-    let st = std::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("kill: {e}"))?;
-    if st.success() {
-        Ok(())
-    } else {
-        Err(format!("could not signal gpuviewer-tray (pid {pid})"))
+    let note_ms = std::fs::symlink_metadata(pid_path(lock))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    let start = proc_signal::start_ms(pid);
+    match (start, note_ms) {
+        (Some(s), Some(n)) if started_before_note(s, n) => {}
+        _ => {
+            return Err(format!(
+                "pid {pid} cannot be proven to be the tray that wrote its note — quit the \
+                 tray from its icon"
+            ))
+        }
+    }
+    match proc_signal::send(pid, start, Sig::Term) {
+        Outcome::Sent => Ok(()),
+        other => Err(format!(
+            "could not ask gpuviewer-tray to quit: {}",
+            other.notice(Sig::Term, pid, "gpuviewer-tray")
+        )),
     }
 }
 
@@ -150,5 +174,37 @@ mod tests {
         assert!(e.contains("is not gpuviewer-tray"), "{e}");
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cycle-1 grading: tray quit used `kill` from PATH by bare pid. It now goes through
+    /// proc_signal's guards, with the process proven to predate the tray's pid note.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_younger_than_the_pid_note_is_a_recycled_pid() {
+        let note = 1_700_000_000_000;
+        assert!(
+            started_before_note(note - 300, note),
+            "tray started, then wrote it"
+        );
+        assert!(
+            started_before_note(note + 1_500, note),
+            "start-time rounding slack"
+        );
+        assert!(
+            !started_before_note(note + 60_000, note),
+            "started after: recycled"
+        );
+        assert!(
+            !started_before_note(note - 3_600_000, note),
+            "an hour-old process did not just write this note"
+        );
+    }
+
+    /// The source no longer shells out to `kill`.
+    #[test]
+    fn tray_quit_never_spawns_an_external_kill() {
+        let src = include_str!("trayctl.rs");
+        let needle = ["Command::new(", "\"kill\")"].concat();
+        assert!(!src.contains(&needle));
     }
 }

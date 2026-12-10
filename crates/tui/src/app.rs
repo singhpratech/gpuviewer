@@ -604,16 +604,29 @@ impl App {
         if self.setup.is_some() {
             return self.handle_key_setup(code);
         }
-        // The signal confirm step consumes the very next key: only `y`/`K` act.
+        // The signal confirm step consumes the very next key: only `i`/`y`/`K` act (`i`
+        // = SIGINT, unix only — Windows has nothing gentler than TerminateProcess).
         if let Some(c) = self.signal_confirm.take() {
             let sig = match code {
+                KeyCode::Char('i') if !cfg!(windows) => Some(gpuviewer_core::proc_signal::Sig::Int),
                 KeyCode::Char('y') => Some(gpuviewer_core::proc_signal::Sig::Term),
                 KeyCode::Char('K') => Some(gpuviewer_core::proc_signal::Sig::Kill),
                 _ => None,
             };
             self.notice = Some(match sig {
-                Some(sig) => gpuviewer_core::proc_signal::send(c.pid, c.start_ms, sig)
-                    .notice(sig, c.pid, &c.name),
+                Some(sig) => {
+                    let out = gpuviewer_core::proc_signal::send(c.pid, c.start_ms, sig);
+                    if out == gpuviewer_core::proc_signal::Outcome::Sent {
+                        // The collector (this one, or the tray's) narrates the exit
+                        // with it — the why survives into the recording.
+                        gpuviewer_ipc::signals::record_sent(
+                            c.pid,
+                            c.start_ms,
+                            sig.delivered_name(),
+                        );
+                    }
+                    out.notice(sig, c.pid, &c.name)
+                }
                 None => "cancelled — nothing sent".into(),
             });
             return KeyOutcome::Continue;

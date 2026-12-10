@@ -42,6 +42,10 @@ pub mod win;
 /// but a both-programs-must-agree one, so it lives with the rest of that contract).
 pub mod config;
 
+/// "This user ended pid N with SIGTERM from gpuviewer": notes from the process that sends
+/// a signal to the collector that narrates the exit.
+pub mod signals;
+
 /// The one-sentence identity every gpuviewer program leads its `--help` with (a test in
 /// each binary pins it): what it is AND the differentiator — it keeps the history and
 /// narrates the cause, with evidence.

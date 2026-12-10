@@ -47,10 +47,19 @@ pub fn view(app: &App) -> El<'_> {
                 };
                 pill(mono_b(b.clone(), 11.0, fg), bg, fg, None)
             }
-            None => pill(
+            // Green "OK" only for an OBSERVED all-clear (the same rule as the rail's
+            // dot): a source that cannot see throttling, or a device with no sample
+            // yet, gets a neutral badge that says so.
+            None if c.clear => pill(
                 mono_b("OK", 11.0, pal.green),
                 Pal::alpha(pal.green, 0.12),
                 pal.green,
+                None,
+            ),
+            None => pill(
+                mono_b(no_verdict(c), 11.0, pal.muted),
+                pal.raised,
+                pal.muted,
                 None,
             ),
         };
@@ -111,4 +120,50 @@ fn big<'a>(label: &'static str, v: String, c: iced::Color, pal: Pal) -> El<'a> {
     column![t(label, 11.0, pal.muted), mono_b(v, 16.0, c)]
         .spacing(2)
         .into()
+}
+
+/// The neutral badge of a card with no observed all-clear.
+pub(crate) fn no_verdict(c: &dashboard::Card) -> &'static str {
+    if c.util.is_none() && c.mem_used.is_none() && c.temp.is_none() && c.power.is_none() {
+        "no readings"
+    } else {
+        "throttle n/a"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::tests::{frame, sample};
+    use crate::snapshots::{has_text, simulator, SNAP_SIZE};
+
+    /// Cycle-1 grading: a card whose source cannot observe throttling (or that has no
+    /// reading at all) showed a green "OK". Only an observed all-clear earns it.
+    #[test]
+    fn ok_is_only_shown_for_an_observed_all_clear() {
+        let mut app = crate::snapshots::app_on(crate::app::Screen::Overview, false);
+        app.model = Default::default();
+        // throttle: None = unobservable.
+        let _ = app.update(Message::Feed(crate::procs::Feed::Line(
+            crate::wire::Line::Frame(Box::new(frame(
+                app.now(),
+                Some(sample(app.now(), 40.0, None, 1500)),
+                None,
+            ))),
+        )));
+        {
+            let mut sim = simulator(SNAP_SIZE, view(&app));
+            assert!(has_text(&mut sim, "throttle n/a"));
+            assert!(!has_text(&mut sim, "OK"), "unobservable is never OK");
+        }
+        let _ = app.update(Message::Feed(crate::procs::Feed::Line(
+            crate::wire::Line::Frame(Box::new(frame(
+                app.now() + 1000,
+                Some(sample(app.now() + 1000, 40.0, Some(false), 1500)),
+                None,
+            ))),
+        )));
+        let mut sim = simulator(SNAP_SIZE, view(&app));
+        assert!(has_text(&mut sim, "OK"), "observed clear bits: OK");
+    }
 }

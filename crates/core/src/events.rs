@@ -132,6 +132,8 @@ const IDLE_ACTIVE_UTIL_PCT: f32 = 50.0;
 const IDLE_ACTIVE_MIN_MS: u64 = 30_000;
 const IDLE_GAP_UTIL_PCT: f32 = 10.0;
 const IDLE_GAP_MIN_MS: u64 = 10_000;
+/// How long a signal sent from gpuviewer stays attributable to a later exit of that pid.
+pub const SIGNAL_NOTE_TTL_MS: u64 = 10 * 60 * 1000;
 const IDLE_HOLDER_MIN_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Hang-suspicion thresholds. The most confidently-wrong-prone inference in the product, so
@@ -169,6 +171,11 @@ struct DevState {
     throttle_since: Option<u64>,
     /// Clock just before throttling began, for the "2520→1815 MHz" narration.
     pre_throttle_clock: Option<u32>,
+    /// Highest SM clock seen from the tick before the episode through its last throttled
+    /// tick: the "recovered" baseline. The pre-throttle clock alone is the IDLE clock
+    /// whenever the throttle began on the first loaded tick (the normal power-cap
+    /// pattern), and "recovered to 210 MHz" off that was a false fact.
+    throttle_peak_clock: Option<u32>,
     vram_window: VecDeque<(u64, u64)>,
     last_pressure_evt: Option<u64>,
     /// Last OBSERVED enforced power limit — a blind tick (`None`) keeps the previous value,
@@ -258,6 +265,13 @@ struct Spillover {
 #[derive(Default)]
 pub struct EventEngine {
     state: HashMap<DeviceId, DevState>,
+    /// Signals this user sent from gpuviewer (TUI `K`, GUI actions), keyed by pid:
+    /// `(start time the row showed, signal name, sent at)`. A matching exit is narrated
+    /// with it ([`EventEngine::note_signal`]).
+    signals: HashMap<u32, (Option<u64>, String, u64)>,
+    /// `(pid, sent at)` of notes already used: notes are re-read from disk every tick
+    /// until they expire, and one must never attribute a SECOND exit (a recycled pid).
+    signals_used: Vec<(u32, u64)>,
     short_names: HashMap<DeviceId, String>,
     /// Per-device PCIe maxima (device ∧ slot) — the baseline for the degraded-link check.
     pcie_max: HashMap<DeviceId, (u32, u32)>,
@@ -289,6 +303,19 @@ impl EventEngine {
         }
     }
 
+    /// A signal was delivered to `pid` from gpuviewer (by this process or another of the
+    /// same user — see `gpuviewer_ipc::signals`). If that pid leaves a GPU within
+    /// [`SIGNAL_NOTE_TTL_MS`], its `process_exited` says so: the why of an exit gpuviewer
+    /// itself caused must survive into the recording, not just a transient footer line.
+    /// A note whose start time disagrees with the exiting process's is a different
+    /// process (pid reuse) and is never used.
+    pub fn note_signal(&mut self, pid: u32, start_ms: Option<u64>, sig: &str, ts_ms: u64) {
+        if self.signals_used.contains(&(pid, ts_ms)) {
+            return;
+        }
+        self.signals.insert(pid, (start_ms, sig.to_string(), ts_ms));
+    }
+
     fn short(&self, id: &DeviceId) -> String {
         self.short_names
             .get(id)
@@ -318,6 +345,11 @@ impl EventEngine {
     ) -> Vec<Event> {
         let name = self.short(device);
         let pcie_max = self.pcie_max.get(device).copied();
+        let signals = &mut self.signals;
+        signals.retain(|_, (_, _, ts)| sample.ts_ms.saturating_sub(*ts) <= SIGNAL_NOTE_TTL_MS);
+        self.signals_used
+            .retain(|(_, ts)| sample.ts_ms.saturating_sub(*ts) <= 2 * SIGNAL_NOTE_TTL_MS);
+        let before: Vec<(u32, u64)> = signals.iter().map(|(p, (_, _, t))| (*p, *t)).collect();
         let st = self.state.entry(device.clone()).or_default();
         let mut out = Vec::new();
 
@@ -328,7 +360,15 @@ impl EventEngine {
                 // so the newness diff that opens a spillover window sees this tick's
                 // arrivals.
                 spillover_events(st, device, &name, sample, processes, &mut out);
-                process_events(st, device, &name, sample.ts_ms, processes, &mut out);
+                process_events(
+                    st,
+                    device,
+                    &name,
+                    sample.ts_ms,
+                    processes,
+                    signals,
+                    &mut out,
+                );
                 // After process_events, so holder tracking sees this tick's process list.
                 hang_events(st, device, &name, sample, &mut out);
                 // After hang_events, so a hang that just fired can suppress the gap it
@@ -351,6 +391,13 @@ impl EventEngine {
                 // slower route.
             }
         }
+        // Notes consumed this tick are remembered, so a re-read never re-arms them.
+        for k in before {
+            if !self.signals.contains_key(&k.0) {
+                self.signals_used.push(k);
+            }
+        }
+        let st = self.state.get_mut(device).expect("inserted above");
         vram_pressure_events(st, device, &name, sample, mem_total, &mut out);
         // State-change facts and the link inference ride last: they read only the device
         // sample, so their position cannot disturb the load-bearing order above.
@@ -378,6 +425,7 @@ fn throttle_events(
     let Some(throttle) = sample.throttle else {
         st.throttle_since = None;
         st.pre_throttle_clock = None;
+        st.throttle_peak_clock = None;
         return;
     };
     let prev_any = st
@@ -392,6 +440,7 @@ fn throttle_events(
         let labels = throttle.labels().join(", ");
         let pre_clock = st.prev.as_ref().and_then(|p| p.sm_clock_mhz);
         st.pre_throttle_clock = pre_clock;
+        st.throttle_peak_clock = pre_clock.max(sample.sm_clock_mhz);
         st.throttle_since = Some(sample.ts_ms);
 
         let clocks = match (pre_clock, sample.sm_clock_mhz) {
@@ -412,19 +461,34 @@ fn throttle_events(
             title: format!("{name} began throttling ({labels}){clocks}"),
             evidence: format!("throttle bits: [{labels}]{temp_part}"),
         });
+    } else if prev_any && now_any {
+        st.throttle_peak_clock = st.throttle_peak_clock.max(sample.sm_clock_mhz);
     } else if prev_any && !now_any {
         let dur = st
             .throttle_since
             .take()
             .map(|t0| format!(" after {}", fmt_dur_ms(sample.ts_ms.saturating_sub(t0))))
             .unwrap_or_default();
-        // Only claim "recovered" when clocks are actually back near pre-throttle levels;
-        // a throttle that ends because the GPU went idle is not a recovery.
-        let clocks = match (st.pre_throttle_clock.take(), sample.sm_clock_mhz) {
-            (Some(a), Some(b)) if b as f64 >= a as f64 * 0.9 => {
-                format!("; clocks recovered to {b} MHz")
+        // "Recovered" is a claim about performance coming back: only while the GPU is
+        // still loaded, and only against the episode's PEAK clock (pre-throttle or in-
+        // episode, whichever is higher) — never the pre-load idle clock. A throttle that
+        // ends because the GPU went idle is not a recovery; it is stated as it is.
+        let pre = st.pre_throttle_clock.take();
+        let peak = st.throttle_peak_clock.take();
+        let loaded = sample.util_pct.is_some_and(|u| u >= IDLE_ACTIVE_UTIL_PCT);
+        let clocks = match (peak, sample.sm_clock_mhz) {
+            (Some(a), Some(b)) if loaded && b as f64 >= a as f64 * 0.9 => {
+                format!("; clocks recovered to {b} MHz under load")
             }
-            (Some(a), Some(b)) => format!("; clocks now {b} MHz ({a} MHz pre-throttle)"),
+            (Some(_), Some(b)) if !loaded => match sample.util_pct {
+                Some(u) => format!("; clocks now {b} MHz with the GPU idle ({u:.0}% util)"),
+                None => format!("; clocks now {b} MHz (util unobserved)"),
+            },
+            (Some(a), Some(b)) => format!(
+                "; clocks now {b} MHz ({} MHz at the episode's peak)",
+                a.max(pre.unwrap_or(0))
+            ),
+            (None, Some(b)) => format!("; clocks now {b} MHz"),
             _ => String::new(),
         };
         out.push(Event {
@@ -445,6 +509,7 @@ fn process_events(
     name: &str,
     ts_ms: u64,
     processes: &[ProcessSample],
+    signals: &mut HashMap<u32, (Option<u64>, String, u64)>,
     out: &mut Vec<Event>,
 ) {
     let now: HashMap<u32, &ProcessSample> = processes.iter().map(|p| (p.pid, p)).collect();
@@ -475,26 +540,97 @@ fn process_events(
             .filter(|p| !now.contains_key(&p.pid))
             .cloned()
             .collect();
+        let mut stalled_out = false;
+        // Holders that stay attached: a stall is narrated on the exit of the LAST one.
+        let remaining_holders = st
+            .idle_gap
+            .as_ref()
+            .map(|g| g.holders.keys().filter(|pid| now.contains_key(pid)).count());
         for p in gone {
             let freed = p
                 .mem_bytes
                 .map(|b| format!(", freeing {}", fmt_bytes(b)))
                 .unwrap_or_default();
+            let mut title = format!("{} (pid {}) left {name}{freed}", p.name, p.pid);
+            let mut evidence = format!(
+                "pid {} no longer in process list; last seen holding {}",
+                p.pid,
+                p.mem_bytes
+                    .map(fmt_bytes)
+                    .unwrap_or_else(|| "unknown memory".into())
+            );
+            // Sent from gpuviewer? A fact: the signal was delivered, then the pid left.
+            // Only the SAME process (start time agrees, when both are known).
+            if let Some((start, sig, sent)) = signals.get(&p.pid).cloned() {
+                let same = match (start, p.start_ms) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                if same && sent <= ts_ms.saturating_add(5_000) {
+                    signals.remove(&p.pid);
+                    title.push_str(&format!(" — after you sent {sig} from gpuviewer"));
+                    evidence.push_str(&format!(
+                        "; {sig} was delivered from gpuviewer {} before it left",
+                        fmt_dur_ms(ts_ms.saturating_sub(sent))
+                    ));
+                }
+            }
+            // A stall that ended with the job dying: the gap never "recovers", so
+            // idle_gap_events would drop it silently along with the holder (a real run:
+            // 25 s at 0% with a 1.2 GiB holder after 45 s at 100%, then the exit, narrated
+            // only "left GPU0"). When the LAST qualifying holder of an open, long-enough
+            // gap exits, the gap is narrated HERE — as its own Likely idle_gap ending at
+            // the exit — and consumed, so it can never be narrated twice. The exit itself
+            // stays a plain fact.
+            if let Some(gap) = st.idle_gap.as_ref() {
+                let dur_ms = ts_ms.saturating_sub(gap.start_ms);
+                if gap.holders.contains_key(&p.pid)
+                    && remaining_holders == Some(0)
+                    && dur_ms >= IDLE_GAP_MIN_MS
+                    && !gap.hang_narrated
+                {
+                    let mean = gap.util_sum / gap.util_n.max(1) as f64;
+                    let dur = fmt_dur_ms(dur_ms);
+                    out.push(Event {
+                        ts_ms,
+                        device: device.clone(),
+                        kind: EventKind::IdleGap,
+                        severity: Severity::Info,
+                        confidence: Confidence::Likely,
+                        title: format!(
+                            "{name} sat idle {dur} while {} (pid {}) stayed attached, then it \
+                             exited — likely a stall before the job ended",
+                            p.name, p.pid
+                        ),
+                        evidence: format!(
+                            "util {:.0}% → mean {mean:.1}% over {dur} ({}..{ts_ms} ms); {} \
+                             (pid {}) held {} for the whole gap and left without the device \
+                             recovering",
+                            gap.pre_util_pct,
+                            gap.start_ms,
+                            p.name,
+                            p.pid,
+                            fmt_bytes(gap.holders[&p.pid].1),
+                        ),
+                    });
+                    stalled_out = true;
+                }
+            }
             out.push(Event {
                 ts_ms,
                 device: device.clone(),
                 kind: EventKind::ProcessExited,
                 severity: Severity::Info,
                 confidence: Confidence::Fact,
-                title: format!("{} (pid {}) left {name}{freed}", p.name, p.pid),
-                evidence: format!(
-                    "pid {} no longer in process list; last seen holding {}",
-                    p.pid,
-                    p.mem_bytes
-                        .map(fmt_bytes)
-                        .unwrap_or_else(|| "unknown memory".into())
-                ),
+                title,
+                evidence,
             });
+        }
+        if stalled_out {
+            // Narrated; the gap is over (its holders are gone), and the next one must be
+            // re-earned by sustained work.
+            st.idle_gap = None;
+            st.idle_eligible = false;
         }
     }
     st.seen_first_procs = true;

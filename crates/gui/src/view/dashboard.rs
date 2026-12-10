@@ -29,7 +29,7 @@ pub use tracks::*;
 mod readings;
 pub(crate) use readings::*;
 
-mod render;
+pub(crate) mod render;
 pub use render::*;
 
 /// Rail widths (the mockup's 244 px cards and 64 px chips).
@@ -214,6 +214,13 @@ pub fn live(app: &App) -> Dash {
                     .rows
                     .iter()
                     .filter(|r| r.bucket_ms + 10_000 < live_first)
+                    // Only buckets that overlap the window (the cache is keyed by the
+                    // range, not the zoomed/panned span): out-of-window rows drew under
+                    // the axes before the series were clipped.
+                    .filter(|r| {
+                        let w = cache.tier.map_or(10_000, |t| t.width_ms());
+                        r.bucket_ms.saturating_add(w) >= t0 && r.bucket_ms <= t1
+                    })
                     .collect(),
             )
         } else {

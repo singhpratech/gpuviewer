@@ -4,6 +4,28 @@
 
 use super::*;
 
+/// Refuse an existing path that is not a regular file (after following symlinks). SQLite
+/// would open a FIFO and block forever on its first read (`gpuviewer view <fifo>` hung
+/// until killed), and reads a directory or device as a cryptic I/O error. A missing path
+/// passes: the caller's own "no such file" / create logic handles it.
+pub(crate) fn refuse_non_regular(path: &Path) -> Result<(), StoreError> {
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_file() => Err(StoreError::Io {
+            what: "open",
+            path: path.to_path_buf(),
+            error: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                if m.is_dir() {
+                    "is a directory, not a gpuviewer recording"
+                } else {
+                    "is not a regular file (a pipe, socket or device), not a gpuviewer recording"
+                },
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
 impl SqliteStore {
     /// Open (creating if absent) the history database at `path`.
     ///
@@ -39,6 +61,7 @@ impl SqliteStore {
         // here, where it can never reach the corruption machinery below — a future-schema
         // file is healthy, just newer; quarantining (or "migrating") it would BE the
         // history loss the guard exists to prevent.
+        refuse_non_regular(&path)?;
         Self::check_schema_not_newer(&path)?;
 
         // Write-permission guard THIRD, for the same reason: SQLite opens an unwritable
@@ -147,6 +170,7 @@ impl SqliteStore {
         busy_timeout_ms: u32,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
+        refuse_non_regular(&path)?;
         let conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

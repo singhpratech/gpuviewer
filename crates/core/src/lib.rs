@@ -50,6 +50,7 @@ pub mod proc_signal;
 // The vendor readings both front ends show (info panel, GUI chips), formatted once.
 pub mod readings;
 pub mod session;
+pub mod text;
 // Deliberately no target_os fence (unlike the design §9 sketch): the module's
 // counter-instance grammar and aggregation math are pure and their unit tests must run
 // on every OS (design §10 — CI has no GPUs); everything that touches a Windows API is
@@ -58,8 +59,8 @@ pub mod session;
 pub mod wddm;
 
 pub use backend::{
-    all_backends, discover_devices, probe_backends, BackendError, Discovered, DiscoverySkip,
-    GpuBackend, SkippedBackend,
+    all_backends, discover_devices, launch_warnings, probe_backends, probe_backends_detailed,
+    BackendError, Discovered, DiscoverySkip, GpuBackend, SkippedBackend,
 };
 pub use events::{Confidence, Event, EventEngine, EventKind, Severity};
 pub use host::HostSampler;
@@ -71,6 +72,7 @@ pub use model::{
 pub use options::{pcie_throughput_enabled, set_pcie_throughput};
 #[cfg(target_os = "linux")]
 pub use proc_meta::{container_of, parse_cgroup, CpuTracker};
+pub use text::{printable, printable_text};
 
 /// Fixed-seed randomized-input helpers for the parser fuzz tests in every module
 /// (hand-rolled rather than proptest: keeps the dev-dependency set empty and the runs

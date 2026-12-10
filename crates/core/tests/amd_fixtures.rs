@@ -34,7 +34,11 @@ fn rx7900xtx_enumeration_and_static_info() {
     assert_eq!(info.power_limit_mw, Some(339_000));
     // The last pp_dpm_sclk level is the hardware max.
     assert_eq!(info.max_sm_clock_mhz, Some(2890));
-    assert_eq!(info.driver_version, None);
+    // In-tree driver: the kernel release, labeled as such (fixture proc/sys/kernel/osrelease).
+    assert_eq!(
+        info.driver_version.as_deref(),
+        Some("amdgpu (in-tree, kernel 6.8.0-40-generic)")
+    );
     // The temperature comes from the edge-labeled sensor: nothing to qualify.
     assert_eq!(info.source_caveat, None);
     // The fixture root has no proc/self/status, so privilege is unknown → the backend
@@ -1150,11 +1154,11 @@ fn fdinfo_pre_5_19_dialect_is_an_unknown_list_never_an_empty_one() {
 
 #[test]
 fn no_amd_devices_is_a_clean_unavailable() {
-    // The fixtures directory itself has no sys/class/drm — init must report Unavailable,
-    // which the registry treats as a normal skipped backend.
+    // The fixtures directory itself has no sys/class/drm — init must report NoDevices
+    // (no device of this vendor here), which the registry treats as a normal, QUIET skip.
     match AmdBackend::with_root(fixture("")) {
-        Err(e) => assert!(matches!(e, BackendError::Unavailable(_))),
-        Ok(_) => panic!("expected Unavailable for a tree without sys/class/drm"),
+        Err(e) => assert!(matches!(e, BackendError::NoDevices(_))),
+        Ok(_) => panic!("expected NoDevices for a tree without sys/class/drm"),
     }
 }
 
@@ -1508,4 +1512,22 @@ fn slot_link_refuses_apus_and_unwalkable_topologies() {
     assert_eq!(pcie_gen_of("32.0 GT/s PCIe"), Some(5));
     assert_eq!(pcie_gen_of("Unknown"), None);
     assert_eq!(pcie_gen_of("12 GT/s"), None, "no rounding to a neighbour");
+}
+
+/// No osrelease in the root: the driver version is honestly absent, never guessed.
+#[test]
+fn driver_version_is_absent_without_a_kernel_release() {
+    let mut b = AmdBackend::with_root(fixture("amd-polaris-rx580-kernel6.8")).unwrap();
+    let devs = b.devices();
+    let info = b.static_info(&devs[0]).unwrap();
+    assert_eq!(info.driver_version, None);
+    assert_eq!(
+        gpuviewer_core::proc_meta::parse_in_tree_driver_version("6.8\u{1b}[31m", "amdgpu"),
+        None,
+        "an unprintable release is not a version"
+    );
+    assert_eq!(
+        gpuviewer_core::proc_meta::parse_in_tree_driver_version(" \n", "amdgpu"),
+        None
+    );
 }

@@ -98,6 +98,21 @@ pub unsafe extern "C" fn nvmlDeviceGetName(
     unsafe { write_c_string("GPV-STUB", buf, len) }
 }
 
+/// The board's fan count: 0 (a laptop part) — the backend must record the observed
+/// `no_fan` cause and skip both fan reads.
+///
+/// # Safety
+/// `count` must be a valid pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetNumFans(_device: *mut c_void, count: *mut c_uint) -> c_uint {
+    if count.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    // SAFETY: checked non-null above; the caller passes a valid out-pointer.
+    unsafe { *count = 0 };
+    NVML_SUCCESS
+}
+
 /// Exported but unsupported: the per-metric NOT_SUPPORTED-is-normal path.
 #[no_mangle]
 pub extern "C" fn nvmlDeviceGetFanSpeed_v2(

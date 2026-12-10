@@ -92,7 +92,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         title: "Processes (live & replay)",
         rows: &[
             ("↑↓ j/k", "select a process row (↑↓: focused)"),
-            ("S", "sort: mem/util/cpu/pid/name/runtime"),
+            ("S", "cycle sort (11 columns, see title)"),
             ("R", "reverse sort (unknown stays last)"),
             ("T", "process tree by parent pid (live)"),
             ("K", "end YOUR selected process (confirm)"),

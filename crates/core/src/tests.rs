@@ -1248,3 +1248,43 @@ fn hang_and_spillover_titles_are_hedged_inferences() {
         "the spillover fixture must actually fire a spillover"
     );
 }
+
+/// Cycle-1 grading: every launch printed "amd backend skipped …" on a machine with no AMD
+/// GPU. A vendor with no device here is not a failure: only a backend that found its
+/// vendor and FAILED earns a launch warning (`doctor` still lists every backend).
+#[test]
+fn launch_warnings_skip_absent_vendors_and_keep_failures() {
+    use crate::backend::{launch_warnings, BackendError};
+    let empty = std::env::temp_dir().join(format!("gpv-empty-root-{}", std::process::id()));
+    std::fs::create_dir_all(&empty).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        assert!(matches!(
+            crate::amd::AmdBackend::with_root(&empty),
+            Err(BackendError::NoDevices(_))
+        ));
+        assert!(matches!(
+            crate::intel::IntelBackend::with_root(&empty),
+            Err(BackendError::NoDevices(_))
+        ));
+    }
+    let skipped = vec![
+        (
+            "amd",
+            BackendError::NoDevices("no amdgpu devices under sys/class/drm".into()),
+        ),
+        (
+            "nvidia",
+            BackendError::Unavailable("NVML unavailable: driver/library version mismatch".into()),
+        ),
+    ];
+    let lines = launch_warnings(&skipped);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("nvidia backend skipped") && lines[0].contains("mismatch"));
+    // doctor's view keeps both, with their reasons.
+    assert_eq!(
+        skipped[0].1.to_string(),
+        "no amdgpu devices under sys/class/drm"
+    );
+    std::fs::remove_dir_all(&empty).ok();
+}

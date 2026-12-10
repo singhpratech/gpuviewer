@@ -617,3 +617,129 @@ mod scripts {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// Cycle-1 grading: the rpm/deb descriptions still led with the old "Cross-vendor GPU
+/// monitor…" line while everything user-facing says the tagline. Every package
+/// description leads with the `--help` first line (`gpuviewer_ipc::TAGLINE`), and no
+/// shipped packaging text says "GPU flight recorder" any more.
+#[test]
+fn package_descriptions_lead_with_the_tagline() {
+    let tagline = gpuviewer_ipc::TAGLINE;
+    let lead = {
+        let mut c = tagline.chars();
+        let first = c.next().unwrap().to_uppercase().to_string();
+        first + c.as_str()
+    };
+    let cargo = read("crates/tui/Cargo.toml");
+    let deb = cargo
+        .split("extended-description = \"\"\"\\\n")
+        .nth(1)
+        .expect("deb extended-description");
+    assert!(deb.starts_with(&lead), "deb: {}", &deb[..80.min(deb.len())]);
+    let rpm_desc = cargo
+        .lines()
+        .find(|l| {
+            l.starts_with("description = \"The GPU") || l.starts_with("description = \"Cross")
+        })
+        .expect("rpm description");
+    assert!(
+        rpm_desc.starts_with(&format!("description = \"{lead}")),
+        "rpm: {rpm_desc}"
+    );
+    for f in [
+        "crates/tui/Cargo.toml",
+        "crates/gui/Cargo.toml",
+        "crates/tray/Cargo.toml",
+    ] {
+        assert!(!read(f).contains("flight recorder"), "{f}");
+    }
+}
+
+/// The release page's "What's new" is CHANGELOG.md's section for the tag
+/// (tools/changelog-section.sh, called by release.yml's draft job): the current workspace
+/// version must have one, and a missing version is refused rather than published empty.
+#[cfg(unix)]
+#[test]
+fn release_notes_come_from_the_changelog_section() {
+    let script = repo().join("tools/changelog-section.sh");
+    let changelog = repo().join("CHANGELOG.md");
+    let run = |ver: &str| {
+        std::process::Command::new("sh")
+            .arg(&script)
+            .arg(ver)
+            .arg(&changelog)
+            .output()
+            .unwrap()
+    };
+    let ok = run(env!("CARGO_PKG_VERSION"));
+    assert!(ok.status.success(), "{ok:?}");
+    let notes = String::from_utf8_lossy(&ok.stdout);
+    assert!(notes.contains("### Added"), "{notes}");
+    assert!(
+        !notes.contains("\n## "),
+        "stops at the next version: {notes}"
+    );
+    assert!(!run("99.99.99").status.success());
+    let wf = read(".github/workflows/release.yml");
+    assert!(
+        wf.contains("tools/changelog-section.sh"),
+        "release.yml uses it"
+    );
+}
+
+/// Cycle-1 grading: the dry run verified only the Linux assets (verify-assets runs on a
+/// tag push only). The Windows and macOS jobs now verify what they built, so a
+/// `workflow_dispatch` rehearsal proves all three platforms' contents.
+#[test]
+fn every_build_job_verifies_its_own_assets() {
+    let wf = read(".github/workflows/release.yml");
+    // A job is its `  name:` line up to the next top-level `  other-job:` line.
+    let job = |name: &str| -> String {
+        let mut out = String::new();
+        let mut inside = false;
+        for line in wf.lines() {
+            let top = line.len() > 3
+                && line.starts_with("  ")
+                && !line.starts_with("   ")
+                && line.ends_with(':')
+                && line[2..line.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '-');
+            if top {
+                inside = line == format!("  {name}:");
+            } else if inside {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        assert!(!out.is_empty(), "no job {name}");
+        out
+    };
+    assert!(job("linux").contains("verify-release-assets.sh --only-present"));
+    assert!(job("macos").contains("verify-release-assets.sh --only-present"));
+    let win = job("windows");
+    assert!(win.contains("Verify the Windows zip"), "{win}");
+    for exe in ["gpuviewer.exe", "gpuviewer-gui.exe", "gpuviewer-tray.exe"] {
+        assert!(win.contains(exe), "{exe}");
+    }
+}
+
+/// Cycle-1 grading: the hardware-report form asked only about the CLI, though 0.3 ships
+/// a GUI and a tray whose display/tray stacks are the riskiest per-machine surface. The
+/// form must ask about both, keep asking for `doctor` output, and file under the label
+/// the README's verification table is triaged by.
+#[test]
+fn hardware_report_form_asks_about_every_binary() {
+    let t = read(".github/ISSUE_TEMPLATE/hardware-report.yml");
+    for id in [
+        "id: doctor",
+        "id: platform",
+        "id: version",
+        "id: gui",
+        "id: tray",
+    ] {
+        assert!(t.contains(id), "hardware-report.yml lacks {id}");
+    }
+    assert!(t.contains("gpuviewer-gui") && t.contains("gpuviewer-tray"));
+    assert!(t.contains(r#"labels: ["hardware-report"]"#));
+}

@@ -1836,6 +1836,7 @@ dependencies = [
  "iced",
  "iced_test",
  "libc",
+ "png",
  "rusqlite",
  "serde",
  "serde_json",

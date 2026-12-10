@@ -60,10 +60,13 @@ pub mod cause {
     pub const PERFDATA_ZERO: &str = "perfdata_zero";
     /// AMD: VCN reports encode and decode as one figure (`media_pct`), never split.
     pub const COMBINED_IN_MEDIA: &str = "combined_in_media";
+    /// NVIDIA: NVML counts zero fans on this board — an observed fact, not the
+    /// ambiguous NOT_SUPPORTED a fan read would otherwise return.
+    pub const NO_FAN: &str = "no_fan";
 
     /// Every code this build emits — the NDJSON spec must list each one (pinned by the
     /// contract suite).
-    pub const ALL: [&str; 20] = [
+    pub const ALL: [&str; 21] = [
         GT_ASLEEP,
         NEEDS_PRIVILEGE,
         NO_CLIENTS,
@@ -84,6 +87,7 @@ pub mod cause {
         PERFDATA_UNAVAILABLE,
         PERFDATA_ZERO,
         COMBINED_IN_MEDIA,
+        NO_FAN,
     ];
 }
 
@@ -289,6 +293,9 @@ pub fn cause_text(backend: &str, metric: &str, code: &str) -> Option<&'static st
     let hw = HWMON_METRICS.contains(&metric);
     Some(match (backend, code) {
         (_, GT_ASLEEP) => "GT asleep (RC6) — no clock while idle",
+        (_, NO_FAN) => {
+            "NVML counts 0 fans on this board (passively cooled, or cooled by the chassis)"
+        }
         ("intel", NEEDS_PRIVILEGE) => {
             "a device figure needs every client's fdinfo — only your own clients are \
              visible (run as root or with CAP_SYS_PTRACE)"

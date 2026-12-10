@@ -411,7 +411,7 @@ impl AmdBackend {
         let root = root.into();
         let devs = discover(&root);
         if devs.is_empty() {
-            return Err(BackendError::Unavailable(
+            return Err(BackendError::NoDevices(
                 "no amdgpu devices under sys/class/drm".into(),
             ));
         }
@@ -494,9 +494,9 @@ impl GpuBackend for AmdBackend {
             // would mis-narrate throttle events. Honest absence until the gpu_metrics
             // decoder provides the real limit.
             temp_slowdown_c: None,
-            // amdgpu is an in-tree driver: there is no driver version distinct from the
-            // kernel, and the uevent DRIVER= field is a name, not a version.
-            driver_version: None,
+            // amdgpu is an in-tree driver: its version IS the running kernel's, and says
+            // so (a hardware report needs it to place a reading against a kernel gate).
+            driver_version: crate::proc_meta::in_tree_driver_version(&self.root, "amdgpu"),
             process_hint: self.process_hint.clone(),
             // sysfs numbers carry their plain meanings, with one exception: when the
             // temperature comes from a channel other than the edge-labeled one (MI300's

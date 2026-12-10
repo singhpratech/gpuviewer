@@ -525,3 +525,203 @@ fn spillover_never_judges_a_graphics_client() {
         "a graphics client is not a compute job that fell back to the CPU"
     );
 }
+
+// ---- cycle-1 grading regressions ---------------------------------------------------
+
+/// The RTX 4090 Laptop power-cap pattern: idle (210 MHz), load arrives and the power cap
+/// asserts on the FIRST loaded tick, the episode runs ~1.5 GHz, the job ends and the GPU
+/// idles back to 210 MHz as the throttle clears. The old baseline was the pre-throttle
+/// (idle) clock, so this narrated the Fact "clocks recovered to 210 MHz".
+#[test]
+fn throttle_end_never_claims_recovery_off_the_idle_clock() {
+    let tick = |ts: u64, util: f32, clock: u32, power: bool| DynamicSample {
+        util_pct: Some(util),
+        sm_clock_mhz: Some(clock),
+        throttle: Some(ThrottleReasons {
+            power_cap: power,
+            ..Default::default()
+        }),
+        ..opt_sample(ts, Some(util))
+    };
+    let run = |end: DynamicSample| -> Event {
+        let mut engine = EventEngine::new();
+        let dev = DeviceId("test".into());
+        let mut evs = Vec::new();
+        evs.extend(engine.observe(&dev, &tick(0, 0.0, 210, false), Some(&[]), None, None));
+        evs.extend(engine.observe(
+            &dev,
+            &tick(1_000, 100.0, 1_500, true),
+            Some(&[]),
+            None,
+            None,
+        ));
+        evs.extend(engine.observe(
+            &dev,
+            &tick(2_000, 100.0, 1_620, true),
+            Some(&[]),
+            None,
+            None,
+        ));
+        evs.extend(engine.observe(&dev, &end, Some(&[]), None, None));
+        evs.into_iter()
+            .find(|e| e.kind == EventKind::ThrottleEnd)
+            .expect("the episode ends")
+    };
+    // Idle → cap → idle: NOT a recovery, and it says why.
+    let e = run(tick(3_000, 0.0, 210, false));
+    assert!(!e.evidence.contains("recovered"), "{}", e.evidence);
+    assert!(e.evidence.contains("GPU idle"), "{}", e.evidence);
+    // The cap lifts while still loaded, clocks above the episode's peak: recovered.
+    let e = run(tick(3_000, 100.0, 1_700, false));
+    assert!(
+        e.evidence.contains("recovered to 1700 MHz under load"),
+        "{}",
+        e.evidence
+    );
+    // Still loaded but well below the episode's peak: stated, not "recovered".
+    let e = run(tick(3_000, 100.0, 900, false));
+    assert!(!e.evidence.contains("recovered"), "{}", e.evidence);
+    assert!(
+        e.evidence.contains("1620 MHz at the episode's peak"),
+        "{}",
+        e.evidence
+    );
+}
+
+/// A stall that ends with the job dying: 45 s at 100% with a 1.2 GiB compute holder, 25 s
+/// at 0%, then the holder exits. It used to produce only `process_exited` — the stall was
+/// dropped with the holder. Now: one Likely idle_gap (ending at the exit) beside the
+/// plain-fact exit, and nothing more afterwards (no double count when util recovers).
+#[test]
+fn a_stall_ending_in_the_jobs_exit_is_narrated_once_as_likely() {
+    let mut engine = EventEngine::new();
+    let dev = DeviceId("test".into());
+    engine.register_device(dev.clone(), "GPU0".into());
+    let job = vec![proc_with(4242, "python3", 1_200 << 20, None, None)];
+    let mut out = drive_opt(&mut engine, &dev, 0..=45_000, Some(100.0), &job);
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        46_000..=70_000,
+        Some(0.0),
+        &job,
+    ));
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        71_000..=75_000,
+        Some(0.0),
+        &[],
+    ));
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        76_000..=80_000,
+        Some(90.0),
+        &[],
+    ));
+    let gaps: Vec<&Event> = out
+        .iter()
+        .filter(|e| e.kind == EventKind::IdleGap)
+        .collect();
+    assert_eq!(gaps.len(), 1, "{out:#?}");
+    assert_eq!(gaps[0].confidence, Confidence::Likely);
+    assert!(gaps[0].title.contains("likely"), "{}", gaps[0].title);
+    assert!(
+        gaps[0].title.contains("python3 (pid 4242)"),
+        "{}",
+        gaps[0].title
+    );
+    assert_eq!(gaps[0].ts_ms, 71_000, "the gap ends at the exit");
+    let exits: Vec<&Event> = out
+        .iter()
+        .filter(|e| e.kind == EventKind::ProcessExited)
+        .collect();
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0].confidence, Confidence::Fact);
+    assert!(!exits[0].title.contains("likely"), "the fact stays a fact");
+
+    // A holder that exits after a SHORT trough (under IDLE_GAP_MIN_MS) is no stall.
+    let mut engine = EventEngine::new();
+    let mut out = drive_opt(&mut engine, &dev, 0..=45_000, Some(100.0), &job);
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        46_000..=50_000,
+        Some(0.0),
+        &job,
+    ));
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        51_000..=52_000,
+        Some(0.0),
+        &[],
+    ));
+    assert_eq!(count(&out, EventKind::IdleGap), 0, "{out:#?}");
+}
+
+/// A signal sent from gpuviewer (TUI `K` / GUI actions) is recorded with the exit it
+/// caused — never on a recycled pid (start time disagrees), never once expired.
+#[test]
+fn an_exit_after_a_signal_from_gpuviewer_says_so() {
+    let dev = DeviceId("test".into());
+    let mut p = proc_with(4242, "python3", 750 << 20, None, None);
+    p.start_ms = Some(1_000);
+    let run = |note: Option<(Option<u64>, u64)>| -> Event {
+        let mut engine = EventEngine::new();
+        engine.register_device(dev.clone(), "GPU0".into());
+        let mut out = drive_opt(&mut engine, &dev, 0..=3_000, Some(50.0), &[p.clone()]);
+        if let Some((start, ts)) = note {
+            engine.note_signal(4242, start, "SIGTERM", ts);
+        }
+        out.extend(drive_opt(&mut engine, &dev, 4_000..=4_000, Some(0.0), &[]));
+        out.into_iter()
+            .find(|e| e.kind == EventKind::ProcessExited)
+            .unwrap()
+    };
+    let e = run(Some((Some(1_000), 3_500)));
+    assert!(
+        e.title.contains("after you sent SIGTERM from gpuviewer"),
+        "{}",
+        e.title
+    );
+    assert_eq!(e.confidence, Confidence::Fact);
+    assert!(
+        e.evidence.contains("SIGTERM was delivered"),
+        "{}",
+        e.evidence
+    );
+    // A different process behind the same pid (recycled): not attributed.
+    assert!(!run(Some((Some(9_999), 3_500))).title.contains("SIGTERM"));
+    // No note: the plain exit.
+    assert!(!run(None).title.contains("SIGTERM"));
+    // A used note re-read from disk (collectors read notes every tick) never attributes
+    // a second exit of the same pid.
+    let mut engine = EventEngine::new();
+    let mut q = p.clone();
+    q.start_ms = None;
+    let _ = drive_opt(&mut engine, &dev, 0..=1_000, Some(50.0), &[q.clone()]);
+    engine.note_signal(4242, None, "SIGTERM", 1_500);
+    let first = drive_opt(&mut engine, &dev, 2_000..=2_000, Some(0.0), &[]);
+    assert!(first.iter().any(|e| e.title.contains("SIGTERM")));
+    let _ = drive_opt(&mut engine, &dev, 3_000..=3_000, Some(0.0), &[q.clone()]);
+    engine.note_signal(4242, None, "SIGTERM", 1_500);
+    let second = drive_opt(&mut engine, &dev, 4_000..=4_000, Some(0.0), &[]);
+    assert!(
+        second.iter().all(|e| !e.title.contains("SIGTERM")),
+        "{second:#?}"
+    );
+    // A note older than the TTL: not attributed.
+    let mut engine = EventEngine::new();
+    let mut out = drive_opt(&mut engine, &dev, 0..=1_000, Some(50.0), &[p.clone()]);
+    engine.note_signal(4242, Some(1_000), "SIGKILL", 0);
+    out.extend(drive_opt(
+        &mut engine,
+        &dev,
+        SIGNAL_NOTE_TTL_MS + 2_000..=SIGNAL_NOTE_TTL_MS + 2_000,
+        Some(0.0),
+        &[],
+    ));
+    assert!(out.iter().all(|e| !e.title.contains("SIGKILL")), "{out:#?}");
+}

@@ -73,6 +73,22 @@ impl App {
             self.notice = Some(format!("pid {} already exited", row.key.pid));
             return;
         }
+        // A simulated row's pid is invented: arming a confirm would aim a REAL signal at
+        // whatever real process owns that number (it was stopped only by the start-time
+        // check, which then told the user the false "pid N is now a different process").
+        let simulated = {
+            let sh = self.collector.shared.lock().unwrap();
+            sh.infos
+                .get(row.key.dev)
+                .is_some_and(|i| i.id.0.starts_with("mock:") || i.backend == "mock")
+        };
+        if simulated {
+            self.notice = Some(format!(
+                "pid {} is a simulated process (--mock) — nothing to end",
+                row.key.pid
+            ));
+            return;
+        }
         self.signal_confirm = Some(SignalConfirm {
             pid: row.key.pid,
             name: row.name.clone(),

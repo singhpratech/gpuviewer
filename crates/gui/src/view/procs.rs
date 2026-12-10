@@ -610,6 +610,7 @@ pub fn signal_items() -> Vec<(&'static str, Sig)> {
         vec![("End process (TerminateProcess)…", Sig::Kill)]
     } else {
         vec![
+            ("Interrupt (SIGINT)…", Sig::Int),
             ("End process (SIGTERM)…", Sig::Term),
             ("Force kill (SIGKILL)…", Sig::Kill),
         ]
@@ -624,6 +625,12 @@ pub fn signal_words(sig: Sig) -> (&'static str, &'static str, &'static str) {
             "Windows has no graceful stop: TerminateProcess ends it at once — no cleanup, \
              unsaved work is lost.",
             "End process",
+        ),
+        Sig::Int => (
+            "Interrupt this process?",
+            "SIGINT is what Ctrl-C sends: a Python job raises KeyboardInterrupt and can \
+             save a checkpoint; it may also ignore it.",
+            "Interrupt (SIGINT)",
         ),
         Sig::Term => (
             "End this process?",
@@ -722,9 +729,14 @@ pub fn guard_words(pid: u32, knows_start: bool) -> String {
              time) and that it is yours — otherwise nothing is sent.{pin}"
         )
     } else {
+        // No pin sentence here: the pidfd/handle is taken at CONFIRM time, so with no
+        // start time to compare it pins whatever owns the pid now — a pid recycled to
+        // another of your processes since the row was drawn WOULD be signalled.
         format!(
             "This row has no start time, so gpuviewer can only check that pid {pid} still \
-             exists and is yours before sending — otherwise nothing is sent.{pin}"
+             exists and is yours before sending — otherwise nothing is sent. It cannot tell \
+             whether the pid was reused by another of your processes since this row was \
+             drawn."
         )
     }
 }

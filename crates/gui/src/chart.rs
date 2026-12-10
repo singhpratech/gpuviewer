@@ -637,60 +637,67 @@ impl<Message> TimeChart<Message> {
                 Pal::alpha(p.red, if p.dark { 0.14 } else { 0.12 }),
             );
         }
-        // Series: every area first, then every line on top.
-        for pass in [true, false] {
-            for s in &self.series {
-                if pass && !s.fill {
-                    continue;
-                }
-                let segs = segments(&s.pts, s.gap_ms);
-                for seg in &segs {
-                    let pts: Vec<Point> = seg
-                        .iter()
-                        .filter(|(t, _)| *t + s.gap_ms >= self.t0 && *t <= self.t1 + s.gap_ms)
-                        .map(|&(t, v)| Point::new(map.x(t), map.y(v, s.lo, s.hi)))
-                        .collect();
-                    if pts.is_empty() {
+        // Series: every area first, then every line on top — CLIPPED to the plot. The
+        // point filter keeps one point past each edge (so a line enters the plot instead
+        // of starting inside it) and rollup rows can sit before t0; unclipped, lines and
+        // fills ran under the y-axis labels and over the right axis after zoom/pan.
+        frame.with_clip(plot, |f| {
+            // `with_clip` draws in a frame whose origin is the clip's corner.
+            f.translate(iced::Vector::new(-plot.x, -plot.y));
+            for pass in [true, false] {
+                for s in &self.series {
+                    if pass && !s.fill {
                         continue;
                     }
-                    if pts.len() == 1 {
-                        if !pass {
-                            frame.fill(&Path::circle(pts[0], s.width.max(1.5)), s.color);
+                    let segs = segments(&s.pts, s.gap_ms);
+                    for seg in &segs {
+                        let pts: Vec<Point> = seg
+                            .iter()
+                            .filter(|(t, _)| *t + s.gap_ms >= self.t0 && *t <= self.t1 + s.gap_ms)
+                            .map(|&(t, v)| Point::new(map.x(t), map.y(v, s.lo, s.hi)))
+                            .collect();
+                        if pts.is_empty() {
+                            continue;
                         }
-                        continue;
-                    }
-                    if pass {
-                        let base = plot.y + plot.height;
-                        let area = Path::new(|b| {
-                            b.move_to(Point::new(pts[0].x, base));
-                            for q in &pts {
+                        if pts.len() == 1 {
+                            if !pass {
+                                f.fill(&Path::circle(pts[0], s.width.max(1.5)), s.color);
+                            }
+                            continue;
+                        }
+                        if pass {
+                            let base = plot.y + plot.height;
+                            let area = Path::new(|b| {
+                                b.move_to(Point::new(pts[0].x, base));
+                                for q in &pts {
+                                    b.line_to(*q);
+                                }
+                                b.line_to(Point::new(pts[pts.len() - 1].x, base));
+                                b.close();
+                            });
+                            f.fill(&area, Pal::alpha(s.color, if p.dark { 0.13 } else { 0.14 }));
+                            continue;
+                        }
+                        let line = Path::new(|b| {
+                            b.move_to(pts[0]);
+                            for q in &pts[1..] {
                                 b.line_to(*q);
                             }
-                            b.line_to(Point::new(pts[pts.len() - 1].x, base));
-                            b.close();
                         });
-                        frame.fill(&area, Pal::alpha(s.color, if p.dark { 0.13 } else { 0.14 }));
-                        continue;
-                    }
-                    let line = Path::new(|b| {
-                        b.move_to(pts[0]);
-                        for q in &pts[1..] {
-                            b.line_to(*q);
-                        }
-                    });
-                    frame.stroke(
-                        &line,
-                        Stroke {
-                            line_dash: LineDash {
-                                segments: s.dash.segments(),
-                                offset: 0,
+                        f.stroke(
+                            &line,
+                            Stroke {
+                                line_dash: LineDash {
+                                    segments: s.dash.segments(),
+                                    offset: 0,
+                                },
+                                ..Stroke::default().with_color(s.color).with_width(s.width)
                             },
-                            ..Stroke::default().with_color(s.color).with_width(s.width)
-                        },
-                    );
+                        );
+                    }
                 }
             }
-        }
+        });
         // Reference lines, each in its own series' scale.
         {
             for r in &self.refs {
@@ -709,6 +716,15 @@ impl<Message> TimeChart<Message> {
                     },
                 );
                 if !r.label.is_empty() {
+                    // A backing chip in the background colour: the label stays legible
+                    // where a data line crosses it (10 px mono ≈ 6.1 px per char).
+                    let w = r.label.chars().count() as f32 * 6.1 + 6.0;
+                    let right = plot.x + plot.width - 1.0;
+                    frame.fill_rectangle(
+                        Point::new((right - w).max(plot.x), y - 15.0),
+                        Size::new(w.min(plot.width), 13.0),
+                        Pal::alpha(p.panel, 0.88),
+                    );
                     frame.fill_text(Text {
                         content: r.label.clone(),
                         position: Point::new(plot.x + plot.width - 4.0, y - 3.0),

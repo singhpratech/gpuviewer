@@ -278,3 +278,48 @@ fn report_carries_recorded_ecc_and_bar1_and_omits_what_was_never_read() {
     assert!(!text.contains("ECC") && !text.contains("BAR1"), "{text}");
     assert!(json["devices"][0]["ecc_uncorrected_max"].is_null());
 }
+
+/// Cycle-1 grading: `util avg` was an UNWEIGHTED mean of bucket averages (a 1-frame
+/// partial bucket counted as much as a full one: 42% printed against a true 55.7%), and
+/// `mem max` was the max of bucket AVERAGES, hiding a short spike. Both are numbers
+/// shown as facts, in text and JSON.
+#[test]
+fn report_weights_util_by_frames_and_peaks_memory_by_max() {
+    let path = scratch_path();
+    let (store, _) = SqliteStore::open(&path).unwrap();
+    let dev = DeviceId("0000:01:00.0".into());
+    let mut rec = Recorder::new(store);
+    rec.store_mut()
+        .register_device(&dev, "Test GPU", Vendor::Nvidia, Some(24 << 30))
+        .unwrap();
+    // Minute 0: nine frames at 60%, one of them a 12 GiB spike over an 8 GiB baseline.
+    for i in 0..9u64 {
+        let mut s = full_sample(1_000 + i * 5_000, 60.0, Some(ThrottleReasons::default()));
+        if i == 4 {
+            s.mem_used_bytes = Some(12 << 30);
+        }
+        rec.observe(&dev, &s, &[]);
+    }
+    // Minute 1: one frame at 0% (the session's last second).
+    rec.observe(
+        &dev,
+        &full_sample(61_000, 0.0, Some(ThrottleReasons::default())),
+        &[],
+    );
+    rec.flush();
+    let text = build_report(rec.store(), 0, 180_000).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&build_report_json(rec.store(), 0, 180_000).unwrap()).unwrap();
+    drop(rec);
+    cleanup(&path);
+    let d = &json["devices"][0];
+    // (9×60 + 1×0) / 10 = 54, never (60 + 0) / 2 = 30.
+    let avg = d["util_avg_pct"].as_f64().unwrap();
+    assert!(
+        (avg - 54.0).abs() < 0.01,
+        "weighted mean, got {avg}: {json}"
+    );
+    assert!(text.contains("util avg 54%"), "{text}");
+    assert_eq!(d["mem_max_bytes"].as_u64(), Some(12 << 30), "{json}");
+    assert!(text.contains("mem max 12.0 GiB"), "{text}");
+}

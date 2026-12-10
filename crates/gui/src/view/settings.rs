@@ -217,7 +217,7 @@ pub fn view(app: &App) -> El<'_> {
             line(
                 app,
                 "Start recording at login",
-                "Starts gpuviewer-tray when you log in (delegated to `gpuviewer-tray --autostart`).".into(),
+                "Starts gpuviewer-tray when you log in (the same login entry gpuviewer-tray --autostart writes).".into(),
                 autostart
             ),
         ]

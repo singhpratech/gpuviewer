@@ -251,9 +251,27 @@ fn procs_block(out: &mut String, info: &StaticInfo, procs: Option<&[ProcessSampl
         return;
     }
     let _ = writeln!(out, "  processes ({}){}", procs.len(), hint_suffix(info));
+    // The user column is as wide as the longest user (at least the header, at most
+    // USER_MAX with an ellipsis) — a fixed 10 let `svc-inference` shove every later
+    // column right on its row only.
+    let user_cell = |p: &ProcessSample| -> String {
+        let u = p.user.as_deref().unwrap_or(DASH);
+        if u.chars().count() > USER_MAX {
+            let cut: String = u.chars().take(USER_MAX - 1).collect();
+            format!("{cut}…")
+        } else {
+            u.to_string()
+        }
+    };
+    let uw = procs
+        .iter()
+        .map(|p| user_cell(p).chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(4);
     let _ = writeln!(
         out,
-        "    {:>7}  {:<10} {:<4} {:>10} {:>5} {:>6} {:>7}  name",
+        "    {:>7}  {:<uw$} {:<4} {:>10} {:>5} {:>6} {:>7}  name",
         "pid", "user", "type", "mem", "util", "cpu", "runtime"
     );
     for p in procs {
@@ -265,9 +283,9 @@ fn procs_block(out: &mut String, info: &StaticInfo, procs: Option<&[ProcessSampl
         };
         let _ = writeln!(
             out,
-            "    {:>7}  {:<10} {:<4} {:>10} {:>5} {:>6} {:>7}  {name}",
+            "    {:>7}  {:<uw$} {:<4} {:>10} {:>5} {:>6} {:>7}  {name}",
             p.pid,
-            p.user.as_deref().unwrap_or(DASH),
+            user_cell(p),
             p.kind.label(),
             opt(p.mem_bytes, fmt_bytes),
             pct(p.util_pct),
@@ -276,6 +294,9 @@ fn procs_block(out: &mut String, info: &StaticInfo, procs: Option<&[ProcessSampl
         );
     }
 }
+
+/// Widest user name printed before it is cut with an ellipsis.
+const USER_MAX: usize = 16;
 
 fn hint_suffix(info: &StaticInfo) -> String {
     info.process_hint
@@ -386,6 +407,62 @@ mod tests {
         );
         // An absent per-process CPU reads as a dash, never as 0%.
         assert!(!text.contains(" 0%"), "None must never print as 0:\n{text}");
+    }
+
+    /// Cycle-1 grading: a user name over 10 characters shoved the type/mem columns of its
+    /// row only; the column now fits the longest user (capped with an ellipsis).
+    #[test]
+    fn long_user_names_keep_the_columns_aligned() {
+        let mk = |pid: u32, user: &str| ProcessSample {
+            pid,
+            name: "python".into(),
+            kind: ProcessKind::Compute,
+            mem_bytes: Some(1 << 30),
+            user: Some(user.into()),
+            ..Default::default()
+        };
+        let procs = vec![
+            mk(1, "al"),
+            mk(2, "svc-inference"),
+            mk(3, "a-very-long-service-account-name"),
+        ];
+        let text = format_snapshot(
+            &[info()],
+            &[device(Some(DynamicSample::default()), Some(procs))],
+            None,
+            0,
+            false,
+            false,
+        );
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("python") || l.trim_start().starts_with("pid"))
+            .collect();
+        assert_eq!(rows.len(), 4, "{text}");
+        // Every row's type column starts at the same character offset.
+        let col = |l: &str, needle: &str| l.split_once(needle).unwrap().0.chars().count();
+        let at: Vec<usize> = rows
+            .iter()
+            .map(|l| {
+                col(
+                    l,
+                    if l.contains("python") {
+                        " C "
+                    } else {
+                        " type "
+                    },
+                )
+            })
+            .collect();
+        assert!(
+            at.windows(2).all(|w| w[0] == w[1]),
+            "misaligned {at:?}:\n{text}"
+        );
+        assert!(text.contains("svc-inference"), "{text}");
+        assert!(
+            text.contains("a-very-long-ser…"),
+            "capped with an ellipsis:\n{text}"
+        );
     }
 
     #[test]

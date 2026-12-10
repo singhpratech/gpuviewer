@@ -31,7 +31,7 @@ impl AppleBackend {
     /// Tier B/C failing is NOT an init failure — those tiers just read `None`.
     pub fn init() -> Result<Self, BackendError> {
         let m = metal::probe().ok_or_else(|| {
-            BackendError::Unavailable(
+            BackendError::NoDevices(
                 "no default Metal device (Metal is this backend's floor)".into(),
             )
         })?;

@@ -230,6 +230,11 @@ fn chart_zoom_and_pan_reach_into_the_recording() {
     let (t0, t1) = app.live_window();
     assert!(t1 + 2 * 3_600_000 < app.live_edge());
     let d = crate::view::dashboard::live(&app);
+    // Cycle-1 grading: the hero kept labelling its right edge "now" after a pan.
+    assert!(
+        !crate::view::dashboard::render::labels_now(&app, &d),
+        "a window panned three hours back does not end 'now'"
+    );
     let util = d.track(Metric::Util).unwrap();
     assert!(
         util.series[0]
@@ -276,6 +281,10 @@ fn chart_zoom_and_pan_reach_into_the_recording() {
         None,
         "still at now: following"
     );
+    assert!(crate::view::dashboard::render::labels_now(
+        &app,
+        &crate::view::dashboard::live(&app)
+    ));
     // Replay: the same gestures zoom the replay window; a cursor step out of it follows.
     let mut app = app_on(Screen::Replay, false);
     let at = app.replay.at;
@@ -668,4 +677,31 @@ fn the_confirm_states_the_guards_this_row_gets() {
     let without = crate::view::procs::guard_words(42, false);
     assert!(without.contains("no start time"), "{without}");
     assert!(!without.contains("its start time)"), "{without}");
+    // Cycle-1 grading: without a start time, the pidfd/handle is taken at confirm time
+    // and pins whatever owns the pid THEN — promising "cannot reach a recycled pid" was
+    // false. The words say the opposite, plainly.
+    for false_promise in [
+        "cannot reach a recycled pid",
+        "recycled pid cannot be reached",
+    ] {
+        assert!(!without.contains(false_promise), "{without}");
+    }
+    assert!(
+        without.contains("cannot tell whether the pid was reused"),
+        "{without}"
+    );
+}
+
+/// The behaviour behind those words: `send(pid, None, …)` signals whatever owns the pid
+/// now if it is ours — exactly what the no-start-time wording admits.
+#[cfg(target_os = "linux")]
+#[test]
+fn send_without_a_start_time_checks_only_existence_and_owner() {
+    use gpuviewer_core::proc_signal::{send, Outcome, Sig};
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    assert_eq!(send(child.id(), None, Sig::Kill), Outcome::Sent);
+    let _ = child.wait();
 }

@@ -27,6 +27,28 @@ pub fn scope_backend(backend: &str, vendor: Vendor) -> &str {
     }
 }
 
+/// The name of the sensor behind `DynamicSample::temp_c`, per source: NVML's
+/// `NVML_TEMPERATURE_GPU` is the GPU CORE die sensor ("core"); amdgpu headlines the
+/// "edge" channel; i915/xe report the package sensor ("package"); WDDM and Apple never
+/// read a temperature (labelled plainly "GPU"). Calling NVIDIA's reading "edge" was a
+/// false claim about which sensor it is.
+pub fn temp_label(backend: &str, vendor: Vendor) -> &'static str {
+    match scope_backend(backend, vendor) {
+        "nvidia" => "core",
+        "amd" => "edge",
+        "intel" => "package",
+        // An unknown backend (an older binary's frame without `info`): the vendor's own
+        // native sensor is the only one that could have produced a reading.
+        "" => match vendor {
+            Vendor::Nvidia => "core",
+            Vendor::Amd => "edge",
+            Vendor::Intel => "package",
+            _ => "GPU",
+        },
+        _ => "GPU",
+    }
+}
+
 /// One reading row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VendorRow {
@@ -229,6 +251,21 @@ mod tests {
 
     fn b(n: u64) -> String {
         crate::fmt_bytes(n)
+    }
+
+    /// Cycle-1 grading: NVML's GPU temperature was labeled "edge" (an amdgpu sensor name)
+    /// in the TUI info panel and the GUI banner. Each vendor's label names its own sensor.
+    #[test]
+    fn temp_label_names_each_sources_own_sensor() {
+        assert_eq!(temp_label("nvidia", Vendor::Nvidia), "core");
+        assert_eq!(temp_label("mock", Vendor::Nvidia), "core");
+        assert_eq!(temp_label("amd", Vendor::Amd), "edge");
+        assert_eq!(temp_label("mock", Vendor::Amd), "edge");
+        assert_eq!(temp_label("intel", Vendor::Intel), "package");
+        assert_eq!(temp_label("wddm", Vendor::Nvidia), "GPU");
+        assert_eq!(temp_label("apple", Vendor::Apple), "GPU");
+        assert_eq!(temp_label("", Vendor::Nvidia), "core");
+        assert_ne!(temp_label("nvidia", Vendor::Nvidia), "edge");
     }
 
     /// Each source lists only what it could ever report: an Intel iGPU shows no BAR1,

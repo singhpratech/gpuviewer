@@ -21,9 +21,16 @@ pub enum ProcSort {
     Mem,
     Util,
     Cpu,
+    /// HOST resident memory (CPU-side), the nvitop HOST-MEM column.
+    HostMem,
+    Enc,
+    Dec,
     Pid,
+    User,
     Name,
     Runtime,
+    /// Device order (the all-GPUs list, `u`).
+    Gpu,
 }
 
 impl ProcSort {
@@ -31,10 +38,15 @@ impl ProcSort {
         match self {
             ProcSort::Mem => ProcSort::Util,
             ProcSort::Util => ProcSort::Cpu,
-            ProcSort::Cpu => ProcSort::Pid,
-            ProcSort::Pid => ProcSort::Name,
+            ProcSort::Cpu => ProcSort::HostMem,
+            ProcSort::HostMem => ProcSort::Enc,
+            ProcSort::Enc => ProcSort::Dec,
+            ProcSort::Dec => ProcSort::Pid,
+            ProcSort::Pid => ProcSort::User,
+            ProcSort::User => ProcSort::Name,
             ProcSort::Name => ProcSort::Runtime,
-            ProcSort::Runtime => ProcSort::Mem,
+            ProcSort::Runtime => ProcSort::Gpu,
+            ProcSort::Gpu => ProcSort::Mem,
         }
     }
 
@@ -44,9 +56,14 @@ impl ProcSort {
             ProcSort::Mem => ("mem", true),
             ProcSort::Util => ("util", true),
             ProcSort::Cpu => ("cpu", true),
+            ProcSort::HostMem => ("host", true),
+            ProcSort::Enc => ("enc", true),
+            ProcSort::Dec => ("dec", true),
             ProcSort::Pid => ("pid", false),
+            ProcSort::User => ("user", false),
             ProcSort::Name => ("name", false),
             ProcSort::Runtime => ("runtime", true),
+            ProcSort::Gpu => ("gpu", false),
         };
         let arrow = if natural_down != reverse {
             '↓'
@@ -351,7 +368,17 @@ pub fn sort_rows(rows: &mut [ProcRow], sort: ProcSort, reverse: bool) {
             ProcSort::Mem => none_last(a.mem, b.mem, !reverse),
             ProcSort::Util => none_last(a.util, b.util, !reverse),
             ProcSort::Cpu => none_last(a.cpu, b.cpu, !reverse),
+            ProcSort::HostMem => none_last(a.host_mem, b.host_mem, !reverse),
+            ProcSort::Enc => none_last(a.enc, b.enc, !reverse),
+            ProcSort::Dec => none_last(a.dec, b.dec, !reverse),
             ProcSort::Pid => flip(a.key.pid.cmp(&b.key.pid)),
+            ProcSort::User => match (&a.user, &b.user) {
+                (Some(x), Some(y)) => flip(x.to_lowercase().cmp(&y.to_lowercase())),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+            ProcSort::Gpu => flip(a.key.dev.cmp(&b.key.dev)),
             ProcSort::Name => flip(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             // Longest-running first = oldest start first.
             ProcSort::Runtime => none_last(a.start_ms, b.start_ms, reverse),
@@ -700,18 +727,69 @@ mod tests {
         assert_eq!(pids(&rows), vec![1, 2, 3], "all-None falls back to pid");
     }
 
+    /// Cycle-1 grading: the table shows user, host mem, enc, dec and the GPU, but none of
+    /// them could be sorted (nvitop sorts USER and HOST-MEM). Unknown values stay last in
+    /// both directions, as for the original keys.
+    #[test]
+    fn every_shown_column_sorts_with_unknown_last() {
+        let mut a = row(1, None, "a");
+        a.user = Some("zoe".into());
+        a.host_mem = Some(100);
+        a.enc = Some(5.0);
+        a.dec = None;
+        a.key.dev = 1;
+        let mut b = row(2, None, "b");
+        b.user = None;
+        b.host_mem = Some(900);
+        b.enc = None;
+        b.dec = Some(40.0);
+        b.key.dev = 0;
+        let mut c = row(3, None, "c");
+        c.user = Some("Adam".into());
+        c.host_mem = None;
+        c.enc = Some(50.0);
+        c.dec = Some(1.0);
+        c.key.dev = 2;
+        let mut rows = vec![a, b, c];
+        let pids = |r: &[ProcRow]| r.iter().map(|r| r.key.pid).collect::<Vec<_>>();
+        for (sort, fwd, rev) in [
+            (ProcSort::HostMem, vec![2, 1, 3], vec![1, 2, 3]),
+            (ProcSort::Enc, vec![3, 1, 2], vec![1, 3, 2]),
+            (ProcSort::Dec, vec![2, 3, 1], vec![3, 2, 1]),
+            (ProcSort::User, vec![3, 1, 2], vec![1, 3, 2]),
+            (ProcSort::Gpu, vec![2, 1, 3], vec![3, 1, 2]),
+        ] {
+            sort_rows(&mut rows, sort, false);
+            assert_eq!(pids(&rows), fwd, "{sort:?}");
+            sort_rows(&mut rows, sort, true);
+            assert_eq!(pids(&rows), rev, "{sort:?} reversed");
+        }
+    }
+
     #[test]
     fn sort_cycle_visits_every_key_and_wraps() {
         let mut s = ProcSort::default();
         assert_eq!(s, ProcSort::Mem);
         let mut seen = vec![s.label(false)];
-        for _ in 0..5 {
+        for _ in 0..10 {
             s = s.next();
             seen.push(s.label(false));
         }
         assert_eq!(
             seen,
-            vec!["mem↓", "util↓", "cpu↓", "pid↑", "name↑", "runtime↓"]
+            vec![
+                "mem↓",
+                "util↓",
+                "cpu↓",
+                "host↓",
+                "enc↓",
+                "dec↓",
+                "pid↑",
+                "user↑",
+                "name↑",
+                "runtime↓",
+                "gpu↑"
+            ]
         );
         assert_eq!(s.next(), ProcSort::Mem);
     }

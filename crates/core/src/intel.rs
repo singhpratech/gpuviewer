@@ -612,7 +612,7 @@ impl IntelBackend {
         let root = root.into();
         let devs = discover(&root);
         if devs.is_empty() {
-            return Err(BackendError::Unavailable(
+            return Err(BackendError::NoDevices(
                 "no i915/xe devices under sys/class/drm".into(),
             ));
         }
@@ -726,9 +726,15 @@ impl GpuBackend for IntelBackend {
             // No sysfs source for the thermal-slowdown knee; claiming one would
             // mis-narrate throttle events. Honest absence.
             temp_slowdown_c: None,
-            // i915/xe are in-tree drivers: there is no driver version distinct from the
-            // kernel, and the uevent DRIVER= field is a name, not a version.
-            driver_version: None,
+            // i915/xe are in-tree drivers: the version IS the running kernel's, labeled
+            // with the dialect that owns this device (the two read different fdinfo keys).
+            driver_version: crate::proc_meta::in_tree_driver_version(
+                &self.root,
+                match d.dialect {
+                    Dialect::I915 => "i915",
+                    Dialect::Xe => "xe",
+                },
+            ),
             process_hint: self.process_hint.clone(),
             // sysfs/fdinfo numbers carry their plain meanings — except xe power read from
             // the pkg channel, which is package-scope, not whole-card, and says so.

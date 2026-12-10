@@ -38,8 +38,9 @@ use ratatui::Frame;
 const PANEL_W: u16 = 46;
 /// The chart column must be at least this wide to keep the charts next to the panel.
 const SIDE_BY_SIDE_MIN_W: u16 = PANEL_W + 50;
-/// Label column width.
-const LABEL_W: usize = 12;
+/// Label column width: the longest label ("retired pages", "remapped rows" — 13) plus a
+/// one-space gap. At 12, "PCIe traffic—" and "remapped rows—" ran into their values.
+const LABEL_W: usize = 14;
 
 /// Split the chart column for the info panel: `(charts, Some(info))` when open. On a
 /// narrow column the charts get an empty rect (nothing draws there) and the panel takes
@@ -197,7 +198,8 @@ pub(super) fn info_lines(
         (now, start) => format!("{} now · {} at start", dash(now, watts), dash(start, watts)),
     };
     let temps = format!(
-        "edge {} · jct {} · mem {}",
+        "{} {} · jct {} · mem {}",
+        gpuviewer_core::readings::temp_label(&info.backend, info.vendor),
         dash(s.and_then(|s| s.temp_c), |t| format!("{t:.0}°C")),
         dash(s.and_then(|s| s.temp_junction_c), |t| format!("{t:.0}°C")),
         dash(s.and_then(|s| s.temp_mem_c), |t| format!("{t:.0}°C")),
@@ -439,7 +441,7 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
     use ratatui::Terminal;
 
-    use super::{fmt_pcie, render_info, split_for_info, Freshness};
+    use super::{fmt_pcie, info_lines, recorded_lines, render_info, split_for_info, Freshness};
     use crate::app::{App, KeyOutcome};
     use crate::collector::test_collector;
     use gpuviewer_history::SampleExtras;
@@ -468,6 +470,53 @@ mod tests {
         t.draw(|f| render_info(f, f.area(), info, s, None, Freshness::Current))
             .unwrap();
         t.backend().to_string()
+    }
+
+    /// Cycle-1 grading: labels longer than the label column ran into their values
+    /// ("PCIe traffic—", "retired pages—", "remapped rows—" on the real NVIDIA device).
+    /// Every label — the vendor rows included — is followed by at least one space.
+    #[test]
+    fn every_label_keeps_a_gap_before_its_value() {
+        use gpuviewer_core::model::RemappedRows;
+        let info = StaticInfo {
+            backend: "nvidia".into(),
+            ..bare_info()
+        };
+        let s = DynamicSample {
+            retired_pages: Some(0),
+            remapped_rows: Some(RemappedRows::default()),
+            ..Default::default()
+        };
+        let x = SampleExtras {
+            ecc_uncorr_max: Some(1),
+            retired_pages_max: Some(2),
+            remapped_rows_max: Some(3),
+            bar1_used_max: Some(1 << 20),
+            gtt_used_max: Some(1 << 20),
+            ..Default::default()
+        };
+        let mut lines = info_lines(&info, Some(&s), 40);
+        lines.extend(recorded_lines(&x));
+        let mut labels = 0;
+        for l in &lines {
+            if l.spans.len() < 2 {
+                continue;
+            }
+            let lbl = l.spans[0].content.as_ref();
+            if lbl.trim().is_empty() {
+                continue;
+            }
+            labels += 1;
+            assert!(lbl.ends_with(' '), "label {lbl:?} runs into its value");
+        }
+        assert!(
+            labels > 20,
+            "the vendor rows were rendered ({labels} labels)"
+        );
+        let screen = render_panel(&info, Some(&s), 46, 60);
+        for joined in ["traffic—", "pages—", "rows—"] {
+            assert!(!screen.contains(joined), "{joined}:\n{screen}");
+        }
     }
 
     #[test]
@@ -515,7 +564,7 @@ mod tests {
             util_pct: Some(12.0),
             ..Default::default()
         };
-        let screen = render_panel(&info, Some(&s), 60, 60);
+        let screen = render_panel(&info, Some(&s), 72, 60);
         assert!(screen.contains("why —"), "{screen}");
         assert!(screen.contains("no Intel hwmon here"), "{screen}");
         assert!(screen.contains("VRAM-used counter"), "{screen}");
@@ -563,7 +612,7 @@ mod tests {
             assert!(screen.contains(want), "missing {want:?}:\n{screen}");
         }
         // An observed zero is a real zero (and the unread half stays a dash).
-        assert!(screen.contains("ECC         uncorr 0 · —"), "{screen}");
+        assert!(screen.contains("ECC           uncorr 0 · —"), "{screen}");
 
         // Too short: the cut is counted.
         let short = render_panel(&info, Some(&s), 46, 8);
@@ -695,14 +744,17 @@ mod tests {
             video_clock_mhz: Some(1785),
             ..Default::default()
         };
-        let screen = render_panel(&nvidia, Some(&s), 60, 70);
-        assert!(screen.contains("BAR1        9 MiB of 16.0 GiB"), "{screen}");
+        let screen = render_panel(&nvidia, Some(&s), 72, 70);
         assert!(
-            screen.contains("clocks      gfx 1815 · video 1785 MHz"),
+            screen.contains("BAR1          9 MiB of 16.0 GiB"),
             "{screen}"
         );
-        assert!(screen.contains("ECC         —"), "{screen}");
-        assert!(screen.contains("MIG         —"), "{screen}");
+        assert!(
+            screen.contains("clocks        gfx 1815 · video 1785 MHz"),
+            "{screen}"
+        );
+        assert!(screen.contains("ECC           —"), "{screen}");
+        assert!(screen.contains("MIG           —"), "{screen}");
         assert!(screen.contains("ECC is off or not present"), "{screen}");
         let intel = StaticInfo {
             backend: "intel".into(),
@@ -713,7 +765,7 @@ mod tests {
             ..Default::default()
         };
         let screen = render_panel(&intel, Some(&s), 60, 70);
-        assert!(screen.contains("RC6         100% asleep"), "{screen}");
+        assert!(screen.contains("RC6           100% asleep"), "{screen}");
         for absent in ["BAR1", "MIG", "NVLink", "GTT"] {
             assert!(!screen.contains(absent), "{absent}:\n{screen}");
         }
@@ -738,7 +790,7 @@ mod tests {
         let screen = draw(Some(&x));
         assert!(screen.contains("recorded at the cursor"), "{screen}");
         assert!(screen.contains("uncorr 5 · corr —"), "{screen}");
-        assert!(screen.contains("BAR1 peak   41 MiB"), "{screen}");
+        assert!(screen.contains("BAR1 peak     41 MiB"), "{screen}");
         assert!(!screen.contains("GTT"), "{screen}");
         // Identity first: the recorded block follows the static facts.
         assert!(

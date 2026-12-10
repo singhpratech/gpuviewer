@@ -308,7 +308,8 @@ fn all_none_series_is_not_drawn_and_the_legend_says_na() {
         screen.contains("junction, mem n/a on this device"),
         "absent sensors grouped under one reason:\n{screen}"
     );
-    assert!(screen.contains("■edge 65°C"), "{screen}");
+    // mock_info() plays the NVIDIA board: NVML's reading is the core die sensor.
+    assert!(screen.contains("■core 65°C"), "{screen}");
 
     // Control: once the metric is reported, it is drawn.
     let rows: Vec<Row> = rows

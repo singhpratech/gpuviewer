@@ -12,6 +12,10 @@ use crate::model::{DeviceId, DynamicSample, ProcessSample, StaticInfo};
 pub enum BackendError {
     /// Backend or device unavailable (missing library/driver/permission). Normal outcome.
     Unavailable(String),
+    /// The backend works but this machine has no device of its vendor (no amdgpu/i915
+    /// node, no NVIDIA driver library, no hardware DXGI adapter, no Metal device). The
+    /// most common outcome of all — reported by `doctor`, never as a launch warning.
+    NoDevices(String),
     /// Unknown device id passed in.
     DeviceNotFound(DeviceId),
 }
@@ -20,6 +24,7 @@ impl std::fmt::Display for BackendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BackendError::Unavailable(why) => write!(f, "unavailable: {why}"),
+            BackendError::NoDevices(why) => write!(f, "{why}"),
             BackendError::DeviceNotFound(id) => write!(f, "device not found: {id}"),
         }
     }
@@ -57,12 +62,25 @@ pub trait GpuBackend: Send {
 /// `force_mock` returns ONLY the mock backend — its purpose is deterministic CI/demo
 /// output, so real devices must not leak in. Otherwise the mock is the fallback when no
 /// real backend initialized (so the TUI always has something to show, clearly labeled).
+///
+/// Only a backend that FAILED is printed: one whose vendor simply has no device here
+/// ([`BackendError::NoDevices`]) stays quiet — an AMD-less machine hearing "amd backend
+/// skipped" on every launch is noise, and `gpuviewer doctor` lists every backend anyway.
 pub fn all_backends(force_mock: bool) -> Vec<Box<dyn GpuBackend>> {
-    let (backends, skipped) = probe_backends(force_mock);
-    for (name, why) in skipped {
-        eprintln!("gpuviewer: {name} backend skipped: {why}");
+    let (backends, skipped) = probe_backends_detailed(force_mock);
+    for line in launch_warnings(&skipped) {
+        eprintln!("{line}");
     }
     backends
+}
+
+/// The stderr lines [`all_backends`] prints for `skipped`: failures only.
+pub fn launch_warnings(skipped: &[SkippedDetail]) -> Vec<String> {
+    skipped
+        .iter()
+        .filter(|(_, e)| !matches!(e, BackendError::NoDevices(_)))
+        .map(|(name, e)| format!("gpuviewer: {name} backend skipped: {e}"))
+        .collect()
 }
 
 /// A compiled-in backend that did not initialize: its name and the reason.
@@ -73,8 +91,23 @@ pub type SkippedBackend = (&'static str, String);
 /// doctor` prints the reasons as part of its report instead of as warnings. Same order,
 /// same mock rules.
 pub fn probe_backends(force_mock: bool) -> (Vec<Box<dyn GpuBackend>>, Vec<SkippedBackend>) {
+    let (backends, skipped) = probe_backends_detailed(force_mock);
+    (
+        backends,
+        skipped
+            .into_iter()
+            .map(|(n, e)| (n, e.to_string()))
+            .collect(),
+    )
+}
+
+/// A compiled-in backend that did not initialize, with its typed error.
+pub type SkippedDetail = (&'static str, BackendError);
+
+/// [`probe_backends`] keeping each skip's typed error (absent vs failed).
+pub fn probe_backends_detailed(force_mock: bool) -> (Vec<Box<dyn GpuBackend>>, Vec<SkippedDetail>) {
     #[allow(unused_mut)]
-    let mut skipped: Vec<SkippedBackend> = Vec::new();
+    let mut skipped: Vec<SkippedDetail> = Vec::new();
     if force_mock {
         return (
             vec![Box::new(crate::mock::MockBackend::from_env())],
@@ -87,19 +120,19 @@ pub fn probe_backends(force_mock: bool) -> (Vec<Box<dyn GpuBackend>>, Vec<Skippe
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     match crate::nvidia::NvidiaBackend::init() {
         Ok(b) => backends.push(Box::new(b)),
-        Err(e) => skipped.push(("nvidia", e.to_string())),
+        Err(e) => skipped.push(("nvidia", e)),
     }
 
     #[cfg(target_os = "linux")]
     match crate::amd::AmdBackend::init() {
         Ok(b) => backends.push(Box::new(b)),
-        Err(e) => skipped.push(("amd", e.to_string())),
+        Err(e) => skipped.push(("amd", e)),
     }
 
     #[cfg(target_os = "linux")]
     match crate::intel::IntelBackend::init() {
         Ok(b) => backends.push(Box::new(b)),
-        Err(e) => skipped.push(("intel", e.to_string())),
+        Err(e) => skipped.push(("intel", e)),
     }
 
     // wddm registers LAST among Windows backends (§3.7): the collector's first-wins PCI
@@ -109,14 +142,14 @@ pub fn probe_backends(force_mock: bool) -> (Vec<Box<dyn GpuBackend>>, Vec<Skippe
     #[cfg(all(feature = "wddm", target_os = "windows"))]
     match crate::wddm::WddmBackend::init() {
         Ok(b) => backends.push(Box::new(b)),
-        Err(e) => skipped.push(("wddm", e.to_string())),
+        Err(e) => skipped.push(("wddm", e)),
     }
 
     // Registry order per design §9: nvidia → amd → intel → (wddm) → apple.
     #[cfg(all(feature = "apple", target_os = "macos"))]
     match crate::apple::AppleBackend::init() {
         Ok(b) => backends.push(Box::new(b)),
-        Err(e) => skipped.push(("apple", e.to_string())),
+        Err(e) => skipped.push(("apple", e)),
     }
 
     if backends.is_empty() {

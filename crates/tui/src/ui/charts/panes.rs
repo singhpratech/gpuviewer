@@ -221,7 +221,13 @@ pub(super) fn power_pane(ctx: &PanelCtx) -> Pane {
 
 pub(super) fn temp_pane(ctx: &PanelCtx) -> Pane {
     let series = vec![
-        metric_series(ctx, Metric::Temp, "edge", Color::Green, fmt_c),
+        metric_series(
+            ctx,
+            Metric::Temp,
+            gpuviewer_core::readings::temp_label(&ctx.info.backend, ctx.info.vendor),
+            Color::Green,
+            fmt_c,
+        ),
         metric_series(
             ctx,
             Metric::TempJunction,

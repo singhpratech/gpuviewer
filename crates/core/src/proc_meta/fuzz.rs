@@ -162,6 +162,25 @@ fn real_world_leak_corpus_is_redacted() {
         "curl --proxy-user bob:LEAK55 -U bob:LEAK56 https://x.example",
         "wget https://alice:LEAK57@example.com/KEEP57",
         "rsync rsync://bob:LEAK58@host/KEEP58",
+        // Cycle-1 grading: vendor tokens and positional secrets that used to leak.
+        concat!("wandb login 0123456789abcdef0123", "456789abcdef0123LEAK"),
+        "wandb login --relogin LEAK60 ",
+        concat!(
+            "python train.py --wandb 0123456789abcdef0123",
+            "456789abcdef01234567 --epochs KEEP61"
+        ),
+        "app --maps AIzaSyLEAK62abcdefghijklmnopqrstuvwxyz0 KEEP62",
+        "pay sk_live_LEAK63abcdefghijkl KEEP63",
+        "pay rk_live_LEAK64abcdefghijkl sk_test_LEAK65abcdefghijkl",
+        "groq gsk_LEAK66abcdefghijklmnopqrstu",
+        "publish npm_LEAK67abcdefghijklmnopqrstuvwxyz0123",
+        "twine upload -u __token__ pypi-AgEIcHlwaS5vcmcLEAK68abcdefgh dist/KEEP68",
+        "replicate-run r8_LEAK69abcdefghijklmnopqrs",
+        "api eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLEAK70.sigLEAK70abcdef KEEP70",
+        "aws configure set aws_secret_access_key LEAK71",
+        "az login -u me -p LEAK72 --tenant KEEP72",
+        "gh secret set GITHUB_TOKEN LEAK73",
+        "slack xoxe-1-LEAK74abcdef xoxs-1-LEAK75abcdef",
     ];
     for c in cases {
         let raw = c.replace(' ', "\0");
@@ -190,6 +209,11 @@ fn real_world_leak_corpus_is_redacted() {
         "echo AKIA is an AWS prefix",
         "ls xoxb-short",
         "curl --user-agent Mozilla/5.0 https://example.com",
+        // Positional words that merely CONTAIN a hint, and git ids, stay readable.
+        "python -m torchvision keypoint_rcnn config.yaml",
+        "git checkout 0123456789abcdef0123456789abcdef01234567",
+        "npm_config_cache /tmp/npm",
+        "az vm create -p 22",
     ] {
         let raw = keep.replace(' ', "\0");
         assert_eq!(
@@ -198,6 +222,19 @@ fn real_world_leak_corpus_is_redacted() {
             "{keep}"
         );
     }
+    // A W&B key has no room for a marker: it is exactly 40 hex digits.
+    assert_eq!(
+        parse_cmdline(
+            concat!(
+                "python\0train.py\0--wandb\0",
+                "0123456789abcdef0123",
+                "456789abcdef01234567"
+            )
+            .as_bytes()
+        )
+        .as_deref(),
+        Some("python train.py --wandb ***")
+    );
     // The prefix survives so the reader knows what kind of credential sat there.
     assert_eq!(
         parse_cmdline(b"dl\0hf_abcdefghijklmnopqrstuvwxyz\0").as_deref(),

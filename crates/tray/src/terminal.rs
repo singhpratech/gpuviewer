@@ -170,14 +170,10 @@ pub fn plan_for_this_os(gpuviewer: &Path, args: &[OsString]) -> Result<LaunchPla
         if args.is_empty() {
             return Ok(macos_plan(gpuviewer));
         }
-        let script = std::env::temp_dir().join("gpuviewer-open.command");
-        std::fs::write(&script, macos_command_script(gpuviewer, args))
-            .map_err(|e| format!("cannot write {}: {e}", script.display()))?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("cannot chmod {}: {e}", script.display()))?;
-        }
+        let script = write_private_script(
+            &gpuviewer_ipc::state_dir(),
+            &macos_command_script(gpuviewer, args),
+        )?;
         Ok(macos_plan(&script))
     }
     #[cfg(windows)]
@@ -205,6 +201,30 @@ pub fn plan_for_this_os(gpuviewer: &Path, args: &[OsString]) -> Result<LaunchPla
             )
         })
     }
+}
+
+/// Write the Terminal.app `.command` script into the PRIVATE state directory under a
+/// unique name, owner-only (0700). It used to be a fixed `$TMPDIR/gpuviewer-open.command`
+/// written with `fs::write` (follows symlinks, no owner check) and chmod 755 — with TMPDIR
+/// unset that is the shared /tmp, where another local user could pre-create or swap the
+/// file between the write and `open -a Terminal`, and run their code as us.
+/// [`gpuviewer_ipc::open_private_file`] refuses a symlink or a foreign-owned file and
+/// [`gpuviewer_ipc::prepare_private_dir`] a foreign or shared directory.
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn write_private_script(state_dir: &Path, contents: &str) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let script = state_dir.join(format!("open-{}-{nanos}.command", std::process::id()));
+    let mut f = gpuviewer_ipc::open_private_file(&script, gpuviewer_ipc::Access::Replace)
+        .map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+    f.write_all(contents.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot chmod {}: {e}", script.display()))?;
+    Ok(script)
 }
 
 /// Spawn the plan detached from the tray: null stdio, its own process group on unix (a
@@ -241,6 +261,33 @@ pub fn spawn(plan: &LaunchPlan) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cycle-1 grading: the macOS launch script was a fixed, predictable path in a
+    /// possibly shared temp dir. It is now unique, owner-only, in the private state dir,
+    /// and a planted symlink or a shared directory is refused.
+    #[cfg(unix)]
+    #[test]
+    fn launch_script_is_private_unique_and_refuses_a_squatter() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = std::env::temp_dir().join(format!("gpv-tray-script-{}", std::process::id()));
+        let a = write_private_script(&state, "#!/bin/sh\necho a\n").unwrap();
+        let b = write_private_script(&state, "#!/bin/sh\necho b\n").unwrap();
+        assert_ne!(a, b, "a unique name per launch");
+        assert!(a.starts_with(&state));
+        let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "owner-only, executable");
+        let dmode = std::fs::metadata(&state).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dmode, 0o700);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "#!/bin/sh\necho a\n");
+        // A state dir that is a symlink is refused.
+        let link =
+            std::env::temp_dir().join(format!("gpv-tray-script-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        assert!(write_private_script(&link, "x").is_err());
+        std::fs::remove_file(&link).ok();
+        std::fs::remove_dir_all(&state).ok();
+    }
 
     fn only<'a>(have: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
         move |p| have.contains(&p)

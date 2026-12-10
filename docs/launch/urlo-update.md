@@ -24,9 +24,10 @@ What's new in 0.3:
   macOS).
 - Apple Silicon utilization, power and clock readings (labeled unverified until tested on
   real hardware).
-- A break-it pass before release: fixed-seed fuzz tests for every parser, render torture
-  tests for both UIs, and CLI tests for signals, disk-full and terminal hangup. Every bug
-  found has a regression test.
+- A break-it pass before release: fixed-seed fuzz tests and `cargo-fuzz` targets for
+  every parser, Miri and AddressSanitizer jobs, render torture tests for both UIs, and CLI
+  tests for signals, disk-full, terminal hangup and a randomized `kill -9` of the
+  recorder. Every bug found has a regression test.
 
 Try it without a GPU:
 

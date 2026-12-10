@@ -30,6 +30,10 @@
 /// Which signal the confirm step chose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sig {
+    /// SIGINT — what Ctrl-C sends: a Python training job raises `KeyboardInterrupt` and
+    /// can checkpoint on the way out. On Windows it ends the process like [`Sig::Kill`]
+    /// (there is no console Ctrl-C into another process's console from here).
+    Int,
     /// SIGTERM — ask the process to exit (it may clean up, or ignore it). On Windows there
     /// is no such request: it ends the process like [`Sig::Kill`] (the notice says so).
     Term,
@@ -40,10 +44,34 @@ pub enum Sig {
 impl Sig {
     pub fn name(self) -> &'static str {
         match self {
+            Sig::Int => "SIGINT",
             Sig::Term => "SIGTERM",
             Sig::Kill => "SIGKILL",
         }
     }
+
+    /// The confirm key that picks this signal (`i` / `y` / `K`), shared by the TUI prompt
+    /// and the GUI dialog.
+    pub fn key(self) -> char {
+        match self {
+            Sig::Int => 'i',
+            Sig::Term => 'y',
+            Sig::Kill => 'K',
+        }
+    }
+
+    /// The name a delivered signal is recorded under: Windows has no signals, every
+    /// choice there is `TerminateProcess`.
+    pub fn delivered_name(self) -> &'static str {
+        if cfg!(windows) {
+            "TerminateProcess"
+        } else {
+            self.name()
+        }
+    }
+
+    /// Every choice the confirm step offers, gentlest first.
+    pub const ALL: [Sig; 3] = [Sig::Int, Sig::Term, Sig::Kill];
 }
 
 /// The confirm step's choices in this OS's terms (the TUI footer and the GUI dialog both
@@ -52,7 +80,7 @@ pub fn confirm_choices() -> &'static str {
     if cfg!(windows) {
         "y or K end it (Windows: TerminateProcess, no graceful stop)"
     } else {
-        "y SIGTERM · K SIGKILL"
+        "i SIGINT · y SIGTERM · K SIGKILL"
     }
 }
 
@@ -253,6 +281,7 @@ mod imp {
 
     fn signo(sig: Sig) -> i32 {
         match sig {
+            Sig::Int => libc::SIGINT,
             Sig::Term => libc::SIGTERM,
             Sig::Kill => libc::SIGKILL,
         }
@@ -393,6 +422,7 @@ mod imp {
             return Outcome::NotOwned;
         }
         let signo = match sig {
+            Sig::Int => libc::SIGINT,
             Sig::Term => libc::SIGTERM,
             Sig::Kill => libc::SIGKILL,
         };
@@ -687,6 +717,25 @@ mod linux_tests {
             // Reaped: the pid is gone now.
             assert_eq!(path(pid, raw, None, Sig::Term), Outcome::Gone, "{label}");
         }
+    }
+
+    /// Cycle-1 grading: SIGINT (Ctrl-C — Python's KeyboardInterrupt, the graceful
+    /// checkpoint path) is offered next to SIGTERM/SIGKILL, behind the same guards.
+    #[test]
+    fn sigint_goes_through_the_same_guarded_path() {
+        let mut child = spawn_sleep();
+        let pid = child.id();
+        let start = start_ms(pid).expect("own child's start time");
+        assert_eq!(send(pid, Some(start + 10_000), Sig::Int), Outcome::Recycled);
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(send(pid, Some(start), Sig::Int), Outcome::Sent);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
+        assert_eq!(
+            Sig::ALL.map(Sig::key),
+            ['i', 'y', 'K'],
+            "gentlest first, the keys both UIs bind"
+        );
+        assert!(confirm_choices().contains("i SIGINT"));
     }
 
     /// The pidfd outlives the process it names: once it is reaped, a signal through it

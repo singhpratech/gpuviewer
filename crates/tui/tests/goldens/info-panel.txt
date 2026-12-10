@@ -1,24 +1,24 @@
-# style-digest: c58973ef77beebfd
+# style-digest: c5cd89481e64948b
   0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
 ┌ info — REPLAY: static facts + recorded (i close) ─────────────────────────────────────┐┌ ▸ processes · mem↓ ─────────────────────────────────┐
 │live readings are not recorded                                                         ││pid     name                   mem       util  cpu   │
-│backend     file                                                                       ││4521    python train.py --conf 19.6 GiB  96%   180%  │
-│driver      —                                                                          ││1203    Xorg                   420 MiB   2%    6%    │
-│id          mock:0000:01:00.0                                                          ││                                                     │
-│PCIe link   —                                                                          ││                                                     │
-│power limit —                                                                          ││                                                     │
-│memory      24.0 GiB total                                                             ││                                                     │
-│mem clock   —                                                                          ││                                                     │
-│sm clock    — (max —)                                                                  ││                                                     │
-│enc / dec   — / —                                                                      ││                                                     │
-│pstate      —                                                                          ││                                                     │
-│mem busy    —                                                                          ││                                                     │
-│temps       edge — · jct — · mem —                                                     ││                                                     │
-│slowdown at —                                                                          ││                                                     │
-│voltage     —                                                                          ││                                                     │
-│fan         — · —                                                                      ││                                                     │
-│caveat      —                                                                          ││                                                     │
-│procs note  —                                                                          ││                                                     │
+│backend       file                                                                     ││4521    python train.py --conf 19.6 GiB  96%   180%  │
+│driver        —                                                                        ││1203    Xorg                   420 MiB   2%    6%    │
+│id            mock:0000:01:00.0                                                        ││                                                     │
+│PCIe link     —                                                                        ││                                                     │
+│power limit   —                                                                        ││                                                     │
+│memory        24.0 GiB total                                                           ││                                                     │
+│mem clock     —                                                                        ││                                                     │
+│sm clock      — (max —)                                                                ││                                                     │
+│enc / dec     — / —                                                                    ││                                                     │
+│pstate        —                                                                        ││                                                     │
+│mem busy      —                                                                        ││                                                     │
+│temps         GPU — · jct — · mem —                                                    ││                                                     │
+│slowdown at   —                                                                        ││                                                     │
+│voltage       —                                                                        ││                                                     │
+│fan           — · —                                                                    ││                                                     │
+│caveat        —                                                                        ││                                                     │
+│procs note    —                                                                        ││                                                     │
 │+2 more (taller terminal)                                                              ││                                                     │
 └───────────────────────────────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────┘
 ┌ story — events 19:54:32–20:04:32 ────────────────────────────────────────────────────────────────────────────────────────────────────────────┐

@@ -165,7 +165,7 @@ means the source does not expose it — never a default.
 | `rc6_pct`        | number    | yes      | Percent of the last interval the Intel GT spent in RC6 (power-gated sleep): i915 per-GT `rc6_residency_ms`, xe `gtidle/idle_residency_ms`. 0–100; `null` on the first sample (no interval yet) and on other vendors. Additive (0.3.0). |
 | `mig`            | object    | yes      | NVIDIA MIG mode, **device-level only**: `{"enabled": bool, "pending_enabled": bool\|null, "instances": [ {"index": int, "name": string\|null, "mem_used_bytes": int\|null, "mem_total_bytes": int\|null} ]\|null}`. `pending_enabled` is non-null only when the mode changes at the next reset; `instances` is `null` when MIG is off. With MIG on, device-level `util_pct` is legitimately `null` (cause `"mig_enabled"`). `null` where MIG is unsupported (all GeForce). Additive (0.3.0). |
 | `nvlink`         | array     | yes      | Per-link NVLink state, `[{"link": int, "active": bool}]`. `null` on boards without NVLink — never `[]` for "none". Additive (0.3.0). |
-| `absence`        | object    | yes      | Why metrics are `null` **this sample**, where the backend observed the cause: `{ "<sample field>": "<cause code>" }`. Codes are an open set (consumers must tolerate new ones): `gt_asleep`, `needs_privilege`, `no_clients`, `client_churn`, `no_engine_counters`, `kernel_too_old`, `first_sample`, `integrated`, `tier_b_silent`, `tier_c_off`, `tier_c_no_reading`, `key_absent`, `not_supported`, `query_failed`, `driver_too_old`, `mig_enabled`, `opt_in`, `perfdata_unavailable`, `perfdata_zero`, `combined_in_media`. A null field with no entry here falls back to the per-source structural reason (`gpuviewer doctor`). `null` when nothing was observed. Additive (0.3.0). |
+| `absence`        | object    | yes      | Why metrics are `null` **this sample**, where the backend observed the cause: `{ "<sample field>": "<cause code>" }`. Codes are an open set (consumers must tolerate new ones): `gt_asleep`, `needs_privilege`, `no_clients`, `client_churn`, `no_engine_counters`, `kernel_too_old`, `first_sample`, `integrated`, `tier_b_silent`, `tier_c_off`, `tier_c_no_reading`, `key_absent`, `not_supported`, `query_failed`, `driver_too_old`, `mig_enabled`, `opt_in`, `perfdata_unavailable`, `perfdata_zero`, `combined_in_media`, `no_fan`. A null field with no entry here falls back to the per-source structural reason (`gpuviewer doctor`). `null` when nothing was observed. Additive (0.3.0). |
 | `throttle`       | object    | yes      | Decoded throttle reasons. When present, an object of five booleans, all always present: `thermal`, `power_cap`, `hw_slowdown`, `sync_boost`, `other` (unknown future driver bits land in `other`, never dropped). **`null` means the source cannot observe throttling at all** (Windows cross-vendor WDDM counters, macOS, a failed NVML query) — treat it as "unknown", never as "not throttling": an all-false object is an *observation* of quiet, `null` is a blind spot. |
 
 ### Process object
@@ -262,8 +262,9 @@ stream lines (a stream consumer skips it by rule (c)).
 
 Report-device object: `id` (string), `name` (string), `has_samples` (bool — false when the
 window holds no rollups for this device; every number below is then `null`),
-`util_avg_pct`, `util_max_pct`, `temp_max_c` (number, nullable), `mem_max_bytes` (integer,
-nullable), `throttle_buckets` (integer, **nullable**: rollup buckets in which throttling was
+`util_avg_pct` (number, nullable: the frame-weighted mean — each bucket's average weighted
+by its frame count), `util_max_pct`, `temp_max_c` (number, nullable), `mem_max_bytes`
+(integer, nullable: the peak — max of the buckets' maxima), `throttle_buckets` (integer, **nullable**: rollup buckets in which throttling was
 observed; `null` when no bucket in the window could observe the throttle state at all —
 WDDM, Apple, a NOT_SUPPORTED board — because "never observable" is not "0 throttled"),
 `throttle_observed_buckets` (integer: buckets in which the throttle state was readable; `0`

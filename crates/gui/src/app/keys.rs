@@ -7,7 +7,7 @@ impl App {
     /// The keyboard model, shared with the TUI where the two overlap: 0-9 pick a GPU,
     /// Tab moves focus between the processes and the events, ↑/↓ select in the focused
     /// pane and Enter acts on the selection, `K` ends the selected process (after a
-    /// confirm: `y` SIGTERM, `K` SIGKILL), `[`/`]` step the range presets, `+`/`-` zoom
+    /// confirm: `i` SIGINT, `y` SIGTERM, `K` SIGKILL), `[`/`]` switch GPU (as in the TUI), `+`/`-` zoom
     /// the chart (Ctrl+0 resets), `t`/`r`/`o` open the timeline, replay and overview.
     pub(super) fn on_key(&mut self, k: Key, m: keyboard::Modifiers) -> Task<Message> {
         let ch = match &k {
@@ -22,9 +22,12 @@ impl App {
             }
             return Task::none();
         }
-        // The end-process confirm is modal too, and takes the TUI's answers.
+        // The end-process confirm is modal too, and takes the TUI's answers: `i` SIGINT
+        // (unix), `y` SIGTERM, `K` SIGKILL, Enter the menu's choice — and, as in the
+        // TUI, ANY other key cancels (a bare modifier does not: Shift comes before `K`).
         if let Some(ask) = &self.kill {
             let sig = match (&k, ch) {
+                (_, Some("i")) if !cfg!(windows) => Some(Sig::Int),
                 (_, Some("y")) => Some(Sig::Term),
                 (_, Some("K")) => Some(Sig::Kill),
                 (Key::Named(Named::Enter), _) => Some(ask.sig),
@@ -33,7 +36,7 @@ impl App {
             return match sig {
                 Some(sig) => self.update(Message::ConfirmKill(sig)),
                 None => {
-                    if esc {
+                    if !is_modifier(&k) {
                         self.kill = None;
                     }
                     Task::none()
@@ -234,4 +237,28 @@ impl App {
             self.toast = Some((format!("Settings not saved: {e}"), true, self.now()));
         }
     }
+}
+
+/// A key that only modifies another (Shift before `K`, Ctrl, Alt, …) — never an answer
+/// to the end-process confirm, so it must not cancel it.
+pub(super) fn is_modifier(k: &Key) -> bool {
+    matches!(
+        k,
+        Key::Named(
+            Named::Shift
+                | Named::Control
+                | Named::Alt
+                | Named::AltGraph
+                | Named::Super
+                | Named::Meta
+                | Named::Hyper
+                | Named::Fn
+                | Named::FnLock
+                | Named::CapsLock
+                | Named::NumLock
+                | Named::ScrollLock
+                | Named::Symbol
+                | Named::SymbolLock
+        )
+    )
 }

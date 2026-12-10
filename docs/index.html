@@ -412,8 +412,8 @@
     <p class="chan on">The GPU task manager that remembers what happened and tells you why</p>
     <h1>Your run stalled at 2am? <span class="hot">Scroll back</span> and see why.</h1>
     <p class="lede">
-      Every other GPU monitor shows you a live gauge — <strong>of a moment that no longer
-      exists</strong>. gpuviewer records your GPUs and the processes on them just by being
+      nvtop, nvitop and Task Manager show you a live gauge — <strong>of a moment that no
+      longer exists</strong>, and keep nothing once closed. gpuviewer records your GPUs and the processes on them just by being
       open, so the next morning you scroll back to the moment it happened and read what went
       wrong, in plain English. NVIDIA, AMD, Intel and Apple; desktop app, terminal UI and tray.
     </p>
@@ -503,7 +503,8 @@
     </p>
     <div class="narrow" style="margin-top:2rem">
       <p style="color:var(--ink-2)">
-        Every GPU tool on your box samples right now and throws it away. That is fine when you
+        The live monitors on your box (nvtop, nvitop, Task Manager) sample right now and throw
+        it away. That is fine when you
         are watching. It is useless at 09:00 when the run is dead, the process is gone, and the
         only evidence left is a loss curve that stops. gpuviewer's job is to still have the
         evidence — downsampled 10s and 1m rollups plus an append-only event log in a local

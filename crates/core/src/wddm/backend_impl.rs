@@ -16,7 +16,7 @@ impl WddmBackend {
         if infos.is_empty() {
             // Normal on GPU-less machines (CI runners, some VMs): only software
             // adapters (or none) exist. Backend skipped, mock fallback covers the UI.
-            return Err(BackendError::Unavailable(
+            return Err(BackendError::NoDevices(
                 "no hardware DXGI adapters (software/WARP only)".into(),
             ));
         }

@@ -234,6 +234,36 @@ pub(crate) fn has_text(sim: &mut Simulator<'_, Message>, needle: &str) -> bool {
     .is_ok()
 }
 
+/// The RGBA pixels of a snapshot `(width, height, rgba)`. iced_test exposes them only
+/// through `matches_image`, which writes a PNG when the file is absent — so write one to a
+/// fresh scratch path and decode it.
+pub(crate) fn pixels(snap: &iced_test::simulator::Snapshot) -> (u32, u32, Vec<u8>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "gpv-gui-pixels-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(snap.matches_image(dir.join("shot.png")).unwrap());
+    let png_path = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "png"))
+        .expect("the snapshot PNG");
+    let decoder = png::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(&png_path).unwrap(),
+    ));
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    buf.truncate(info.buffer_size());
+    std::fs::remove_dir_all(&dir).ok();
+    (info.width, info.height, buf)
+}
+
 /// Render `app`, assert every needle is on screen, and return the snapshot.
 pub(crate) fn render(app: &App, needles: &[&str]) -> iced_test::simulator::Snapshot {
     let theme: Theme = app.pal().iced_theme();

@@ -69,7 +69,7 @@ and its history behind it.
 
 - **Process table that remembers.** `j`/`k` select a row (the selection follows the
   process, not the row number, across re-sorts and ticks; a mouse click selects the row
-  under the pointer), `S` cycles the sort (mem · util · cpu · pid · name · runtime), `R`
+  under the pointer), `S` cycles the sort (mem · util · cpu · host mem · enc · dec · pid · user · name · runtime · gpu), `R`
   reverses it (unknown values still sort last), `T` nests GPU processes under a GPU-using
   parent (by `ppid`, live), `/` filters by name, command line, user, container or pid, `u`
   merges every GPU's processes into one list. Columns join as the pane widens: `host mem`
@@ -385,7 +385,7 @@ instead of quitting.
 | Processes (live and replay) | |
 |---|---|
 | `↑` `↓` (processes focused) / `j` `k` (any focus) | select a process row |
-| `S` | sort: mem · util · cpu · pid · name · runtime |
+| `S` | sort: mem · util · cpu · host mem · enc · dec · pid · user · name · runtime · gpu |
 | `R` | reverse the sort direction (unknown values stay last) |
 | `T` | process tree by parent pid (live) |
 | `K` | end the selected live process — confirm with `y` (SIGTERM) or `K` (SIGKILL); only your own processes, and refused if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |

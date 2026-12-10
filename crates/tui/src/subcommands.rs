@@ -170,7 +170,7 @@ pub(super) fn run_doctor(it: impl Iterator<Item = String>) -> Result<()> {
     if json {
         emit_line(&doctor::report_json(mock, db)?);
     } else {
-        emit(&doctor::report(mock, db)?);
+        emit(&gpuviewer_core::printable_text(&doctor::report(mock, db)?));
     }
     Ok(())
 }
@@ -256,10 +256,17 @@ pub(super) fn run_view(path: PathBuf) -> Result<()> {
             path.display()
         );
     }
-    // SQLite reads a directory as "disk I/O error" — name the actual mistake instead.
+    // SQLite reads a directory as "disk I/O error" and blocks forever on a FIFO's first
+    // read — name the actual mistake instead (the store refuses these too).
     if path.is_dir() {
         bail!(
             "{} is a directory, not a gpuviewer recording (.gpvr)",
+            path.display()
+        );
+    }
+    if !path.is_file() {
+        bail!(
+            "{} is not a regular file (a pipe, socket or device), not a gpuviewer recording (.gpvr)",
             path.display()
         );
     }

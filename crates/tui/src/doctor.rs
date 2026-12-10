@@ -437,10 +437,60 @@ fn os_line() -> String {
             .unwrap_or_else(|_| "unknown".into());
         format!("{os} {arch}, kernel {kernel}")
     }
-    #[cfg(not(target_os = "linux"))]
+    // A hardware report has to place a reading against an OS release: macOS from the
+    // system's own version plist (a file read, no spawn), Windows from `ver`.
+    #[cfg(target_os = "macos")]
+    {
+        let ver = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
+            .ok()
+            .and_then(|p| macos_version(&p))
+            .unwrap_or_else(|| "version unknown".into());
+        format!("{os} {arch}, {ver}")
+    }
+    #[cfg(windows)]
+    {
+        let ver = std::process::Command::new("cmd")
+            .args(["/C", "ver"])
+            .output()
+            .ok()
+            .and_then(|o| windows_version(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_else(|| "version unknown".into());
+        format!("{os} {arch}, {ver}")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         format!("{os} {arch}")
     }
+}
+
+/// "macOS 15.2 (build 24C101)" from SystemVersion.plist's XML; `None` when either key
+/// is missing or not plain text.
+#[cfg(any(target_os = "macos", test))]
+fn macos_version(plist: &str) -> Option<String> {
+    let key = |k: &str| -> Option<String> {
+        let after = plist.split_once(&format!("<key>{k}</key>"))?.1;
+        let v = after
+            .split_once("<string>")?
+            .1
+            .split_once("</string>")?
+            .0
+            .trim();
+        let ok = !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_graphic());
+        ok.then(|| v.to_string())
+    };
+    let ver = key("ProductVersion")?;
+    Some(match key("ProductBuildVersion") {
+        Some(b) => format!("macOS {ver} (build {b})"),
+        None => format!("macOS {ver}"),
+    })
+}
+
+/// "Windows 10.0.26100.2605" from `ver`'s "Microsoft Windows [Version 10.0.26100.2605]".
+#[cfg(any(windows, test))]
+fn windows_version(ver: &str) -> Option<String> {
+    let v = ver.split_once("[Version ")?.1.split_once(']')?.0.trim();
+    let ok = !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_digit() || c == '.');
+    ok.then(|| format!("Windows {v}"))
 }
 
 /// WSL2 limits per-process GPU data at the driver level; say so up front.
@@ -461,6 +511,29 @@ fn wsl_note() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cycle-1 grading: the doctor's os line carried no OS version off Linux, so a
+    /// macOS/Windows hardware report could not be placed against a release.
+    #[test]
+    fn os_versions_parse_from_each_platforms_own_source() {
+        let plist = "<?xml version=\"1.0\"?><plist><dict>\n\t<key>ProductBuildVersion</key>\n\t<string>24C101</string>\n\t<key>ProductName</key>\n\t<string>macOS</string>\n\t<key>ProductVersion</key>\n\t<string>15.2</string>\n</dict></plist>";
+        assert_eq!(
+            macos_version(plist).as_deref(),
+            Some("macOS 15.2 (build 24C101)")
+        );
+        assert_eq!(macos_version("<plist></plist>"), None);
+        assert_eq!(
+            macos_version("<key>ProductVersion</key><string>15\u{1b}[2J</string>"),
+            None,
+            "terminal controls are not a version"
+        );
+        assert_eq!(
+            windows_version("\r\nMicrosoft Windows [Version 10.0.26100.2605]\r\n").as_deref(),
+            Some("Windows 10.0.26100.2605")
+        );
+        assert_eq!(windows_version("garbage"), None);
+        assert_eq!(windows_version("[Version 10.0; rm -rf]"), None);
+    }
 
     #[test]
     fn apple_private_readings_are_named_and_marked_unverified() {

@@ -2440,3 +2440,84 @@ fn xid_records_become_attributed_facts_with_repeats_folded() {
         ev[0].evidence
     );
 }
+
+/// Cycle-1 grading: a kill sent from gpuviewer was never recorded — replay later showed
+/// only "left GPU0". A note dropped by the sender (any gpuviewer process of this user)
+/// is read by the collector and the exit narrates it.
+#[test]
+fn a_signal_note_reaches_the_exit_narration() {
+    struct Leaver {
+        tick: u64,
+    }
+    impl GpuBackend for Leaver {
+        fn name(&self) -> &'static str {
+            "leaver"
+        }
+        fn devices(&mut self) -> Vec<DeviceId> {
+            vec![DeviceId("0000:01:00.0".into())]
+        }
+        fn static_info(&mut self, dev: &DeviceId) -> Result<StaticInfo, BackendError> {
+            Ok(StaticInfo {
+                id: dev.clone(),
+                vendor: Vendor::Nvidia,
+                name: "Leaver GPU".into(),
+                backend: "leaver".into(),
+                mem_total_bytes: None,
+                power_limit_mw: None,
+                max_sm_clock_mhz: None,
+                temp_slowdown_c: None,
+                driver_version: None,
+                process_hint: None,
+                source_caveat: None,
+                pcie_max_gen: None,
+                pcie_max_width: None,
+            })
+        }
+        fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {
+            self.tick += 1;
+            let mut s = sample(Some(50.0));
+            s.ts_ms = now_ms();
+            Ok(s)
+        }
+        fn refresh_processes(&mut self, _: &DeviceId) -> Result<Vec<ProcessSample>, BackendError> {
+            Ok(if self.tick < 3 {
+                vec![ProcessSample {
+                    pid: 77_777,
+                    name: "train".into(),
+                    start_ms: Some(123_456),
+                    ..proc(Some(10.0))
+                }]
+            } else {
+                vec![]
+            })
+        }
+    }
+    let state = std::env::temp_dir().join(format!("gpv-sig-collector-{}", std::process::id()));
+    let mut engine =
+        Engine::with_backends(vec![Box::new(Leaver { tick: 0 })], EngineConfig::default());
+    engine.signal_dir = Some(state.clone());
+    let _ = engine.tick();
+    let _ = engine.tick();
+    gpuviewer_ipc::signals::record(
+        &state,
+        &gpuviewer_ipc::signals::SignalNote {
+            pid: 77_777,
+            start_ms: Some(123_456),
+            sig: "SIGINT".into(),
+            ts_ms: now_ms(),
+        },
+    )
+    .unwrap();
+    let frame = engine.tick();
+    let exit = frame
+        .events
+        .iter()
+        .find(|e| e.kind == EventKind::ProcessExited)
+        .expect("the process left");
+    assert!(
+        exit.title.contains("after you sent SIGINT from gpuviewer"),
+        "{}",
+        exit.title
+    );
+    std::fs::remove_dir_all(&state).ok();
+}

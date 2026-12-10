@@ -112,7 +112,9 @@ jobs:
       # stream tests and the nine socket live-source tests are unix-only; the no-display
       # and X11/Wayland checks are Linux-only). +3 everywhere on 2026-12-09: the
       # --smoke-exit-after test and the golden-hash pair (goldens_match + its ignored
-      # child; Linux: 106). `--list`
+      # child; Linux: 106). +3 everywhere in grading cycle 1: series clipped to the plot,
+      # the "now" tick only while following, OK only for an observed all-clear (floor
+      # 116). `--list`
       # includes the ignored screenshot dump. The iced build needs no apt packages: winit/wayland/x11/xkbcommon
       # are all dlopen'd (verified building with pkg-config finding nothing).
       - name: GUI test-count floor
@@ -120,24 +122,25 @@ jobs:
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-gui -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-gui enumerates $n tests (floor: 113)"
-          if [ "$n" -lt 113 ]; then
-            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 113"
+          echo "gpuviewer-gui enumerates $n tests (floor: 116)"
+          if [ "$n" -lt 116 ]; then
+            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 116"
             exit 1
           fi
 
       # gpuviewer-ipc carries the tray↔GUI endpoint contract (naming, private dirs and
       # files, peer checks) that used to be mirrored in both crates. Floor = the Windows
       # count on 2026-12-09 (3: two naming/handshake tests + the SID test; unix adds the
-      # three private-dir/file and peer-uid tests).
+      # three private-dir/file and peer-uid tests). +1 everywhere in grading cycle 1: the
+      # signal-note round trip (signals.rs; its private-dir refusal test is unix-only).
       - name: IPC test-count floor
         shell: bash
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-ipc -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-ipc enumerates $n tests (floor: 3)"
-          if [ "$n" -lt 3 ]; then
-            echo "::error::gpuviewer-ipc enumerates $n tests, below the floor of 3"
+          echo "gpuviewer-ipc enumerates $n tests (floor: 4)"
+          if [ "$n" -lt 4 ]; then
+            echo "::error::gpuviewer-ipc enumerates $n tests, below the floor of 4"
             exit 1
           fi
 
@@ -174,7 +177,7 @@ jobs:
           }
           # Floors = enumerated counts on 2026-12-08 (+1 each: the two-device per-pid cache test;
           # +1 each again: the garbage-sysfs / energy-leap break-it tests).
-          check_floor amd_fixtures 47
+          check_floor amd_fixtures 48
           check_floor intel_fixtures 60
           check_floor nvml_stub_loader 5
           check_floor registry_dedupe 7
@@ -197,14 +200,15 @@ jobs:
               exit 1
             fi
           }
-          floor 248 -p gpuviewer-core --lib
+          floor 256 -p gpuviewer-core --lib
           floor 61 -p gpuviewer-history --lib
           floor 4 -p gpuviewer-history --test hostile_gpvr
-          floor 233 -p gpuviewer-tui --bin gpuviewer
+          floor 241 -p gpuviewer-tui --bin gpuviewer
           floor 5 -p gpuviewer-tui --test ndjson_contract
           floor 26 -p gpuviewer-tui --test launch_artifacts
-          floor 16 -p gpuviewer-tui --test packaging
-          floor 11 -p gpuviewer-ipc
+          floor 20 -p gpuviewer-tui --test packaging
+          floor 2 -p gpuviewer-tui --test hostile_inputs
+          floor 13 -p gpuviewer-ipc
           # The ignored-by-default measurement/real-disk targets and the GUI's real-binary
           # no-display test: tiny counts, but a cfg gate dropping them must still fail.
           floor 1 -p gpuviewer-history --test db_growth

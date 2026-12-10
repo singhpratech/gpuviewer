@@ -380,6 +380,19 @@ pub struct NvidiaBackend {
     pids: crate::proc_meta::PidCaches,
 }
 
+/// An NVML init failure, classified: a missing library (no NVIDIA driver installed — the
+/// usual case on an AMD/Intel-only machine) means this machine has no NVIDIA device to
+/// serve and is [`BackendError::NoDevices`]; anything else (a driver/library mismatch,
+/// a driver that failed to load, no permission) is a real failure worth a warning.
+pub(crate) fn nvml_init_error(e: NvmlError) -> BackendError {
+    match e {
+        NvmlError::LibloadingError(_) | NvmlError::LibraryNotFound => {
+            BackendError::NoDevices(format!("no NVIDIA driver library (NVML): {e}"))
+        }
+        e => BackendError::Unavailable(format!("NVML unavailable: {e}")),
+    }
+}
+
 impl NvidiaBackend {
     pub fn init() -> Result<Self, BackendError> {
         // Driver-only Linux installs ship only libnvidia-ml.so.1; fall back to the
@@ -389,15 +402,14 @@ impl NvidiaBackend {
             .lib_path(OsStr::new("libnvidia-ml.so.1"))
             .init()
             .or_else(|_| Nvml::init())
-            .map_err(|e| BackendError::Unavailable(format!("NVML unavailable: {e}")))?;
+            .map_err(nvml_init_error)?;
 
         // Windows: nvml.dll lives in System32 (drivers ≥461.55), on the default
         // LoadLibraryExW search path — the plain default load is the whole story (§2.1).
         // Failure (no NVIDIA driver, pre-2020 NVSMI-only layout, DRIVER_NOT_LOADED) is a
         // normal outcome: Unavailable, backend skipped, the wddm backend covers the GPU.
         #[cfg(target_os = "windows")]
-        let nvml = Nvml::init()
-            .map_err(|e| BackendError::Unavailable(format!("NVML unavailable: {e}")))?;
+        let nvml = Nvml::init().map_err(nvml_init_error)?;
 
         Self::from_nvml(nvml)
     }
@@ -410,7 +422,7 @@ impl NvidiaBackend {
         let nvml = Nvml::builder()
             .lib_path(lib)
             .init()
-            .map_err(|e| BackendError::Unavailable(format!("NVML unavailable: {e}")))?;
+            .map_err(nvml_init_error)?;
         Self::from_nvml(nvml)
     }
 
@@ -433,9 +445,7 @@ impl NvidiaBackend {
             devs.push((i, id));
         }
         if devs.is_empty() {
-            return Err(BackendError::Unavailable(
-                "NVML loaded but no devices".into(),
-            ));
+            return Err(BackendError::NoDevices("NVML loaded but no devices".into()));
         }
 
         // §2.5: build the session's LUID↔PCI map once at init (LUIDs are session-scoped
@@ -795,6 +805,10 @@ impl GpuBackend for NvidiaBackend {
         };
         let nvlink = nvlink_states(|l| d.link_wrapper_for(l).is_active().ok());
 
+        // NVML's own fan count: 0 is an OBSERVED "no fan" (laptops, passive datacenter
+        // boards) and saves two calls a tick; an error (older driver, no symbol) leaves
+        // the per-fan reads to answer for themselves.
+        let fanless = matches!(d.num_fans(), Ok(0));
         let mut sample = DynamicSample {
             ts_ms: now_ms(),
             util_pct: util.as_ref().map(|u| u.gpu as f32),
@@ -805,7 +819,12 @@ impl GpuBackend for NvidiaBackend {
             temp_c: causes
                 .got("temp_c", d.temperature(TemperatureSensor::Gpu))
                 .map(|t| t as f32),
-            fan_pct: causes.got("fan_pct", d.fan_speed(0)).map(|f| f as f32),
+            fan_pct: if fanless {
+                causes.note("fan_pct", cause::NO_FAN);
+                None
+            } else {
+                causes.got("fan_pct", d.fan_speed(0)).map(|f| f as f32)
+            },
             sm_clock_mhz: causes.got("sm_clock_mhz", d.clock_info(Clock::SM)),
             mem_clock_mhz: causes.got("mem_clock_mhz", d.clock_info(Clock::Memory)),
             encoder_pct: causes
@@ -827,7 +846,12 @@ impl GpuBackend for NvidiaBackend {
             energy_mj: opt(d.total_energy_consumption()),
             pstate: opt(d.performance_state()).and_then(pstate_index),
             // Tach-equipped discrete boards only; laptops/passive parts → NOT_SUPPORTED.
-            fan_rpm: opt(d.fan_speed_rpm(0)),
+            fan_rpm: if fanless {
+                causes.note("fan_rpm", cause::NO_FAN);
+                None
+            } else {
+                opt(d.fan_speed_rpm(0))
+            },
             // NVML 12.x has no public hotspot/junction sensor (TemperatureSensor has only
             // Gpu) — honest absence rather than a reverse-engineered register.
             temp_junction_c: None,

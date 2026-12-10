@@ -72,6 +72,32 @@ body:
     validations:
       required: false
 
+  - type: dropdown
+    id: gui
+    attributes:
+      label: Desktop GUI (`gpuviewer-gui`)
+      description: Did the window open, and did its readings match the TUI's? (A blank or garbled window on a proprietary driver is exactly what we need to hear about.)
+      options:
+        - Not tried
+        - Opened and the readings matched the TUI
+        - Opened, but something looked wrong (say what below)
+        - Did not open (paste the error below)
+    validations:
+      required: false
+
+  - type: dropdown
+    id: tray
+    attributes:
+      label: Tray (`gpuviewer-tray`)
+      description: Did the icon appear, and did "Open gpuviewer" and Quit work? Desktop environment / taskbar if it did not.
+      options:
+        - Not tried
+        - Icon appeared; menu and Quit worked
+        - Icon appeared, but something misbehaved (say what below)
+        - No icon (say which desktop environment below)
+    validations:
+      required: false
+
   - type: textarea
     id: json
     attributes:

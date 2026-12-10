@@ -565,6 +565,12 @@ pub(super) fn legend<'a>(app: &'a App, d: &Dash) -> El<'a> {
     row(chips).spacing(8).wrap().into()
 }
 
+/// The hero's right-most tick reads "now" only while the window actually ends now: live
+/// and following. A zoomed/panned live window pinned to an older end is not "now".
+pub(crate) fn labels_now(app: &App, d: &Dash) -> bool {
+    d.replay_at.is_none() && app.live_key().1.is_none()
+}
+
 pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
     let pal = app.pal();
     let mut c: TimeChart<Message> = TimeChart::new(d.t0, d.t1, pal, app.settings.units);
@@ -582,7 +588,7 @@ pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
     c.markers = d.markers.clone();
     c.axis = true;
     c.y_labels = true;
-    c.now_label = d.replay_at.is_none();
+    c.now_label = labels_now(app, d);
     c.cursor = d.replay_at;
     c.empty_note = Some(match app.shown.sole().and_then(|m| d.track(m)) {
         _ if none_on => "No series selected — click a reading above to chart it".into(),

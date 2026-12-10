@@ -26,10 +26,11 @@ gpuviewer demo
 
 Rust bits that might be interesting:
 
-- **Workspace of five crates**: `gpuviewer-core` (a `GpuBackend` trait with NVML, AMD
+- **Workspace of six crates**: `gpuviewer-core` (a `GpuBackend` trait with NVML, AMD
   sysfs/fdinfo, Intel i915+xe fdinfo, Windows DXGI/PDH/D3DKMT and macOS Metal/IOKit
   backends), `gpuviewer-history` (RAM rings + rusqlite with WAL, 10s/1m rollups),
-  and three front-ends.
+  `gpuviewer-ipc` (the shared tray⇄GUI contract: socket/pipe naming, private state
+  directory, the handshake) and three front-ends.
 - **No vendor SDK linked.** NVML goes through `nvml-wrapper` loaded at runtime, so the
   binary runs on machines without an NVIDIA driver. AMD's `gpu_metrics` is a versioned
   packed binary struct; each revision has its own decoder and its own test blobs.
@@ -38,12 +39,15 @@ Rust bits that might be interesting:
 - **Tested without GPUs.** A deterministic mock backend drives every history, event and UI
   test; the sysfs parsers run against committed fixture trees; the NDJSON output has a
   conformance suite that runs the built binary. Before this release I did a break-it pass:
-  fixed-seed fuzz tests over every parser, torture tests that render every TUI and GUI
-  screen from 1×1 up, CLI tests for signal storms, `ulimit -f` disk-full and a terminal
-  hanging up, plus 30 manual `kill -9`s at random points. Each defect found got a regression test.
-- **iced GUI** reads the SQLite recording read-only and takes live data from a
-  `gpuviewer --json` child; its screenshots are rendered headlessly with `iced_test` from
-  the same fixtures as its tests.
+  fixed-seed fuzz tests over every parser plus `cargo-fuzz` (libFuzzer) targets for each
+  of them, Miri and AddressSanitizer jobs, torture tests that render every TUI and GUI
+  screen from 1×1 up, CLI tests for signal storms, `ulimit -f` disk-full, a terminal
+  hanging up, and an automated test that `kill -9`s the recorder at random points and
+  checks the database and the next start. Each defect found got a regression test.
+- **iced GUI** reads the SQLite recording read-only and takes live data from the tray's
+  local re-broadcast of its recorder's NDJSON (one collector, many viewers), falling back
+  to its own `gpuviewer --json` child; its screenshots are rendered headlessly with
+  `iced_test` from the same fixtures as its tests.
 - MSRV 1.95 (forced by `libsqlite3-sys` using `cfg_select!`).
 
 Status, honestly: verified on an RTX 4090 laptop and an Intel iGPU on Linux; AMD is

@@ -226,7 +226,14 @@ const SHORT_PASSWORD_FLAGS: &[(&str, &str, bool)] = &[
 
 /// Container CLIs whose `-p` is a PASSWORD only under `login` (`docker login -u me -p
 /// PASS`); everywhere else `-p` publishes a port (`docker run -p 8080:80`) and stays.
-const LOGIN_CLIS: &[&str] = &["docker", "podman", "nerdctl", "buildah", "skopeo", "helm"];
+const LOGIN_CLIS: &[&str] = &[
+    "docker", "podman", "nerdctl", "buildah", "skopeo", "helm", "az",
+];
+
+/// CLIs whose `login` subcommand takes the credential as a POSITIONAL word (`wandb login
+/// <40-hex key>`, `wandb login --relogin <key>`): every non-flag word after `login` is
+/// redacted. (Their `--token`/`--key` flags are already caught by [`SECRET_HINTS`].)
+const POSITIONAL_LOGIN_CLIS: &[&str] = &["wandb", "huggingface-cli", "hf", "replicate"];
 
 /// Vendor token prefixes recognised ANYWHERE in a word, with the minimum length of the
 /// `[A-Za-z0-9_-]` run that must follow before it counts as a token: a bare
@@ -237,6 +244,18 @@ const LOGIN_CLIS: &[&str] = &["docker", "podman", "nerdctl", "buildah", "skopeo"
 /// access key id) must be followed by exactly 16 upper-case letters/digits.
 const VENDOR_TOKENS: &[(&str, usize)] = &[
     ("github_pat_", 20),
+    // Stripe live/test secret and restricted keys.
+    ("sk_live_", 16),
+    ("sk_test_", 16),
+    ("rk_live_", 16),
+    ("rk_test_", 16),
+    // Groq, npm, PyPI upload tokens, Replicate.
+    ("gsk_", 20),
+    ("npm_", 30),
+    ("pypi-", 20),
+    ("r8_", 20),
+    // Google API keys: `AIza` + 35 chars.
+    ("AIza", 35),
     ("sk-ant-", 20),
     ("sk-proj-", 20),
     ("sk-", 20),
@@ -251,8 +270,31 @@ const VENDOR_TOKENS: &[(&str, usize)] = &[
     ("xoxa-", 10),
     ("xoxp-", 10),
     ("xapp-", 10),
+    ("xoxe-", 10),
+    ("xoxs-", 10),
     ("AKIA", 16),
 ];
+
+/// A bare JWT at the start of `rest`: three `.`-separated base64url segments, the first
+/// starting `eyJ` (a base64'd `{"`). Returns the length of the whole token. Minimum
+/// segment lengths keep an `eyJ…` that is not a JWT (a dotted file name) readable.
+fn jwt_at(rest: &str) -> Option<usize> {
+    if !rest.starts_with("eyJ") {
+        return None;
+    }
+    let run = rest
+        .find(|c: char| !(token_char(c) || c == '.'))
+        .unwrap_or(rest.len());
+    let segs: Vec<&str> = rest[..run].split('.').collect();
+    (segs.len() == 3 && segs[0].len() >= 10 && segs[1].len() >= 10).then_some(run)
+}
+
+/// A 40-hex-digit word: the shape of a Weights & Biases API key. Redacted only when the
+/// word before it names wandb (`wandb login <key>`, `--wandb <key>`, `--wandb-key <key>`)
+/// — a bare 40-hex word is far more often a git commit id.
+fn is_hex40(word: &str) -> bool {
+    word.len() == 40 && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 fn token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
@@ -285,6 +327,13 @@ fn redact_vendor_tokens(word: &str) -> Option<String> {
     let mut rest = word;
     while let Some(c) = rest.chars().next() {
         if !prev_is_token_char {
+            if let Some(len) = jwt_at(rest) {
+                out.push_str("eyJ***");
+                rest = &rest[len..];
+                changed = true;
+                prev_is_token_char = true;
+                continue;
+            }
             if let Some((plen, run)) = vendor_token_at(rest) {
                 out.push_str(&rest[..plen]);
                 out.push_str("***");
@@ -324,6 +373,44 @@ fn looks_secret(name: &str) -> bool {
     SECRET_HINTS.iter().any(|h| n.contains(h))
         || n.split(['-', '_', '.'])
             .any(|seg| SECRET_NAMES.contains(&seg))
+}
+
+/// Whole name segments that make a POSITIONAL word a secret's name (the `NAME VALUE`
+/// form). Stricter than [`SECRET_HINTS`]' substring match, because a positional word is
+/// far more often data: `keypoint_rcnn` must not swallow the word after it.
+const SECRET_WORDS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "pass",
+    "pwd",
+    "key",
+    "apikey",
+    "auth",
+    "credential",
+    "credentials",
+    "cookie",
+    "jwt",
+    "sig",
+    "pw",
+    "pat",
+    "otp",
+];
+
+/// A bare identifier word (letters, digits, `_`, `-`; no `.` or `/`, so `key_points.py`
+/// and `models/keyframes` stay paths) with a [`SECRET_WORDS`] segment: `aws_secret_access_key`,
+/// `password`, `GITHUB_TOKEN`.
+fn is_secret_identifier(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && word.to_ascii_lowercase().split(['-', '_']).any(|seg| {
+            SECRET_WORDS.contains(&seg.trim_end_matches('s')) || SECRET_WORDS.contains(&seg)
+        })
 }
 
 fn is_auth_scheme(word: &str) -> bool {
@@ -379,7 +466,13 @@ fn redact_url(word: &str) -> Option<String> {
 ///   `-p PASS` of `docker`/`podman`/`nerdctl`… only under `login` — elsewhere `-p` is a
 ///   port);
 /// - bare vendor tokens anywhere in a word ([`VENDOR_TOKENS`]: `hf_…`, `ghp_…`/`gho_…`,
-///   `github_pat_…`, `sk-…`/`sk-ant-…`, `xox[abp]-…`, `AKIA…`, `glpat-…`), prefix kept;
+///   `github_pat_…`, `sk-…`/`sk-ant-…`, `sk_live_…`/`rk_live_…`, `xox[abpes]-…`, `AKIA…`,
+///   `AIza…`, `glpat-…`, `gsk_…`, `npm_…`, `pypi-…`, `r8_…`), prefix kept, and bare JWTs
+///   (`eyJ….….…` → `eyJ***`);
+/// - the positional value after a secret NAME word (`aws configure set
+///   aws_secret_access_key X`, [`SECRET_WORDS`]), every positional word after `login` for
+///   [`POSITIONAL_LOGIN_CLIS`] (`wandb login KEY`), `az login -p PASS`, and a 40-hex
+///   W&B key after a word naming wandb (`--wandb KEY`);
 /// - URL userinfo (`scheme://user:pass@host`), secret-looking query parameters, and the
 ///   whole path of a webhook URL ([`WEBHOOK_HOSTS`]).
 pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
@@ -409,23 +502,42 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
         .filter(|(p, _, _)| prog == *p)
         .map(|(_, f, attached)| (*f, *attached))
         .collect();
-    if LOGIN_CLIS.contains(&prog.as_str()) && args.iter().skip(1).any(|a| a == "login") {
+    let login_at = args
+        .iter()
+        .skip(1)
+        .position(|a| a == "login")
+        .map(|i| i + 1);
+    if LOGIN_CLIS.contains(&prog.as_str()) && login_at.is_some() {
         short_flags.push(("-p", true));
     }
+    let positional_login = POSITIONAL_LOGIN_CLIS
+        .contains(&prog.as_str())
+        .then_some(login_at)
+        .flatten();
     let mut redact_next = false;
     // The program word is checked too: a secret-shaped `KEY=value` is redacted wherever
     // it sits (a real program is never named `token=…`).
     for i in 0..args.len() {
         let a = args[i].clone();
         if redact_next {
-            redact_next = false;
             // `Authorization: Bearer xyz` — the header name armed the redaction, but the
             // next word is the scheme; keep the scheme readable and redact the credential.
-            if is_auth_scheme(&a) {
-                redact_next = true;
-            } else {
+            if !is_auth_scheme(&a) {
                 args[i] = "***".into();
+                // `Bearer password X`: a redacted word that was itself a secret's NAME
+                // still owns the word after it.
+                redact_next = i + 1 < args.len() && is_secret_identifier(&a);
             }
+            continue;
+        }
+        // `wandb login <key>`: positional words after `login` are the credential.
+        if positional_login.is_some_and(|l| i > l) && !a.starts_with('-') {
+            args[i] = "***".into();
+            continue;
+        }
+        // A W&B key after a word naming wandb (`--wandb <key>`).
+        if i > 0 && is_hex40(&a) && args[i - 1].to_ascii_lowercase().contains("wandb") {
+            args[i] = "***".into();
             continue;
         }
         if i > 0 {
@@ -465,6 +577,15 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
             // A header word: `Authorization: …`, `X-Api-Key: …`, `Cookie: …`.
             redact_next = true;
             continue;
+        } else if i > 0
+            && i + 1 < args.len()
+            && is_secret_identifier(&a)
+            && !args[i + 1].starts_with('-')
+        {
+            // A positional secret NAME followed by its value: `aws configure set
+            // aws_secret_access_key X`, `vault write … password X`, `gh secret set TOKEN X`.
+            redact_next = true;
+            continue;
         } else if let Some((k, v)) = a.split_once(':') {
             // `Authorization:Bearer` glued, or `X-Api-Key:abc`.
             if i > 0 && !v.is_empty() && !k.contains('/') && looks_secret(k) {
@@ -495,6 +616,23 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
 }
 
 // ---- process identity: owning user + OS-recorded start time -----------------------------
+
+/// The version of an in-tree kernel GPU driver (amdgpu, i915, xe): there is no driver
+/// version distinct from the kernel, so it is the running kernel's release — read from
+/// `<root>/proc/sys/kernel/osrelease` and labeled as such ("amdgpu (in-tree, kernel
+/// 6.8.0-40-generic)"), never passed off as a vendor driver version. Absent, empty or
+/// unprintable → `None`.
+pub fn in_tree_driver_version(root: &std::path::Path, driver: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease")).ok()?;
+    parse_in_tree_driver_version(&raw, driver)
+}
+
+/// The pure half of [`in_tree_driver_version`].
+pub fn parse_in_tree_driver_version(osrelease: &str, driver: &str) -> Option<String> {
+    let rel = osrelease.trim();
+    let ok = !rel.is_empty() && rel.len() <= 64 && rel.chars().all(|c| c.is_ascii_graphic());
+    ok.then(|| format!("{driver} (in-tree, kernel {rel})"))
+}
 
 /// The EFFECTIVE uid from `/proc/<pid>/status` (`Uid:\treal\teffective\tsaved\tfs`) — the
 /// identity `ps`'s USER column shows, and the one access checks use. `None` when the line

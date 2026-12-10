@@ -109,7 +109,12 @@ fn main() -> Result<()> {
     // `--once` without `--json`: the human snapshot. It records nothing, so none of the
     // recording preflight below applies.
     if args.once && !args.json {
-        emit(&snapshot::run(args.mock, args.interval)?);
+        // Process names are chosen by whoever started the process (another local user
+        // included): never let one drive this terminal.
+        emit(&gpuviewer_core::printable_text(&snapshot::run(
+            args.mock,
+            args.interval,
+        )?));
         return Ok(());
     }
 

@@ -69,7 +69,8 @@ copyright = "2026 singhpratech"
 section = "utils"
 priority = "optional"
 extended-description = """\
-Cross-vendor GPU monitor with persistent history and narrated events. \
+The GPU task manager that remembers what happened and tells you why: \
+a cross-vendor GPU monitor with persistent history and narrated events. \
 Ships the terminal UI and CLI (gpuviewer), the desktop window app (gpuviewer-gui) \
 and the background recorder for the system tray (gpuviewer-tray)."""
 # The window app dlopens its display stack (winit/wgpu read the sonames at runtime — taken
@@ -106,7 +107,7 @@ name = "gpuviewer"
 summary = "gpuviewer — the GPU task manager that remembers (terminal UI, desktop app, tray recorder)"
 # Same dlopen'd display stack as the deb's `recommends` (weak deps: a headless box skips them).
 recommends = { "libxkbcommon" = "*", "libxkbcommon-x11" = "*", "libwayland-client" = "*", "libwayland-egl" = "*", "libX11-xcb" = "*", "libXcursor" = "*", "libXi" = "*", "libglvnd-egl" = "*", "vulkan-loader" = "*" }
-description = "Cross-vendor GPU monitor with persistent history and narrated events. Ships the terminal UI and CLI (gpuviewer), the desktop window app (gpuviewer-gui) and the background recorder for the system tray (gpuviewer-tray)."
+description = "The GPU task manager that remembers what happened and tells you why: a cross-vendor GPU monitor with persistent history and narrated events. Ships the terminal UI and CLI (gpuviewer), the desktop window app (gpuviewer-gui) and the background recorder for the system tray (gpuviewer-tray)."
 assets = [
     { source = "target/release/gpuviewer", dest = "/usr/bin/gpuviewer", mode = "755" },
     { source = "target/release/gpuviewer-tray", dest = "/usr/bin/gpuviewer-tray", mode = "755" },

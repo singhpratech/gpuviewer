@@ -29,7 +29,7 @@ pub fn view(app: &App) -> El<'_> {
     .spacing(2);
     let mut body = column![row![
         semi("Report", 18.0, pal.text),
-        t("from `gpuviewer report`", 12.0, pal.muted),
+        t("from gpuviewer report", 12.0, pal.muted),
         Space::new().width(Length::Fill),
         t("last", 12.0, pal.muted),
         container(spans).padding(2).style(pal.sunken()),
