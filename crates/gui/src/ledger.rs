@@ -1,5 +1,5 @@
 //! The GUI session's process ledger — every process seen on a GPU since the window
-//! opened, including the ones that already left ("Recently exited").
+//! opened, including the ones that already left the GPU ("Left the GPU").
 //!
 //! The same rules as the TUI's `proc_ledger.rs` (the GUI talks to the collector over
 //! NDJSON, so it keeps its own copy of the session memory rather than linking the TUI):
@@ -11,7 +11,10 @@
 //!   labeled), with the co-resident processes counted — per-process energy is not
 //!   measurable and is never claimed;
 //! - only a frame with a successful process probe is folded (`processes: null` is an
-//!   unknown list: no exit is derived from it).
+//!   unknown list: no exit is derived from it);
+//! - leaving the GPU is not exiting: each departure records what the OS says about the
+//!   process (still running / exited / unknown — never asked for a simulated device),
+//!   and the same identity re-attaching moves its record back to the running list.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -62,6 +65,32 @@ pub struct ExitedRecord {
     pub rec: ProcRecord,
     /// First frame it was observed GONE: it left between `rec.last_seen_ms` and this.
     pub gone_ms: u64,
+    /// The PROCESS's state per the OS: `Some(true)` still running (it only released
+    /// the GPU), `Some(false)` exited, `None` cannot tell. Re-asked while `Some(true)`.
+    pub still_running: Option<bool>,
+}
+
+/// Asks the OS whether `(pid, start_ms)` is still the same running process
+/// ([`gpuviewer_core::proc_signal::still_running`] for a real device).
+pub type LivenessProbe = fn(u32, Option<u64>) -> Option<bool>;
+
+/// The same process: pid plus the OS start time when both know it, else the name.
+fn same_identity(a: &ProcessSample, b: &ProcessSample) -> bool {
+    a.pid == b.pid
+        && match (a.start_ms, b.start_ms) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => a.name == b.name,
+            _ => false,
+        }
+}
+
+/// "running" / "exited" / "" — what became of a process that left the GPU.
+pub fn fate_label(still_running: Option<bool>) -> &'static str {
+    match still_running {
+        Some(true) => " · still running",
+        Some(false) => " · exited",
+        None => "",
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -74,8 +103,22 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Fold one device's frame. Call only with a SUCCESSFUL probe's list.
+    /// Fold one device's frame, asking the OS nothing (tests: simulated pids).
+    #[cfg(test)]
     pub fn observe(&mut self, dev: &DeviceId, sample: &DynamicSample, procs: &[ProcessSample]) {
+        self.observe_probed(dev, sample, procs, None);
+    }
+
+    /// Fold one device's frame. Call only with a SUCCESSFUL probe's list; `probe` asks
+    /// whether a process that left the GPU is still
+    /// running (`None` for a simulated device: its pids are made up).
+    pub fn observe_probed(
+        &mut self,
+        dev: &DeviceId,
+        sample: &DynamicSample,
+        procs: &[ProcessSample],
+        probe: Option<LivenessProbe>,
+    ) {
         let ts = sample.ts_ms;
         let point = PowerPoint::of(sample);
         let interval = self
@@ -94,7 +137,12 @@ impl Ledger {
             .collect();
         for pid in gone {
             if let Some(rec) = live.remove(&pid) {
-                self.exited.push_front(ExitedRecord { rec, gone_ms: ts });
+                let still_running = probe.and_then(|f| f(pid, rec.sample.start_ms));
+                self.exited.push_front(ExitedRecord {
+                    rec,
+                    gone_ms: ts,
+                    still_running,
+                });
                 if self.exited.len() > EXITED_CAP {
                     self.exited.pop_back();
                     self.exited_dropped += 1;
@@ -103,6 +151,19 @@ impl Ledger {
         }
 
         for p in procs {
+            // The same process re-attaching is ONE run: back to the running list, never
+            // listed as gone while it is on the GPU again.
+            if !live.contains_key(&p.pid) {
+                if let Some(i) = self
+                    .exited
+                    .iter()
+                    .position(|e| e.rec.dev == *dev && same_identity(&e.rec.sample, p))
+                {
+                    if let Some(e) = self.exited.remove(i) {
+                        live.insert(p.pid, e.rec);
+                    }
+                }
+            }
             let rec = live.entry(p.pid).or_insert_with(|| ProcRecord {
                 dev: dev.clone(),
                 sample: p.clone(),
@@ -155,6 +216,11 @@ impl Ledger {
                         break;
                     }
                 }
+            }
+        }
+        for e in self.exited.iter_mut() {
+            if e.rec.dev == *dev && e.still_running == Some(true) {
+                e.still_running = probe.and_then(|f| f(e.rec.sample.pid, e.rec.sample.start_ms));
             }
         }
         self.seen_first.insert(dev.clone());
@@ -297,6 +363,37 @@ mod tests {
             took < std::time::Duration::from_secs(5),
             "5 frames × 5,000 processes took {took:?}"
         );
+    }
+
+    /// Cycle-2 grading: a process that only released its GPU context was listed as
+    /// exited ("gone by") while the same pid was running on the GPU again.
+    #[test]
+    fn left_the_gpu_is_not_exited_and_reattach_returns_to_running() {
+        fn probe(pid: u32, start: Option<u64>) -> Option<bool> {
+            start.map(|_| pid == 1)
+        }
+        let d = DeviceId("gpu0".into());
+        let started = |pid| ProcessSample {
+            start_ms: Some(5),
+            ..p(pid, None)
+        };
+        let mut l = Ledger::default();
+        l.observe_probed(&d, &s(1_000, None), &[started(1), started(2)], Some(probe));
+        l.observe_probed(&d, &s(2_000, None), &[], Some(probe));
+        let fates: Vec<_> = l
+            .exited()
+            .map(|e| (e.rec.sample.pid, e.still_running))
+            .collect();
+        assert!(fates.contains(&(1, Some(true))) && fates.contains(&(2, Some(false))));
+        assert_eq!(fate_label(Some(true)), " · still running");
+        l.observe_probed(&d, &s(3_000, None), &[started(1)], Some(probe));
+        assert!(l.exited().all(|e| e.rec.sample.pid != 1), "back on the GPU");
+        assert_eq!(l.running(&d).next().unwrap().first_seen_ms, 1_000);
+        // A simulated device is never probed.
+        let mut m = Ledger::default();
+        m.observe(&d, &s(1_000, None), &[started(1)]);
+        m.observe(&d, &s(2_000, None), &[]);
+        assert_eq!(m.exited().next().unwrap().still_running, None);
     }
 
     #[test]

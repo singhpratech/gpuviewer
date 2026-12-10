@@ -76,8 +76,10 @@ and its history behind it.
   (the process's CPU-side resident memory — never GPU memory) wherever `/proc` is
   readable, and `enc`/`dec` (per-process video engine share) on NVIDIA under Linux, the
   one source that attributes them per process. Processes that left
-  the GPU this session stay in a **recently exited** section (`x` toggles it) with when
-  they were gone by, how long they were seen and their peak VRAM. A list cut off by the
+  the GPU this session stay in a **left the GPU** section (`x` toggles it) with when
+  they left, whether the process then exited or is still running (leaving the GPU is
+  not exiting; the same process re-attaching moves back to the live list), how long
+  they were seen and their peak VRAM. A list cut off by the
   pane says "+N more", never stops silently.
 - **Per-process lifetime record.** `Space` opens the detail for the selected row: full
   command line, user, container, start time and runtime, first seen and seen-for, VRAM and
@@ -391,7 +393,7 @@ instead of quitting.
 | `K` | end the selected live process — confirm with `y` (SIGTERM) or `K` (SIGKILL); only your own processes, and refused if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
 | `/` | filter (name, command line, user, container, pid); `Enter` keeps it, `Esc` clears it |
 | `Space` | process detail; `Enter` there rewinds to its first sighting, `Esc` closes |
-| `x` | show/hide recently exited processes (live) |
+| `x` | show/hide processes that left the GPU (live) |
 | `u` | all GPUs' processes in one list |
 | mouse wheel / click | move the selection / select the row under the pointer |
 

@@ -92,6 +92,9 @@ pub struct ExitInfo {
     pub peak_mem: Option<u64>,
     /// It was already attached when gpuviewer first looked.
     pub before_session: bool,
+    /// The PROCESS's state per the OS: still running (it only left the GPU), exited, or
+    /// unknown — see [`crate::proc_ledger::ExitedRecord::still_running`].
+    pub still_running: Option<bool>,
 }
 
 /// One process-table row (live, replay, or exited).
@@ -153,6 +156,7 @@ impl ProcRow {
             seen_for_ms: e.rec.seen_for_ms(),
             peak_mem: e.rec.peak_mem,
             before_session: e.rec.before_session,
+            still_running: e.still_running,
         });
         row
     }
@@ -202,7 +206,7 @@ impl ProcRow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProcRows {
     pub live: Vec<ProcRow>,
-    /// Recently exited (newest first); empty when the section is hidden or in replay.
+    /// Left the GPU (newest first); empty when the section is hidden or in replay.
     pub exited: Vec<ProcRow>,
     /// Exits that match but are hidden because `x` turned the section off.
     pub exited_hidden: usize,

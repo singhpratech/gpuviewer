@@ -1,6 +1,6 @@
 //! The process pane — the task manager that remembers: an interactive table (live and
 //! replay) with a stable-by-pid selection (`j`/`k`), a cycled sort (`S`), a filter (`/`),
-//! the all-GPUs list (`u`), the recently-exited section (`x`), and the per-process detail
+//! the all-GPUs list (`u`), the left-the-GPU section (`x`), and the per-process detail
 //! popup (`Space`). Columns degrade on narrow panes by dropping the least important ones
 //! first; anything cut off says "+N more".
 
@@ -33,6 +33,7 @@ pub(super) enum Col {
     Host,
     Runtime,
     Gone,
+    Fate,
     SeenFor,
     Peak,
 }
@@ -52,7 +53,8 @@ impl Col {
             Col::Dec => "dec",
             Col::Host => "host mem",
             Col::Runtime => "runtime",
-            Col::Gone => "gone by",
+            Col::Gone => "left by",
+            Col::Fate => "process",
             Col::SeenFor => "seen for",
             Col::Peak => "peak mem",
         }
@@ -111,7 +113,7 @@ fn proc_col(c: Col) -> Option<ProcCol> {
         Col::Dec => ProcCol::Dec,
         Col::Host => ProcCol::Host,
         Col::Runtime => ProcCol::Runtime,
-        Col::Gone | Col::SeenFor | Col::Peak => return None,
+        Col::Gone | Col::Fate | Col::SeenFor | Col::Peak => return None,
     })
 }
 
@@ -169,6 +171,7 @@ fn exited_columns(all_gpus: bool) -> Vec<(Col, u16, u16)> {
     let mut v = vec![
         (Col::Pid, 7, NAME_MIN),
         (Col::Gone, 8, NAME_MIN),
+        (Col::Fate, 7, NAME_MIN),
         (Col::SeenFor, 8, NAME_MIN),
         (Col::Peak, 9, NAME_MIN),
     ];
@@ -226,11 +229,22 @@ fn cell(c: Col, r: &ProcRow, now: u64) -> String {
             .exit
             .map(|e| fmt_clock(e.gone_ms))
             .unwrap_or_else(|| "—".into()),
+        Col::Fate => fate(r.exit.and_then(|e| e.still_running)).into(),
         Col::SeenFor => r
             .exit
             .map(|e| fmt_span(e.seen_for_ms))
             .unwrap_or_else(|| "—".into()),
         Col::Peak => fmt_opt_bytes(r.exit.and_then(|e| e.peak_mem)),
+    }
+}
+
+/// What became of a process that left the GPU, per the OS: leaving the GPU is not
+/// exiting (a released context keeps running). "—" when the OS cannot tell.
+pub(super) fn fate(still_running: Option<bool>) -> &'static str {
+    match still_running {
+        Some(true) => "running",
+        Some(false) => "exited",
+        None => "—",
     }
 }
 
@@ -377,7 +391,7 @@ pub(super) fn render_processes(
 }
 
 /// The pane split: the live table's area and — when there are exits and room — the
-/// recently-exited section's. Shared by the renderer and the mouse hit-test.
+/// left-the-GPU section's. Shared by the renderer and the mouse hit-test.
 pub(super) fn split_exited(area: Rect, rows: &ProcRows) -> (Rect, Option<Rect>) {
     if rows.exited.is_empty() || area.height < EXITED_MIN_PANE_H {
         return (area, None);
@@ -419,7 +433,7 @@ pub(super) fn proc_row_at(
     None
 }
 
-/// The live table plus — when there are exits and room — the recently-exited section
+/// The live table plus — when there are exits and room — the left-the-GPU section
 /// under it. The selection spans both lists (live rows first).
 fn render_live_and_exited(
     f: &mut Frame,
@@ -441,7 +455,7 @@ fn render_live_and_exited(
             "pane too short"
         };
         block = block.title_bottom(Line::styled(
-            format!(" {hidden} exited ({why}) "),
+            format!(" {hidden} left the GPU ({why}) "),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -459,7 +473,7 @@ fn render_live_and_exited(
     if let Some(ex_a) = ex_a {
         let mut ex_block = Block::default()
             .borders(Borders::ALL)
-            .title(" recently exited · this session ");
+            .title(" left the GPU · this session ");
         if rows.exited_older > 0 {
             ex_block = ex_block.title_bottom(Line::styled(
                 format!(" +{} older ", rows.exited_older),
@@ -638,7 +652,12 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
             };
             let mut s = format!("{first} {} · seen for {}", fmt_clock(a), fmt_span(b - a));
             if let Some(e) = r.exit {
-                s.push_str(&format!(" · gone by {}", fmt_clock(e.gone_ms)));
+                s.push_str(&format!(" · left by {}", fmt_clock(e.gone_ms)));
+                s.push_str(match e.still_running {
+                    Some(true) => " · process still running (it released the GPU)",
+                    Some(false) => " · process exited",
+                    None => "",
+                });
             }
             if d.before_session {
                 s.push_str(" (already running when gpuviewer started)");
@@ -915,6 +934,7 @@ mod tests {
             seen_for_ms: 0,
             peak_mem: None,
             before_session: false,
+            still_running: Some(true),
         });
         let text: String = detail_lines(&d, 80, 0)
             .iter()
@@ -924,6 +944,17 @@ mod tests {
         assert!(text.contains("last — · peak — (observed)"), "{text}");
         assert!(text.contains("command line not captured"), "{text}");
         assert!(text.contains("start time unreadable"), "{text}");
+        // Left the GPU but still running: never called an exit.
+        d.first_seen_ms = Some(0);
+        d.last_seen_ms = Some(1_000);
+        let text: String = detail_lines(&d, 120, 0)
+            .iter()
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        assert!(text.contains("process still running"), "{text}");
+        assert!(!text.contains("exited"), "{text}");
+        assert_eq!(super::fate(Some(false)), "exited");
+        assert_eq!(super::fate(None), "—");
         assert!(!text.contains(" 0%") && !text.contains("0 MiB"), "{text}");
     }
 }

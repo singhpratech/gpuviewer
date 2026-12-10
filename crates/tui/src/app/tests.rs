@@ -2086,16 +2086,13 @@ fn process_selection_is_stable_by_pid_across_ticks() {
     assert_eq!(pos, 2, "live rows first, then the exited one");
     assert!(rows.get(pos).unwrap().exit.is_some());
     let screen = draw(&app);
-    assert!(
-        screen.contains("recently exited · this session"),
-        "{screen}"
-    );
+    assert!(screen.contains("left the GPU · this session"), "{screen}");
     assert!(screen.contains("seen for"), "{screen}");
     // x hides the section and says how many it hides.
     app.handle_key(KeyCode::Char('x'));
     let screen = draw(&app);
-    assert!(!screen.contains("recently exited"), "{screen}");
-    assert!(screen.contains("1 exited (x shows)"), "{screen}");
+    assert!(!screen.contains("left the GPU · this session"), "{screen}");
+    assert!(screen.contains("1 left the GPU (x shows)"), "{screen}");
 }
 
 /// S cycles the sort key, and the active key is in the pane title.

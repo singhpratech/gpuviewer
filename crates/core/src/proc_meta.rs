@@ -680,6 +680,13 @@ pub fn parse_stat_starttime(stat: &str) -> Option<u64> {
     tail.split_whitespace().nth(19)?.parse().ok()
 }
 
+/// `state` (stat field 3, `R`/`S`/`Z`…) — tail position 0 after the LAST `)` (same
+/// comm-with-parens trap as [`parse_stat_ticks`]).
+pub fn parse_stat_state(stat: &str) -> Option<char> {
+    let tail = stat.rsplit_once(')')?.1;
+    tail.split_whitespace().next()?.chars().next()
+}
+
 /// `ppid` (stat field 4): the parent process id — tail position 1 after the LAST `)`
 /// (same comm-with-parens trap as [`parse_stat_ticks`]).
 pub fn parse_stat_ppid(stat: &str) -> Option<u32> {

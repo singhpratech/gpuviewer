@@ -35,7 +35,7 @@
 │19:58:26 · ollama│                                                       /              filter; Enter keeps, Esc clears    │                  │
 │19:58:32 · GPU0 s│                                                       Space          process detail (Esc closes)        │                  │
 │19:58:46 · likely│                                                       Enter (detail) replay from when it was first seen │                  │
-│19:59:23 ⚠ GPU0 b│                                                       x              recently exited (live)             │                  │
+│19:59:23 ⚠ GPU0 b│                                                       x              processes that left the GPU (live) │                  │
 │19:59:32 · ollama│                                                       u              all-GPUs combined list             │                  │
 └─────────────────└ ↓ +16 more lines · ↑↓ scroll · ?/esc close ─────────────────────────────────────────────────────────────┘──────────────────┘
  REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub · ↑↓ move · Enter detail · S/R sort · / filter · K end

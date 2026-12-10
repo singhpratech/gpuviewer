@@ -99,7 +99,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("/", "filter; Enter keeps, Esc clears"),
             ("Space", "process detail (Esc closes)"),
             ("Enter (detail)", "replay from when it was first seen"),
-            ("x", "recently exited (live)"),
+            ("x", "processes that left the GPU (live)"),
             ("u", "all-GPUs combined list"),
         ],
     },

@@ -651,7 +651,7 @@ fn dashboard_light_theme_and_other_devices() {
     assert!(!app.range_cache.rows.is_empty());
     render(&app, &["Util", "VRAM", "Simulated data"]);
     let _ = app.update(Message::ProcTab(crate::app::ProcTab::Exited));
-    render(&app, &["Recently exited"]);
+    render(&app, &["Left the GPU"]);
 }
 
 #[test]
