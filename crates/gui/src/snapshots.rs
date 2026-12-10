@@ -776,3 +776,22 @@ fn gui_screenshot_dump() {
         eprintln!("wrote {}", out.join(format!("{name}.png")).display());
     }
 }
+
+/// The header brand is the REAL product mark (orange-rimmed dark plate, cyan stepped
+/// waveform, orange playhead), not a generic glyph: all three mark colors are on screen.
+#[test]
+fn the_header_logo_is_the_product_mark() {
+    use crate::icon::{CYAN, ORANGE, PLATE};
+    let pal = crate::theme::Pal::DARK;
+    let el = crate::view::widgets::icon(crate::view::widgets::Icon::Logo, 128.0, pal);
+    let mut sim = simulator((128.0, 128.0), el);
+    let snap = sim.snapshot(&pal.iced_theme()).unwrap();
+    let (_, _, px) = pixels(&snap);
+    let near = |c: [u8; 3]| {
+        px.chunks(4)
+            .any(|p| p[3] > 200 && (0..3).all(|k| (p[k] as i32 - c[k] as i32).abs() <= 6))
+    };
+    assert!(near(PLATE), "the dark plate");
+    assert!(near(ORANGE), "the orange rim and playhead");
+    assert!(near(CYAN), "the cyan waveform");
+}

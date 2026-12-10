@@ -6,9 +6,27 @@
 /// Edge length of the window icon, in pixels.
 pub const SIZE: u32 = 64;
 
-const PLATE: [u8; 3] = [0x10, 0x15, 0x1d];
-const ORANGE: [u8; 3] = [0xff, 0x8a, 0x3d];
-const CYAN: [u8; 3] = [0x7f, 0xd4, 0xff];
+pub(crate) const PLATE: [u8; 3] = [0x10, 0x15, 0x1d];
+pub(crate) const ORANGE: [u8; 3] = [0xff, 0x8a, 0x3d];
+pub(crate) const CYAN: [u8; 3] = [0x7f, 0xd4, 0xff];
+
+/// The stepped waveform's vertices on the mark's 512-unit grid (the SVG polyline).
+/// Shared with the in-app header mark (`view::widgets::Icon::Logo`): one source of truth.
+pub(crate) const WAVE: [(f32, f32); 8] = [
+    (104.0, 344.0),
+    (184.0, 344.0),
+    (184.0, 272.0),
+    (256.0, 272.0),
+    (256.0, 200.0),
+    (344.0, 200.0),
+    (344.0, 344.0),
+    (408.0, 344.0),
+];
+
+/// A mark color as an iced color.
+pub(crate) fn color(c: [u8; 3]) -> iced::Color {
+    iced::Color::from_rgb8(c[0], c[1], c[2])
+}
 
 /// Inside a rounded rectangle `[x0, x1] × [y0, y1]` with corner radius `r`?
 fn in_rounded(x: f32, y: f32, (x0, y0, x1, y1): (f32, f32, f32, f32), r: f32) -> bool {
@@ -33,16 +51,6 @@ fn sample(x: f32, y: f32) -> Option<[u8; 3]> {
     }
     // The stepped waveform: 44-unit square-capped, miter-joined strokes along axis-
     // aligned segments = the union of each segment's rectangle grown by 22 units.
-    const WAVE: [(f32, f32); 8] = [
-        (104.0, 344.0),
-        (184.0, 344.0),
-        (184.0, 272.0),
-        (256.0, 272.0),
-        (256.0, 200.0),
-        (344.0, 200.0),
-        (344.0, 344.0),
-        (408.0, 344.0),
-    ];
     for w in WAVE.windows(2) {
         let (ax, ay, bx, by) = (w[0].0, w[0].1, w[1].0, w[1].1);
         if x >= ax.min(bx) - 22.0

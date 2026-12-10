@@ -172,7 +172,7 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     let units = app.settings.units;
     let narrow = width < HEADER_WIDE_W;
     let tiny = width < HEADER_TINY_W;
-    let mut brand = row![icon(Icon::Logo, 22.0, pal)]
+    let mut brand = row![icon(Icon::Logo, 26.0, pal)]
         .spacing(8)
         .align_y(Alignment::Center);
     if width >= HEADER_BRAND_W {

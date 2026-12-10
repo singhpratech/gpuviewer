@@ -274,33 +274,53 @@ impl canvas::Program<Message> for IconProg {
         let s = b.width / 26.0;
         let p = |x: f32, y: f32| Point::new(x * s, y * s);
         match self.icon {
+            // The real product mark (docs/assets/icon/gpuviewer.svg), drawn on its 512-unit
+            // grid from the same geometry as the window icon (`crate::icon`): an
+            // orange-rimmed dark plate, the cyan stepped waveform, the orange playhead.
             Icon::Logo => {
-                let sq = Path::rounded_rectangle(
-                    p(1.0, 1.0),
-                    Size::new(24.0 * s, 24.0 * s),
-                    (6.0 * s).into(),
+                use crate::icon::{color, CYAN, ORANGE, PLATE, WAVE};
+                let m = b.width / 512.0;
+                let q = |x: f32, y: f32| Point::new(x * m, y * m);
+                let plate = Path::rounded_rectangle(
+                    q(48.0, 48.0),
+                    Size::new(416.0 * m, 416.0 * m),
+                    (64.0 * m).into(),
                 );
+                f.fill(&plate, color(PLATE));
                 f.stroke(
-                    &sq,
+                    &plate,
                     Stroke::default()
-                        .with_color(self.pal.util)
-                        .with_width(2.0 * s),
+                        .with_color(color(ORANGE))
+                        .with_width(28.0 * m),
                 );
-                let line = Path::new(|bd| {
-                    bd.move_to(p(5.0, 17.0));
-                    bd.line_to(p(9.0, 13.0));
-                    bd.line_to(p(12.0, 15.0));
-                    bd.line_to(p(16.0, 8.0));
-                    bd.line_to(p(21.0, 11.0));
+                let wave = Path::new(|bd| {
+                    bd.move_to(q(WAVE[0].0, WAVE[0].1));
+                    for &(x, y) in &WAVE[1..] {
+                        bd.line_to(q(x, y));
+                    }
                 });
                 f.stroke(
-                    &line,
+                    &wave,
                     Stroke::default()
-                        .with_color(self.pal.vram)
-                        .with_width(2.0 * s)
-                        .with_line_cap(canvas::LineCap::Round)
-                        .with_line_join(canvas::LineJoin::Round),
+                        .with_color(color(CYAN))
+                        .with_width(44.0 * m)
+                        .with_line_cap(canvas::LineCap::Square)
+                        .with_line_join(canvas::LineJoin::Miter),
                 );
+                let head = Path::line(q(300.0, 96.0), q(300.0, 416.0));
+                f.stroke(
+                    &head,
+                    Stroke::default()
+                        .with_color(color(ORANGE))
+                        .with_width(32.0 * m),
+                );
+                let flag = Path::new(|bd| {
+                    bd.move_to(q(264.0, 88.0));
+                    bd.line_to(q(336.0, 88.0));
+                    bd.line_to(q(300.0, 144.0));
+                    bd.close();
+                });
+                f.fill(&flag, color(ORANGE));
             }
             Icon::Gear => {
                 let c = p(13.0, 13.0);
