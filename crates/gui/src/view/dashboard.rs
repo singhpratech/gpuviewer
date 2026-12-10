@@ -327,7 +327,14 @@ pub fn live(app: &App) -> Dash {
     } else {
         history::bucket_gap(tier)
     };
-    let holes = chart::holes(&times, t0, t1, gap);
+    // Until the recording behind this window has been read (the first frame, or a
+    // device switch), time before the live buffer is unknown — not "not recorded".
+    let loading = cache.dev.as_ref() != Some(&d.id);
+    let holes = if loading {
+        chart::holes(&times, t0.max(live_first.min(t1)), t1, gap)
+    } else {
+        chart::holes(&times, t0, t1, gap)
+    };
 
     // Events: this session's, plus the recording's for the older part.
     let mut evs: Vec<&Event> = m
@@ -347,7 +354,9 @@ pub fn live(app: &App) -> Dash {
     }
     let events_in_range = evs.len();
     let markers = markers_of(evs.into_iter(), pal);
-    let mut source_note = if rolled.1.is_empty() {
+    let mut source_note = if loading {
+        "live · loading history…".to_string()
+    } else if rolled.1.is_empty() {
         "live".to_string()
     } else {
         format!(

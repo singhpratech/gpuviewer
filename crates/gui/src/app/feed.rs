@@ -34,6 +34,13 @@ impl App {
                 if first {
                     self.refresh_rec_status();
                 }
+                // The recording behind the live window loads as soon as there is a device
+                // to load it for: the periodic poll may have run (and found no devices)
+                // just before, and would otherwise retry only 10 s later — drawing the
+                // recorded history as "not recorded" hatching until then.
+                if self.screen == Screen::Live && self.range_cache_stale_device() {
+                    self.refresh_range(false);
+                }
             }
             Feed::Line(Line::Event(e)) => self.model.fold_event(*e),
             Feed::Line(Line::Ignored) => {}

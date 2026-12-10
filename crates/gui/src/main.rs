@@ -37,6 +37,8 @@ mod glyphs;
 #[cfg(test)]
 mod goldens;
 #[cfg(test)]
+mod polish_tests;
+#[cfg(test)]
 mod snapshots;
 #[cfg(test)]
 mod torture;
