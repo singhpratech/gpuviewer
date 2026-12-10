@@ -131,7 +131,8 @@ jobs:
       # column only (a real lower bound elsewhere) until the next run's log is copied in
       # the same way; the one exception is the new `closed_stdout` target (2 tests, no cfg
       # gate), which the run could not count. Linux = local `--list` at the checklist
-      # cycle-1 merge (2026-12-10). Why the OSes differ: core's Linux backends
+      # cycle-2 merge (2026-12-10; Windows/macOS columns deliberately NOT raised by
+      # arithmetic for the tests that cycle added — they wait for the next run's log). Why the OSes differ: core's Linux backends
       # (amd/intel/kmsg/proc_meta) and their tests are Linux-only, wddm's Windows-only,
       # apple's macOS-only; the tray's supervisor, socket-endpoint and non-UTF-8 autostart
       # tests and the GUI's fake-child/socket live-source tests are unix-only, the
@@ -166,23 +167,23 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 320   212  188  -p gpuviewer-core --lib
+          floor 322   210  186  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
           floor  65    60   63  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
           floor  24    23   23  -p gpuviewer-tui --lib
-          floor 286   251  252  -p gpuviewer-tui --bin gpuviewer
+          floor 290   251  252  -p gpuviewer-tui --bin gpuviewer
           floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
           floor  30    23   25  -p gpuviewer-tui --test launch_artifacts
-          floor  39    23   33  -p gpuviewer-tui --test packaging
+          floor  41    22   32  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
           floor   3     3    3  -p gpuviewer-tui --test code_quality
           floor  47    40   46  -p gpuviewer-ipc
           floor  64    48   64  -p gpuviewer-tray
-          floor 200   175  187  -p gpuviewer-gui --bin gpuviewer-gui
+          floor 213   170  182  -p gpuviewer-gui --bin gpuviewer-gui
           floor   4     -    -  -p gpuviewer-gui --test no_display
           floor   2     2    2  -p gpuviewer-gui --test closed_stdout
 

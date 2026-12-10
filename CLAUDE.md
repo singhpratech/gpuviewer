@@ -84,7 +84,11 @@ carries its reason from `gpuviewer_core::absence` (shared with the TUI info pane
 and the GUI's "—" tooltips): the OBSERVED cause the backend recorded on that sample
 (`DynamicSample::note_absent` → `sample.absence`, e.g. `gt_asleep`, `needs_privilege`,
 `kernel_too_old` only when the kernel really is older) via `why_absent_in`, else the
-structural `why_absent` text — which must never name a cause it cannot know. Time specs:
+structural `why_absent` text — which must never name a cause it cannot know. The TUI
+chart legends use the short form, `absence::short_why_absent` (observed cause first; a
+structural reason only when it names ONE cause; else "unavailable (i: why)"; replay says
+"not recorded", never today's cause for the past); the GUI's replay hero/readings and the
+Timeline strip share `view::dashboard::recorded_why`. Time specs:
 `30s`/`45m`/`12h`/`7d` or `HH:MM` (today, else yesterday); default window 24h. **Subcommands
 must be the first argument** (`gpuviewer --mock report` fails with "unknown flag: report").
 
@@ -345,7 +349,14 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   The header's recording pill derives from the db itself (fresh 10s rows within ~90s) plus
   the lock holder note: it credits `gpuviewer-tray` only when the note says so (a TUI that
   won the lock first is named, and the tray's child waits on the held lock); with
-  `--no-tray`, a child that lost the lock shows the holder as the recorder. Window id
+  `--no-tray`, a child that lost the lock shows the holder as the recorder. The rail note
+  (`view::dashboard::recording_note`) promises "keeps recording in the tray" only on both
+  halves of the evidence: the tray LAUNCH (NotFound/Failed = "Not recording…"; before it
+  answers, "Starting gpuviewer-tray…") and the db's `RecStatus` (a non-tray holder is
+  named; a tray recording ANOTHER db = "Nothing is recording this database"). On Live only
+  a click IN the event lane on a dot rewinds (`TimeChart::marker_hit`); a plot click
+  engages the chart. Every NDJSON frame carries `unmonitored` (GPUs present but not
+  opened, with cause): the rail and overview name them. Window id
   (X11 WM_CLASS / Wayland app_id) is `gpuviewer-gui` (`main.rs APP_ID`) — iced would
   otherwise set an EMPTY one — and must equal `StartupWMClass` in
   `docs/packaging/gpuviewer.desktop` (pinned by a test). Release builds on Windows are
@@ -766,7 +777,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   `crates/gui/src/goldens.rs` (tiny-skia hashes keyed `<screen>-<os>-<arch>` for dashboard
   (dark/light), overview, process record, replay, timeline, settings, report; once a
   platform has ANY hash, a screen without one fails — all or nothing per platform; only
-  linux-x86_64 is recorded so far). Both re-exec the test binary as a child with `TZ=UTC` (chrono
+  linux-x86_64 is recorded so far; every other platform compares each screen against the
+  platform-independent `tests/goldens/<screen>.fingerprint` — a 48×30 luminance grid
+  recorded on Linux — within a tolerance, so every CI leg checks every screen). Both re-exec the test binary as a child with `TZ=UTC` (chrono
   Local) — the GUI also with `FONTCONFIG_FILE` → an empty font dir on Linux so system fonts
   cannot leak in. `UPDATE_GOLDENS=1` re-records; review the diff like code.
 - Per push (ci.yml): `fuzz-smoke` (every target 4 s, the deep
