@@ -175,6 +175,12 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
 
+      # The licenses of every crate compiled in for THIS target (MIT/BSD/Apache/Zlib/OFL
+      # all require the notice to travel with the binaries). Every package step reads it
+      # from beside the binaries and fails under CI without it.
+      - name: Third-party notices
+        run: python3 tools/third-party-notices.py "$TARGET" target/release/THIRD-PARTY-NOTICES.txt
+
       # Binaries + README/licenses + share/ (launcher entries, hicolor icons). Fails under
       # CI=true if gpuviewer-tray or gpuviewer-gui is missing.
       - name: Package tar.gz
@@ -221,6 +227,12 @@ jobs:
           echo "${APPIMAGETOOL_SHA256}  ${tool}" | sha256sum -c -
           chmod +x "$tool"
           APPIMAGETOOL="$tool" VERSION="${TAG#v}" OUT=dist tools/make-appimage.sh target/release/gpuviewer
+
+      # Run what we ship before anything is checksummed: the unpacked archive's three
+      # binaries (--version, a mock NDJSON frame), install.sh against a local mirror of
+      # these assets, the .deb's binary and the AppImage.
+      - name: Run the shipped binaries and the installer
+        run: tools/smoke-release-assets.sh dist "${TAG#v}" "$TARGET"
 
       # Explicit patterns, not *: the glob must not pick up the checksum file itself.
       - name: Checksums
@@ -272,6 +284,10 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
 
+      - name: Third-party notices
+        shell: bash
+        run: python tools/third-party-notices.py "$TARGET" target/release/THIRD-PARTY-NOTICES.txt
+
       # Files at the zip ROOT (install.ps1 expects gpuviewer.exe there). All three exes
       # are mandatory — a missing one fails the job, never a silently smaller zip.
       # README-windows.txt is the Start-menu note.
@@ -287,7 +303,7 @@ jobs:
           }
           New-Item -ItemType Directory -Path dist | Out-Null
           Compress-Archive `
-            -Path ($exes + 'docs/packaging/README-windows.txt', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE') `
+            -Path ($exes + 'docs/packaging/README-windows.txt', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'target/release/THIRD-PARTY-NOTICES.txt', 'crates/gui/fonts/OFL.txt') `
             -DestinationPath "dist/$name.zip"
 
       # Written byte-for-byte in sha256sum format with LF line endings so the file
@@ -301,12 +317,62 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
           $names = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName).Entries | ForEach-Object { $_.FullName }
-          foreach ($want in @('gpuviewer.exe', 'gpuviewer-gui.exe', 'gpuviewer-tray.exe', 'README-windows.txt')) {
+          foreach ($want in @('gpuviewer.exe', 'gpuviewer-gui.exe', 'gpuviewer-tray.exe', 'README-windows.txt', 'THIRD-PARTY-NOTICES.txt', 'OFL.txt')) {
             if ($names -notcontains $want) { throw "$($zip.Name) lacks $want at its root (has: $($names -join ', '))" }
           }
           $expect = "gpuviewer-$($env:TAG.TrimStart('v'))-$env:TARGET.zip"
           if ($zip.Name -ne $expect) { throw "asset name $($zip.Name) != $expect" }
           Write-Host "verified $($zip.Name): $($names -join ', ')"
+
+      # Run what we ship before anything is checksummed: the unpacked zip's three exes
+      # answer --version with this version and the CLI emits a mock NDJSON frame; then
+      # install.ps1 runs against a local HTTP mirror of this very zip (-BaseUrl) into a
+      # scratch dir and the installed exes must run too. Start-Process -Wait: a plain
+      # `& gpuviewer-gui.exe` would not wait for a windows-subsystem exe.
+      - name: Run the shipped binaries and the installer
+        shell: pwsh
+        run: |
+          $v = $env:TAG -replace '^v', ''
+          $x = Join-Path $env:RUNNER_TEMP 'shipped'
+          $zip = "dist/gpuviewer-$v-$env:TARGET.zip"
+          function Assert-Runs([string]$dir) {
+            foreach ($b in 'gpuviewer', 'gpuviewer-tray', 'gpuviewer-gui') {
+              $out = Join-Path $x "$b.out"
+              $p = Start-Process -FilePath (Join-Path $dir "$b.exe") -ArgumentList '--version' `
+                -RedirectStandardOutput $out -NoNewWindow -Wait -PassThru
+              $said = (Get-Content $out -Raw).Trim()
+              if ($p.ExitCode -ne 0) { throw "$dir\$b.exe --version exited $($p.ExitCode)" }
+              if ($said -ne "$b $v") { throw "$dir\$b.exe --version said '$said', expected '$b $v'" }
+            }
+            $frame = & (Join-Path $dir 'gpuviewer.exe') --json --once --mock --no-persist
+            if ($LASTEXITCODE -ne 0) { throw "$dir\gpuviewer.exe --json --once exited $LASTEXITCODE" }
+            if (-not ($frame | Where-Object { $_ -like '{"v":1,"type":"frame"*' })) { throw "no v1 frame from $dir\gpuviewer.exe" }
+            Write-Host "ok: $dir - three exes at $v, a v1 frame from the CLI"
+          }
+          New-Item -ItemType Directory -Force -Path $x | Out-Null
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $x 'unpacked')
+          Assert-Runs (Join-Path $x 'unpacked')
+
+          $mirror = Join-Path $x 'mirror'
+          New-Item -ItemType Directory -Force -Path $mirror | Out-Null
+          Copy-Item $zip $mirror
+          $name = Split-Path $zip -Leaf
+          $line = "{0}  {1}" -f (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower(), $name
+          [System.IO.File]::WriteAllText((Join-Path $mirror "SHA256SUMS-$env:TARGET"), "$line`n")
+          $port = 8765
+          $server = Start-Process python -ArgumentList '-I', '-m', 'http.server', '--bind', '127.0.0.1', `
+            '--directory', $mirror, "$port" -PassThru -WindowStyle Hidden
+          try {
+            Start-Sleep -Seconds 2
+            $bin = Join-Path $x 'prefix'
+            & ./install.ps1 -Version $env:TAG -BaseUrl "http://127.0.0.1:$port" -BinDir $bin
+            Assert-Runs $bin
+            $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\gpuviewer.lnk'
+            if (-not (Test-Path $lnk)) { throw "install.ps1 created no Start-menu shortcut" }
+            Write-Host "ok: install.ps1 installed from the local mirror, Start-menu shortcut present"
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Checksums
         shell: pwsh
@@ -355,8 +421,17 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
 
+      # The licenses of every crate compiled in for THIS target (MIT/BSD/Apache/Zlib/OFL
+      # all require the notice to travel with the binaries). Every package step reads it
+      # from beside the binaries and fails under CI without it.
+      - name: Third-party notices
+        run: python3 tools/third-party-notices.py "$TARGET" target/release/THIRD-PARTY-NOTICES.txt
+
       - name: Package tar.gz
         run: VERSION="${TAG#v}" OUT=dist tools/package-archive.sh "$TARGET"
+
+      - name: Run the shipped binaries and the installer
+        run: tools/smoke-release-assets.sh dist "${TAG#v}" "$TARGET"
 
       - name: Checksums
         run: |

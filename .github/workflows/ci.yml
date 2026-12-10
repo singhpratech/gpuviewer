@@ -79,70 +79,75 @@ jobs:
           fi
           cargo test -p gpuviewer-core --lib apple_backend_real -- --nocapture
 
-      # gpuviewer-tray (crates/tray) is a workspace member (not a default member — see the
-      # root Cargo.toml), so the `--workspace` clippy and test steps above build, lint, and
-      # test it on every leg — each leg compiles its own
-      # tray frontend (Linux: ksni over D-Bus, pure Rust, no apt packages; Windows/macOS:
-      # tray-icon + tao). Its pure tests (tooltip honesty, terminal order, autostart
-      # files, NDJSON folding) run everywhere; the supervisor tests are unix-only and the
-      # registry round trip Windows-only. Guard the count like the fixture suites below:
-      # a cfg gate that silently drops the crate's tests must fail, not pass green.
-      # Floor = the smallest per-OS count on 2026-12-09 after the live-stream fan-out
-      # (Windows: 62; Linux/macOS: 76 — the ten supervisor tests, the five socket
-      # endpoint tests and the non-UTF-8 autostart refusal are unix-only, the registry
-      # round trip Windows-only; the bounded child-line reader's four run everywhere).
-      # +1 everywhere: the --smoke-exit-after parse/never-forwarded test (Linux: 77).
-      - name: Tray test-count floor
+      # Lying-green guard for EVERY test target on EVERY leg: an accidental cfg gate, a
+      # dropped `mod tests;` or a test file that stops compiling on one OS can shrink a
+      # suite toward zero and still exit green. Each row is `floor <linux> <windows>
+      # <macos> <cargo test args>`; `-` = the target has no tests on that OS by design
+      # (Linux-only files). The tray and GUI are non-default members, built, linted and
+      # tested here by the --workspace steps; the GUI's iced build needs no apt packages
+      # (winit/wayland/x11/xkbcommon are dlopen'd).
+      #
+      # Floors = the enumerated counts in grading cycle 2 (2026-12-09). Linux from
+      # `-- --list`; Windows and macOS counted cfg-exactly for x86_64-pc-windows-msvc /
+      # aarch64-apple-darwin by macro-expanding each target (`cargo rustc --profile test
+      # --target <t> -- -Zunpretty=expanded`, counting `rustc_test_marker`; that method
+      # reproduces `--list` exactly on Linux: core lib 260 = 260). Why the OSes differ:
+      # core's Linux backends (amd/intel/kmsg/proc_meta) and their tests are Linux-only,
+      # wddm's Windows-only, apple's macOS-only; the tray's supervisor, socket-endpoint
+      # and non-UTF-8 autostart tests and the GUI's fake-child/socket live-source tests
+      # are unix-only, the registry round trip Windows-only; packaging's script tests and
+      # most signal/pty launch tests are unix (some Linux-only); the no-display test is
+      # Linux-only. `--list` includes ignored tests (the GUI screenshot dump, db_growth,
+      # real_enospc). RAISE a floor when tests land; never lower one without a recorded
+      # reason in this comment.
+      - name: Test-count floors (every target, every OS)
         shell: bash
         run: |
           set -euo pipefail
-          n="$(cargo test -p gpuviewer-tray -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-tray enumerates $n tests (floor: 63)"
-          if [ "$n" -lt 63 ]; then
-            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 63"
-            exit 1
-          fi
+          floor() {
+            local linux="$1" windows="$2" macos="$3" want n
+            shift 3
+            case "$RUNNER_OS" in
+              Linux) want="$linux" ;;
+              Windows) want="$windows" ;;
+              macOS) want="$macos" ;;
+              *) echo "::error::unknown RUNNER_OS $RUNNER_OS"; exit 1 ;;
+            esac
+            if [ "$want" = "-" ]; then
+              echo "$* — not a $RUNNER_OS target (skipped by design)"
+              return 0
+            fi
+            n="$(cargo test "$@" -- --list | grep -c ': test$' || true)"
+            echo "$* enumerates $n tests (floor on $RUNNER_OS: $want)"
+            if [ "$n" -lt "$want" ]; then
+              echo "::error::$* enumerates $n tests on $RUNNER_OS, below the floor of $want — a cfg gate or a missing file is silently dropping tests"
+              exit 1
+            fi
+          }
+          #     linux win  mac
+          floor 260   170  149  -p gpuviewer-core --lib
+          floor   7     7    7  -p gpuviewer-core --test registry_dedupe
+          floor  61    58   61  -p gpuviewer-history --lib
+          floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
+          floor   1     1    1  -p gpuviewer-history --test db_growth
+          floor   1     1    1  -p gpuviewer-history --test real_enospc
+          floor 250   241  242  -p gpuviewer-tui --bin gpuviewer
+          floor   5     5    5  -p gpuviewer-tui --test ndjson_contract
+          floor  27    21   24  -p gpuviewer-tui --test launch_artifacts
+          floor  27    17   26  -p gpuviewer-tui --test packaging
+          floor   2     1    2  -p gpuviewer-tui --test hostile_inputs
+          floor  15    12   15  -p gpuviewer-ipc
+          floor  78    63   78  -p gpuviewer-tray
+          floor 140   126  138  -p gpuviewer-gui --bin gpuviewer-gui
+          floor   2     -    -  -p gpuviewer-gui --test no_display
 
-      # gpuviewer-gui (crates/gui, iced) is likewise a non-default workspace member built,
-      # linted and tested by the --workspace steps on every leg; its tests include the
-      # headless iced_test snapshot of every screen. Same lying-green guard as the tray.
-      # Floor = the smallest per-OS count on 2026-12-09 after the live-stream source, the
-      # hero-chart layout and round 4's 18 all-OS tests (zoom, pacing, process actions,
-      # small windows, auto DPI) (Windows: 104; macOS: 116; Linux: 121 — the two fake-child
-      # stream tests and the nine socket live-source tests are unix-only; the no-display
-      # and X11/Wayland checks are Linux-only). +3 everywhere on 2026-12-09: the
-      # --smoke-exit-after test and the golden-hash pair (goldens_match + its ignored
-      # child; Linux: 106). +3 everywhere in grading cycle 1: series clipped to the plot,
-      # the "now" tick only while following, OK only for an observed all-clear (floor
-      # 116). `--list`
-      # includes the ignored screenshot dump. The iced build needs no apt packages: winit/wayland/x11/xkbcommon
-      # are all dlopen'd (verified building with pkg-config finding nothing).
-      - name: GUI test-count floor
-        shell: bash
-        run: |
-          set -euo pipefail
-          n="$(cargo test -p gpuviewer-gui -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-gui enumerates $n tests (floor: 116)"
-          if [ "$n" -lt 116 ]; then
-            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 116"
-            exit 1
-          fi
-
-      # gpuviewer-ipc carries the tray↔GUI endpoint contract (naming, private dirs and
-      # files, peer checks) that used to be mirrored in both crates. Floor = the Windows
-      # count on 2026-12-09 (3: two naming/handshake tests + the SID test; unix adds the
-      # three private-dir/file and peer-uid tests). +1 everywhere in grading cycle 1: the
-      # signal-note round trip (signals.rs; its private-dir refusal test is unix-only).
-      - name: IPC test-count floor
-        shell: bash
-        run: |
-          set -euo pipefail
-          n="$(cargo test -p gpuviewer-ipc -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-ipc enumerates $n tests (floor: 4)"
-          if [ "$n" -lt 4 ]; then
-            echo "::error::gpuviewer-ipc enumerates $n tests, below the floor of 4"
-            exit 1
-          fi
+      # The Homebrew tap's bump script (staged in packaging/homebrew-tap until the owner
+      # copies it into singhpratech/homebrew-tap): its unit tests run here too, so the
+      # bump path is exercised on every push of this repository, not only in the tap.
+      - if: runner.os == 'Linux'
+        name: Homebrew tap bump-script tests
+        working-directory: packaging/homebrew-tap
+        run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
 
       # A REAL full disk (not a mocked error): the recorder writes into a 4 MiB tmpfs
       # until the kernel returns ENOSPC, must narrate Degraded → Recovered without a
@@ -176,44 +181,12 @@ jobs:
             fi
           }
           # Floors = enumerated counts on 2026-12-08 (+1 each: the two-device per-pid cache test;
-          # +1 each again: the garbage-sysfs / energy-leap break-it tests).
+          # +1 each again: the garbage-sysfs / energy-leap break-it tests). intel 61 in
+          # grading cycle 2: the real i915 capture (intel-i915-rpl-p-captured-kernel7.0).
           check_floor amd_fixtures 48
-          check_floor intel_fixtures 60
+          check_floor intel_fixtures 61
           check_floor nvml_stub_loader 5
           check_floor registry_dedupe 7
-
-      # The same guard for EVERY other test target (Linux leg: these are the Linux
-      # enumerations, where every cfg(unix)/cfg(linux) test exists; the Windows and macOS
-      # legs are guarded by the cross-OS tray/GUI/IPC floors above). Floors = counts on
-      # 2026-12-09. Raise them when tests land; never lower one without a recorded reason.
-      - if: runner.os == 'Linux'
-        name: Test-count floors (every target)
-        run: |
-          set -euo pipefail
-          floor() {
-            local want="$1" n
-            shift
-            n="$(cargo test "$@" -- --list | grep -c ': test$' || true)"
-            echo "$* enumerates $n tests (floor: $want)"
-            if [ "$n" -lt "$want" ]; then
-              echo "::error::$* enumerates $n tests, below the floor of $want"
-              exit 1
-            fi
-          }
-          floor 256 -p gpuviewer-core --lib
-          floor 61 -p gpuviewer-history --lib
-          floor 4 -p gpuviewer-history --test hostile_gpvr
-          floor 241 -p gpuviewer-tui --bin gpuviewer
-          floor 5 -p gpuviewer-tui --test ndjson_contract
-          floor 26 -p gpuviewer-tui --test launch_artifacts
-          floor 20 -p gpuviewer-tui --test packaging
-          floor 2 -p gpuviewer-tui --test hostile_inputs
-          floor 13 -p gpuviewer-ipc
-          # The ignored-by-default measurement/real-disk targets and the GUI's real-binary
-          # no-display test: tiny counts, but a cfg gate dropping them must still fail.
-          floor 1 -p gpuviewer-history --test db_growth
-          floor 1 -p gpuviewer-history --test real_enospc
-          floor 2 -p gpuviewer-gui --test no_display
 
   # The MSRV is a promise (rust-version = 1.95 in the workspace manifest, forced by
   # libsqlite3-sys's cfg_select!). The matrix above builds on stable only, so without this

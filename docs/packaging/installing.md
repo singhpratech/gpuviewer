@@ -63,7 +63,9 @@ Both scripts resolve the latest release tag, download the matching archive **and
 your shell profile.
 
 - **install.sh** installs to `~/.local/bin` (override with `GPUVIEWER_BIN_DIR`); pin a
-  version with `GPUVIEWER_VERSION`. It prints a PATH hint if the bin dir isn't on `PATH`,
+  version with `GPUVIEWER_VERSION`; install from a mirror or a local directory with
+  `GPUVIEWER_BASE_URL` (needs `GPUVIEWER_VERSION`; `install.ps1` takes `-BaseUrl` — the
+  checksum is verified either way). It prints a PATH hint if the bin dir isn't on `PATH`,
   but won't modify it for you. On Linux it also installs the three app-menu entries and
   the icons into `$XDG_DATA_HOME` (default `~/.local/share`), with `Exec=` pointing at the
   installed binaries so the menu works before `PATH` does (`GPUVIEWER_NO_DESKTOP=1` skips

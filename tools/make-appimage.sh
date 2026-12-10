@@ -98,6 +98,23 @@ done
 # CLI). A committed file, not a heredoc, so crates/tui/tests/packaging.rs can run it.
 install -m 0755 "$REPO_ROOT/tools/appimage/AppRun" "$appdir/AppRun"
 
+# The licenses that must travel with the binaries: the fonts gpuviewer-gui embeds, and
+# every compiled-in crate's notice (written beside the binaries by release.yml; missing
+# is fatal under CI, like a companion binary).
+mkdir -p "$appdir/usr/share/doc/gpuviewer"
+for f in README.md LICENSE-MIT LICENSE-APACHE; do
+  install -m 0644 "$REPO_ROOT/$f" "$appdir/usr/share/doc/gpuviewer/$f"
+done
+install -m 0644 "$REPO_ROOT/crates/gui/fonts/OFL.txt" "$appdir/usr/share/doc/gpuviewer/OFL.txt"
+if [ -f "$BIN_DIR/THIRD-PARTY-NOTICES.txt" ]; then
+  install -m 0644 "$BIN_DIR/THIRD-PARTY-NOTICES.txt" "$appdir/usr/share/doc/gpuviewer/THIRD-PARTY-NOTICES.txt"
+elif in_ci; then
+  echo "error: $BIN_DIR/THIRD-PARTY-NOTICES.txt is missing — a release must carry its dependencies' licenses" >&2
+  exit 1
+else
+  echo "WARNING: $BIN_DIR/THIRD-PARTY-NOTICES.txt not found — this AppImage lacks the third-party notices" >&2
+fi
+
 # Desktop entry: a CLEAN copy (no leading comments) so appimagetool's desktop-file
 # validation is happy. It launches the AppImage with no arguments, which AppRun turns into
 # the GUI — so Terminal=false. Only a local GUI-less build falls back to a terminal entry.

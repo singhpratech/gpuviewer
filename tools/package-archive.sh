@@ -13,6 +13,8 @@
 #   gpuviewer-tray   the background recorder in the tray       (companion)
 #   gpuviewer-gui    the iced window app                       (companion)
 #   README.md LICENSE-MIT LICENSE-APACHE
+#   THIRD-PARTY-NOTICES.txt  every dependency's license text      (from $BIN_DIR, see below)
+#   OFL.txt                  the license of the fonts gpuviewer-gui embeds
 #   share/applications/*.desktop, share/icons/hicolor/...      (Linux targets)
 #   INSTALL-macos.txt                                           (macOS targets)
 #
@@ -22,6 +24,11 @@
 # A missing companion binary is a loud WARNING on a dev box (the GUI crate may not be in
 # your checkout yet) but FATAL when $CI is set (GitHub Actions sets CI=true): a release
 # must never silently ship without the tray or the GUI.
+#
+# THIRD-PARTY-NOTICES.txt is read from beside the binaries ($BIN_DIR), where release.yml
+# writes it per target (`python3 tools/third-party-notices.py <target> <bin-dir>/...`):
+# the MIT/BSD/Apache/Zlib/OFL licenses of the crates compiled in require their notices
+# to travel with the binaries. Missing = the same rule as a companion (fatal under CI).
 #
 # POSIX sh on purpose (runs the same on the ubuntu/macos runners and a dev box).
 set -eu
@@ -77,6 +84,16 @@ done
 for f in README.md LICENSE-MIT LICENSE-APACHE; do
   install -m 0644 "$REPO_ROOT/$f" "$dir/$f"
 done
+install -m 0644 "$REPO_ROOT/crates/gui/fonts/OFL.txt" "$dir/OFL.txt"
+if [ -f "$BIN_DIR/THIRD-PARTY-NOTICES.txt" ]; then
+  install -m 0644 "$BIN_DIR/THIRD-PARTY-NOTICES.txt" "$dir/THIRD-PARTY-NOTICES.txt"
+elif in_ci; then
+  echo "error: $BIN_DIR/THIRD-PARTY-NOTICES.txt is missing — a release must carry its dependencies' licenses" >&2
+  echo "       (write it with: python3 tools/third-party-notices.py $TARGET $BIN_DIR/THIRD-PARTY-NOTICES.txt)" >&2
+  exit 1
+else
+  echo "WARNING: $BIN_DIR/THIRD-PARTY-NOTICES.txt not found — this archive lacks the third-party notices (fatal under CI=true)" >&2
+fi
 
 case "$TARGET" in
   *-linux-*)

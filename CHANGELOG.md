@@ -45,7 +45,18 @@ tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over on
   committed beside the synthetic trees.
 - `gpuviewer about`: version, author, license, and credit to every open-source project
   gpuviewer is built on (the same list as the GUI's About box). Release archives carry
-  `THIRD-PARTY-NOTICES.txt` and the bundled fonts' `OFL.txt`.
+  `THIRD-PARTY-NOTICES.txt` (every compiled-in crate's license text, generated per
+  target by `tools/third-party-notices.py`) and the bundled fonts' `OFL.txt`; the deb,
+  rpm and AppImage install both under `/usr/share/doc/gpuviewer/`.
+- `install.sh`/`install.ps1`: `GPUVIEWER_BASE_URL` (`-BaseUrl`) installs from a mirror
+  or a local directory, checksum still verified. Every release job now RUNS what it
+  ships before checksumming — the unpacked binaries, and the installer against a local
+  mirror of the assets just built (`tools/smoke-release-assets.sh`, and the pwsh twin).
+- Launch smoke: the GUI must report an opened window and a live frame, the tray a
+  created icon (a failed icon under `--smoke-exit-after` exits 1), every OS checks the
+  stop mark, and the default path (no `--no-tray`) must end on the tray's stream with
+  the tray still recording after the window closed. Deep checks also run on pull
+  requests that touch code.
 - The stall-then-exit narration: a stall that ends in the job's exit is narrated once,
   as likely; an exit after a signal sent from gpuviewer says so.
 - NVIDIA boards without a fan record the observed cause (`no_fan`) instead of a bare "—".
