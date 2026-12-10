@@ -105,20 +105,3 @@ fn vendor_readings_are_legend_chips() {
     assert_eq!(d.readings[0].label, "Util");
     assert_eq!(d.readings[5].label, "Fan");
 }
-
-#[test]
-fn zz_dump_hero() {
-    let Ok(path) = std::env::var("GPV_DUMP") else {
-        return;
-    };
-    let app = crate::snapshots::app_on(Screen::Live, false);
-    let d = live(&app);
-    let el = main_chart(&app, &d, 500.0);
-    let mut sim = crate::snapshots::simulator(Size::new(1200.0, 500.0), el);
-    let snap = sim.snapshot(&Pal::DARK.iced_theme()).unwrap();
-    let (w, h, b) = crate::snapshots::pixels(&snap);
-    let f = std::fs::File::create(path).unwrap();
-    let mut e = png::Encoder::new(f, w, h);
-    e.set_color(png::ColorType::Rgba);
-    e.write_header().unwrap().write_image_data(&b).unwrap();
-}

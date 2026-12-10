@@ -576,13 +576,6 @@ fn a_series_is_drawn_where_the_axes_say() {
     c.series
         .push(Series::line("util", MAGENTA, pts, 0.0, 100.0, Fmt::Pct));
     let (map, px) = render_chart(c, size);
-    if let Ok(d) = std::env::var("GPV_DUMP") {
-        let (w, h, b) = &px;
-        let f = std::fs::File::create(d).unwrap();
-        let mut e = png::Encoder::new(f, *w, *h);
-        e.set_color(png::ColorType::Rgba);
-        e.write_header().unwrap().write_image_data(b).unwrap();
-    }
     let m = magenta(&px, size);
     assert!(!m.is_empty(), "the line is drawn");
     let min_x = m.iter().map(|p| p.0).fold(f32::MAX, f32::min);
