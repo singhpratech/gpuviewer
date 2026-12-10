@@ -153,18 +153,23 @@ pub(super) fn run_doctor(it: impl Iterator<Item = String>) -> Result<()> {
     let mut mock = false;
     let mut json = false;
     let mut db: Option<PathBuf> = None;
+    let mut capture: Option<PathBuf> = None;
     let mut it = it;
     while let Some(a) = it.next() {
         match a.as_str() {
             "--mock" => mock = true,
             "--json" => json = true,
             "--db" => db = Some(flag_path(&mut it, "--db")?),
+            "--capture" => capture = Some(flag_path(&mut it, "--capture")?),
             "--help" | "-h" => {
                 emit_line(&help_text());
                 std::process::exit(0);
             }
             other => bail!("unknown doctor flag: {other} (see --help)"),
         }
+    }
+    if let Some(out) = capture {
+        return run_capture(&out);
     }
     let db = db.or_else(|| default_history_path(mock).ok());
     if json {
@@ -173,6 +178,23 @@ pub(super) fn run_doctor(it: impl Iterator<Item = String>) -> Result<()> {
         emit(&gpuviewer_core::printable_text(&doctor::report(mock, db)?));
     }
     Ok(())
+}
+
+/// `doctor --capture <dir>`: copy the AMD/Intel sysfs and fdinfo files into a fixture
+/// tree (capture.rs). Linux only — the other OSes have no file tree behind their GPUs.
+#[cfg(target_os = "linux")]
+fn run_capture(out: &std::path::Path) -> Result<()> {
+    let cap = crate::capture::capture(std::path::Path::new("/"), out)?;
+    emit(&crate::capture::summary(out, &cap));
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_capture(_out: &std::path::Path) -> Result<()> {
+    bail!(
+        "--capture copies Linux sysfs/fdinfo trees; this OS reads its GPUs through system \
+         APIs with no files to copy — attach `gpuviewer doctor --json` instead"
+    )
 }
 
 // ===========================================================================================

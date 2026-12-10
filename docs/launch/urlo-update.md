@@ -25,7 +25,8 @@ What's new in 0.3:
 - Apple Silicon utilization, power and clock readings (labeled unverified until tested on
   real hardware).
 - A break-it pass before release: fixed-seed fuzz tests and `cargo-fuzz` targets for
-  every parser, Miri and AddressSanitizer jobs, render torture tests for both UIs, and CLI
+  every parser, Miri and AddressSanitizer jobs (green on the release PR:
+  <DEEP-CHECKS RUN URL — fill in from the release PR before posting>), render torture tests for both UIs, and CLI
   tests for signals, disk-full, terminal hangup and a randomized `kill -9` of the
   recorder. Every bug found has a regression test.
 

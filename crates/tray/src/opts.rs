@@ -20,6 +20,16 @@ pub struct Options {
     pub smoke_exit_after_s: Option<u64>,
 }
 
+impl Options {
+    /// Must the tray icon exist for this run to count? Normally no: the recorder runs
+    /// with or without an icon host (one may appear later, e.g. a panel that starts
+    /// after login). Under `--smoke-exit-after` the icon IS what the run proves, so a
+    /// failed icon makes the run fail (exit 1) instead of logging and passing.
+    pub fn icon_required(&self) -> bool {
+        self.smoke_exit_after_s.is_some()
+    }
+}
+
 pub enum Parsed {
     Run(Options),
     /// `--autostart on|off|status`: set (or, with `None`, report) start-at-login for a
@@ -405,6 +415,11 @@ mod tests {
             );
         }
         let p = |a: &[&str]| parse(a.iter().map(|s| s.to_string()));
+        assert!(o.icon_required(), "a smoke run must prove the icon exists");
+        assert!(
+            !opts(&["--mock"]).icon_required(),
+            "a normal tray records without one"
+        );
         assert!(p(&["--smoke-exit-after", "soon"]).is_err());
         assert!(p(&["--smoke-exit-after"]).is_err());
         assert!(help_text().contains("--smoke-exit-after"));

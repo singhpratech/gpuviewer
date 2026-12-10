@@ -529,6 +529,16 @@ impl GpuBackend for AmdBackend {
         self.devs.iter().map(|d| d.id.clone()).collect()
     }
 
+    /// The `gpu_metrics` revision this device's node declares and what this build makes
+    /// of it — the per-version decoders are what an AMD hardware report validates.
+    fn interface_notes(&mut self, dev: &DeviceId) -> Vec<(&'static str, String)> {
+        let Ok(d) = self.device(dev) else {
+            return Vec::new();
+        };
+        let blob = fs::read(d.dev_path.join("gpu_metrics")).ok();
+        vec![("gpu_metrics", gpu_metrics_revision(blob.as_deref()))]
+    }
+
     fn static_info(&mut self, dev: &DeviceId) -> Result<StaticInfo, BackendError> {
         let d = self.device(dev)?;
         let p = &d.dev_path;

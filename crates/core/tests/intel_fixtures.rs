@@ -1828,3 +1828,49 @@ fn igpu_process_gpu_memory_is_system_ram_never_vram() {
     assert_eq!(p.gpu_sysmem_bytes, Some(8192 * KIB));
     assert_eq!(p.absence_cause("mem_bytes"), None);
 }
+
+// ---- REAL capture: Raptor Lake-P Iris Xe (8086:a7a0), i915, kernel 7.0 ----
+//
+// The first tree not written by hand: `gpuviewer doctor --capture` on the owner's verified
+// RTX 4090 Laptop + i915 machine (2026-12-09), committed verbatim (MANIFEST.txt beside
+// it lists every file). The NVIDIA card was skipped by vendor; no DRM client of this
+// user held the iGPU at capture time, so the process list is honestly empty. Values are
+// what the hardware said at an idle moment: act/cur freq 0 MHz (GT in RC6), RP0 1500 MHz, no
+// throttle bit set, no hwmon (Intel iGPUs have none).
+
+const CAPTURED: &str = "intel-i915-rpl-p-captured-kernel7.0";
+
+#[test]
+fn captured_i915_igpu_reads_as_the_real_machine_did() {
+    let mut b = IntelBackend::with_root(fixture(CAPTURED)).unwrap();
+    let devs = b.devices();
+    assert_eq!(devs, vec![DeviceId("0000:00:02.0".into())]);
+    let info = b.static_info(&devs[0]).unwrap();
+    assert_eq!(info.vendor, Vendor::Intel);
+    assert_eq!(info.backend, "intel");
+    assert_eq!(info.max_sm_clock_mhz, Some(1500), "gt_RP0_freq_mhz");
+    // An iGPU has no dedicated memory and no hwmon: absent, never 0.
+    assert_eq!(info.mem_total_bytes, None);
+    assert_eq!(info.power_limit_mw, None);
+    let drv = info.driver_version.expect("in-tree driver version");
+    assert!(
+        drv.contains("i915") && drv.contains("7.0.0-42-generic"),
+        "{drv}"
+    );
+
+    let s = b.refresh_dynamic(&devs[0]).unwrap();
+    // Idle in RC6: gt_act_freq_mhz really read 0 — "not clocked right now", reported as
+    // an absence WITH its observed cause, never as a measured 0 MHz.
+    assert_eq!(s.sm_clock_mhz, None);
+    assert!(
+        s.absence_cause("sm_clock_mhz").is_some(),
+        "GT asleep is stated"
+    );
+    let t = s.throttle.expect("throttle_reason_status is readable");
+    assert!(!t.any(), "status 0 = observed quiet: {t:?}");
+    assert_eq!(s.temp_c, None, "no hwmon on an iGPU");
+    assert_eq!(s.power_mw, None, "no hwmon energy counter on an iGPU");
+    assert_eq!(s.mem_used_bytes, None);
+    let procs = b.refresh_processes(&devs[0]).unwrap();
+    assert!(procs.is_empty(), "no DRM client at capture time: {procs:?}");
+}

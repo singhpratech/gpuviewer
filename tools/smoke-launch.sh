@@ -2,7 +2,9 @@
 # Launch smoke test for the desktop binaries on Linux: proves gpuviewer-gui really opens
 # (and maps) a window and gpuviewer-tray really registers its StatusNotifierItem on a
 # D-Bus session — the two things iced_test and the unit tests never exercise — and that
-# both then exit cleanly via --smoke-exit-after.
+# both then exit cleanly via --smoke-exit-after. Then the DEFAULT path (no --no-tray):
+# the window starts the tray, switches to its stream, and the tray keeps recording after
+# the window closes.
 #
 # usage: tools/smoke-launch.sh [bindir=target/release]
 # Needs: xvfb-run, xdotool, xwininfo (x11-utils), dbus-run-session, dbus-send.
@@ -43,7 +45,9 @@ echo "gui: window $found mapped, title: $(xdotool getwindowname "$found")"
 wait "$gui"
 code=$?
 [ "$code" = 0 ] || { echo "FAIL: gpuviewer-gui exited $code" >&2; cat "$2/gui.log" >&2; exit 1; }
-echo "gui: exited 0 after --smoke-exit-after"
+grep -q "smoke OK: window opened: yes" "$2/gui.log" \
+  || { echo "FAIL: the GUI did not report an opened window and a live frame" >&2; cat "$2/gui.log" >&2; exit 1; }
+echo "gui: exited 0 after --smoke-exit-after ($(grep -o 'smoke OK.*' "$2/gui.log"))"
 EOF
 tools="$(cd "$(dirname "$0")" && pwd)"
 xvfb-run -a -s "-screen 0 1440x900x24" bash "$scratch/gui.sh" "$bindir" "$scratch" "$tools"
@@ -77,4 +81,39 @@ db="$XDG_DATA_HOME/gpuviewer/history-mock.db"
 "$bindir/gpuviewer" report --json --mock --db "$db" --since 5m | grep -q '"recording_stopped"' \
   || { echo "FAIL: the tray's recording has no stop mark" >&2; exit 1; }
 echo "tray: recording carries its stop mark"
+
+# --- the DEFAULT path: no --no-tray -------------------------------------------------
+# What a user gets from the menu entry: the window starts gpuviewer-tray detached, the
+# tray's child records and re-broadcasts, and the window subscribes to that stream once
+# the hello matches ("live via tray") instead of polling the GPUs a second time. Then
+# the window closes and the tray keeps recording (its core promise) until it is asked
+# to quit; the stop mark proves a clean end.
+rm -f "$db" "$db-wal" "$db-shm"
+cat >"$scratch/default.sh" <<'EOF'
+set -u
+"$1/gpuviewer-gui" --mock --smoke-exit-after 25 >"$2/gui-default.log" 2>&1
+code=$?
+[ "$code" = 0 ] || { echo "FAIL: gpuviewer-gui (default path) exited $code" >&2; cat "$2/gui-default.log" >&2; exit 1; }
+grep -q "smoke OK: window opened: yes; live source: live via tray" "$2/gui-default.log" \
+  || { echo "FAIL: the window never switched to the tray's stream" >&2; cat "$2/gui-default.log" >&2; exit 1; }
+echo "default: $(grep -o 'smoke OK.*' "$2/gui-default.log")"
+tray="$(cat "$XDG_RUNTIME_DIR/gpuviewer/tray-mock.pid" 2>/dev/null || true)"
+[ -n "$tray" ] || { echo "FAIL: the window did not leave a tray running" >&2; exit 1; }
+sock="$XDG_RUNTIME_DIR/gpuviewer/live-mock.sock"
+[ -S "$sock" ] || { echo "FAIL: no tray endpoint at $sock" >&2; exit 1; }
+echo "default: tray pid $tray still running after the window closed, endpoint $sock"
+# Recording continued after the window closed: doctor judges it from fresh rows.
+sleep 12
+"$1/gpuviewer" doctor --mock | grep -q "recording     live" \
+  || { echo "FAIL: the recording did not continue after the window closed" >&2; "$1/gpuviewer" doctor --mock >&2; exit 1; }
+echo "default: recording still live after the window closed"
+kill -TERM "$tray"
+for _ in $(seq 100); do kill -0 "$tray" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$tray" 2>/dev/null; then echo "FAIL: the tray ignored SIGTERM" >&2; exit 1; fi
+exit 0
+EOF
+dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" bash "$scratch/default.sh" "$bindir" "$scratch"
+"$bindir/gpuviewer" report --json --mock --db "$db" --since 5m | grep -q '"recording_stopped"' \
+  || { echo "FAIL: the default path's recording has no stop mark" >&2; exit 1; }
+echo "default: recording carries its stop mark"
 echo "smoke: OK"

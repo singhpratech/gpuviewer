@@ -122,6 +122,7 @@ if [ -f "$f" ]; then
   expect_in "$work/linux.lst" "$(basename "$f")" \
     "$d/gpuviewer" "$d/gpuviewer-tray" "$d/gpuviewer-gui" \
     "$d/README.md" "$d/LICENSE-MIT" "$d/LICENSE-APACHE" \
+    "$d/THIRD-PARTY-NOTICES.txt" "$d/OFL.txt" \
     "$d/share/applications/gpuviewer.desktop" \
     "$d/share/applications/gpuviewer-tui.desktop" \
     "$d/share/applications/gpuviewer-tray.desktop" \
@@ -137,7 +138,8 @@ if [ -f "$f" ]; then
   d="gpuviewer-$V-$MAC"
   expect_in "$work/mac.lst" "$(basename "$f")" \
     "$d/gpuviewer" "$d/gpuviewer-tray" "$d/gpuviewer-gui" \
-    "$d/INSTALL-macos.txt" "$d/README.md" "$d/LICENSE-MIT" "$d/LICENSE-APACHE"
+    "$d/INSTALL-macos.txt" "$d/README.md" "$d/LICENSE-MIT" "$d/LICENSE-APACHE" \
+    "$d/THIRD-PARTY-NOTICES.txt" "$d/OFL.txt"
   ok_if_clean "$e0" "contents $(basename "$f")"
 fi
 
@@ -150,7 +152,7 @@ if [ -f "$f" ]; then
     | tr '\\' '/' > "$work/win.lst"
   expect_in "$work/win.lst" "$(basename "$f")" \
     gpuviewer.exe gpuviewer-tray.exe gpuviewer-gui.exe \
-    README-windows.txt README.md LICENSE-MIT LICENSE-APACHE
+    README-windows.txt README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt OFL.txt
   ok_if_clean "$e0" "contents $(basename "$f")"
 fi
 
@@ -164,7 +166,8 @@ if [ -f "$f" ]; then
       /usr/share/applications/gpuviewer.desktop \
       /usr/share/applications/gpuviewer-tui.desktop \
       /usr/share/applications/gpuviewer-tray.desktop \
-      /usr/share/icons/hicolor/scalable/apps/gpuviewer.svg
+      /usr/share/icons/hicolor/scalable/apps/gpuviewer.svg \
+      /usr/share/doc/gpuviewer/THIRD-PARTY-NOTICES.txt /usr/share/doc/gpuviewer/OFL.txt
     no_nvidia_dep "$(basename "$f")" "$(dpkg-deb -f "$f" Depends Recommends Pre-Depends 2>/dev/null || true)"
     ok_if_clean "$e0" "contents $(basename "$f")"
   elif in_ci; then
@@ -183,7 +186,8 @@ if [ -f "$f" ]; then
     /usr/share/applications/gpuviewer.desktop \
     /usr/share/applications/gpuviewer-tui.desktop \
     /usr/share/applications/gpuviewer-tray.desktop \
-    /usr/share/icons/hicolor/scalable/apps/gpuviewer.svg
+    /usr/share/icons/hicolor/scalable/apps/gpuviewer.svg \
+    /usr/share/doc/gpuviewer/THIRD-PARTY-NOTICES.txt /usr/share/doc/gpuviewer/OFL.txt
   no_nvidia_dep "$(basename "$f")" "$(python3 -I "$REPO_ROOT/tools/rpm-ls.py" --requires "$f")"
   ok_if_clean "$e0" "contents $(basename "$f")"
 fi
@@ -199,7 +203,8 @@ if [ -f "$f" ]; then
       (cd "$work" && "$f" --appimage-extract >/dev/null) || err "could not extract $(basename "$f")"
       (cd "$work/squashfs-root" && find . \( -type f -o -type l \) | sed 's#^\./##') > "$work/appimage.lst"
       expect_in "$work/appimage.lst" "$(basename "$f")" \
-        AppRun gpuviewer.desktop usr/bin/gpuviewer usr/bin/gpuviewer-tray usr/bin/gpuviewer-gui
+        AppRun gpuviewer.desktop usr/bin/gpuviewer usr/bin/gpuviewer-tray usr/bin/gpuviewer-gui \
+        usr/share/doc/gpuviewer/THIRD-PARTY-NOTICES.txt usr/share/doc/gpuviewer/OFL.txt
       if ! grep -q -- '--tray' "$work/squashfs-root/AppRun" 2>/dev/null; then
         err "$(basename "$f"): AppRun is not the routing launcher from tools/appimage/AppRun"
       fi

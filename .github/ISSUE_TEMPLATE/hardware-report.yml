@@ -17,9 +17,11 @@ body:
       label: Output of `gpuviewer doctor`
       description: |
         Run `gpuviewer doctor` and paste everything it prints (or `gpuviewer doctor --json`
-        for the machine-readable form). It lists your OS and kernel, the backends that
-        loaded, each GPU's model and driver, which metrics read, and why each missing one
-        is missing.
+        for the machine-readable form). It lists your OS, distribution and kernel, the backends that
+        loaded, each GPU's model and driver (AMD: the `gpu_metrics` table revision), which
+        metrics read and why each missing one is missing, and a `desktop` section (display
+        session, tray host, tray and recording state) that answers the GUI/tray questions
+        below.
         It also prints your history file's path — edit that out if you prefer.
       render: text
     validations:
@@ -89,12 +91,26 @@ body:
     id: tray
     attributes:
       label: Tray (`gpuviewer-tray`)
-      description: Did the icon appear, and did "Open gpuviewer" and Quit work? Desktop environment / taskbar if it did not.
+      description: Did the icon appear, did "Open gpuviewer" and Quit work, and — the tray's core promise — did recording continue after you closed the window? (`gpuviewer doctor`'s `recording` line reads "live … written by gpuviewer-tray" while it does.) Desktop environment / taskbar if there was no icon.
       options:
         - Not tried
-        - Icon appeared; menu and Quit worked
-        - Icon appeared, but something misbehaved (say what below)
+        - Icon appeared; menu and Quit worked; recording continued after closing the window
+        - Icon appeared, but recording did NOT continue after closing the window
+        - Icon appeared, but something else misbehaved (say what below)
         - No icon (say which desktop environment below)
+    validations:
+      required: false
+
+  - type: textarea
+    id: capture
+    attributes:
+      label: Linux AMD / Intel — attach a capture
+      description: |
+        `gpuviewer doctor --capture ~/gpv-capture`, review `~/gpv-capture/MANIFEST.txt`, then
+        `tar czf gpuviewer-capture.tar.gz -C ~/gpv-capture .` and drag the tarball here. It
+        is a copy of the sysfs, hwmon, `gpu_metrics` and DRM fdinfo files the backends read
+        (pids renumbered, no user names, command lines or board serials) and becomes a test
+        fixture, so your GPU stays verified in every future release.
     validations:
       required: false
 

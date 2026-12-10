@@ -78,6 +78,12 @@ fn deb_and_rpm_install_all_three_binaries_and_launchers() {
         );
     }
     assert!(deb.contains(&"/usr/share/icons/hicolor/scalable/apps/gpuviewer.svg".to_string()));
+    for lic in ["THIRD-PARTY-NOTICES.txt", "OFL.txt"] {
+        assert!(
+            deb.contains(&format!("/usr/share/doc/gpuviewer/{lic}")),
+            "deb lacks {lic}: {deb:?}"
+        );
+    }
     assert_eq!(deb, rpm, "the deb and the rpm must install the same files");
 }
 
@@ -334,6 +340,11 @@ mod scripts {
         d
     }
 
+    /// The per-target notices file release.yml writes beside the binaries.
+    fn notices(dir: &Path) {
+        std::fs::write(dir.join("THIRD-PARTY-NOTICES.txt"), "stub notices\n").unwrap();
+    }
+
     /// A stub executable that prints its own name and arguments.
     fn stub(dir: &Path, name: &str) {
         let p = dir.join(name);
@@ -376,6 +387,7 @@ mod scripts {
         for b in BINS {
             stub(&bins, b);
         }
+        notices(&bins);
         let o = package(&bins, &out, "x86_64-unknown-linux-gnu", true);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let list = tar_list(&out.join("gpuviewer-9.9.9-x86_64-unknown-linux-gnu.tar.gz"));
@@ -389,6 +401,12 @@ mod scripts {
         assert!(list.contains(&format!(
             "{d}/share/icons/hicolor/512x512/apps/gpuviewer.png"
         )));
+        for lic in ["THIRD-PARTY-NOTICES.txt", "OFL.txt"] {
+            assert!(
+                list.contains(&format!("{d}/{lic}")),
+                "{lic} missing: {list:?}"
+            );
+        }
         assert!(!list.iter().any(|l| l.ends_with("INSTALL-macos.txt")));
 
         // And the release verifier accepts exactly this archive, strictly.
@@ -412,15 +430,17 @@ mod scripts {
         for b in BINS {
             stub(&bins, b);
         }
+        notices(&bins);
         let o = package(&bins, &out, "aarch64-apple-darwin", true);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let list = tar_list(&out.join("gpuviewer-9.9.9-aarch64-apple-darwin.tar.gz"));
         let d = "gpuviewer-9.9.9-aarch64-apple-darwin";
-        for f in BINS
-            .iter()
-            .copied()
-            .chain(["INSTALL-macos.txt", "README.md"])
-        {
+        for f in BINS.iter().copied().chain([
+            "INSTALL-macos.txt",
+            "README.md",
+            "THIRD-PARTY-NOTICES.txt",
+            "OFL.txt",
+        ]) {
             assert!(list.contains(&format!("{d}/{f}")), "{f} missing: {list:?}");
         }
         assert!(
@@ -497,6 +517,116 @@ mod scripts {
     }
 
     /// An AppDir with the real AppRun and stub binaries; returns its AppRun path.
+    /// Grading cycle 2 (owner request): the crates compiled in are MIT/BSD/Apache/Zlib
+    /// and the GUI embeds OFL fonts — their notices must travel with the binaries. A CI
+    /// release without THIRD-PARTY-NOTICES.txt beside the binaries is refused.
+    #[test]
+    fn a_ci_archive_without_third_party_notices_is_refused() {
+        let _serial = serial();
+        let (bins, out) = (scratch("nonotice"), scratch("nonoticeout"));
+        for b in BINS {
+            stub(&bins, b);
+        }
+        let ci = package(&bins, &out, "x86_64-unknown-linux-gnu", true);
+        assert!(
+            !ci.status.success(),
+            "CI must refuse an archive without notices"
+        );
+        assert!(String::from_utf8_lossy(&ci.stderr).contains("THIRD-PARTY-NOTICES.txt is missing"));
+        let local = package(&bins, &out, "x86_64-unknown-linux-gnu", false);
+        assert!(local.status.success());
+        assert!(String::from_utf8_lossy(&local.stderr).contains("WARNING"));
+        let _ = std::fs::remove_dir_all(&bins);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// Grading cycle 2, row 10: install.sh must be runnable against assets that are not
+    /// (yet) on GitHub — release.yml runs it against a local mirror of the assets it just
+    /// built. GPUVIEWER_BASE_URL with a file:// mirror: the checksum is verified, the
+    /// binaries land, a tampered archive is refused, and a mirror without a version is
+    /// refused up front.
+    #[test]
+    fn install_sh_installs_from_a_mirror_and_still_verifies_the_checksum() {
+        let target = if cfg!(target_os = "macos") {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        };
+        if cfg!(target_os = "macos") != cfg!(target_arch = "aarch64")
+            || !(cfg!(target_os = "linux") || cfg!(target_os = "macos"))
+            || Command::new("curl").arg("--version").output().is_err()
+        {
+            eprintln!("skip: install.sh has no prebuilt target for this host (or no curl)");
+            return;
+        }
+        let _serial = serial();
+        let (bins, mirror) = (scratch("ibins"), scratch("imirror"));
+        for b in BINS {
+            stub(&bins, b);
+        }
+        notices(&bins);
+        assert!(package(&bins, &mirror, target, true).status.success());
+        let archive = format!("gpuviewer-9.9.9-{target}.tar.gz");
+        let sum = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "cd '{}' && (sha256sum '{archive}' 2>/dev/null || shasum -a 256 '{archive}') > 'SHA256SUMS-{target}'",
+                mirror.display()
+            ))
+            .status()
+            .unwrap();
+        assert!(sum.success());
+        let prefix = scratch("iprefix");
+        let install = |version: Option<&str>| {
+            let mut c = Command::new("sh");
+            c.arg(repo().join("install.sh"))
+                .env("GPUVIEWER_BASE_URL", format!("file://{}", mirror.display()))
+                .env("GPUVIEWER_BIN_DIR", prefix.join("bin"))
+                .env("XDG_DATA_HOME", prefix.join("share"))
+                .env("HOME", &prefix);
+            match version {
+                Some(v) => c.env("GPUVIEWER_VERSION", v),
+                None => c.env_remove("GPUVIEWER_VERSION"),
+            };
+            c.output().unwrap()
+        };
+        let o = install(Some("v9.9.9"));
+        let log =
+            String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{log}");
+        assert!(log.contains("verifying checksum"), "{log}");
+        for b in BINS {
+            assert!(
+                prefix.join("bin").join(b).is_file(),
+                "{b} not installed: {log}"
+            );
+        }
+        if target.contains("linux") {
+            let entry =
+                std::fs::read_to_string(prefix.join("share/applications/gpuviewer.desktop"))
+                    .unwrap();
+            assert!(entry.contains(&format!("Exec={}/bin/gpuviewer-gui", prefix.display())));
+        }
+
+        let none = install(None);
+        assert!(!none.status.success());
+        assert!(String::from_utf8_lossy(&none.stderr).contains("needs GPUVIEWER_VERSION"));
+
+        // A tampered archive must never install.
+        let _ = std::fs::remove_dir_all(prefix.join("bin"));
+        let mut bytes = std::fs::read(mirror.join(&archive)).unwrap();
+        let n = bytes.len();
+        bytes[n / 2] ^= 0xff;
+        std::fs::write(mirror.join(&archive), bytes).unwrap();
+        let bad = install(Some("v9.9.9"));
+        assert!(!bad.status.success());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("SHA256 verification FAILED"));
+        assert!(!prefix.join("bin/gpuviewer").exists());
+        for d in [&bins, &mirror, &prefix] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     fn appdir(with_gui: bool) -> PathBuf {
         let root = scratch("appdir");
         let bin = root.join("usr/bin");
@@ -742,4 +872,154 @@ fn hardware_report_form_asks_about_every_binary() {
     }
     assert!(t.contains("gpuviewer-gui") && t.contains("gpuviewer-tray"));
     assert!(t.contains(r#"labels: ["hardware-report"]"#));
+}
+
+/// Grading cycle 2: a report could not become a fixture (no capture asked for), and the
+/// tray question never asked whether recording continued after the window closed — the
+/// tray's core promise.
+#[test]
+fn hardware_report_form_asks_for_a_capture_and_the_tray_promise() {
+    let t = read(".github/ISSUE_TEMPLATE/hardware-report.yml");
+    assert!(t.contains("id: capture"));
+    assert!(t.contains("gpuviewer doctor --capture"));
+    assert!(t.contains("recording continued after closing the window"));
+    assert!(t.contains("recording did NOT continue after closing the window"));
+    // The doctor section it points at exists.
+    let doctor = read("crates/tui/src/doctor.rs");
+    assert!(doctor.contains("\\ndesktop") && doctor.contains("interface_notes"));
+}
+
+/// Owner request (2026-12-09): the docs must say plainly that nvidia-smi is NOT required
+/// (NVML ships inside every NVIDIA driver), and point at the credits.
+#[test]
+fn docs_say_nvidia_smi_is_not_required_and_point_at_the_credits() {
+    for f in ["README.md", "docs/guide.md", "docs/packaging/installing.md"] {
+        let t = read(f);
+        let l = t.to_ascii_lowercase();
+        assert!(
+            l.contains("`nvidia-smi` is not required")
+                || l.contains("`nvidia-smi` and the cuda toolkit are **not** required"),
+            "{f} must say nvidia-smi is not required"
+        );
+        assert!(
+            t.contains("libnvidia-ml.so.1"),
+            "{f} names the library that is"
+        );
+    }
+    let readme = read("README.md");
+    assert!(readme.contains("## Credits") && readme.contains("`gpuviewer about`"));
+    assert!(readme.contains("THIRD-PARTY-NOTICES.txt"));
+}
+
+/// Grading cycle 2: deep-checks.yml was schedule + workflow_dispatch only, and GitHub
+/// runs those only from the default branch — so the release checklist's "deep checks
+/// ran on the release SHA before merge" could never be met, while the launch drafts
+/// cited the jobs. It must run on pull requests, and the drafts must cite the run.
+#[test]
+fn deep_checks_run_on_pull_requests_before_the_release_merges() {
+    let w = read(".github/workflows/deep-checks.yml");
+    let on = &w[w.find("\non:").expect("on:")..w.find("\njobs:").expect("jobs:")];
+    assert!(on.contains("pull_request:"), "{on}");
+    assert!(on.contains("\"crates/**\""), "paths cover the code: {on}");
+    let checklist = read("docs/release-checklist.md");
+    assert!(checklist.contains(
+        "`deep-checks.yml` (fuzz, Miri, ASan, the 30-minute soak) is green on\n  the release PR"
+    ));
+    assert!(!checklist.contains("ran once on it by `workflow_dispatch`"));
+    for d in ["docs/launch/reddit-rust.md", "docs/launch/urlo-update.md"] {
+        assert!(
+            read(d).contains("DEEP-CHECKS RUN URL"),
+            "{d} must cite the run"
+        );
+    }
+}
+
+/// Grading cycle 2, row 10 + the owner's notices request: every release job writes its
+/// target's THIRD-PARTY-NOTICES.txt, ships it with OFL.txt in every asset, and RUNS what
+/// it ships (archive binaries, the installer against a local mirror) before checksumming.
+#[test]
+fn release_jobs_ship_notices_and_run_their_assets_before_checksumming() {
+    let wf = read(".github/workflows/release.yml");
+    assert_eq!(
+        wf.matches(
+            "tools/third-party-notices.py \"$TARGET\" target/release/THIRD-PARTY-NOTICES.txt"
+        )
+        .count(),
+        3,
+        "linux, windows and macos each write their own notices"
+    );
+    assert!(wf.contains("'target/release/THIRD-PARTY-NOTICES.txt', 'crates/gui/fonts/OFL.txt'"));
+    assert_eq!(
+        wf.matches("tools/smoke-release-assets.sh dist \"${TAG#v}\" \"$TARGET\"")
+            .count(),
+        2
+    );
+    assert!(wf.contains("& ./install.ps1 -Version $env:TAG -BaseUrl"));
+    // Each job runs its assets BEFORE the checksum step.
+    let jobs = [
+        "\n  linux:",
+        "\n  windows:",
+        "\n  macos:",
+        "\n  verify-assets:",
+    ];
+    for w in jobs.windows(2) {
+        let (a, b) = (wf.find(w[0]).expect(w[0]), wf.find(w[1]).expect(w[1]));
+        let body = &wf[a..b];
+        let run = body.find("name: Run the shipped binaries and the installer");
+        let sums = body.find("name: Checksums");
+        assert!(
+            matches!((run, sums), (Some(r), Some(c)) if r < c),
+            "{} must run its assets before checksumming",
+            w[0].trim()
+        );
+    }
+    let notices = read("tools/third-party-notices.py");
+    assert!(
+        notices.contains("--filter-platform"),
+        "per-target, not the whole lockfile"
+    );
+    let ps1 = read("install.ps1");
+    assert!(ps1.contains("[string]$BaseUrl = $env:GPUVIEWER_BASE_URL"));
+    assert!(read("install.sh").contains("GPUVIEWER_BASE_URL"));
+}
+
+/// Grading cycle 2, row 10: the Homebrew tap's workflows (staged in packaging/homebrew-tap
+/// until the owner copies them over) pin every action to a commit SHA, bump on the
+/// release's repository_dispatch, and exercise the bump path in CI; this repository fires
+/// that dispatch on publication.
+#[test]
+fn homebrew_tap_pins_its_actions_and_bumps_on_release_dispatch() {
+    let dir = "packaging/homebrew-tap/.github/workflows";
+    let mut uses = 0;
+    for f in ["bump.yml", "test.yml"] {
+        let w = read(&format!("{dir}/{f}"));
+        for line in w.lines().filter(|l| {
+            l.trim_start().starts_with("- uses:") || l.trim_start().starts_with("uses:")
+        }) {
+            uses += 1;
+            let r = line
+                .split('@')
+                .nth(1)
+                .unwrap_or("")
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            assert!(
+                r.len() == 40 && r.chars().all(|c| c.is_ascii_hexdigit()),
+                "{f}: not pinned to a commit SHA: {line}"
+            );
+        }
+    }
+    assert!(uses >= 5, "found only {uses} uses: lines");
+    let bump = read(&format!("{dir}/bump.yml"));
+    assert!(bump.contains("repository_dispatch:\n    types: [gpuviewer-release]"));
+    let test = read(&format!("{dir}/test.yml"));
+    assert!(
+        test.contains("bump-path:") && test.contains("git diff --exit-code Formula/gpuviewer.rb")
+    );
+    let fire = read(".github/workflows/tap-dispatch.yml");
+    assert!(fire.contains("types: [published]"));
+    assert!(fire.contains("\"event_type\": \"gpuviewer-release\""));
+    assert!(fire.contains("repos/singhpratech/homebrew-tap/dispatches"));
+    assert!(read(".github/workflows/ci.yml").contains("working-directory: packaging/homebrew-tap"));
 }

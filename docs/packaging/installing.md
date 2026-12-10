@@ -63,7 +63,9 @@ Both scripts resolve the latest release tag, download the matching archive **and
 your shell profile.
 
 - **install.sh** installs to `~/.local/bin` (override with `GPUVIEWER_BIN_DIR`); pin a
-  version with `GPUVIEWER_VERSION`. It prints a PATH hint if the bin dir isn't on `PATH`,
+  version with `GPUVIEWER_VERSION`; install from a mirror or a local directory with
+  `GPUVIEWER_BASE_URL` (needs `GPUVIEWER_VERSION`; `install.ps1` takes `-BaseUrl` — the
+  checksum is verified either way). It prints a PATH hint if the bin dir isn't on `PATH`,
   but won't modify it for you. On Linux it also installs the three app-menu entries and
   the icons into `$XDG_DATA_HOME` (default `~/.local/share`), with `Exec=` pointing at the
   installed binaries so the menu works before `PATH` does (`GPUVIEWER_NO_DESKTOP=1` skips
@@ -92,7 +94,9 @@ hicolor icons.
 
 The deb/rpm/AppImage deliberately bundle **no** NVIDIA driver pieces and declare no
 NVIDIA package dependency. gpuviewer dlopens `libnvidia-ml.so.1` at runtime and degrades
-gracefully when it is absent. AMD and Intel need no driver package at all: they are read
+gracefully when it is absent. **`nvidia-smi` is not required** (nor the CUDA toolkit):
+NVML's `libnvidia-ml.so.1` ships with every NVIDIA driver, and on Windows `nvml.dll`
+comes with the driver the same way. AMD and Intel need no driver package at all: they are read
 via sysfs/fdinfo. The tray needs a StatusNotifierItem host. KDE, Xfce, Cinnamon and most
 others have one; stock GNOME needs the "AppIndicator and KStatusNotifierItem Support"
 extension.

@@ -536,6 +536,23 @@ impl Engine {
         self.devices.iter().map(|(_, _, i)| i.clone()).collect()
     }
 
+    /// Each device's driver-interface facts (`GpuBackend::interface_notes`), in the same
+    /// order as [`Self::static_infos`] — for `gpuviewer doctor`, never the tick.
+    pub fn interface_notes(&mut self) -> Vec<Vec<(&'static str, String)>> {
+        let Self {
+            backends, devices, ..
+        } = self;
+        devices
+            .iter()
+            .map(|(bi, id, _)| {
+                backends
+                    .get_mut(*bi)
+                    .map(|b| b.interface_notes(id))
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
     /// Whether the data on screen is simulated — true when the mock backend is active
     /// (forced via `--mock` or registered as the no-real-GPU fallback; it is exclusive
     /// either way). The UI labels mock data as mock, and must never label live data so.

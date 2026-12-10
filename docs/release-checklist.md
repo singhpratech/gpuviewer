@@ -353,8 +353,11 @@ through `main`, so nothing is posted until every box above it is ticked.
 
 - [ ] **CI green on the release SHA** — `ci.yml` passed on all three legs (ubuntu,
   windows, macos-15) including launch-smoke, the per-target test floors, `msrv` and
-  `package`, AND `deep-checks.yml` ran once on it by `workflow_dispatch` (fuzz, Miri,
-  ASan). Link both runs in the release PR.
+  `package`, AND `deep-checks.yml` (fuzz, Miri, ASan, the 30-minute soak) is green on
+  the release PR — it runs on every pull request that touches code, from the PR's own
+  copy of the workflow (a `workflow_dispatch`/`schedule`-only file would not run before
+  it reached `main`). Link both runs in the release PR; the launch drafts cite the
+  deep-checks run, so post nothing until it is green.
 - [ ] **Release dry run** — `gh workflow run release.yml -f version=<ver> --ref <branch>`
   is green: every asset built, packaged and verified (Linux, macOS and Windows jobs each
   run `verify-release-assets.sh --only-present` on their own assets).

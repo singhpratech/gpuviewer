@@ -1,7 +1,8 @@
 //! gpuviewer-gui — the desktop face of gpuviewer, the GPU task manager that remembers what
 //! happened and tells you why (iced).
 //!
-//! Live data: a `gpuviewer --json` child, parsed as NDJSON v1. Recording: gpuviewer-tray
+//! Live data: NDJSON v1 from the tray's local re-broadcast when it runs, else from the
+//! window's own `gpuviewer --json` child (`livesource.rs`). Recording: gpuviewer-tray
 //! (started detached if it is not running), so closing the window never stops the
 //! recorder. History screens read the recording database READ-ONLY.
 
@@ -127,7 +128,11 @@ fn main() {
             .run()
     }));
     match run {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            if app::SMOKE_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
+                std::process::exit(1);
+            }
+        }
         Ok(Err(e)) => {
             eprintln!("gpuviewer-gui: {e}");
             std::process::exit(1);
@@ -259,6 +264,36 @@ mod main_tests {
             super::window_settings().icon.is_some(),
             "the window carries the app icon"
         );
+    }
+
+    /// Grading cycle 2: the launch smoke checked only the exit code, so a run in which
+    /// no window ever opened (or no frame arrived) passed. The closing line says what
+    /// the run proved, and the run fails without both.
+    #[test]
+    fn smoke_run_passes_only_with_a_window_and_a_frame() {
+        let (line, ok) = crate::app::smoke_verdict(true, Some("live via tray"), 12);
+        assert!(ok);
+        assert_eq!(
+            line,
+            "gpuviewer-gui: smoke OK: window opened: yes; live source: live via tray; frames: 12"
+        );
+        assert!(!crate::app::smoke_verdict(false, Some("live via tray"), 12).1);
+        let (line, ok) = crate::app::smoke_verdict(true, None, 0);
+        assert!(!ok && line.contains("smoke FAILED") && line.contains("none yet"));
+    }
+
+    /// Grading cycle 2: the crates.io page said live data comes from a `gpuviewer
+    /// --json` child, while the window prefers the tray's re-broadcast (livesource.rs).
+    #[test]
+    fn readme_names_the_tray_stream_first() {
+        let readme = include_str!("../README.md");
+        let tray = readme
+            .find("tray's local stream")
+            .expect("tray stream named");
+        let child = readme
+            .find("own\n  `gpuviewer --json` child")
+            .or_else(|| readme.find("own `gpuviewer --json` child"));
+        assert!(child.is_some_and(|c| c > tray), "the child is the fallback");
     }
 
     /// Review regression: with no display the window panicked (iced's

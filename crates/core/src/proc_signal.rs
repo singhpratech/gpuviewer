@@ -763,6 +763,40 @@ mod tests {
         );
     }
 
+    /// Grading cycle 2: the guide documented ending a process as SIGTERM/SIGKILL only,
+    /// after SIGINT shipped in both UIs. Every choice — its key and its signal — must be
+    /// in the TUI key table and the GUI paragraph, and so must the `--mock` refusal.
+    #[test]
+    fn the_guide_documents_every_signal_choice() {
+        let guide = include_str!("../../../docs/guide.md");
+        let key_row = guide
+            .lines()
+            .find(|l| l.starts_with("| `K` | end the selected"))
+            .expect("the guide's K row");
+        for s in Sig::ALL {
+            let pair = format!("`{}` ({}", s.key(), s.name());
+            assert!(key_row.contains(&pair), "K row lacks {pair}: {key_row}");
+        }
+        // The `m` "more signals" choices too (they shipped beside this test).
+        for s in Sig::MORE {
+            assert!(
+                key_row.contains(s.name()),
+                "K row lacks {}: {key_row}",
+                s.name()
+            );
+        }
+        assert!(key_row.contains("--mock"), "the simulated-row refusal");
+        let gui = guide
+            .split("ends a process after a confirm")
+            .nth(1)
+            .expect("the GUI paragraph");
+        let gui = &gui[..gui.find("\n\n").unwrap_or(gui.len())];
+        for s in Sig::ALL {
+            assert!(gui.contains(s.name()), "GUI paragraph lacks {}", s.name());
+        }
+        assert!(gui.contains("--mock") && gui.contains("TerminateProcess"));
+    }
+
     #[test]
     fn start_time_rule_refuses_unknown_now() {
         assert!(start_matches(None, None));

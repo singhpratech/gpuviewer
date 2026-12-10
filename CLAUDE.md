@@ -606,7 +606,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   (`crates/tui/tests/common/schema.rs` — type/const/enum/required/properties/items/oneOf/
   $ref/minimum/maximum; it PANICS on any other keyword, so the schema cannot quietly use an
   unchecked one). Stream changes still update spec, schema and suite together.
-- CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — 25 tests running the real
+- CLI behavior is pinned by `crates/tui/tests/launch_artifacts.rs` — tests running the real
   built binary hermetically (`XDG_DATA_HOME`/`HOME`/`LOCALAPPDATA`/`USERPROFILE` all redirected
   to a scratch dir): `demo --seed-only` without a tty, export window math + overwrite refusal,
   `view` junk-file rejection, EPIPE clean exit, the mock/real DB contamination guard in both
@@ -625,9 +625,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   no row outside the sessions' time span, every unclean start narrated. Keep new CLI surfaces
   covered there. `src/torture.rs` (cfg(test)) renders every surface at 1×1…220×70 with
   0/1/3/16 devices and mashes 100k seeded keys and mouse events against mode invariants.
-- The tray (`crates/tray`, 77 tests on Linux/macOS, 63 on Windows (the endpoint naming
-  test moved to `crates/ipc`, the help-tagline, planted-symlink-lock and `--smoke-exit-after`
-  tests joined); the child's stdout/stderr
+- The tray (`crates/tray`; per-OS counts in ci.yml's floor table; the child's stdout/stderr
   lines are capped at `MAX_LINE_BYTES` = 1 MiB — longer ones are discarded with a note and
   never forwarded to viewers): tooltip honesty,
   terminal order, autostart files + the AppImage `--tray` entry, single-instance lock,
@@ -636,7 +634,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   never stolen, end-to-end over a real socket), and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
   flake — any new test that execs a file it just wrote needs the same care).
-- The GUI (`crates/gui`, 131 tests on Linux incl. `no_display`; CI floor 113 = Windows — `--list` counts
+- The GUI (`crates/gui`; per-OS counts in ci.yml's floor table — `--list` counts
   the ignored screenshot dump and the ignored golden child; `tests/no_display.rs` runs the real binary with no/an
   unreachable display): NDJSON folding, live source (hello match rules, foreign/loose
   endpoints refused, flavor-mismatch fallback, own-child→tray handover and back), ledger,
@@ -667,7 +665,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   job; probe output commits verbatim as fixtures); Tier B parsing against the
   `perfstats-*.txt` `stat|` fixtures there (m1/m2/m3 synthetic, paravirt-macos15 real — the
   fixtures README says which).
-- Packaging is pinned by `crates/tui/tests/packaging.rs` (16 tests): deb/rpm asset lists,
+- Packaging is pinned by `crates/tui/tests/packaging.rs`: deb/rpm asset lists,
   launchers, release.yml, docs and drafts on every OS; on unix it also runs
   `package-archive.sh`, `verify-release-assets.sh` and `AppRun` against stub binaries
   (serialized — a parallel fork + exec races to ETXTBSY), and on Linux proves AppRun holds
@@ -720,23 +718,26 @@ on every leg (mock backend, no GPU). `--workspace` is load-bearing: the tray is 
 not a `default-members` entry (so bare `cargo run -- …` still means `gpuviewer` and release
 builds don't compile it) — a bare `cargo test` silently skips the tray's and GUI's tests (the
 GUI likewise is a member, not a default member). The workflow sets
-`ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
-lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 49,
-intel_fixtures 61, nvml_stub_loader 5, registry_dedupe 7, enumerated via `cargo test --test
-<t> -- --list`), a floor for every other target too (core lib 248, history lib 61,
-hostile_gpvr 4, tui bin 233, ndjson_contract 5, launch_artifacts 26, packaging 16, ipc 11,
-db_growth 1, real_enospc 1, gui no_display 2),
-and every leg checks the tray's test count ≥ 63, the GUI's ≥ 113 and the ipc crate's ≥ 3 (the
-Windows counts; Linux enumerates 77, 131 and 11); the Linux leg mounts a 4 MiB tmpfs and runs
+`ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. Lying-green guard: EVERY test
+target has a per-OS floor on EVERY leg — the `floor <linux> <windows> <macos> …` table in
+ci.yml's "Test-count floors" step is the single source of the numbers (do not copy them
+here; Windows/macOS counts come from macro-expanding each target for its triple, counting
+`rustc_test_marker` — the comment there says how), plus the Linux fixture suites
+(`check_floor amd_fixtures …`); the Linux leg mounts a 4 MiB tmpfs and runs
 the ignored `real_enospc` test (a REAL full disk: Degraded → Recovered, file intact); the macOS leg also runs `apple_backend_real` as its own
 `--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them
 without a recorded reason. Three more jobs: `msrv` (`cargo +1.95.0 check --workspace
 --all-targets --locked`), `package` (`cargo package --workspace --locked`, verification ON —
 every crate, ipc included, must package AND build from its package as committed; publish
 order core → history → ipc → tui/gui/tray), and `launch-smoke` (3 OSes: GUI and tray exit 0
-via `--smoke-exit-after <secs>`, a test-only flag never forwarded to children; on Linux
-`tools/smoke-launch.sh` also proves the GUI window is mapped under Xvfb and the tray's SNI
-name is on a private D-Bus session). `release.yml` also takes `workflow_dispatch` with a `version` input: a DRY
+via `--smoke-exit-after <secs>`, a test-only flag never forwarded to children; the GUI's
+last line must read "smoke OK: window opened: yes" (else exit 1), the tray must log "tray
+icon created" (a failed icon exits 1 under the flag), the recording must carry its stop
+mark, and the DEFAULT path (no `--no-tray`) must end "live via tray" with the tray still
+running after the window closed; on Linux `tools/smoke-launch.sh` also proves the window
+is mapped under Xvfb and the tray's SNI name is on a private D-Bus session).
+`deep-checks.yml` runs daily, by hand AND on pull requests touching code (schedule/dispatch
+alone never run before a file reaches `main`). `release.yml` also takes `workflow_dispatch` with a `version` input: a DRY
 RUN that builds, packages and verifies every asset but creates no release, uploads and
 attests nothing. The manual-only `macos-probe` job lives in
 its **own** workflow, `.github/workflows/macos-probe.yml` (workflow_dispatch) — it was moved
@@ -774,7 +775,15 @@ autostart_command_from`). Contract pinned by
 (`singhpratech/homebrew-tap`) whose formula is bumped AUTOMATICALLY by its `bump.yml`
 (daily cron + workflow_dispatch: latest release → per-target `SHA256SUMS-<target>` →
 `brew audit`/`install`/`test` → commit; first successful run 2026-12-09) — a fresh
-release can take up to a day to reach `brew upgrade`.
+release can take up to a day to reach `brew upgrade`. `packaging/homebrew-tap/` stages
+the tap's NEXT workflows (SHA-pinned actions, `repository_dispatch` `gpuviewer-release`
+fired by this repo's `tap-dispatch.yml` on publish, a `bump-path` re-bump job) until the
+owner copies them over (its README says how; needs secret `HOMEBREW_TAP_DISPATCH_TOKEN`).
+Every asset carries `THIRD-PARTY-NOTICES.txt` (written per target by
+`tools/third-party-notices.py` beside the binaries; packaging fails under CI without it)
+and the fonts' `OFL.txt`. Before checksumming, each release job RUNS what it ships
+(`tools/smoke-release-assets.sh` / the pwsh twin): unpacked binaries, and
+`install.sh`/`install.ps1` against a local mirror via `GPUVIEWER_BASE_URL`/`-BaseUrl`.
 cargo-dist was rejected.
 
 Local repro: `cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p

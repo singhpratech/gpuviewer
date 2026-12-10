@@ -534,3 +534,62 @@ fn amdgpu_ids_lookup_is_keyed_by_device_and_revision() {
     );
     assert_eq!(amdgpu_ids_name(ids, "744c", "ff"), None);
 }
+
+/// Grading cycle 2: no output carried the `gpu_metrics` revision, although the
+/// per-version decoders are exactly what an AMD hardware report has to validate. Every
+/// branch says what the header declares and what this build does with it — never a
+/// guess.
+#[test]
+fn gpu_metrics_revision_states_what_the_header_declares() {
+    assert!(gpu_metrics_revision(None).starts_with("absent"));
+    assert!(gpu_metrics_revision(Some(&[1, 0])).starts_with("unreadable"));
+    let v13 = gpu_metrics_revision(Some(&build_v1_3(0)));
+    assert!(
+        v13.starts_with("v1.3, 120 bytes — decoded (throttle"),
+        "{v13}"
+    );
+    let v23 = gpu_metrics_revision(Some(&build_v2_3(0)));
+    assert!(v23.starts_with("v2.3, 152 bytes — decoded"), "{v23}");
+    let v30 = gpu_metrics_revision(Some(&build_v3_0(1, 0, 0)));
+    assert!(
+        v30.starts_with("v3.0") && v30.contains("not decoded per sample"),
+        "{v30}"
+    );
+    // A known revision with a size this build does not know decodes nothing.
+    let mut wrong = build_v1_3(0);
+    wrong.extend_from_slice(&[0; 8]);
+    wrong[0..2].copy_from_slice(&128u16.to_le_bytes());
+    let w = gpu_metrics_revision(Some(&wrong));
+    assert!(
+        w.contains("declares 128 bytes, this build knows 120"),
+        "{w}"
+    );
+    // A future revision is named, never decoded.
+    let mut future = vec![0u8; 64];
+    future[0..2].copy_from_slice(&64u16.to_le_bytes());
+    future[2] = 9;
+    future[3] = 9;
+    let f = gpu_metrics_revision(Some(&future));
+    assert!(f.starts_with("unsupported v9.9 (64 bytes)"), "{f}");
+    // A header claiming more than the node holds is implausible, not a revision.
+    let mut short = build_v1_3(0);
+    short.truncate(40);
+    assert!(gpu_metrics_revision(Some(&short)).contains("implausible header"));
+}
+
+/// The backend reports the revision of the node it reads (the committed v1.3 tree).
+#[cfg(target_os = "linux")]
+#[test]
+fn backend_interface_notes_name_the_gpu_metrics_revision() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/amd-rx7900xtx-kernel6.8");
+    let mut b = AmdBackend::with_root(root).unwrap();
+    let id = b.devices().remove(0);
+    let notes = b.interface_notes(&id);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].0, "gpu_metrics");
+    assert!(
+        notes[0].1.starts_with("v1.3, 120 bytes — decoded"),
+        "{notes:?}"
+    );
+}

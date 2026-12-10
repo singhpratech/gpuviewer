@@ -18,7 +18,9 @@ gpuviewer-gui --mock    # simulated GPUs, no hardware needed
 
 The window needs the other two programs:
 
-- live data comes from a `gpuviewer --json` child (crate `gpuviewer-tui`);
+- live data comes from the tray's local stream when `gpuviewer-tray` runs (one collector
+  for every window); otherwise, and with `--no-tray`, from the window's own
+  `gpuviewer --json` child (crate `gpuviewer-tui`, `--no-persist` unless `--no-tray`);
 - recording is the job of `gpuviewer-tray`, which the window starts if it is not already
   running, so closing the window never stops the recording (`--no-tray` makes the window
   record instead).

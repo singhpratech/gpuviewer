@@ -140,9 +140,9 @@ pub(super) fn help_text() -> String {
       gpuviewer export [--since <spec>] [--until <spec>] [--keep-cmdline] [--db <path>]\n                   \
                        [--mock] <out.gpvr>\n  \
       gpuviewer view <file.gpvr>\n  \
-      gpuviewer doctor [--db <path>] [--mock] [--json]\n  \
+      gpuviewer doctor [--db <path>] [--mock] [--json] [--capture <dir>]\n  \
       gpuviewer config\n  \
-      gpuviewer about\n\n\
+      gpuviewer about     version, license, and credit to every open-source project used\n\n\
     LIVE OPTIONS:\n  \
       --json          stream one NDJSON frame per tick to stdout\n  \
       --once          with --json: print a single frame and exit. Without --json: print a\n                  \
@@ -213,7 +213,9 @@ pub(super) fn help_text() -> String {
     doctor — report what this build can see here: each backend (or why it was skipped),\n    \
     each device's available/unavailable metrics from a real two-tick probe, the Xid\n    \
     kernel-log status, and the history database, each absent metric with its reason.\n    \
-    Records nothing; paste it into bug reports. --json prints one JSON object instead\n\n\
+    Records nothing; paste it into bug reports. --json prints one JSON object instead.\n    \
+    --capture <dir> (Linux) copies the AMD/Intel sysfs, hwmon, gpu_metrics and DRM fdinfo\n    \
+    files the backends read into <dir>, pids renumbered, for a test fixture\n\n\
     view — replay a .gpvr file read-only: no backends, no recording, no live mode.\n    \
     q quits; ←→ or a/d scrub (A/D pages, g/G ends); Tab hands ↑↓ to the story, where\n    \
     enter jumps to the selected event\n\n\

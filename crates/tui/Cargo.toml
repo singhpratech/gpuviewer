@@ -93,6 +93,8 @@ assets = [
     { source = "../../docs/assets/icon/png/128x128/gpuviewer.png", dest = "usr/share/icons/hicolor/128x128/apps/", mode = "644" },
     { source = "../../docs/assets/icon/png/256x256/gpuviewer.png", dest = "usr/share/icons/hicolor/256x256/apps/", mode = "644" },
     { source = "../../docs/assets/icon/png/512x512/gpuviewer.png", dest = "usr/share/icons/hicolor/512x512/apps/", mode = "644" },
+    { source = "target/release/THIRD-PARTY-NOTICES.txt", dest = "usr/share/doc/gpuviewer/", mode = "644" },
+    { source = "../gui/fonts/OFL.txt", dest = "usr/share/doc/gpuviewer/", mode = "644" },
 ]
 
 # cargo-generate-rpm must run FROM THE WORKSPACE ROOT (`cargo generate-rpm -p
@@ -123,4 +125,6 @@ assets = [
     { source = "docs/assets/icon/png/128x128/gpuviewer.png", dest = "/usr/share/icons/hicolor/128x128/apps/gpuviewer.png", mode = "644" },
     { source = "docs/assets/icon/png/256x256/gpuviewer.png", dest = "/usr/share/icons/hicolor/256x256/apps/gpuviewer.png", mode = "644" },
     { source = "docs/assets/icon/png/512x512/gpuviewer.png", dest = "/usr/share/icons/hicolor/512x512/apps/gpuviewer.png", mode = "644" },
+    { source = "target/release/THIRD-PARTY-NOTICES.txt", dest = "/usr/share/doc/gpuviewer/THIRD-PARTY-NOTICES.txt", mode = "644", doc = true },
+    { source = "crates/gui/fonts/OFL.txt", dest = "/usr/share/doc/gpuviewer/OFL.txt", mode = "644", doc = true },
 ]

@@ -991,6 +991,31 @@ fn report_json_is_one_object_with_devices_and_events() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Owner request (2026-12-09): an About/credits surface in the CLI too. `gpuviewer
+/// about` prints the shared table — author, license, the NVML note (nvidia-smi is not
+/// needed) and every credited project — and `--help` lists it.
+#[test]
+fn about_credits_every_project_and_says_nvidia_smi_is_not_needed() {
+    let out = bin().arg("about").output().expect("failed to spawn");
+    assert!(out.status.success(), "{out:?}");
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.starts_with(&format!("gpuviewer {}", env!("CARGO_PKG_VERSION"))),
+        "{s}"
+    );
+    assert!(s.contains(gpuviewer_ipc::about::LICENSE));
+    assert!(s.contains("nvidia-smi is not needed"), "{s}");
+    for c in gpuviewer_ipc::about::CREDITS {
+        assert!(
+            s.contains(c.name) && s.contains(c.url),
+            "{} missing",
+            c.name
+        );
+    }
+    let help = bin().arg("--help").output().expect("failed to spawn");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("gpuviewer about"));
+}
+
 /// `doctor --mock` runs without a GPU or a tty, names the backend, every device with its
 /// metric split, and the (not yet created) history database — and records nothing.
 #[test]

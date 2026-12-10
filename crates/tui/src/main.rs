@@ -24,6 +24,8 @@
 mod app;
 #[cfg(test)]
 mod bench;
+#[cfg(target_os = "linux")]
+mod capture;
 mod collector;
 mod config;
 mod doctor;

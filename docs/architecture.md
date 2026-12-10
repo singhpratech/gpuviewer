@@ -207,7 +207,7 @@ CI has no GPUs, by design, so the whole suite runs on any machine:
   crate's package by building it, and launches the real GUI and tray on each OS's desktop
   (on Linux: the window must be mapped and the tray's StatusNotifierItem registered).
 
-### Deep checks (daily, `.github/workflows/deep-checks.yml`)
+### Deep checks (daily and on every code PR, `.github/workflows/deep-checks.yml`)
 
 | check | covers | does not cover |
 |---|---|---|

@@ -154,6 +154,52 @@ pub fn launch_log_path(lock: &Path) -> PathBuf {
     lock.with_extension("log")
 }
 
+/// Whether a gpuviewer-tray runs, as its instance lock says — one probe for the GUI's
+/// Settings and `gpuviewer doctor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrayState {
+    NotRunning,
+    /// A tray holds the lock; `pid` from its note when readable.
+    Running {
+        pid: Option<u32>,
+    },
+    /// The lock could not be probed (permissions, I/O): unknown, never "not running".
+    Unknown(String),
+}
+
+/// Probe the tray's instance lock without creating anything: the tray holds a kernel lock
+/// on it for its whole life, so "held" means a tray runs. Read-only and never created;
+/// on Unix `O_NOFOLLOW` and owner-checked — a file another user planted is "unknown",
+/// never "a tray of ours".
+pub fn probe_tray(lock: &Path) -> TrayState {
+    use std::fs::TryLockError;
+    let file = match open_private_file(lock, Access::Read) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return TrayState::NotRunning,
+        Err(e) => return TrayState::Unknown(format!("{}: {e}", lock.display())),
+    };
+    match file.try_lock() {
+        // Free: no tray. The lock drops with `file` at once.
+        Ok(()) => TrayState::NotRunning,
+        Err(TryLockError::WouldBlock) => TrayState::Running {
+            pid: read_pid_note(&pid_path(lock)),
+        },
+        Err(TryLockError::Error(e)) => TrayState::Unknown(format!("{}: {e}", lock.display())),
+    }
+}
+
+/// The pid in a tray's pid note (private file, ≤ 64 bytes, pid > 1), else `None`.
+pub fn read_pid_note(p: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut s = String::new();
+    open_private_file(p, Access::Read)
+        .ok()?
+        .take(64)
+        .read_to_string(&mut s)
+        .ok()?;
+    s.trim().parse().ok().filter(|&p| p > 1)
+}
+
 /// Create the state directory private to this user, or accept an existing one only if it
 /// is a real directory (not a symlink) owned by us; group/other bits on our own directory
 /// are stripped. Windows: plain creation (the per-user temp dir already carries an

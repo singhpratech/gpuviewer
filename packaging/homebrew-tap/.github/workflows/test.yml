@@ -1,0 +1,61 @@
+# Prove the formula installs and runs, and prove the BUMP PATH works before a release
+# needs it: the `bump-path` job runs the real fetch + rewrite of bump.yml against the
+# CURRENT release (a re-bump to the same version must reproduce the committed formula
+# byte for byte — the hashes it reads from SHA256SUMS-<target> must be the ones the
+# formula already carries). A bump path that silently rotted (a renamed asset, a changed
+# SHA256SUMS format, an API change) fails here, on every push and weekly, instead of on
+# release day. Every action is pinned to a full commit SHA.
+name: test formula
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 7 * * 1"
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Unit-test the bump script
+        run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@8f7ee6bcc045d8ec1a9177445a0ace186f166508 # main, 2026-12-09
+      - name: Tap this checkout
+        run: |
+          mkdir -p "$(brew --repository)/Library/Taps/singhpratech"
+          ln -s "$GITHUB_WORKSPACE" "$(brew --repository)/Library/Taps/singhpratech/homebrew-tap"
+      - name: Audit
+        run: brew audit --strict --formula singhpratech/tap/gpuviewer
+      - name: Install
+        run: brew install --formula singhpratech/tap/gpuviewer
+      - name: Test
+        run: brew test singhpratech/tap/gpuviewer
+
+  bump-path:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM: singhpratech/gpuviewer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Re-bump to the formula's own version; nothing may change
+        run: |
+          set -euo pipefail
+          current="$(python3 -I .github/scripts/bump_formula.py current Formula/gpuviewer.rb)"
+          tag="v${current#v}"
+          sums="$RUNNER_TEMP/sums"
+          mkdir -p "$sums"
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu; do
+            curl -fsSL -o "$sums/SHA256SUMS-$target" \
+              "https://github.com/$UPSTREAM/releases/download/$tag/SHA256SUMS-$target"
+          done
+          source_sha="$(curl -fsSL "https://github.com/$UPSTREAM/archive/refs/tags/$tag.tar.gz" \
+            | sha256sum | cut -d' ' -f1)"
+          python3 -I .github/scripts/bump_formula.py rewrite Formula/gpuviewer.rb \
+            --version "$tag" --sums-dir "$sums" --source-sha "$source_sha"
+          git diff --exit-code Formula/gpuviewer.rb
+          echo "bump path reproduces the formula for $tag"

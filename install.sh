@@ -16,6 +16,11 @@
 #   GPUVIEWER_VERSION   install this tag (e.g. v0.1.0) instead of the latest release
 #   GPUVIEWER_BIN_DIR   install dir (default: ~/.local/bin on Linux, ~/.local/bin or
 #                       /usr/local/bin if it is user-writable on macOS)
+#   GPUVIEWER_BASE_URL  fetch the archive and SHA256SUMS from this URL instead of the
+#                       GitHub release (a mirror, or http://127.0.0.1:<port> / file://<dir>
+#                       with curl — how release.yml runs this script against the assets
+#                       it just built). Needs GPUVIEWER_VERSION; the checksum is still
+#                       verified.
 #
 # Why curl|sh is SAFER here than a browser download on macOS: curl sets no
 # com.apple.quarantine attribute, so Gatekeeper does not block the unsigned binary
@@ -98,6 +103,8 @@ build_hint="Build from source instead:
   cargo install --locked --git https://github.com/$REPO gpuviewer-tui"
 if [ -n "${GPUVIEWER_VERSION:-}" ]; then
   tag="$GPUVIEWER_VERSION"
+elif [ -n "${GPUVIEWER_BASE_URL:-}" ]; then
+  fail "GPUVIEWER_BASE_URL needs GPUVIEWER_VERSION (there is no 'latest' to ask a mirror for)"
 else
   # The "latest" REST endpoint needs no auth. It returns 404 ONLY when no release has
   # ever been published; 403 means the unauthenticated rate limit; 000 means we never
@@ -124,7 +131,8 @@ say "installing $NAME $tag ($target)"
 # --- download + verify -----------------------------------------------------------------------
 asset="$NAME-$version-$target.tar.gz"
 sums="SHA256SUMS-$target"
-base="https://github.com/$REPO/releases/download/$tag"
+base="${GPUVIEWER_BASE_URL:-https://github.com/$REPO/releases/download/$tag}"
+base="${base%/}"
 
 say "downloading $asset ..."
 fetch "$base/$asset" "$work/$asset" || fail "download failed: $base/$asset"

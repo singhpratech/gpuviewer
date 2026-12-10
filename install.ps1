@@ -23,7 +23,11 @@ param(
     # Install directory (default: %LOCALAPPDATA%\Programs\gpuviewer).
     [string]$BinDir = $env:GPUVIEWER_BIN_DIR,
     # Do not create the Start-menu shortcut for gpuviewer-gui.exe.
-    [switch]$NoShortcut
+    [switch]$NoShortcut,
+    # Fetch the zip and SHA256SUMS from this URL instead of the GitHub release (a mirror,
+    # or http://127.0.0.1:<port> - how release.yml runs this script against the assets it
+    # just built). Needs -Version; the checksum is still verified.
+    [string]$BaseUrl = $env:GPUVIEWER_BASE_URL
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,6 +49,9 @@ if ($arch -ne 'AMD64') {
 
 # --- resolve version -----------------------------------------------------------------
 $buildHint = "Build from source instead: cargo install --locked --git https://github.com/$Repo gpuviewer-tui"
+if ($BaseUrl -and -not $Version) {
+    throw "-BaseUrl / GPUVIEWER_BASE_URL needs -Version (there is no 'latest' to ask a mirror for)"
+}
 if (-not $Version) {
     try {
         $Version = (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest").tag_name
@@ -72,7 +79,7 @@ Write-Host "installing gpuviewer $Version ($Target)"
 # --- download + verify ----------------------------------------------------------------
 $asset = "gpuviewer-$plain-$Target.zip"
 $sums  = "SHA256SUMS-$Target"
-$base  = "https://github.com/$Repo/releases/download/$Version"
+$base  = if ($BaseUrl) { $BaseUrl.TrimEnd('/') } else { "https://github.com/$Repo/releases/download/$Version" }
 $work  = Join-Path ([IO.Path]::GetTempPath()) "gpuviewer-install-$PID"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
@@ -114,7 +121,7 @@ try {
     # pinned older -Version simply has fewer files. Keep them together: the tray runs
     # gpuviewer.exe from its own folder.
     $installed = @()
-    foreach ($name in 'gpuviewer.exe', 'gpuviewer-gui.exe', 'gpuviewer-tray.exe', 'README-windows.txt') {
+    foreach ($name in 'gpuviewer.exe', 'gpuviewer-gui.exe', 'gpuviewer-tray.exe', 'README-windows.txt', 'THIRD-PARTY-NOTICES.txt', 'OFL.txt') {
         $from = Join-Path $work $name
         if (Test-Path $from) {
             Copy-Item $from (Join-Path $BinDir $name) -Force
