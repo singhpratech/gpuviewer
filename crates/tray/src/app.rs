@@ -120,6 +120,10 @@ impl Controller {
             opts::is_executable,
         );
         let r = match viewer_choice(gui, resolve_gpuviewer(&self.opts)) {
+            // Always launched, never second-guessed here: gpuviewer-gui is the one arbiter
+            // of its single window (gpuviewer_ipc::gui_instance). With a window already
+            // open the launch leaves a raise request, exits 0, and that window comes
+            // forward — a probe from here could race a window that is just starting.
             Viewer::Gui(gui) => {
                 match terminal::spawn(&terminal::gui_plan(&gui, &self.opts.tui_args())) {
                     Ok(()) => Ok(()),

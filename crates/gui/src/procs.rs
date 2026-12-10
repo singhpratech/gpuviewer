@@ -78,6 +78,31 @@ pub fn heartbeat_stream() -> impl Stream<Item = ()> {
     rx
 }
 
+/// How often the window looks for another launch's raise request (one `open` of a file
+/// in the private state dir: no measurable idle cost).
+pub const RAISE_POLL: Duration = Duration::from_millis(500);
+
+/// Raise requests left beside the window's instance lock, one item per request.
+// `Subscription::run_with` hands its data by reference to the stored type.
+#[allow(clippy::ptr_arg)]
+pub fn raise_requests(lock: &std::path::PathBuf) -> impl Stream<Item = ()> {
+    let (tx, rx) = mpsc::unbounded();
+    let lock = lock.clone();
+    std::thread::Builder::new()
+        .name("gpuviewer-raise".into())
+        .spawn(move || loop {
+            std::thread::sleep(RAISE_POLL);
+            if gpuviewer_ipc::gui_instance::take_raise(&lock) && tx.unbounded_send(()).is_err() {
+                break;
+            }
+            if tx.is_closed() {
+                break;
+            }
+        })
+        .ok();
+    rx
+}
+
 /// Run `f` on a worker thread; the future resolves with its result.
 pub fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -287,6 +312,24 @@ mod tests {
         assert_eq!(parse_autostart("autostart: on\n"), Ok(true));
         assert_eq!(parse_autostart("autostart: off"), Ok(false));
         assert!(parse_autostart("unknown flag").is_err());
+    }
+
+    /// The open window hears another launch's raise request (and only once per request).
+    #[test]
+    fn the_window_hears_a_raise_request() {
+        use gpuviewer_ipc::gui_instance::{claim, lock_path, raise_path, request_raise, Claim};
+        let dir = std::env::temp_dir().join(format!("gpv-gui-raise-{}", std::process::id()));
+        gpuviewer_ipc::prepare_private_dir(&dir).unwrap();
+        let lock = lock_path(&dir, true);
+        let Claim::First(_held) = claim(&lock).unwrap() else {
+            panic!("free lock");
+        };
+        let mut rx = raise_requests(&lock);
+        request_raise(&lock).unwrap();
+        let got = iced::futures::executor::block_on(rx.next());
+        assert_eq!(got, Some(()));
+        assert!(!raise_path(&lock).exists(), "consumed");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

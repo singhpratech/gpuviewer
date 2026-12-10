@@ -71,6 +71,25 @@ fn main() {
             );
         }
     }
+    // One window per user and flavor: a second launch (a menu click, the tray's "Open
+    // gpuviewer") brings the open one to the front instead of starting another window
+    // with its own collector child. Checked before the display: a launch from an
+    // environment without one (a login item, a stripped shell) can still raise it.
+    let mut opts = opts;
+    let _instance = match single_window(opts.mock) {
+        Single::First(file, lock) => {
+            opts.instance_lock = Some(lock);
+            Some(file)
+        }
+        Single::Raised => {
+            println!("gpuviewer-gui is already open: asked it to come to the front.");
+            return;
+        }
+        Single::Unchecked(e) => {
+            eprintln!("gpuviewer-gui: single-window check unavailable ({e}); opening anyway");
+            None
+        }
+    };
     // No display: say so and exit 1 BEFORE iced (whose event-loop creation panics).
     if let Some(why) = display_problem(|k| std::env::var_os(k)) {
         no_window(&why);
@@ -122,6 +141,28 @@ fn main() {
             }
             std::panic::resume_unwind(payload);
         }
+    }
+}
+
+enum Single {
+    /// This process is the window; the held lock file and its path.
+    First(std::fs::File, std::path::PathBuf),
+    /// Another window runs and was asked to come forward.
+    Raised,
+    /// The lock could not be used (unwritable state dir): open anyway.
+    Unchecked(std::io::Error),
+}
+
+fn single_window(mock: bool) -> Single {
+    use gpuviewer_ipc::gui_instance::{claim, default_lock_path, request_raise, Claim};
+    let lock = default_lock_path(mock);
+    match claim(&lock) {
+        Ok(Claim::First(f)) => Single::First(f, lock),
+        Ok(Claim::Running) => match request_raise(&lock) {
+            Ok(()) => Single::Raised,
+            Err(e) => Single::Unchecked(e),
+        },
+        Err(e) => Single::Unchecked(e),
     }
 }
 

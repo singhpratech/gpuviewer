@@ -20,6 +20,9 @@ pub struct Options {
     /// `--smoke-exit-after <secs>`: close the window cleanly after about this long (CI
     /// launch smoke tests on real desktops). Never forwarded to a child or the tray.
     pub smoke_exit_after_s: Option<u64>,
+    /// Not a flag: the single-window lock this process holds (set by `main` once it won
+    /// it). The window watches beside it for another launch's raise request.
+    pub instance_lock: Option<PathBuf>,
 }
 
 /// Time since this process started (first call happens in `main`).

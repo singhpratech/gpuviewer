@@ -250,6 +250,8 @@ pub enum Message {
     SystemDark(bool),
     /// The window opened (or its scale factor changed): ask for its scale and monitor.
     WindowSeen(iced::window::Id),
+    /// Another launch asked this window to come to the front.
+    Raise,
     DisplayInfo {
         /// The window to refit (`None` in tests).
         id: Option<iced::window::Id>,
@@ -485,6 +487,8 @@ pub struct App {
     pub display: Display,
     /// The window size (layout units) last requested after a scale change (tests read it).
     pub refit: Option<(f32, f32)>,
+    /// The open window (from its open/rescale events), for raise requests.
+    pub window_id: Option<iced::window::Id>,
     /// Tells the live feed's pacer what the window shows (see `pace.rs`).
     pub pace: crate::pace::Pace,
     /// The last live delivery was a held batch (the chart caption says so).
@@ -613,6 +617,7 @@ impl App {
             kill: None,
             display: Display::default(),
             refit: None,
+            window_id: None,
             pace: crate::pace::Pace::default(),
             paced: false,
         }
@@ -822,6 +827,13 @@ impl App {
                 _ => None,
             }),
         ];
+        // Another launch's raise request (see gpuviewer_ipc::gui_instance).
+        if let Some(lock) = &self.opts.instance_lock {
+            subs.push(
+                Subscription::run_with(lock.clone(), procs::raise_requests)
+                    .map(|()| Message::Raise),
+            );
+        }
         if matches!(self.child, ChildState::Detached) {
             subs.push(Subscription::run(procs::heartbeat_stream).map(|()| Message::Heartbeat));
         } else {
@@ -865,7 +877,22 @@ impl App {
                 }
             }
             Message::Heartbeat => return self.periodic(),
+            Message::Raise => {
+                if let Some(id) = self.window_id {
+                    // Un-minimize, ask for focus, and (where a compositor refuses focus
+                    // stealing — most Wayland ones) at least flag the window for attention.
+                    return Task::batch([
+                        iced::window::minimize(id, false),
+                        iced::window::gain_focus(id),
+                        iced::window::request_user_attention(
+                            id,
+                            Some(iced::window::UserAttention::Informational),
+                        ),
+                    ]);
+                }
+            }
             Message::WindowSeen(id) => {
+                self.window_id = Some(id);
                 let scale_then = self.ui_scale();
                 return iced::window::scale_factor(id).then(move |os| {
                     iced::window::monitor_size(id).map(move |monitor| Message::DisplayInfo {

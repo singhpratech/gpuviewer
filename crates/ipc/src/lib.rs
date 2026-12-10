@@ -49,6 +49,10 @@ pub mod config;
 /// a signal to the collector that narrates the exit.
 pub mod signals;
 
+/// One desktop window: the GUI's instance lock and the raise request a second launch
+/// (or the tray's "Open gpuviewer") leaves for it.
+pub mod gui_instance;
+
 /// The one-sentence identity every gpuviewer program leads its `--help` with (a test in
 /// each binary pins it): what it is AND the differentiator — it keeps the history and
 /// narrates the cause, with evidence.
