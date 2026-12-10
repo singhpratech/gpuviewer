@@ -54,6 +54,15 @@ pub trait GpuBackend: Send {
     fn interface_notes(&mut self, _dev: &DeviceId) -> Vec<(&'static str, String)> {
         Vec::new()
     }
+
+    /// Devices this backend ENUMERATED but cannot serve, one line each with the error it
+    /// observed (NVML counting a board whose handle will not open). Such a device is in
+    /// no frame, so this is the only place it is named: printed at launch
+    /// ([`unserved_warnings`]) and listed by `gpuviewer doctor` — a board must never
+    /// vanish without a word. Default: none.
+    fn unserved(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Explicit registry — no constructor/inventory magic. Each backend's failed init is
@@ -75,11 +84,48 @@ pub trait GpuBackend: Send {
 /// ([`BackendError::NoDevices`]) stays quiet — an AMD-less machine hearing "amd backend
 /// skipped" on every launch is noise, and `gpuviewer doctor` lists every backend anyway.
 pub fn all_backends(force_mock: bool) -> Vec<Box<dyn GpuBackend>> {
-    let (backends, skipped) = probe_backends_detailed(force_mock);
-    for line in launch_warnings(&skipped) {
+    let (backends, warnings) = backends_with_warnings(force_mock);
+    for line in warnings {
         eprintln!("{line}");
     }
     backends
+}
+
+/// [`all_backends`] returning its launch warnings instead of printing them: the failed
+/// backends ([`launch_warnings`]) and the devices an initialized backend could not serve
+/// ([`unserved_warnings`]). The TUI also shows them in its footer at startup — stderr
+/// is hidden behind the alternate screen.
+pub fn backends_with_warnings(force_mock: bool) -> (Vec<Box<dyn GpuBackend>>, Vec<String>) {
+    let (backends, skipped) = probe_backends_detailed(force_mock);
+    let mut warnings = launch_warnings(&skipped);
+    warnings.extend(unserved_warnings(&backends));
+    (backends, warnings)
+}
+
+/// One stderr line per device an initialized backend enumerated but cannot serve
+/// ([`GpuBackend::unserved`]).
+pub fn unserved_warnings(backends: &[Box<dyn GpuBackend>]) -> Vec<String> {
+    backends
+        .iter()
+        .flat_map(|b| {
+            b.unserved()
+                .into_iter()
+                .map(move |n| format!("gpuviewer: {} backend: {n}", b.name()))
+        })
+        .collect()
+}
+
+/// Whether a line a `gpuviewer` child wrote to stderr is one of its launch warnings —
+/// a backend that failed ([`launch_warnings`]) or a device it could not serve
+/// ([`unserved_warnings`]). The GUI raises these as a toast instead of leaving them in
+/// the waiting screen's log, which a running dashboard never shows.
+pub fn is_launch_warning(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("gpuviewer: ") else {
+        return false;
+    };
+    rest.split_once(' ').is_some_and(|(_, tail)| {
+        tail.starts_with("backend skipped: ") || tail.starts_with("backend: ")
+    })
 }
 
 /// The stderr lines [`all_backends`] prints for `skipped`: failures only.
@@ -221,4 +267,54 @@ pub fn discover_devices(
         }
     }
     (kept, skipped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A backend that serves nothing and names one board it could not open.
+    struct OneUnopened;
+    impl GpuBackend for OneUnopened {
+        fn name(&self) -> &'static str {
+            "nvidia"
+        }
+        fn devices(&mut self) -> Vec<DeviceId> {
+            Vec::new()
+        }
+        fn static_info(&mut self, d: &DeviceId) -> Result<StaticInfo, BackendError> {
+            Err(BackendError::DeviceNotFound(d.clone()))
+        }
+        fn refresh_dynamic(&mut self, d: &DeviceId) -> Result<DynamicSample, BackendError> {
+            Err(BackendError::DeviceNotFound(d.clone()))
+        }
+        fn refresh_processes(&mut self, d: &DeviceId) -> Result<Vec<ProcessSample>, BackendError> {
+            Err(BackendError::DeviceNotFound(d.clone()))
+        }
+        fn unserved(&self) -> Vec<String> {
+            vec!["NVIDIA GPU index 1 (of 2 NVML counts) could not be opened: Unknown Error".into()]
+        }
+    }
+
+    /// A board an initialized backend could not open is a launch warning, and the GUI
+    /// recognizes both warning shapes (and nothing else) from a child's stderr.
+    #[test]
+    fn unserved_devices_are_launch_warnings_the_gui_recognizes() {
+        let backends: Vec<Box<dyn GpuBackend>> = vec![Box::new(OneUnopened)];
+        let lines = unserved_warnings(&backends);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("gpuviewer: nvidia backend: NVIDIA GPU index 1"));
+        assert!(is_launch_warning(&lines[0]));
+        let failed = launch_warnings(&[("nvidia", BackendError::Unavailable("x".into()))]);
+        assert!(is_launch_warning(&failed[0]), "{failed:?}");
+        for other in [
+            "gpuviewer: recording to /tmp/x.db",
+            "gpuviewer: 0000:01:00.0 (wddm) duplicates a device already registered by nvidia; \
+             skipping",
+            "nvidia backend skipped: x",
+            "",
+        ] {
+            assert!(!is_launch_warning(other), "{other}");
+        }
+    }
 }

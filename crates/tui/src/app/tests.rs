@@ -77,6 +77,9 @@ use ratatui::Terminal;
 use super::{App, ChartStyle, KeyOutcome, Mode, ReplayBlock, TIMELINE_ZOOMS};
 use crate::collector::test_collector;
 
+/// Truncation labels, first-recorded notes, the young timeline's tier, launch warnings.
+mod honesty;
+
 /// Base timestamp of the seeded recording: aligned to BOTH the 10s and 1m buckets so
 /// earliest/latest are exact, and fixed so the tests are deterministic.
 const BASE: u64 = 1_000_000_080_000;
@@ -1025,6 +1028,10 @@ fn viewer_timeline_keeps_final_minute_when_file_ends_at_minute_start() {
         rec.store_mut()
             .register_device(&dev, "Seeded GPU", Vendor::Unknown, Some(24 << 30))
             .unwrap();
+        // An hour earlier: wide enough that a column (~47 s at the default 78) keeps the
+        // 1m tier this defect lives in — a window of seconds reads 10s buckets now
+        // (`timeline_tier`).
+        rec.observe(&dev, &full_sample(BASE - 3_600_000 + 1_000, 40.0), &[]);
         rec.observe(&dev, &full_sample(BASE + 1_000, 40.0), &[]);
         // The final frame sits just past a minute boundary: 10s key == 1m key.
         rec.observe(&dev, &full_sample(BASE + 61_000, 70.0), &[]);
@@ -1052,8 +1059,8 @@ fn viewer_timeline_keeps_final_minute_when_file_ends_at_minute_start() {
         "the file's final minute must render under the End cursor, not vanish:\n{screen}"
     );
     assert!(
-        screen.contains("(20s recorded of 1m10s)"),
-        "two frames a minute apart fill two 10s buckets — the 50 s between them is \
+        screen.contains("(30s recorded of 1h01m)"),
+        "three frames fill three 10s buckets — the hour and the 50 s between them are \
          not recorded, and the footer says so:\n{screen}"
     );
     cleanup(&path);
@@ -1075,6 +1082,10 @@ fn timeline_recorded_span_starts_at_the_first_recorded_bucket_not_the_tier_floor
             .unwrap();
         rec.observe(&dev, &full_sample(BASE + 41_000, 40.0), &[]);
         rec.observe(&dev, &full_sample(BASE + 61_000, 70.0), &[]);
+        // 50 minutes on: wide enough that a column (~39 s at the default 78) keeps the
+        // 1m tier — a window of seconds now reads 10s buckets (`timeline_tier`), where
+        // the start is no longer floored to the minute at all.
+        rec.observe(&dev, &full_sample(BASE + 50 * 60_000 + 1_000, 50.0), &[]);
         rec.flush();
     }
     let mut app = viewer_over(&path, &dev);
@@ -1089,9 +1100,9 @@ fn timeline_recorded_span_starts_at_the_first_recorded_bucket_not_the_tier_floor
     );
     let screen = draw(&app);
     assert!(
-        screen.contains("(20s recorded of 30s)") && !screen.contains("1m10s"),
-        "40s..70s spans 30s, not the aligned 1m10s — and its two frames fill two of \
-         its three buckets:\n{screen}"
+        screen.contains("(30s recorded of 49m30s)") && !screen.contains("50m10s"),
+        "40s..50m10s spans 49m30s, not the aligned 50m10s — and its three frames fill \
+         three 10s buckets:\n{screen}"
     );
     cleanup(&path);
 }

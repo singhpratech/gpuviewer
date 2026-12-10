@@ -20,6 +20,8 @@ use gpuviewer_history::{DataSource, SqliteStore};
 use crate::collector::{Engine, EngineConfig, FrameDevice};
 
 mod desktop;
+mod xid;
+use xid::{opened_nvidia, xid_verdict};
 
 /// Gap between the two probe ticks. Rate metrics (Intel energy→power, per-process CPU%,
 /// fdinfo engine util) need two reads; one second matches the default interval.
@@ -38,6 +40,8 @@ pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String>
                 "name": b.name(),
                 "status": "initialized",
                 "simulated": b.name() == "mock",
+                // Boards it enumerated but could not open, each with the observed error.
+                "unserved": b.unserved(),
             })
         })
         .collect();
@@ -122,14 +126,14 @@ pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String>
             })
         })
         .collect();
-    let any_nvidia = !mock && infos.iter().any(|i| i.vendor == Vendor::Nvidia);
-    let xid = if any_nvidia {
-        match gpuviewer_core::kmsg::xid_watch_status() {
-            Ok(()) => json!({"status": "enabled"}),
-            Err(why) => json!({"status": "off", "reason": why.to_string()}),
-        }
-    } else {
-        json!({"status": "not_applicable"})
+    let xid = match xid_verdict(
+        mock,
+        opened_nvidia(&infos),
+        &gpuviewer_core::kmsg::nvidia_driver_gpus(),
+        gpuviewer_core::kmsg::xid_watch_status,
+    ) {
+        ("enabled", _) => json!({"status": "enabled"}),
+        (status, why) => json!({"status": status, "reason": why}),
     };
     let mut host = String::new();
     host_section(&mut host, frame.host.as_ref())?;
@@ -195,6 +199,13 @@ pub fn report(mock: bool, db: Option<std::path::PathBuf>) -> Result<String> {
             writeln!(out, "  {label}")?;
         }
     }
+    // Boards an initialized backend enumerated but could not open: in no frame, so
+    // named here with the observed error.
+    for b in &backends {
+        for note in b.unserved() {
+            writeln!(out, "  {:<8}not shown — {note}", b.name())?;
+        }
+    }
     for (n, why) in &skipped {
         writeln!(out, "  {n:<8}skipped — {why}")?;
     }
@@ -225,15 +236,12 @@ pub fn report(mock: bool, db: Option<std::path::PathBuf>) -> Result<String> {
     host_section(&mut out, frame.host.as_ref())?;
 
     writeln!(out, "\nevent sources")?;
-    let any_nvidia = !mock && infos.iter().any(|i| i.vendor == Vendor::Nvidia);
-    let xid = if any_nvidia {
-        match gpuviewer_core::kmsg::xid_watch_status() {
-            Ok(()) => "enabled — NVIDIA Xid errors are read from the kernel log".to_string(),
-            Err(why) => format!("off — {why}"),
-        }
-    } else {
-        "not applicable — no real NVIDIA device".to_string()
-    };
+    let (_, xid) = xid_verdict(
+        mock,
+        opened_nvidia(&infos),
+        &gpuviewer_core::kmsg::nvidia_driver_gpus(),
+        gpuviewer_core::kmsg::xid_watch_status,
+    );
     writeln!(out, "  xid errors    {xid}")?;
 
     writeln!(out, "\ndesktop")?;

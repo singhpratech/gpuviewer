@@ -1,4 +1,4 @@
-# style-digest: 5befec3bab70da77
+# style-digest: 47e0ae150d0a10cd
   0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
 ┌ util 94% REPLAY ┌ gpuviewer help — keys by mode ──────────────────────────────────────────────────────────────────────────┐──────────────────┐
 │100│ ⠒⠒⠒⠒⡆  ⢰⠒⠲⠤⠖│Live                                                 Replay (10s rollups, 48h retention)                 │      util  cpu   │
@@ -37,5 +37,5 @@
 │19:58:46 · likely│                                                       /              filter; Enter keeps, Esc clears    │                  │
 │19:59:23 ⚠ GPU0 b│                                                       Space          process detail (Esc closes)        │                  │
 │19:59:32 · ollama│                                                       Enter (detail) replay from when it was first seen │                  │
-└─────────────────└ ↓ +28 more lines · ↑↓ scroll · ?/esc close ─────────────────────────────────────────────────────────────┘──────────────────┘
+└─────────────────└ ↓ +28 more lines · ↑↓ scroll · ?/esc close ─────────────────────────────────────────────────────────────┘arlier · cursor ↓ ┘
  REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub · ↑↓ move · Enter detail · S/R sort · / filter · K end

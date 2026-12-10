@@ -62,10 +62,18 @@ pub unsafe extern "C" fn nvmlDeviceGetCount_v2(count: *mut c_uint) -> c_uint {
     if count.is_null() {
         return NVML_ERROR_INVALID_ARGUMENT;
     }
-    unsafe { *count = 1 };
+    // `--cfg partly_faulted`: a second board that will not open (see the handle below).
+    unsafe { *count = if cfg!(partly_faulted) { 2 } else { 1 } };
     NVML_SUCCESS
 }
 
+/// What the real faulted RTX 4090 Laptop answered (2026-12-10, after an NVRM RPC
+/// failure in the kernel log): NVML_ERROR_UNKNOWN for the handle of a counted board.
+const NVML_ERROR_UNKNOWN: c_uint = 999;
+
+/// `--cfg faulted`: the counted board's handle fails with 999 "Unknown Error".
+/// `--cfg partly_faulted`: index 0 opens, index 1 fails the same way.
+///
 /// # Safety
 /// `device` must be a valid pointer or null.
 #[no_mangle]
@@ -73,6 +81,9 @@ pub unsafe extern "C" fn nvmlDeviceGetHandleByIndex_v2(
     index: c_uint,
     device: *mut *mut c_void,
 ) -> c_uint {
+    if cfg!(faulted) || (cfg!(partly_faulted) && index == 1) {
+        return NVML_ERROR_UNKNOWN;
+    }
     if device.is_null() || index != 0 {
         return NVML_ERROR_INVALID_ARGUMENT;
     }

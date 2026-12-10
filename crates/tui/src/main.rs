@@ -214,7 +214,14 @@ fn main() -> Result<()> {
         // has no replay to offer, so it never opens the file.
         replay_existing: !args.json,
     };
-    let engine = Engine::new(config);
+    // `Engine::new` with the launch warnings kept: printed now (they stay readable once
+    // the alternate screen closes) and shown in the TUI's footer at startup, where the
+    // alternate screen would otherwise hide that a GPU could not be opened.
+    let (backends, warnings) = gpuviewer_core::backends_with_warnings(config.force_mock);
+    for w in &warnings {
+        eprintln!("{w}");
+    }
+    let engine = Engine::with_backends(backends, config);
 
     // The preflight assumed --mock tells the whole story, but the mock backend is also the
     // automatic fallback when no real GPU is found — that session records simulated data
@@ -263,6 +270,7 @@ fn main() -> Result<()> {
         let collector = Collector::start(engine, interval, args.backoff);
         let mut app = app::App::new(collector);
         apply_ui_prefs(&mut app, &args);
+        app.notice = app::launch_notice(&warnings);
         app.run()
     }
 }

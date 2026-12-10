@@ -9,6 +9,10 @@ use std::process::Command;
 
 use gpuviewer_core::{now_ms, Confidence, DeviceId, Event, EventKind, Severity, Vendor};
 
+/// A GPU NVML counts but cannot open (stub libnvidia-ml), named by doctor and at launch.
+#[cfg(target_os = "linux")]
+#[path = "launch_artifacts/nvml_faulted.rs"]
+mod nvml_faulted;
 #[path = "common/schema.rs"]
 mod schema;
 use gpuviewer_history::{DataSource, SqliteStore, StoreError, Tier};

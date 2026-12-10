@@ -366,3 +366,74 @@ fn cycle3_engines_reason_follows_the_nvml_return_code() {
     assert_eq!(p.util_pct, Some(55.0));
     assert_eq!(p.mem_bw_util_pct, Some(23.0), "memUtil, not smUtil");
 }
+
+/// The stub answering like the faulted RTX 4090 Laptop (2026-12-10): count 1, and
+/// nvmlDeviceGetHandleByIndex_v2(0) = 999 "Unknown Error".
+fn faulted_stub_so() -> &'static Path {
+    static STUB: OnceLock<PathBuf> = OnceLock::new();
+    STUB.get_or_init(|| build_stub("libgpv_nvml_stub_faulted.so", &["faulted"]))
+}
+
+/// Count 2: index 0 opens, index 1 answers 999.
+fn partly_faulted_stub_so() -> &'static Path {
+    static STUB: OnceLock<PathBuf> = OnceLock::new();
+    STUB.get_or_init(|| build_stub("libgpv_nvml_stub_partly.so", &["partly_faulted"]))
+}
+
+/// Checklist 3.1/3.2/5.4: a board NVML COUNTS but cannot open was swallowed by the
+/// handle loop and reported as "NVML loaded but no devices" — the silent-at-launch
+/// class, so the faulted GPU vanished from every surface without a word. It is now a
+/// launch-visible failure naming the observed NVML error.
+#[test]
+fn a_counted_board_whose_handle_fails_is_a_named_failure_not_no_devices() {
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::{launch_warnings, BackendError};
+
+    let e = match NvidiaBackend::init_from_lib_path(faulted_stub_so().as_os_str()) {
+        Ok(_) => panic!("a backend with no openable device must not initialize"),
+        Err(e) => e,
+    };
+    let BackendError::Unavailable(why) = &e else {
+        panic!("must be a failure (printed at launch), got {e:?}")
+    };
+    assert!(
+        why.contains("NVML counts 1 NVIDIA GPU but could not open it"),
+        "{why}"
+    );
+    assert!(
+        why.contains("index 0: Unknown Error"),
+        "the observed NVML error: {why}"
+    );
+    assert!(!why.contains("no devices"), "{why}");
+    let lines = launch_warnings(&[("nvidia", e)]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("gpuviewer: nvidia backend skipped: unavailable: NVML counts"),
+        "{lines:?}"
+    );
+}
+
+/// One board opens, one does not: the good one is served and the other is named — at
+/// launch and in doctor — never silently dropped.
+#[test]
+fn a_board_that_fails_beside_a_working_one_is_named_as_unserved() {
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::{unserved_warnings, GpuBackend};
+
+    let mut b = NvidiaBackend::init_from_lib_path(partly_faulted_stub_so().as_os_str())
+        .unwrap_or_else(|e| panic!("index 0 opens: {e}"));
+    assert_eq!(b.devices().len(), 1, "only the board that opened is served");
+    let notes = b.unserved();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("index 1 (of 2 NVML counts) could not be opened: Unknown Error"),
+        "{notes:?}"
+    );
+    let backends: Vec<Box<dyn GpuBackend>> = vec![Box::new(b)];
+    let lines = unserved_warnings(&backends);
+    assert_eq!(lines.len(), 1);
+    assert!(gpuviewer_core::is_launch_warning(&lines[0]), "{lines:?}");
+    // The healthy stub serves its board with nothing to name.
+    let ok = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
+    assert!(ok.unserved().is_empty());
+}
