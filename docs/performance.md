@@ -391,6 +391,25 @@ on the CPU every second and costs more. The under-2% figures for those cases are
 NVIDIA-rendered rows above (0.78% at 1440×900, 1.71% at 4K, real data). A mock run with a
 hardware renderer is still owed.
 
+**tiny-skia with full redraws (2026-12-10, later the same day).** tiny-skia's damage-only
+redraws left the `?` list, the About box and the young-history banner corrupt within
+seconds of live updates, so every updated frame is now redrawn whole
+(`renderer::full_redraw_background`). Re-measured after that change with the same
+`tools/bench-gui.sh` (60 s after a 20 s warm-up, `ICED_BACKEND=tiny-skia`, one run each,
+load average 24–34 from other jobs; real data = the Intel iGPU only, NVIDIA still in its
+error state), as the script printed each row:
+
+| data | window as reported (Xvfb screen) | GUI CPU (% of one core) | RSS |
+|---|---|---|---|
+| real | 1440×900 (1920×1080) | 0.67% | 30.8 MiB |
+| real | 2880×1880 (3840×2160, auto ×2) | 2.08% | 49.5 MiB |
+| `--mock` | 1440×900 (1920×1080) | 2.25% | 31.4 MiB |
+| `--mock` | 1440×900 requested (3840×2160) | 2.98% | 46.9 MiB |
+
+None is above the damage-tracked numbers in the table before it; the load differed
+between the two sessions, so read this as "full redraws did not make it worse", not as a
+saving.
+
 ## Run it yourself
 
 ```sh
