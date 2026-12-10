@@ -194,7 +194,14 @@ pub fn view(app: &App) -> El<'_> {
     scrollable(
         column![
             row![
-                semi(format!("All GPUs · {}", d.cards.len()), 18.0, pal.text),
+                semi(
+                    match app.model.unmonitored.len() {
+                        0 => format!("All GPUs · {}", d.cards.len()),
+                        n => format!("All GPUs · {} (+{n} not monitored)", d.cards.len()),
+                    },
+                    18.0,
+                    pal.text
+                ),
                 Space::new().width(Length::Fill),
                 t("Click a GPU for its dashboard", 12.0, pal.muted),
             ]
@@ -204,6 +211,10 @@ pub fn view(app: &App) -> El<'_> {
                 .spacing(CARD_GAP)
                 .height(grid::Sizing::EvenlyDistribute(Length::Shrink)),
         ]
+        .push(
+            crate::view::dashboard::unmonitored_cards(app, false)
+                .unwrap_or_else(|| Space::new().height(0).into()),
+        )
         .spacing(16)
         .padding([16, 20]),
     )

@@ -93,8 +93,9 @@ pub(super) fn device_tick_is_light(
 }
 
 /// A device counts as idle below this util (device or any process). Matches the "low-power
-/// cadence" wedge: a desktop GPU at <5% with nothing computing is genuinely asleep.
-pub(super) const IDLE_UTIL_PCT: f32 = 5.0;
+/// cadence" wedge: a desktop GPU at <5% with nothing computing is genuinely asleep. Shared
+/// with the "why" verdict's idle premise (`gpuviewer_core::session::IDLE_UTIL_PCT`).
+pub(super) const IDLE_UTIL_PCT: f32 = gpuviewer_core::session::IDLE_UTIL_PCT;
 
 /// VRAM movement between consecutive good samples below this is allocator churn (a desktop
 /// compositor recycles small buffers constantly), not activity worth full cadence.

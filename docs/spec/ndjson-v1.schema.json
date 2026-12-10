@@ -23,7 +23,8 @@
         "ts_ms",
         "devices",
         "host",
-        "cadence_ms"
+        "cadence_ms",
+        "unmonitored"
       ],
       "properties": {
         "v": {
@@ -58,6 +59,35 @@
           "type": "integer",
           "minimum": 0,
           "description": "Sleep before the next frame, ms: the interval, or up to 5x it (<= 10 s) under adaptive idle backoff. Judge staleness against max(3*cadence_ms, 5 s). Additive (0.3.0)."
+        },
+        "unmonitored": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/unmonitored"
+          },
+          "description": "Present but not monitored this session: every backend that failed to start and every board an initialized backend could not open, with the observed cause. [] when nothing is missing. Additive (0.3.0)."
+        }
+      }
+    },
+    "unmonitored": {
+      "type": "object",
+      "required": [
+        "backend",
+        "reason",
+        "backend_failed"
+      ],
+      "properties": {
+        "backend": {
+          "type": "string",
+          "description": "The backend's registry name (nvidia, amd, intel, wddm, apple)."
+        },
+        "reason": {
+          "type": "string",
+          "description": "The observed cause, as the backend worded it."
+        },
+        "backend_failed": {
+          "type": "boolean",
+          "description": "true: the whole backend failed to start; false: one board it enumerated could not be opened."
         }
       }
     },

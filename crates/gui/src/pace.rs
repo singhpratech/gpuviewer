@@ -255,6 +255,7 @@ mod tests {
             }],
             host: None,
             cadence_ms: Some(1000),
+            unmonitored: Vec::new(),
         })))
     }
 

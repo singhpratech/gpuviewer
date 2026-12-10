@@ -942,7 +942,7 @@ fn deep_checks_run_on_pull_requests_before_the_release_merges() {
     assert!(on.contains("\"crates/**\""), "paths cover the code: {on}");
     let checklist = read("docs/release-checklist.md");
     assert!(checklist.contains(
-        "`deep-checks.yml` (fuzz, Miri, ASan, the 30-minute soak) is green on\n  the release PR"
+        "`deep-checks.yml` (fuzz, Miri, ASan, the 75-minute soak) is green on\n  the release PR"
     ));
     assert!(!checklist.contains("ran once on it by `workflow_dispatch`"));
     // Grading cycle 3, row 16: the drafts carried an unfilled `<DEEP-CHECKS RUN URL — fill
@@ -1417,6 +1417,8 @@ fn every_crate_tarball_holds_only_allowlisted_files() {
                 "fonts/OFL.txt",
                 "tests/*.rs",
                 "tests/goldens/*.sha256",
+                // The platform-independent golden fingerprints (goldens.rs).
+                "tests/goldens/*.fingerprint",
             ],
         ),
     ];
@@ -1666,4 +1668,30 @@ fn shipped_launcher_text_carries_the_tagline_not_the_old_pitch() {
             assert!(!l.contains("flight recorder"), "crates/{c}: {l}");
         }
     }
+}
+
+/// Checklist cycle 2 (A-checklist 6.2): docs/performance.md promises measured numbers
+/// only, "except what is labeled extrapolated". It carried an unlabeled 16-GPU PCIe
+/// projection and a before/after recorder CPU figure no run on the page produced. Every
+/// paragraph that projects (`≈`, "would be", "at N GPUs") must say "extrapolated", and
+/// the unsourced figure must not come back.
+#[test]
+fn performance_doc_labels_every_projection() {
+    let doc = read("docs/performance.md");
+    for para in doc.split("\n\n") {
+        let lower = para.to_ascii_lowercase();
+        let projects =
+            para.contains('≈') || lower.contains(" would be ") || lower.contains("at 16 gpus");
+        if projects {
+            assert!(
+                lower.contains("extrapolated"),
+                "an unlabeled projection in docs/performance.md:\n{para}"
+            );
+        }
+    }
+    assert!(
+        !doc.contains("4.6% to 1.9%"),
+        "a CPU figure no command on the page measured"
+    );
+    assert!(doc.contains("labeled\n**extrapolated**") || doc.contains("labeled **extrapolated**"));
 }

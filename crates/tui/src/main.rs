@@ -217,7 +217,11 @@ fn main() -> Result<()> {
     // `Engine::new` with the launch warnings kept: printed now (they stay readable once
     // the alternate screen closes) and shown in the TUI's footer at startup, where the
     // alternate screen would otherwise hide that a GPU could not be opened.
-    let (backends, warnings) = gpuviewer_core::backends_with_warnings(config.force_mock);
+    let (backends, problems) = gpuviewer_core::backends_with_problems(config.force_mock);
+    let warnings: Vec<String> = problems
+        .iter()
+        .map(gpuviewer_core::Unmonitored::line)
+        .collect();
     for w in &warnings {
         eprintln!("{w}");
     }
@@ -265,7 +269,7 @@ fn main() -> Result<()> {
     // throw away (see signals.rs).
     signals::install();
     if args.json {
-        run_json(engine, interval, args.once, args.backoff)
+        run_json(engine, interval, args.once, args.backoff, &problems)
     } else {
         let collector = Collector::start(engine, interval, args.backoff);
         let mut app = app::App::new(collector);

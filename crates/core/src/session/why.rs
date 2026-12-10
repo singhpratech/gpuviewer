@@ -9,7 +9,12 @@
 //!    each Likely, and each needs BOTH the event engine to have narrated it for this
 //!    device within [`WHY_EVENT_WINDOW_MS`] AND its premise to still hold in the current
 //!    sample (a stale narration never labels a recovered device);
-//! 6. the low-power idle cadence (a Fact about the collector, not the workload).
+//! 6. the low-power idle cadence (a Fact about the collector, not the workload) — only
+//!    while the current sample also reads idle (util under [`super::IDLE_UTIL_PCT`], or
+//!    no util reading at all: a util-less Intel iGPU's idleness is the collector's own
+//!    fallback judgment, which the stretched cadence already reports). The collector
+//!    keeps its stretched cadence through a light blip (<25%), so the cadence alone once
+//!    labeled a 20%-busy GPU "idle".
 //!
 //! `throttle: None` (unobservable) yields no throttle verdict — never "not throttling".
 
@@ -61,7 +66,8 @@ pub struct DeviceFacts<'a> {
 
 /// The verdict for one device's current `sample` (see the module docs for the rules).
 /// `events` is the session's event log (any devices, any order); `now_ms` is the
-/// renderer's clock; `low_power` = the collector stretched its cadence.
+/// renderer's clock; `low_power` = the collector stretched its cadence (the idle verdict
+/// also needs the sample itself to read idle).
 pub fn verdict<'e>(
     sample: &DynamicSample,
     dev: DeviceFacts<'_>,
@@ -127,7 +133,8 @@ pub fn verdict<'e>(
             });
         }
     }
-    low_power.then(|| Verdict {
+    let reads_idle = util.is_none_or(|u| u < super::IDLE_UTIL_PCT);
+    (low_power && reads_idle).then(|| Verdict {
         kind: VerdictKind::IdleBackoff,
         badge: "IDLE — low-power cadence".into(),
     })
@@ -231,7 +238,32 @@ mod tests {
             ..s.clone()
         };
         assert_eq!(v(&blind, &[], false), None);
-        assert_eq!(v(&blind, &[], true).unwrap().0, VerdictKind::IdleBackoff);
+        // A stretched cadence over a 60%-busy reading is not "idle" (the collector
+        // snaps back next tick; the verdict must not run ahead of it).
+        assert_eq!(v(&blind, &[], true), None);
         assert!(VerdictKind::CpuBound.is_likely() && !VerdictKind::Throttle.is_likely());
+    }
+
+    /// Checklist cycle 2: the collector keeps its stretched cadence through a LIGHT blip
+    /// (<25% util), so `low_power` alone once labeled a 20%-busy GPU "IDLE". The idle
+    /// verdict needs the current reading under the backoff's own idle threshold; a
+    /// util-less device (Intel iGPU) keeps the collector's judgment.
+    #[test]
+    fn the_idle_verdict_needs_an_idle_reading() {
+        let id = DeviceId("a".into());
+        let at = |util: Option<f32>| {
+            let s = DynamicSample {
+                ts_ms: 1_000,
+                util_pct: util,
+                throttle: Some(ThrottleReasons::default()),
+                ..Default::default()
+            };
+            verdict(&s, facts(&id), &[], 1_000, true).map(|v| v.kind)
+        };
+        assert_eq!(at(Some(1.0)), Some(VerdictKind::IdleBackoff));
+        assert_eq!(at(Some(4.9)), Some(VerdictKind::IdleBackoff));
+        assert_eq!(at(Some(super::super::IDLE_UTIL_PCT)), None);
+        assert_eq!(at(Some(20.0)), None, "a light blip is not idle");
+        assert_eq!(at(None), Some(VerdictKind::IdleBackoff), "util-less iGPU");
     }
 }

@@ -82,9 +82,13 @@ impl Db {
         rows
     }
 
-    /// `[earliest bucket, end of latest bucket]` across both tiers.
+    /// `[first recorded bucket, end of latest bucket]`. The start is the store's
+    /// finest-resolution coverage start (`earliest_recorded_ms`: the oldest 10s bucket,
+    /// or the 1m one where the 10s rows were pruned) — NOT the MIN across tiers, which is
+    /// always a minute floor and once made "Recorded since" and the replay edge claim up
+    /// to 59 s before the first frame (the TUI already used the first recorded bucket).
     pub fn span(&self) -> Option<(u64, u64)> {
-        let a = self.store.earliest_bucket_ms().ok().flatten()?;
+        let a = self.store.earliest_recorded_ms().ok().flatten()?;
         let b = self.store.latest_bucket_ms().ok().flatten()?;
         Some((a, b + Tier::TenSec.width_ms()))
     }
@@ -326,6 +330,22 @@ pub(crate) mod tests {
         c.execute_batch("ROLLBACK;").unwrap();
         drop(c);
         assert!(Db::open(&path).is_ok(), "readable again once released");
+    }
+
+    /// Checklist cycle 2: a recording that starts mid-minute (at :23) said "Recorded
+    /// since HH:MM:00" — the minute floor of the 1m tier. The span starts at the first
+    /// recorded 10 s bucket, so the note can say at most 9 s earlier than the first frame.
+    #[test]
+    fn the_span_starts_at_the_first_recorded_bucket_not_the_minute() {
+        let path = scratch("db-mid-minute");
+        let minute = 1_780_000_020_000u64 / 60_000 * 60_000;
+        let t0 = minute + 23_000;
+        seed(&path, t0, t0 + 3 * 60_000, None);
+        let db = Db::open(&path).unwrap();
+        let (a, _) = db.span().unwrap();
+        assert_eq!(a, minute + 20_000, "the first 10 s bucket, not {minute}");
+        assert!(t0 - a < 10_000);
+        assert_ne!(crate::fmt::clock(a), crate::fmt::clock(minute));
     }
 
     #[test]

@@ -25,6 +25,11 @@ pub struct Frame {
     /// `None` from a binary that predates the field.
     #[serde(default)]
     pub cadence_ms: Option<u64>,
+    /// Backends that failed and boards that could not be opened this session (additive,
+    /// 0.3): present but not monitored, with the observed cause. Empty from a binary that
+    /// predates the field — which then says nothing, never "every GPU is shown".
+    #[serde(default)]
+    pub unmonitored: Vec<crate::Unmonitored>,
 }
 
 /// A frame's device object.
@@ -166,6 +171,10 @@ impl Line {
                     for p in d.processes.iter_mut().flatten() {
                         p.make_printable();
                     }
+                }
+                for u in &mut f.unmonitored {
+                    crate::make_printable(&mut u.backend);
+                    crate::make_printable(&mut u.reason);
                 }
             }
             Line::Event(e) => e.make_printable(),

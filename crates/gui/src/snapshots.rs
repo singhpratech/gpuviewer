@@ -117,6 +117,7 @@ pub(crate) fn fixture() -> &'static Fixture {
                         mem_total_bytes: Some(64 * (1 << 30)),
                     }),
                     cadence_ms: Some(1000),
+                    unmonitored: Vec::new(),
                 })),
             )));
             t_end = ts;
@@ -134,6 +135,16 @@ pub(crate) fn fixture() -> &'static Fixture {
             t_end,
             Some((t_end - 4 * 3_600_000, t_end - 4 * 3_600_000 + 25 * 60_000)),
         );
+        // The default 0.3 story: the tray's child recorded it. The seed's own Recorder
+        // left the generic "gpuviewer" holder note, which the rail and the pill read
+        // as "a gpuviewer (the TUI) holds the lock" — true of the test, not the story.
+        let mut holder = db.clone().into_os_string();
+        holder.push(".lock.holder");
+        std::fs::write(
+            holder,
+            format!("{}\npid 1\n", gpuviewer_history::store::TRAY_RECORDER),
+        )
+        .unwrap();
         Fixture { db, lines, t_end }
     })
 }
@@ -640,6 +651,133 @@ fn settings_tell_the_truth_about_a_running_tray() {
     let _ = app.update(Message::Nav(Screen::Live));
     assert!(crate::view::dashboard::recording_note(&app).contains("still running"));
     drop(held);
+}
+
+/// Checklist cycle 2: with "Keep recording in the tray" on, the rail promised "Closing
+/// this window keeps recording in the tray" even when the running tray records ANOTHER
+/// database (`gpuviewer-gui --mock --db history-demo.db` beside the mock tray recording
+/// `history-mock.db`): the window ran a `--no-persist` child and nothing recorded. The
+/// note now follows the database's own recording state, like the header pill.
+#[test]
+fn the_rail_note_never_promises_a_tray_that_records_another_db() {
+    use crate::app::RecStatus;
+    use crate::view::dashboard::recording_note;
+    let mut app = app_on(Screen::Live, false);
+    assert!(app.tray_owns_recording());
+    // Hours after the fixture's last row; the tray answered for another database.
+    app.fixed_now = Some(fixture().t_end + 3 * 3_600_000);
+    let why = "gpuviewer-tray records /x/history-mock.db; this window reads /y/history-demo.db";
+    let _ = app.update(Message::Feed(crate::procs::Feed::Source(
+        crate::livesource::LiveSource::Own { why: why.into() },
+    )));
+    assert!(matches!(app.rec, RecStatus::Off(_)), "{:?}", app.rec);
+    let note = recording_note(&app);
+    assert!(!note.contains("keeps recording in the tray"), "{note}");
+    assert!(
+        note.contains("Nothing is recording this database"),
+        "{note}"
+    );
+    assert!(note.contains("history-mock.db"), "{note}");
+    let mut sim = simulator(SIZE, view::view(&app));
+    assert!(has_text(&mut sim, &note), "the rail shows it");
+    drop(sim);
+    // Rows landing, written by the tray: the promise is true.
+    app.rec = RecStatus::Recording {
+        kept_ms: 60_000,
+        holder: Some(gpuviewer_history::store::TRAY_RECORDER.into()),
+    };
+    assert!(recording_note(&app).contains("keeps recording in the tray"));
+    // Written by a TUI that won the lock first: named, and no tray promise.
+    app.rec = RecStatus::Recording {
+        kept_ms: 60_000,
+        holder: Some("gpuviewer".into()),
+    };
+    let note = recording_note(&app);
+    assert!(
+        note.starts_with("gpuviewer is recording this database"),
+        "{note}"
+    );
+    assert!(!note.contains("in the tray"), "{note}");
+    // Nothing landed yet and we do not stream from the tray: no promise either.
+    app.rec = RecStatus::Paused("starting — no rows recorded yet".into());
+    assert!(!recording_note(&app).contains("keeps recording in the tray"));
+    app.live_source = Some(crate::livesource::LiveSource::Tray {
+        pid: Some(7),
+        interval_ms: None,
+    });
+    assert!(recording_note(&app).contains("keeps recording in the tray"));
+}
+
+/// Checklist cycle 2: on the default path (the tray's re-broadcast) a GPU NVML counts
+/// but cannot open vanished from the GUI — no device entry, and the launch warning only
+/// ever went to a child's stderr. The stream's `unmonitored` list is named in the rail
+/// and on the overview with its observed cause; a hostile cause is cleaned like every
+/// other wire string; a list longer than the rail shows says "+N more".
+#[test]
+fn a_gpu_that_could_not_be_opened_is_named_not_dropped() {
+    let mut app = app_on(Screen::Live, false);
+    let cause = "unavailable: NVML counts 1 NVIDIA GPU but could not open it (index 0: \
+                 Unknown Error (NVML_ERROR_UNKNOWN = 999))";
+    // Through the real decoder: a bidi override and a newline in the cause are stripped.
+    let v = serde_json::to_value(serde_json::json!({
+        "v": 1, "type": "frame", "ts_ms": 1, "devices": [], "host": null, "cadence_ms": 1000,
+        "unmonitored": [{"backend": "nvidia", "reason": format!("{cause}\u{202e}\nGPU9"), "backend_failed": true}],
+    }))
+    .unwrap();
+    let crate::wire::Line::Frame(wire) = crate::wire::parse_line(&v.to_string()) else {
+        panic!("a frame");
+    };
+    assert!(!wire.unmonitored[0].reason.contains(['\u{202e}', '\n']));
+    let mut f = last_frame();
+    f.unmonitored = wire.unmonitored.clone();
+    f.unmonitored[0].reason = cause.into();
+    let _ = app.update(Message::Feed(crate::procs::Feed::Line(
+        crate::wire::Line::Frame(Box::new(f.clone())),
+    )));
+    let mut sim = simulator(SIZE, view::view(&app));
+    assert!(
+        has_text(&mut sim, "NVIDIA — not monitored"),
+        "the rail names it"
+    );
+    assert!(
+        has_text(&mut sim, "NVML_ERROR_UNKNOWN = 999"),
+        "with its cause"
+    );
+    drop(sim);
+    let _ = app.update(Message::Nav(Screen::Overview));
+    let mut sim = simulator(SIZE, view::view(&app));
+    let n = app.model.devices.len();
+    assert!(has_text(
+        &mut sim,
+        &format!("All GPUs · {n} (+1 not monitored)")
+    ));
+    assert!(has_text(&mut sim, "NVIDIA — not monitored"));
+    drop(sim);
+    // A board an initialized backend could not open says so, and a long list is counted.
+    f.unmonitored = (0..6)
+        .map(|i| gpuviewer_core::Unmonitored {
+            backend: "nvidia".into(),
+            reason: format!("NVIDIA GPU index {i} could not be opened"),
+            backend_failed: false,
+        })
+        .collect();
+    let _ = app.update(Message::Feed(crate::procs::Feed::Line(
+        crate::wire::Line::Frame(Box::new(f.clone())),
+    )));
+    let _ = app.update(Message::Nav(Screen::Live));
+    let mut sim = simulator(SIZE, view::view(&app));
+    assert!(has_text(
+        &mut sim,
+        "NVIDIA GPU present — could not be opened"
+    ));
+    assert!(has_text(&mut sim, "+2 more not monitored"));
+    drop(sim);
+    // A frame without the field (an older binary, or the board recovered): gone.
+    f.unmonitored.clear();
+    let _ = app.update(Message::Feed(crate::procs::Feed::Line(
+        crate::wire::Line::Frame(Box::new(f)),
+    )));
+    assert!(crate::view::dashboard::unmonitored_cards(&app, false).is_none());
 }
 
 #[test]

@@ -357,6 +357,7 @@ fn real_app(pid: u32, start_ms: Option<u64>) -> App {
             }],
             host: None,
             cadence_ms: Some(1000),
+            unmonitored: Vec::new(),
         }))))
     };
     let p = ProcessSample {
@@ -514,6 +515,7 @@ fn ending_a_process_goes_through_a_confirm() {
         }],
         host: None,
         cadence_ms: Some(1000),
+        unmonitored: Vec::new(),
     })))));
     let _ = app.update(Message::AskKill(key, Sig::Kill));
     assert!(app.kill.is_none());

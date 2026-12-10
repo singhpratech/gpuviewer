@@ -775,23 +775,48 @@ fn a_click_on_an_event_dot_reaches_its_event() {
         label: "GPU0 began throttling".into(),
     });
     let m = |a: Option<canvas::Action<N>>| a.and_then(|a| a.into_inner().0);
+    // The dots sit in the event lane under the plot: B is 60 px tall, the plot 4..44,
+    // the lane 44..60 (dot centre at 53).
+    let lane = |x: f32| mouse::Cursor::Available(Point::new(x, 53.0));
     // x=40 is t=40 s (100 px plot); a click 3 px off still hits it.
     let mut s = ChartState::default();
-    assert!(m(c.handle(&mut s, &PRESS, B, at(43.0))).is_none());
+    assert!(m(c.handle(&mut s, &PRESS, B, lane(43.0))).is_none());
     assert_eq!(
-        m(c.handle(&mut s, &RELEASE, B, at(43.0))),
+        m(c.handle(&mut s, &RELEASE, B, lane(43.0))),
         Some(N::Marker(40_000))
     );
     // Far from any dot: nothing (no on_click on the live chart).
     let mut s = ChartState::default();
-    let _ = c.handle(&mut s, &PRESS, B, at(80.0));
-    assert!(m(c.handle(&mut s, &RELEASE, B, at(80.0))).is_none());
+    let _ = c.handle(&mut s, &PRESS, B, lane(80.0));
+    assert!(m(c.handle(&mut s, &RELEASE, B, lane(80.0))).is_none());
+    // Checklist cycle 2: a click IN THE PLOT above the dot's time is a click on the
+    // chart, not on the dot — it rewound the live chart into Replay from anywhere within
+    // 6 px of any event's time. It publishes nothing and engages the chart, so the
+    // wheel hint's "(or click the chart first)" holds on Live: a plain wheel now zooms.
+    let mut s = ChartState::default();
+    let _ = c.handle(&mut s, &PRESS, B, at(41.0));
+    assert!(m(c.handle(&mut s, &RELEASE, B, at(41.0))).is_none());
+    assert!(s.engaged, "a plain click engages the live chart");
+    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+    });
+    assert!(matches!(
+        m(c.handle(&mut s, &wheel, B, at(41.0))),
+        Some(N::G(Gesture::Zoom { .. }))
+    ));
+    // The pointer turns into a hand only over the dot itself.
+    let s = ChartState::default();
+    assert_eq!(
+        c.interaction(&s, B, lane(40.0)),
+        mouse::Interaction::Pointer
+    );
+    assert_ne!(c.interaction(&s, B, at(40.0)), mouse::Interaction::Pointer);
     // A drag that starts on the dot is a selection, not a click.
     let mut s = ChartState::default();
-    let _ = c.handle(&mut s, &PRESS, B, at(40.0));
-    let _ = c.handle(&mut s, &moved(70.0), B, at(70.0));
+    let _ = c.handle(&mut s, &PRESS, B, lane(40.0));
+    let _ = c.handle(&mut s, &moved(70.0), B, lane(70.0));
     assert!(matches!(
-        m(c.handle(&mut s, &RELEASE, B, at(70.0))),
+        m(c.handle(&mut s, &RELEASE, B, lane(70.0))),
         Some(N::G(Gesture::Select(..)))
     ));
 }

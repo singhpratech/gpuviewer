@@ -359,7 +359,7 @@ through `main`, so nothing is posted until every box above it is ticked.
   that section.
 - [ ] **CI green on the release SHA** — `ci.yml` passed on all three legs (ubuntu,
   windows, macos-15) including launch-smoke, the per-target test floors, `msrv` and
-  `package`, AND `deep-checks.yml` (fuzz, Miri, ASan, the 30-minute soak) is green on
+  `package`, AND `deep-checks.yml` (fuzz, Miri, ASan, the 75-minute soak) is green on
   the release PR — it runs on every pull request that touches code, from the PR's own
   copy of the workflow (a `workflow_dispatch`/`schedule`-only file would not run before
   it reached `main`). Link both runs in the release PR and record the green CI run's URL

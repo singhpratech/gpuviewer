@@ -61,6 +61,8 @@ impl Fnv {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Press {
     pub(super) x0: f32,
+    /// Where the press landed vertically: only a press in the event lane hits a dot.
+    pub(super) y0: f32,
     pub(super) last_x: f32,
     pub(super) pan: bool,
     pub(super) moved: bool,
@@ -198,6 +200,7 @@ impl<Message> TimeChart<Message> {
                     }
                     state.press = Some(Press {
                         x0: pos.x,
+                        y0: pos.y,
                         last_x: pos.x,
                         pan: true,
                         moved: false,
@@ -218,6 +221,7 @@ impl<Message> TimeChart<Message> {
                 }
                 state.press = Some(Press {
                     x0: pos.x,
+                    y0: pos.y,
                     last_x: pos.x,
                     pan: gestures && state.modifiers.shift(),
                     moved: false,
@@ -241,7 +245,7 @@ impl<Message> TimeChart<Message> {
                     return Some(canvas::Action::request_redraw());
                 }
                 if let Some(f) = &self.on_marker {
-                    if let Some(m) = self.marker_at(p.x0, &map) {
+                    if let Some(m) = self.marker_hit(p.x0, p.y0, &map) {
                         return Some(canvas::Action::publish(f(m.t)).and_capture());
                     }
                 }
@@ -479,9 +483,10 @@ impl<Message> TimeChart<Message> {
             mouse::Interaction::Grab
         } else if self.on_click.is_some()
             || (self.on_marker.is_some()
-                && cursor
-                    .position_in(bounds)
-                    .is_some_and(|p| self.marker_at(p.x, &self.layout(bounds.size())).is_some()))
+                && cursor.position_in(bounds).is_some_and(|p| {
+                    self.marker_hit(p.x, p.y, &self.layout(bounds.size()))
+                        .is_some()
+                }))
         {
             mouse::Interaction::Pointer
         } else if self.hover || self.on_gesture.is_some() {

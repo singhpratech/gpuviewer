@@ -688,6 +688,32 @@ fn schema_validator_rejects_contract_violations() {
     bad.as_object_mut().unwrap().remove("cadence_ms");
     assert!(schema.validate(&bad).is_err(), "cadence_ms is required");
 
+    // `unmonitored` (additive 0.3): always present — `[]` under --mock, where nothing
+    // failed — and each entry needs all three keys with their types.
+    assert_eq!(frame["unmonitored"], Value::Array(vec![]), "{frame}");
+    let mut bad = frame.clone();
+    bad.as_object_mut().unwrap().remove("unmonitored");
+    assert!(schema.validate(&bad).is_err(), "unmonitored is required");
+    let mut good = frame.clone();
+    good["unmonitored"] = serde_json::json!([
+        {"backend": "nvidia", "reason": "NVML counts 1 NVIDIA GPU but could not open it", "backend_failed": true}
+    ]);
+    assert!(schema.validate(&good).is_ok());
+    let parsed: gpuviewer_core::wire::Frame = serde_json::from_value(good.clone()).unwrap();
+    assert_eq!(parsed.unmonitored[0].backend, "nvidia");
+    let mut bad = good.clone();
+    bad["unmonitored"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("reason");
+    assert!(schema.validate(&bad).is_err(), "an entry needs its reason");
+    let mut bad = good;
+    bad["unmonitored"][0]["backend_failed"] = Value::String("yes".into());
+    assert!(
+        schema.validate(&bad).is_err(),
+        "backend_failed is a boolean"
+    );
+
     let mut bad = frame.clone();
     bad["v"] = Value::from(2);
     assert!(schema.validate(&bad).is_err(), "v must be 1");

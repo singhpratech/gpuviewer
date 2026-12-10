@@ -73,5 +73,25 @@ fn a_gpu_nvml_counts_but_cannot_open_is_named_by_doctor_and_at_launch() {
         )),
         "the launch warning:\n{stderr}"
     );
+
+    // Checklist cycle 2: the GUI fed by the tray's re-broadcast never sees the child's
+    // stderr, so the board vanished from it. Every `--json` frame carries it.
+    let out = run(&["--json", "--once", "--no-persist"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let frame: serde_json::Value = stdout
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("NDJSON"))
+        .find(|v| v["type"] == "frame")
+        .unwrap_or_else(|| panic!("a frame line:\n{stdout}"));
+    let unmon = frame["unmonitored"].as_array().expect("unmonitored array");
+    let nv = unmon
+        .iter()
+        .find(|u| u["backend"] == "nvidia")
+        .unwrap_or_else(|| panic!("the faulted board on the wire: {unmon:?}"));
+    assert_eq!(nv["backend_failed"], true, "{nv}");
+    assert!(
+        nv["reason"].as_str().is_some_and(|r| r.contains(error)),
+        "{nv}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }

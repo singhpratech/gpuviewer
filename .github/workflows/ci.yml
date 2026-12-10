@@ -53,18 +53,19 @@ jobs:
 
       # All tests run against the mock backend — no GPU needed (the GPU-less runners
       # exercise the absence-is-normal paths for free).
+      # GUI goldens compare every screen on EVERY leg (crates/gui/src/goldens.rs): exact
+      # per-OS hashes where committed (linux-x86_64), else the platform-independent
+      # fingerprints recorded on Linux, within a tolerance that a different rasterizer
+      # (wgpu vs tiny-skia, measured) passes and a moved panel or wrong theme fails. The
+      # child asserts checked == total; nothing is listed as pending.
       - run: cargo test --workspace
-        env:
-          # GUI golden hashes are per OS + arch; on CI a pair with none FAILS unless it
-          # is listed here (crates/gui/src/goldens.rs). These two still await their first
-          # recording — the step below prints them; commit them and empty this list.
-          GPV_GUI_GOLDENS_PENDING: windows-x86_64,macos-aarch64
 
-      # Records this leg's GUI golden hashes (tiny-skia, the same TZ=UTC child) and
-      # prints them, so a pending platform's files can be committed from the log:
+      # Records this leg's EXACT GUI golden hashes (tiny-skia, the same TZ=UTC child) and
+      # prints them, so the stricter per-OS check can be committed from the log:
       # `crates/gui/tests/goldens/<screen>-<os>-<arch>-tiny-skia.sha256` = the hex shown.
+      # (Until then this leg compares by fingerprint — see the test step above.)
       - if: runner.os != 'Linux'
-        name: Record GUI golden hashes (pending platforms)
+        name: Record exact GUI golden hashes (fingerprint-only platforms)
         shell: bash
         run: |
           set -euo pipefail
@@ -165,7 +166,7 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 318   210  186  -p gpuviewer-core --lib
+          floor 320   212  188  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
           floor  65    60   63  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
@@ -175,13 +176,13 @@ jobs:
           floor 286   251  252  -p gpuviewer-tui --bin gpuviewer
           floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
           floor  30    23   25  -p gpuviewer-tui --test launch_artifacts
-          floor  38    22   32  -p gpuviewer-tui --test packaging
+          floor  39    23   33  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
           floor   3     3    3  -p gpuviewer-tui --test code_quality
           floor  47    40   46  -p gpuviewer-ipc
           floor  64    48   64  -p gpuviewer-tray
-          floor 195   170  182  -p gpuviewer-gui --bin gpuviewer-gui
+          floor 200   175  187  -p gpuviewer-gui --bin gpuviewer-gui
           floor   4     -    -  -p gpuviewer-gui --test no_display
           floor   2     2    2  -p gpuviewer-gui --test closed_stdout
 

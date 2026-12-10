@@ -2,8 +2,9 @@
 
 A monitor that eats the machine it watches is lying about that machine. This page holds
 measured numbers only — each with the command that produced it, so you can run the same
-thing on your hardware and compare. Nothing here is a projection, except the one row
-labeled **extrapolated** in [Disk](#disk), which says what it was extrapolated from.
+thing on your hardware and compare. Nothing here is a projection except what is labeled
+**extrapolated**, and each such figure says what it was extrapolated from: the real-recording
+row in [Disk](#disk) and the 16-GPU figure in [PCIe throughput](#pcie-throughput---pcie-throughput).
 
 **The machine** (all real-hardware rows below): a laptop with an NVIDIA GeForce RTX 4090
 Laptop GPU (proprietary driver, NVML) and an Intel iGPU (i915), 20 logical CPUs, 31 GiB
@@ -76,8 +77,9 @@ only `/dev/...` fds have their fdinfo read. Measured on the same machine:
 | before (every fd's fdinfo) | 34.47 ms | 93 ms |
 | after (device-node fds only) | 12.88 ms | 16.69 ms |
 
-and the recorder's whole-process CPU in the soak below dropped from 4.6% to 1.9% of a
-core. A regression test pins the skip for both vendors
+The recorder's whole-process CPU after the change is in the soak table below (3.32% of a
+core for the warm-up minute, 0.38% steady). No run on this page measured its CPU BEFORE the
+change, so no before/after CPU figure is claimed. A regression test pins the skip for both vendors
 (`fdinfo_walk_skips_fds_that_are_not_device_nodes`, `fdinfo_walk_skips_fds_whose_link_is_not_a_device_node`).
 
 ## PCIe throughput (`--pcie-throughput`)
@@ -92,8 +94,8 @@ each, 2026-12-09:
 | pcie_throughput on | 45.06 ms | 48.05 ms | 49.77 ms | 55.76 ms |
 
 So the two NVML throughput reads cost about **42 ms per NVIDIA GPU per tick** (each one
-counts bytes over a ~20 ms window inside the driver), serially. At 16 GPUs that would be
-~700 ms of a 1 s tick. gpuviewer therefore warns on stderr when the cost passes a quarter of
+counts bytes over a ~20 ms window inside the driver), serially. **Extrapolated, not
+measured** (this laptop has one NVIDIA GPU): 42 ms × 16 GPUs ≈ 670 ms of a 1 s tick. gpuviewer therefore warns on stderr when the cost passes a quarter of
 the interval, and past half it raises the cadence to twice the cost, rounded up to 100 ms
 (16 GPUs at 1 s → 1.5 s), saying so (`options::pcie_throughput_cadence`, unit-tested; the
 constant it uses is 45 ms per GPU).
@@ -388,6 +390,25 @@ over the busy mock whose every reading changes each second, redraws most of its 
 on the CPU every second and costs more. The under-2% figures for those cases are the
 NVIDIA-rendered rows above (0.78% at 1440×900, 1.71% at 4K, real data). A mock run with a
 hardware renderer is still owed.
+
+**tiny-skia with full redraws (2026-12-10, later the same day).** tiny-skia's damage-only
+redraws left the `?` list, the About box and the young-history banner corrupt within
+seconds of live updates, so every updated frame is now redrawn whole
+(`renderer::full_redraw_background`). Re-measured after that change with the same
+`tools/bench-gui.sh` (60 s after a 20 s warm-up, `ICED_BACKEND=tiny-skia`, one run each,
+load average 24–34 from other jobs; real data = the Intel iGPU only, NVIDIA still in its
+error state), as the script printed each row:
+
+| data | window as reported (Xvfb screen) | GUI CPU (% of one core) | RSS |
+|---|---|---|---|
+| real | 1440×900 (1920×1080) | 0.67% | 30.8 MiB |
+| real | 2880×1880 (3840×2160, auto ×2) | 2.08% | 49.5 MiB |
+| `--mock` | 1440×900 (1920×1080) | 2.25% | 31.4 MiB |
+| `--mock` | 1440×900 requested (3840×2160) | 2.98% | 46.9 MiB |
+
+None is above the damage-tracked numbers in the table before it; the load differed
+between the two sessions, so read this as "full redraws did not make it worse", not as a
+saving.
 
 ## Run it yourself
 

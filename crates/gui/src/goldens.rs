@@ -22,13 +22,24 @@
 //! x86_64 and aarch64, so hashes are kept per OS + architecture. A pair with no recorded
 //! hashes yet (or a machine whose local zone is not UTC on an OS that ignores TZ) skips
 //! with a note rather than passing silently; record one on that platform with
-//! UPDATE_GOLDENS=1. Committed today: linux-x86_64.
+//! UPDATE_GOLDENS=1. Exact hashes committed today: linux-x86_64 (fingerprints below
+//! cover the rest).
 //!
 //! On CI the skip is not available: with `CI=true` and tiny-skia pinned, a platform with
 //! no hashes FAILS (`unrecorded_verdict`) unless it is named in
-//! `GPV_GUI_GOLDENS_PENDING` (comma-separated `<os>-<arch>`), which ci.yml sets — in
-//! plain sight — for the pairs whose hashes still await a first CI recording (its
-//! "Record GUI golden hashes" step prints them for committing).
+//! `GPV_GUI_GOLDENS_PENDING` (comma-separated `<os>-<arch>`).
+//!
+//! **Every platform compares something.** Beside the exact hashes, each screen has a
+//! platform-independent FINGERPRINT recorded on linux-x86_64
+//! (`tests/goldens/<screen>.fingerprint`): the mean luminance of each cell of a
+//! [`FP_COLS`]×[`FP_ROWS`] grid over the render. A platform with no exact hashes yet
+//! (windows-x86_64, macos-aarch64) compares its render against the fingerprint within a
+//! tolerance ([`fp_compare`]) — anti-aliasing, SIMD rounding, a fallback glyph or an
+//! OS-specific line of text (a path, a menu hint) move a few cells a little; a moved
+//! panel, a missing chart, a wrong colour or an empty screen moves many cells a lot and
+//! FAILS. So CI asserts `checked == total` on all three OSes. Exact per-OS hashes remain
+//! the stricter check: ci.yml's "Record GUI golden hashes" step prints them for
+//! committing, and a platform that has them compares exactly.
 
 use std::path::{Path, PathBuf};
 
@@ -58,6 +69,89 @@ fn unrecorded_verdict(
         )),
     }
 }
+
+/// Fingerprint grid: columns × rows of cells, each the mean luminance (0..=255) of the
+/// pixels in it. At the 1440×980 fixture size a cell is 30×~33 px.
+pub const FP_COLS: u32 = 48;
+pub const FP_ROWS: u32 = 30;
+/// A cell "differs" when its mean luminance moved more than this (of 255).
+const FP_CELL_TOL: u8 = 18;
+/// At most this share of cells may differ (OS-specific text, fallback glyphs).
+const FP_MAX_DIFF_SHARE: f64 = 0.04;
+/// …and the whole-screen mean absolute change must stay under this (of 255).
+const FP_MAX_MEAN_ABS: f64 = 3.0;
+
+/// The fingerprint of an RGBA image: [`FP_COLS`]×[`FP_ROWS`] mean luminances, row-major.
+pub fn fingerprint(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let (w, h) = (w.max(1), h.max(1));
+    let mut sum = vec![0u64; (FP_COLS * FP_ROWS) as usize];
+    let mut n = vec![0u64; sum.len()];
+    for y in 0..h {
+        let cy = (y * FP_ROWS / h).min(FP_ROWS - 1);
+        for x in 0..w {
+            let cx = (x * FP_COLS / w).min(FP_COLS - 1);
+            let i = ((y * w + x) * 4) as usize;
+            let Some(p) = rgba.get(i..i + 3) else {
+                continue;
+            };
+            // Rec. 601 luma, integer.
+            let l = (299 * u64::from(p[0]) + 587 * u64::from(p[1]) + 114 * u64::from(p[2])) / 1000;
+            let c = (cy * FP_COLS + cx) as usize;
+            sum[c] += l;
+            n[c] += 1;
+        }
+    }
+    sum.iter()
+        .zip(&n)
+        .map(|(s, n)| (s / (*n).max(1)) as u8)
+        .collect()
+}
+
+/// A fingerprint as committed: one line of hex per grid row.
+pub fn fp_to_text(fp: &[u8]) -> String {
+    fp.chunks(FP_COLS as usize)
+        .map(|row| row.iter().map(|v| format!("{v:02x}")).collect::<String>() + "\n")
+        .collect()
+}
+
+/// Parse [`fp_to_text`]; `None` for anything else.
+pub fn fp_from_text(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let line = line.trim();
+        if line.len() != FP_COLS as usize * 2 {
+            return None;
+        }
+        for i in (0..line.len()).step_by(2) {
+            out.push(u8::from_str_radix(line.get(i..i + 2)?, 16).ok()?);
+        }
+    }
+    (out.len() == (FP_COLS * FP_ROWS) as usize).then_some(out)
+}
+
+/// Whether `got` matches the reference fingerprint `want` within the tolerance (see the
+/// module docs); `Err` says by how much it does not.
+pub fn fp_compare(want: &[u8], got: &[u8]) -> Result<(), String> {
+    if want.len() != got.len() || want.is_empty() {
+        return Err("fingerprint sizes differ".into());
+    }
+    let diffs: Vec<u8> = want.iter().zip(got).map(|(a, b)| a.abs_diff(*b)).collect();
+    let over = diffs.iter().filter(|d| **d > FP_CELL_TOL).count();
+    let share = over as f64 / diffs.len() as f64;
+    let mean = diffs.iter().map(|d| f64::from(*d)).sum::<f64>() / diffs.len() as f64;
+    if share > FP_MAX_DIFF_SHARE || mean > FP_MAX_MEAN_ABS {
+        return Err(format!(
+            "{over} of {} cells moved by more than {FP_CELL_TOL} (limit {:.0}%), mean change \
+             {mean:.2} (limit {FP_MAX_MEAN_ABS})",
+            diffs.len(),
+            FP_MAX_DIFF_SHARE * 100.0
+        ));
+    }
+    Ok(())
+}
+
+/// Where the fingerprints are recorded from (and so compared exactly-ish everywhere).
+const FP_REFERENCE: &str = "linux-x86_64";
 
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens")
@@ -109,6 +203,7 @@ fn gui_goldens_child() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures = Vec::new();
     let mut checked = 0;
+    let mut by_fingerprint = 0;
     let mut unrecorded = Vec::new();
     let screens = screens();
     let total = screens.len();
@@ -117,12 +212,37 @@ fn gui_goldens_child() {
         // iced_test names the file `<stem>-<renderer>.sha256`.
         let stem = dir.join(format!("{name}-{arch}.golden"));
         let file = dir.join(format!("{name}-{arch}-tiny-skia.sha256"));
+        let fp_file = dir.join(format!("{name}.fingerprint"));
         if update {
             let _ = std::fs::remove_file(&file);
             assert!(snap.matches_hash(&stem).unwrap());
+            if arch == FP_REFERENCE {
+                let (w, h, px) = crate::snapshots::pixels(&snap);
+                std::fs::write(&fp_file, fp_to_text(&fingerprint(w, h, &px))).unwrap();
+            }
             continue;
         }
         if !file.exists() {
+            // No exact hashes here yet: the platform-independent fingerprint still
+            // compares this render (module docs).
+            if let Some(want) = std::fs::read_to_string(&fp_file)
+                .ok()
+                .and_then(|t| fp_from_text(&t))
+            {
+                let (w, h, px) = crate::snapshots::pixels(&snap);
+                checked += 1;
+                by_fingerprint += 1;
+                if let Err(e) = fp_compare(&want, &fingerprint(w, h, &px)) {
+                    let (stem, png) = render_paths(&std::env::temp_dir(), name);
+                    let _ = std::fs::remove_file(&png);
+                    let _ = snap.matches_image(&stem);
+                    failures.push(format!(
+                        "{name}: off its fingerprint — {e} (render written to {})",
+                        png.display()
+                    ));
+                }
+                continue;
+            }
             unrecorded.push(name);
             continue;
         }
@@ -165,7 +285,82 @@ fn gui_goldens_child() {
     if checked > 0 {
         assert_eq!(checked, total, "every screen is compared on {arch}");
     }
-    eprintln!("GUI goldens: {checked} of {total} screen(s) compared on {arch}");
+    eprintln!(
+        "GUI goldens: {checked} of {total} screen(s) compared on {arch} ({} exact, \
+         {by_fingerprint} by fingerprint)",
+        checked - by_fingerprint
+    );
+}
+
+/// The fingerprint tolerance accepts what differs between platforms and rejects what a
+/// regression looks like — measured on the real fixture: the dashboard against itself
+/// with a few cells nudged (anti-aliasing) and one text row replaced (an OS-specific
+/// path) passes; another screen, the light theme, a blank render, or a panel moved by
+/// a quarter of the width fails. And the committed fingerprints parse, one per screen.
+#[test]
+fn fingerprints_tolerate_platform_noise_and_catch_regressions() {
+    let fp = |app: &crate::app::App| {
+        let (w, h, px) = crate::snapshots::pixels(&render(app, &[]));
+        fingerprint(w, h, &px)
+    };
+    let dark = fp(&app_on(Screen::Live, false));
+    assert_eq!(fp_from_text(&fp_to_text(&dark)).as_deref(), Some(&dark[..]));
+    assert!(fp_compare(&dark, &dark).is_ok());
+    // Platform noise: every cell ±1, plus one whole row of cells rewritten (text).
+    let mut noisy: Vec<u8> = dark
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            if i % 2 == 0 {
+                v.saturating_add(1)
+            } else {
+                v.saturating_sub(1)
+            }
+        })
+        .collect();
+    for v in &mut noisy[(FP_COLS * 12) as usize..(FP_COLS * 13) as usize] {
+        *v = v.wrapping_add(40);
+    }
+    assert!(
+        fp_compare(&dark, &noisy).is_ok(),
+        "{:?}",
+        fp_compare(&dark, &noisy)
+    );
+    // Regressions.
+    let light = fp(&app_on(Screen::Live, true));
+    assert!(fp_compare(&dark, &light).is_err(), "the other theme");
+    let overview = fp(&app_on(Screen::Overview, false));
+    assert!(fp_compare(&dark, &overview).is_err(), "another screen");
+    assert!(
+        fp_compare(&dark, &vec![0; dark.len()]).is_err(),
+        "a blank render"
+    );
+    let shifted: Vec<u8> = dark
+        .chunks(FP_COLS as usize)
+        .flat_map(|row| {
+            let k = FP_COLS as usize / 4;
+            row[k..]
+                .iter()
+                .chain(&row[..k])
+                .copied()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        fp_compare(&dark, &shifted).is_err(),
+        "a layout moved sideways"
+    );
+    // Every screen has a committed fingerprint (recorded with the Linux hashes).
+    for (name, _) in screens() {
+        let path = golden_dir().join(format!("{name}.fingerprint"));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!("{}: {e} (UPDATE_GOLDENS=1 on linux-x86_64)", path.display())
+        });
+        assert!(
+            fp_from_text(&text).is_some(),
+            "{name}: malformed fingerprint"
+        );
+    }
 }
 
 /// `(stem handed to iced_test, the PNG it actually writes)` for a mismatching screen:

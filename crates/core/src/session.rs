@@ -26,7 +26,7 @@ pub use ledger::{
 };
 pub use premise::{
     backoff_cadence_ms, low_power_cadence, PcieRun, PcieStep, VramPressure, VramTrend,
-    BACKOFF_CAP_MS, BACKOFF_MULTIPLIER,
+    BACKOFF_CAP_MS, BACKOFF_MULTIPLIER, IDLE_UTIL_PCT,
 };
 pub use why::{verdict, DeviceFacts, Verdict, VerdictKind, WHY_EVENT_WINDOW_MS};
 
