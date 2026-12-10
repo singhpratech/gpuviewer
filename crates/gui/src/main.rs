@@ -26,6 +26,7 @@ mod livesource;
 mod pace;
 mod procs;
 mod record;
+mod renderer;
 mod settings;
 mod theme;
 mod trayctl;
@@ -106,6 +107,11 @@ fn main() {
     // No display: say so and exit 1 BEFORE iced (whose event-loop creation panics).
     if let Some(why) = display_problem(|k| std::env::var_os(k)) {
         no_window(&why);
+    }
+    // Still single-threaded (it may set ICED_BACKEND): a machine whose only adapters are
+    // software rasterizers gets iced's CPU renderer, at about half the idle cost.
+    if let Some(r) = renderer::choose() {
+        eprintln!("gpuviewer-gui: no hardware GPU adapter to draw with; using the {r} renderer");
     }
     let mut fonts: Vec<std::borrow::Cow<'static, [u8]>> = Vec::new();
     for f in view::widgets::FONT_BYTES {

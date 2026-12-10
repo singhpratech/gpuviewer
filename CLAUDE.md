@@ -328,7 +328,9 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   otherwise set an EMPTY one — and must equal `StartupWMClass` in
   `docs/packaging/gpuviewer.desktop` (pinned by a test). Release builds on Windows are
   `windows_subsystem = "windows"`; children spawn with `CREATE_NO_WINDOW`. The iced stack
-  needs no build-time system packages (X11/Wayland/xkbcommon are dlopen'd).
+  needs no build-time system packages (X11/Wayland/xkbcommon are dlopen'd). `renderer.rs`
+  probes wgpu's adapters before the window opens: software-only (llvmpipe/WARP) →
+  `ICED_BACKEND=tiny-skia` (about half the idle CPU; an explicit `ICED_BACKEND` wins).
   ONE window per user, flavor AND database (`gpuviewer_ipc::gui_instance`: `gui[-mock].lock`
   in the state dir for the default database, `lock_path_for_db` a stable per-path lock for
   any other `--db`; claimed BEFORE the display check; "already open" names the database it
