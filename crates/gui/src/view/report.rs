@@ -12,6 +12,10 @@ use crate::fmt;
 pub const REPORTED_NOTHING: &str =
     "Recorded, but this GPU reported no utilization or memory use in the window.";
 
+/// The least layout width (px) at which the Report header keeps its title and the span
+/// picker on one line: the page padding (40 px) plus ~390 px of title, label and picker.
+pub const REPORT_HEAD_WIDE_W: f32 = 520.0;
+
 pub fn view(app: &App) -> El<'_> {
     let pal = app.pal();
     let units = app.settings.units;
@@ -31,16 +35,32 @@ pub fn view(app: &App) -> El<'_> {
         .into()
     }))
     .spacing(2);
-    let mut body = column![row![
+    let title = row![
         semi("Report", 18.0, pal.text),
         t("from gpuviewer report", 12.0, pal.muted),
-        Space::new().width(Length::Fill),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    let pick = row![
         t("last", 12.0, pal.muted),
         container(spans).padding(2).style(pal.sunken()),
     ]
     .spacing(10)
-    .align_y(Alignment::Center)]
-    .spacing(14);
+    .align_y(Alignment::Center);
+    // One line on a wide window; below [`REPORT_HEAD_WIDE_W`] the span picker gets a line
+    // of its own — squeezed beside the title at 320 px, "12h", "24h" and "7d" were 0 px
+    // wide (unreadable, unclickable).
+    let head: El<'_> = if app.layout_width() >= REPORT_HEAD_WIDE_W {
+        row![title, Space::new().width(Length::Fill), pick]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        column![title.wrap().vertical_spacing(4), pick]
+            .spacing(8)
+            .into()
+    };
+    let mut body = column![head].spacing(14);
     match (&app.report.result, app.report.loading) {
         (_, true) => body = body.push(t("Building the report…", 14.0, pal.muted)),
         (None, false) => body = body.push(t("No report yet.", 14.0, pal.muted)),

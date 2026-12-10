@@ -16,6 +16,10 @@ use crate::history;
 
 /// The Timeline header fits on one line from this layout width.
 pub const TL_HEAD_WIDE_W: f32 = 940.0;
+/// The least layout width (px) at which a device strip's header keeps its name and its
+/// "10s rollups · N throttled buckets" note on one line: the page and panel padding
+/// (68 px), the badge, a long GPU name (~250 px) and the note (~220 px).
+pub const TL_STRIP_HEAD_WIDE_W: f32 = 640.0;
 
 /// The first-run note ([`App::young_history_note`]) as a highlighted strip.
 pub fn young_note(app: &App, note: String) -> El<'_> {
@@ -225,30 +229,38 @@ pub fn view(app: &App) -> El<'_> {
                 "no throttling observed".to_string()
             }
         );
+        let name = row![
+            idx_badge(
+                tl.strips
+                    .iter()
+                    .position(|s| s.0.device_id == dev.device_id)
+                    .unwrap_or(0),
+                vendor_color(dev.vendor, pal),
+                pal
+            ),
+            semi(dev.name.clone(), 14.0, pal.text),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        // Name and note on one line on a wide window; below [`TL_STRIP_HEAD_WIDE_W`] the
+        // note goes under the name — squeezed beside it at 320 px it was a 30 px column
+        // with "throttled" running past its edge.
+        let strip_head: El<'_> = if app.layout_width() >= TL_STRIP_HEAD_WIDE_W {
+            row![
+                name,
+                Space::new().width(Length::Fill),
+                t(note, 12.0, pal.muted)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            column![name, t(note, 12.0, pal.muted)].spacing(4).into()
+        };
         body = body.push(
-            container(
-                column![
-                    row![
-                        idx_badge(
-                            tl.strips
-                                .iter()
-                                .position(|s| s.0.device_id == dev.device_id)
-                                .unwrap_or(0),
-                            vendor_color(dev.vendor, pal),
-                            pal
-                        ),
-                        semi(dev.name.clone(), 14.0, pal.text),
-                        Space::new().width(Length::Fill),
-                        t(note, 12.0, pal.muted),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    ch.view(Length::Fill, 120),
-                ]
-                .spacing(8),
-            )
-            .padding([12, 14])
-            .style(pal.panel()),
+            container(column![strip_head, ch.view(Length::Fill, 120),].spacing(8))
+                .padding([12, 14])
+                .style(pal.panel()),
         );
     }
     body = body.push(t(

@@ -41,7 +41,7 @@ fn ev(ts: u64, dev: &DeviceId, title: String) -> Event {
 }
 
 /// The hero chart's bounds and visible bounds on screen, if it is rendered.
-fn hero_chart(
+pub(crate) fn hero_chart(
     sim: &mut iced_test::Simulator<'_, Message>,
 ) -> Option<(iced::Rectangle, Option<iced::Rectangle>)> {
     let want = iced::widget::Id::from(HERO_CHART_ID);

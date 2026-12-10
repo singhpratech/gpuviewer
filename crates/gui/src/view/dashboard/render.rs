@@ -97,7 +97,11 @@ pub(super) fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
         .spacing(if compact { 8 } else { 12 })
         .width(Length::Fill);
     if let Some(at) = d.replay_at {
-        main = main.push(crate::view::replay_bar(app, at));
+        // The bar's width: the body less the rail, the page padding and the scrollbar.
+        let rail_w = if collapsed { RAIL_W_COLLAPSED } else { RAIL_W };
+        let pad = if compact { 12.0 } else { 32.0 };
+        let bar_w = size.width - rail_w - pad - 10.0;
+        main = main.push(crate::view::replay_bar(app, at, bar_w));
         if let Some(note) = app.young_history_note(app.replay.span) {
             main = main.push(crate::view::timeline::young_note(app, note));
         }
@@ -175,8 +179,9 @@ pub(super) fn zoom_chip<'a>(app: &'a App, d: &Dash) -> Option<El<'a>> {
     })
 }
 
-/// The range presets (live), or the source note (replay), plus the zoom chip.
-pub(super) fn range_row<'a>(app: &'a App, d: &Dash) -> El<'a> {
+/// The range presets (live), or the source note (replay), plus the zoom chip and any
+/// `extra` (the narrow hero's "Rewind to onset →").
+pub(super) fn range_row<'a>(app: &'a App, d: &Dash, extra: Option<El<'a>>) -> El<'a> {
     let pal = app.pal();
     let mut tail = row![].spacing(8).align_y(Alignment::Center);
     if d.replay_at.is_none() {
@@ -201,6 +206,7 @@ pub(super) fn range_row<'a>(app: &'a App, d: &Dash) -> El<'a> {
     if let Some(z) = zoom_chip(app, d) {
         tail = tail.push(z);
     }
+    tail = tail.push(extra);
     tail.wrap().vertical_spacing(6).into()
 }
 
@@ -248,7 +254,7 @@ pub(super) fn hero_compact<'a>(app: &'a App, d: &Dash, chart_h: f32, chars: usiz
     container(
         column![head.wrap().vertical_spacing(4), main_chart(app, d, chart_h)]
             .push(why)
-            .push(range_row(app, d))
+            .push(range_row(app, d, None))
             .push(row(chips).spacing(6).wrap().vertical_spacing(6))
             .push(details_toggle(app, d))
             .push(details_row(app, d))
@@ -640,8 +646,10 @@ pub(super) fn why_pill<'a>(w: &Why, pal: Pal) -> El<'a> {
         let fact = w.basis == Basis::Fact;
         r = r.push(conf_chip(fact, if fact { "FACT" } else { "LIKELY" }, pal));
     }
+    // The chip wraps under the verdict when the pill is too narrow for both: on one line
+    // at 320 px the FACT chip was squeezed to a sliver, its text past its own edge.
     tip(
-        container(r)
+        container(r.wrap().vertical_spacing(4))
             .padding([4, 10])
             .style(Pal::pill(bg, fg, Some(edge))),
         format!("{}\n{}\n{}", w.headline, w.detail, w.chip),
@@ -662,14 +670,18 @@ pub(super) fn hero<'a>(
         head = head.push(idx_badge(c.idx, vendor_color(c.vendor, pal), pal));
         head = head.push(semi(fmt::ellipsize(&c.name, 40), 16.0, pal.text));
     }
+    let mut rewind: Option<El<'a>> = None;
     if let Some(w) = &d.why {
         head = head.push(why_pill(w, pal));
         if let (Some(onset), None) = (w.onset_ms, d.replay_at) {
             let dev = app.model.devices.get(app.sel).map(|d| d.id.clone());
-            let b = button(semi("Rewind to onset →", 13.0, pal.link))
-                .padding([2, 4])
-                .style(pal.link_btn());
-            head = head.push(if app.db.is_some() {
+            let b = button(
+                semi("Rewind to onset →", 13.0, pal.link)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .padding([2, 4])
+            .style(pal.link_btn());
+            rewind = Some(if app.db.is_some() {
                 El::from(b.on_press(Message::Rewind(dev, onset)))
             } else {
                 tip(
@@ -680,13 +692,17 @@ pub(super) fn hero<'a>(
             });
         }
     }
-    head = head.push(Space::new().width(Length::Fill));
-    // On a narrow window the ranges get their own line under the header.
-    let tail = range_row(app, d);
+    // On a narrow window the ranges get their own line under the header, "Rewind to
+    // onset →" moves onto it, and the header wraps: all on one line at 640 px the rewind
+    // link was squeezed to 13 px, its words past its edge.
     let mut col = if compact {
-        column![head, tail].spacing(10)
+        column![head.wrap().vertical_spacing(6), range_row(app, d, rewind)].spacing(10)
     } else {
-        column![head.push(tail)].spacing(10)
+        let head = head
+            .push(rewind)
+            .push(Space::new().width(Length::Fill))
+            .push(range_row(app, d, None));
+        column![head].spacing(10)
     };
     if let Some(w) = &d.why {
         if !w.detail.is_empty() {
@@ -914,6 +930,15 @@ pub fn hero_empty_note(app: &App, d: &Dash, none_on: bool) -> String {
 }
 
 pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
+    container(hero_time_chart(app, d).view(Length::Fill, h))
+        .id(HERO_CHART_ID)
+        .width(Length::Fill)
+        .into()
+}
+
+/// The hero chart as data: the shown tracks' series and reference lines, throttle bands,
+/// holes, markers and the gestures. (Tests lay it out at the size it was given.)
+pub(crate) fn hero_time_chart(app: &App, d: &Dash) -> TimeChart<Message> {
     let pal = app.pal();
     let mut c: TimeChart<Message> = TimeChart::new(d.t0, d.t1, pal, app.settings.units);
     for tr in &d.tracks {
@@ -941,10 +966,7 @@ pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
         c.on_marker = Some(Box::new(move |t| Message::Rewind(dev.clone(), t)));
     }
     c.on_gesture = Some(Box::new(Message::Chart));
-    container(c.view(Length::Fill, h))
-        .id(HERO_CHART_ID)
-        .width(Length::Fill)
-        .into()
+    c
 }
 
 /// The sparkline strip: power vs limit, temperature, SM clock, fan. Clicking one

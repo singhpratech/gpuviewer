@@ -93,6 +93,24 @@ fn host_wide(e: &Event) -> bool {
     )
 }
 
+/// The least feed pane width (px) that holds "What happened" and the All/Warnings/Facts
+/// filter on one line: ~270 px of both plus the pane's padding (16 each side).
+pub const FEED_HEAD_WIDE_W: f32 = 310.0;
+
+/// The feed pane's width in layout px: the whole body when the drawer stacks its panes,
+/// else the third beside the processes ([`crate::view::procs::pane_width`]'s split).
+pub fn feed_width(app: &App) -> f32 {
+    let win_w = app.layout_width();
+    let collapsed =
+        crate::settings::rail_collapsed(app.settings.rail_collapsed, win_w, app.rail_narrow_open);
+    let procs = crate::view::procs::pane_width(win_w, collapsed);
+    if crate::view::dashboard::drawer_stacks(win_w, collapsed) {
+        procs
+    } else {
+        procs / 2.0
+    }
+}
+
 pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
     let pal = app.pal();
     let evs = events(app, replay_at);
@@ -111,21 +129,26 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         .on_press(Message::FeedFilter(f))
         .into()
     };
-    let head = row![
-        semi("What happened", 14.0, pal.text),
-        Space::new().width(Length::Fill),
-        container(
-            row![
-                seg("All", FeedFilter::All),
-                seg("Warnings", FeedFilter::Warnings),
-                seg("Facts", FeedFilter::Facts)
-            ]
-            .spacing(2)
-        )
-        .padding(2)
-        .style(pal.sunken()),
-    ]
-    .align_y(Alignment::Center);
+    let title = semi("What happened", 14.0, pal.text);
+    let segs = container(
+        row![
+            seg("All", FeedFilter::All),
+            seg("Warnings", FeedFilter::Warnings),
+            seg("Facts", FeedFilter::Facts)
+        ]
+        .spacing(2),
+    )
+    .padding(2)
+    .style(pal.sunken());
+    // Title and filter on one line in a wide pane; in a narrow one the filter goes under
+    // the title — beside it in a 230 px pane "Facts" was squeezed to 0 px.
+    let head: El<'a> = if feed_width(app) >= FEED_HEAD_WIDE_W {
+        row![title, Space::new().width(Length::Fill), segs]
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        column![title, segs].spacing(6).into()
+    };
     let mut list = column![].spacing(12);
     let focused = app.focus == Focus::Events;
     for e in evs.iter().take(MAX_EVENTS) {

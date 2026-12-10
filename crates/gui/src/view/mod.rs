@@ -567,10 +567,19 @@ pub fn rec_tooltip(tray_owns: bool, holder: Option<&str>) -> String {
     }
 }
 
-pub fn replay_bar(app: &App, at: u64) -> El<'_> {
+/// The least width (px) of the replay bar that holds the REPLAY pill, the clock, the
+/// recording span and all seven buttons on ONE line (~900 px of content at full label
+/// widths, plus the bar's own padding). Narrower, the buttons get a line of their own and
+/// wrap: on one line beside a 244 px rail at 1000 px, "event →" and "Back to live" were
+/// squeezed to 0 px wide — unreadable and unclickable.
+pub const REPLAY_BAR_ONE_LINE_W: f32 = 960.0;
+
+/// The replay bar for a moment `at`, laid out for a bar `width` px wide.
+pub fn replay_bar(app: &App, at: u64, width: f32) -> El<'_> {
     let pal = app.pal();
+    let one = iced::widget::text::Wrapping::None;
     let step = |label: &'static str, m: Message| -> El<'_> {
-        button(t(label, 12.0, pal.text))
+        button(t(label, 12.0, pal.text).wrapping(one))
             .padding([5, 10])
             .style(pal.ghost())
             .on_press(m)
@@ -581,35 +590,50 @@ pub fn replay_bar(app: &App, at: u64) -> El<'_> {
         .span
         .map(|(a, b)| format!("recording {} → {}", fmt::date_hm(a), fmt::date_hm(b)))
         .unwrap_or_else(|| "no recording".into());
-    container(
-        row![
-            pill(
-                mono_b("REPLAY", 12.0, pal.amber),
-                Pal::alpha(pal.amber, 0.14),
-                pal.amber,
-                None
-            ),
-            mono_b(fmt::day_clock(at), 15.0, pal.text),
-            t(span, 12.0, pal.muted),
-            Space::new().width(Length::Fill),
-            step("← event", Message::ReplayEvent(false)),
-            step("−1m", Message::ReplayStep(-60_000)),
-            step("−10s", Message::ReplayStep(-10_000)),
-            step("+10s", Message::ReplayStep(10_000)),
-            step("+1m", Message::ReplayStep(60_000)),
-            step("event →", Message::ReplayEvent(true)),
-            button(semi("Back to live", 13.0, pal.bg))
-                .padding([6, 12])
-                .style(pal.primary_btn())
-                .on_press(Message::Nav(Screen::Live)),
+    let when = row![
+        pill(
+            mono_b("REPLAY", 12.0, pal.amber).wrapping(one),
+            Pal::alpha(pal.amber, 0.14),
+            pal.amber,
+            None
+        ),
+        mono_b(fmt::day_clock(at), 15.0, pal.text).wrapping(one),
+        t(span, 12.0, pal.muted),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let buttons = row![
+        step("← event", Message::ReplayEvent(false)),
+        step("−1m", Message::ReplayStep(-60_000)),
+        step("−10s", Message::ReplayStep(-10_000)),
+        step("+10s", Message::ReplayStep(10_000)),
+        step("+1m", Message::ReplayStep(60_000)),
+        step("event →", Message::ReplayEvent(true)),
+        button(semi("Back to live", 13.0, pal.bg).wrapping(one))
+            .padding([6, 12])
+            .style(pal.primary_btn())
+            .on_press(Message::Nav(Screen::Live)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let body: El<'_> = if width >= REPLAY_BAR_ONE_LINE_W {
+        row![when, Space::new().width(Length::Fill), buttons]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        column![
+            when.wrap().vertical_spacing(6),
+            buttons.wrap().vertical_spacing(6),
         ]
         .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .padding([10, 14])
-    .width(Length::Fill)
-    .style(pal.banner(pal.amber, true))
-    .into()
+        .into()
+    };
+    container(body)
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(pal.banner(pal.amber, true))
+        .into()
 }
 
 #[cfg(test)]

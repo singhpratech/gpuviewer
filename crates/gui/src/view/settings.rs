@@ -56,24 +56,34 @@ fn seg<'a, T: PartialEq + Copy>(
                 .on_press(msg(v))
                 .into()
         }))
-        .spacing(2),
+        .spacing(2)
+        // Five scales do not fit a 320 px window on one line: the rest wrap below.
+        .wrap()
+        .vertical_spacing(2),
     )
     .padding(2)
     .style(pal.sunken())
     .into()
 }
 
+/// The least layout width (px) at which a setting keeps its title and its control side
+/// by side. Narrower, the control goes under the title: beside a 300 px control at
+/// 320 px the title column was 0–60 px wide, "preference." running past its edge.
+pub const SETTINGS_LINE_WIDE_W: f32 = 560.0;
+
 fn line<'a>(app: &'a App, title: &'static str, sub: String, control: El<'a>) -> El<'a> {
     let pal = app.pal();
-    row![
-        column![semi(title, 14.0, pal.text), t(sub, 12.0, pal.muted)]
-            .spacing(3)
-            .width(Length::Fill),
-        control
-    ]
-    .spacing(16)
-    .align_y(Alignment::Center)
-    .into()
+    let words = column![semi(title, 14.0, pal.text), t(sub, 12.0, pal.muted)]
+        .spacing(3)
+        .width(Length::Fill);
+    if app.layout_width() >= SETTINGS_LINE_WIDE_W {
+        row![words, control]
+            .spacing(16)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        column![words, control].spacing(8).into()
+    }
 }
 
 /// What "Keep recording in the tray" says, true to what is running — and whether to offer
