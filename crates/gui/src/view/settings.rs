@@ -96,6 +96,14 @@ pub fn tray_note(app: &App) -> (String, bool) {
         "Off"
     };
     if app.tray_owns_recording() {
+        // The setting says who SHOULD record; once the tray's recording is known to have
+        // ended (its stop mark, its lock found free), say so — never "records".
+        if let crate::app::RecStatus::Off(why) = &app.rec {
+            return (
+                format!("On, but nothing is recording this database now ({why})."),
+                false,
+            );
+        }
         return (
             "gpuviewer-tray records in the background; closing this window does not stop recording."
                 .into(),

@@ -349,7 +349,10 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   The header's recording pill derives from the db itself (fresh 10s rows within ~90s) plus
   the lock holder note: it credits `gpuviewer-tray` only when the note says so (a TUI that
   won the lock first is named, and the tray's child waits on the held lock); with
-  `--no-tray`, a child that lost the lock shows the holder as the recorder. The rail note
+  `--no-tray`, a child that lost the lock shows the holder as the recorder. Fresh rows never
+  outvote the tray's own stop: its `recording_stopped` on our stream (`App::tray_stop`), or
+  its instance lock probed FREE with a tray holder note, is "Not recording" at once (rows
+  that look fresh for ~90 s after a stop once kept "Recording · 1m kept"). The rail note
   (`view::dashboard::recording_note`) promises "keeps recording in the tray" only on both
   halves of the evidence: the tray LAUNCH (NotFound/Failed = "Not recording…"; before it
   answers, "Starting gpuviewer-tray…") and the db's `RecStatus` (a non-tray holder is

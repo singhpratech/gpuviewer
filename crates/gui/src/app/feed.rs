@@ -23,7 +23,17 @@ impl App {
                 return Task::batch(tasks);
             }
             Feed::Source(src) => {
+                let left_tray = matches!(
+                    self.live_source,
+                    Some(crate::livesource::LiveSource::Tray { .. })
+                ) && !matches!(src, crate::livesource::LiveSource::Tray { .. });
                 self.live_source = Some(src);
+                // The tray's stream ended (it quit, crashed, or dropped us): ask its lock
+                // now, not at the next 10 s poll, so a tray that is gone stops being
+                // credited with the recording at once.
+                if left_tray {
+                    self.probe_tray();
+                }
                 self.refresh_rec_status();
             }
             Feed::Started { pid } => {
@@ -50,12 +60,14 @@ impl App {
                 let rec = matches!(
                     e.kind,
                     K::RecordingStarted | K::RecordingStopped | K::RecordingDegraded
-                );
+                )
+                .then_some((e.kind, e.ts_ms));
                 self.model.fold_event(*e);
                 // The recording pill follows the recorder's own session marks at once
-                // (the database only shows a new session once its first bucket lands).
-                if rec {
-                    self.refresh_rec_status();
+                // (the database only shows a new session once its first bucket lands,
+                // and a stopped one keeps looking fresh for ~90 s).
+                if let Some((kind, ts)) = rec {
+                    self.on_recording_mark(kind, ts);
                 }
             }
             Feed::Line(Line::Ignored) => {}

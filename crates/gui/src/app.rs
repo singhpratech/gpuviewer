@@ -551,6 +551,10 @@ pub struct App {
     pub tray_lock: Option<PathBuf>,
     /// Whether a gpuviewer-tray runs, from the last probe of its lock.
     pub tray_state: Option<crate::trayctl::TrayState>,
+    /// The tray's recorder announced its stop (`recording_stopped` on the tray's own
+    /// stream): authoritative over the database's freshness window, until something newer
+    /// says a recorder runs again (see [`App::tray_stop_open`]).
+    pub tray_stop: Option<TrayStop>,
     /// The drawer pane the keyboard acts on.
     pub focus: Focus,
     /// The selected feed row (keyboard).
@@ -701,6 +705,7 @@ impl App {
             overview_rows: None,
             tray_lock: None,
             tray_state: None,
+            tray_stop: None,
             focus: Focus::Procs,
             sel_event: None,
             live_zoom: None,
@@ -731,22 +736,6 @@ impl App {
         Task::perform(
             procs::blocking(move || Ok(procs::launch_tray(bin, args, log))),
             |r| Message::TrayLaunched(r.unwrap_or_else(TrayLaunch::Failed)),
-        )
-    }
-
-    /// Re-probe whether a gpuviewer-tray runs (its instance lock is held).
-    pub fn probe_tray(&mut self) {
-        if let Some(l) = &self.tray_lock {
-            self.tray_state = Some(crate::trayctl::probe(l));
-        }
-    }
-
-    /// A tray is recording in the background although this window was told to record
-    /// itself: the settings text and the rail note must say so.
-    pub fn tray_running(&self) -> bool {
-        matches!(
-            self.tray_state,
-            Some(crate::trayctl::TrayState::Running { .. })
         )
     }
 
