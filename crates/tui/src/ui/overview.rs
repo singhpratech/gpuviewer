@@ -16,10 +16,8 @@
 //! bar only draws against a reported total (no fabricated scale); a device list longer
 //! than the screen scrolls with "+N more above/below" markers, never a silent cut.
 
-use gpuviewer_core::session::{
-    throttle_badge, HANG_DEVICE_UTIL_PCT, SPILLOVER_MAX_MEAN_UTIL_PCT, VRAM_PRESSURE_FRAC,
-};
-use gpuviewer_core::{fmt_bytes, DynamicSample, Event, EventKind, StaticInfo};
+use gpuviewer_core::session::{verdict, DeviceFacts, VerdictKind};
+use gpuviewer_core::{fmt_bytes, DynamicSample, Event, StaticInfo};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -32,10 +30,6 @@ use super::{fmt_clock, vendor_color};
 use crate::app::App;
 use crate::collector::Shared;
 
-/// How far back an inference event may sit and still explain the current reading. The
-/// longest-premised inference (HangSuspected) needs 600s of unbroken idleness, so a
-/// shorter window would expire its badge while the hang it narrates continues.
-const WHY_EVENT_WINDOW_MS: u64 = 600_000;
 /// Width of the text bars in the overview cards.
 const BAR_W: usize = 10;
 /// Inner width at which a card's metrics fit on one line; narrower terminals get two.
@@ -82,7 +76,7 @@ impl WhyBadge {
 /// * `throttle: None` means the source cannot observe throttling — it yields NO throttle
 ///   badge (unobservable is not "not throttling", and not "throttling" either).
 /// * A "likely" badge needs BOTH a narrated event for this device within
-///   [`WHY_EVENT_WINDOW_MS`] AND the premise still visible in `sample` (e.g. the link
+///   [`gpuviewer_core::session::WHY_EVENT_WINDOW_MS`] AND the premise still visible in `sample` (e.g. the link
 ///   still below its max generation) — a stale narration never labels a recovered device.
 /// * `low_power`: the collector has stretched its cadence because every device read idle
 ///   (a fact about the collector, not an inference about the workload).
@@ -94,62 +88,28 @@ pub(crate) fn why_badge(
     low_power: bool,
 ) -> Option<WhyBadge> {
     let s = sample?;
-
-    // The ranked text is shared with the GUI's card badge (`core::session`).
-    if let Some(text) = s.throttle.as_ref().and_then(throttle_badge) {
-        return Some(WhyBadge {
-            text,
-            kind: BadgeKind::Fact,
-        });
-    }
-
-    let since = now_ms.saturating_sub(WHY_EVENT_WINDOW_MS);
-    let narrated = |kind: EventKind| {
-        events
-            .iter()
-            .rev()
-            // Not take_while: collector-emitted events may land slightly out of order.
-            .any(|e| e.ts_ms >= since && e.kind == kind && e.device == info.id)
+    // The verdict (ranking, premises, event window) is shared with the GUI's card badge
+    // and banner: `core::session::why`.
+    let v = verdict(
+        s,
+        DeviceFacts {
+            id: &info.id,
+            pcie_max_gen: info.pcie_max_gen,
+            mem_total_bytes: info.mem_total_bytes,
+        },
+        events,
+        now_ms,
+        low_power,
+    )?;
+    let kind = match v.kind {
+        VerdictKind::Throttle => BadgeKind::Fact,
+        VerdictKind::IdleBackoff => BadgeKind::Idle,
+        _ => BadgeKind::Likely,
     };
-    let likely = |text: &str| {
-        Some(WhyBadge {
-            text: format!("{text} (likely)"),
-            kind: BadgeKind::Likely,
-        })
-    };
-    let util = s.util_pct;
-
-    // Each premise mirrors the event's own (see events.rs) and must still hold NOW.
-    if narrated(EventKind::HangSuspected) && util.is_some_and(|u| u <= HANG_DEVICE_UTIL_PCT) {
-        return likely("HANG suspected");
-    }
-    let below_max_gen = s
-        .pcie_gen
-        .zip(info.pcie_max_gen)
-        .is_some_and(|(g, max)| g < max);
-    if narrated(EventKind::PcieLinkDegraded) && below_max_gen {
-        return likely("PCIe below max gen");
-    }
-    let vram_high = s
-        .mem_used_bytes
-        .zip(info.mem_total_bytes.filter(|t| *t > 0))
-        .is_some_and(|(u, t)| u as f64 / t as f64 >= VRAM_PRESSURE_FRAC);
-    if narrated(EventKind::VramPressure) && vram_high {
-        return likely("VRAM pressure");
-    }
-    if narrated(EventKind::CpuSpillover)
-        && util.is_some_and(|u| f64::from(u) < SPILLOVER_MAX_MEAN_UTIL_PCT)
-    {
-        return likely("CPU-bound");
-    }
-
-    if low_power {
-        return Some(WhyBadge {
-            text: "IDLE — low-power cadence".into(),
-            kind: BadgeKind::Idle,
-        });
-    }
-    None
+    Some(WhyBadge {
+        text: v.badge,
+        kind,
+    })
 }
 
 /// [`why_badge`] for device `i` of the live state.

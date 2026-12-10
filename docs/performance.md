@@ -148,8 +148,8 @@ a tenth of the processes churning every 10 frames), measured 2026-12-10 at load 
 | consumer (release) | per 42 MB frame | memory |
 |---|---|---|
 | tray: status fold (`status::parse_line` skips the process arrays) | 20.8 ms | the line itself; viewer queues capped at 192 MiB each |
-| GUI: decode | p50 67 ms, p99 102 ms | |
-| GUI: fold (shared session ledger) | p50 43 ms, p99 85 ms; first frame 292 ms decode + fold | RSS 346 MiB after 120 frames |
+| GUI: decode | p50 67–105 ms, p99 102–135 ms (two runs) | |
+| GUI: fold (shared session ledger, per-process sparkline series kept) | p50 62 ms, p99 143 ms; first frame 292 ms decode + fold | RSS 391 MiB after 120 frames |
 
 Before the cycle-3 changes the same GUI run measured decode p50 680 ms / p99 1.7 s (a
 `serde_json::Value` tree, then `from_value`), fold p50 253 ms (the GUI's own ledger copy,
