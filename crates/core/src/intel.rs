@@ -743,6 +743,7 @@ impl GpuBackend for IntelBackend {
             // not the slot link — comparing against them would be a lie. Honest absence.
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         })
     }
 
@@ -872,6 +873,10 @@ impl GpuBackend for IntelBackend {
             rc6_pct,
             mig: None,
             nvlink: None,
+            encoder_sessions: None,
+            encoder_fps: None,
+            encoder_latency_us: None,
+            clocks_event: None,
             absence: None,
         };
         // Observed causes (absence.rs): what THIS tick saw, so the UI never names a
@@ -919,9 +924,9 @@ impl GpuBackend for IntelBackend {
         // the pids the WHOLE finished pass listed (all devices), never per device.
         #[cfg(target_os = "linux")]
         self.pids.begin_device(dev);
-        let (pci, dialect) = {
+        let (pci, dialect, integrated) = {
             let d = self.device(dev)?;
-            (d.id.0.clone(), d.dialect)
+            (d.id.0.clone(), d.dialect, d.integrated)
         };
         // This tick's scan from `refresh_dynamic` when there is one (privileged runs),
         // else a fresh walk. Either way ONE wall timestamp covers the whole scan (one
@@ -958,7 +963,7 @@ impl GpuBackend for IntelBackend {
                     _ => None,
                 },
             };
-            out.push(ProcessSample {
+            let mut p = ProcessSample {
                 pid,
                 name: comm_name(&self.root, pid),
                 kind: agg.kind(),
@@ -973,7 +978,14 @@ impl GpuBackend for IntelBackend {
                 host_mem_bytes: None,
                 enc_pct: None,
                 dec_pct: None,
-            });
+                gpu_sysmem_bytes: agg.sysmem_bytes(),
+                absence: None,
+            };
+            // An integrated GPU has no VRAM: its "—" says where the buffers are.
+            if p.mem_bytes.is_none() && integrated {
+                p.note_absent("mem_bytes", cause::INTEGRATED);
+            }
+            out.push(p);
         }
         // Drop watermarks for pids that vanished from this device (exited processes).
         self.last_render
@@ -992,6 +1004,7 @@ impl GpuBackend for IntelBackend {
                 p.cmdline = crate::proc_meta::cmdline_of(p.pid);
                 (p.user, p.start_ms) = self.pids.identity(p.pid);
                 (p.ppid, p.host_mem_bytes) = crate::proc_meta::host_of(p.pid);
+                crate::proc_meta::note_proc_absences(p);
             }
         }
 

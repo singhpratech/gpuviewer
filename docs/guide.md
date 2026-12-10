@@ -327,7 +327,9 @@ failed start; `gpuviewer config` prints the effective values and where each came
 — only those two lines change; comments and every other key stay as they were. The
 name column always shows, one chart panel always stays on, and a column still appears
 only where it can carry data (`gpu` in the all-GPUs list, `user`/`runtime` live,
-`host_mem`/`enc`/`dec` when the source reports them).
+`host_mem`/`enc`/`dec`/`gpu_sysmem` when the source reports them). `gpu_sysmem` is an
+integrated GPU's per-process memory in system RAM (Intel fdinfo `system0`, kernel 6.8+;
+xe `system` + `gtt`) — its own column, never counted as VRAM.
 
 **One file for both apps.** The desktop app keeps its settings in the same
 `config.toml`, as `gui_*` keys (`gui_theme`, `gui_interval_ms`, `gui_ui_scale`, …),

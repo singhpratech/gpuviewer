@@ -492,6 +492,41 @@
           ],
           "description": "Per-link NVLink up/down. null on boards without NVLink \u2014 never [] for 'none'. Additive (0.3.0)."
         },
+        "encoder_sessions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Active NVENC encoder sessions (NVML encoder stats). 0 is an observed 'none'; null where unexposed. Additive (0.3.1)."
+        },
+        "encoder_fps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Average fps across the active encoder sessions. null when no session runs (nothing to average \u2014 never 0). Additive (0.3.1)."
+        },
+        "encoder_latency_us": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Average encode latency across the active sessions, microseconds. null when no session runs. Additive (0.3.1)."
+        },
+        "clocks_event": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/clocksEventTime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Share of the last interval each clocks-event (throttle) reason held the clocks, from NVML's cumulative duration counters differenced between ticks. null on the first sample (cause first_sample) and where no counter is readable. Additive (0.3.1)."
+        },
         "absence": {
           "type": [
             "object",
@@ -661,6 +696,21 @@
           ],
           "minimum": 0,
           "description": "Per-process video decoder share, percent (NVML, Linux). Additive (0.3.0)."
+        },
+        "gpu_sysmem_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "GPU buffers this process holds in SYSTEM RAM (Intel fdinfo: i915 system0 6.8+, xe system + gtt). Never VRAM, never added to mem_bytes. null where the source has no such region. Additive (0.3.1)."
+        },
+        "absence": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Observed cause per null process column: field name -> cause code (open set: no_util_sample, first_sample, proc_unreadable, integrated, not_supported, query_failed, ...). Omitted when nothing was observed. Additive (0.3.1)."
         }
       }
     },
@@ -858,6 +908,139 @@
             "string",
             "null"
           ]
+        },
+        "limits": {
+          "$ref": "#/$defs/deviceLimits",
+          "description": "Once-read limits and thresholds: power-limit range, target / max-operating / critical / shutdown temperatures, top clocks, persistence and compute mode. Every member nullable. Additive (0.3.1)."
+        }
+      }
+    },
+    "deviceLimits": {
+      "type": "object",
+      "properties": {
+        "power_limit_default_mw": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "The board's default power limit, mW."
+        },
+        "power_limit_min_mw": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Lowest settable power limit, mW."
+        },
+        "power_limit_max_mw": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest settable power limit, mW."
+        },
+        "temp_target_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "NVIDIA GPU target temperature (GPS_CURR, else ACOUSTIC_CURR), \u00b0C."
+        },
+        "temp_max_op_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "NVIDIA max operating temperature (GPU_MAX), \u00b0C."
+        },
+        "temp_mem_max_op_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "NVIDIA memory max operating temperature (MEM_MAX), \u00b0C."
+        },
+        "temp_shutdown_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Hardware shutdown temperature: NVIDIA SHUTDOWN; amdgpu edge temp*_emergency, \u00b0C."
+        },
+        "temp_crit_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "amdgpu edge critical (temp*_crit) \u2014 neither the slowdown knee nor the shutdown point, \u00b0C."
+        },
+        "temp_junction_crit_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "amdgpu junction critical, \u00b0C."
+        },
+        "temp_junction_shutdown_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "amdgpu junction shutdown (emergency), \u00b0C."
+        },
+        "temp_mem_crit_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "amdgpu memory critical, \u00b0C."
+        },
+        "temp_mem_shutdown_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "amdgpu memory shutdown (emergency), \u00b0C."
+        },
+        "max_mem_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest memory clock, MHz."
+        },
+        "max_video_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest video-engine clock, MHz."
+        },
+        "persistence_mode": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "NVIDIA persistence mode (Linux)."
+        },
+        "compute_mode": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "NVIDIA compute mode: default, exclusive process, exclusive thread, prohibited."
+        },
+        "absence": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Observed cause per null limit: field name -> cause code."
         }
       }
     },
@@ -1155,6 +1338,56 @@
         },
         "active": {
           "type": "boolean"
+        }
+      }
+    },
+    "clocksEventTime": {
+      "type": "object",
+      "properties": {
+        "sw_power_cap_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "SW power cap share of the interval, %."
+        },
+        "sync_boost_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Sync boost share of the interval, %."
+        },
+        "sw_thermal_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "SW thermal slowdown share of the interval, %."
+        },
+        "hw_thermal_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "HW thermal slowdown share of the interval, %."
+        },
+        "hw_power_brake_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "HW power brake share of the interval, %."
         }
       }
     }

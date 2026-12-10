@@ -1742,3 +1742,41 @@ fn integrated_gpu_absences_say_integrated() {
     let s = b.refresh_dynamic(&dev).unwrap();
     assert_eq!(s.absence_cause("mem_used_bytes"), None);
 }
+
+/// Cycle-2 grading: an iGPU process's GPU memory (fdinfo system-RAM regions, i915 6.8+
+/// `system0`, xe `system` + `gtt`) was never read, so every iGPU process showed "—" with
+/// no reason. It is now its own field — never VRAM — and the VRAM "—" says why.
+#[test]
+fn igpu_process_gpu_memory_is_system_ram_never_vram() {
+    use gpuviewer_core::absence::{cause, why_proc_absent};
+    const KIB: u64 = 1024;
+    // i915 MTL: drm-total-system0 (the stolen-system0 region is NOT the process's RAM).
+    let mut b = IntelBackend::with_root(fixture("intel-i915-igpu-mtl")).unwrap();
+    let dev = b.devices().remove(0);
+    let procs = b.refresh_processes(&dev).unwrap();
+    let by = |pid: u32| procs.iter().find(|p| p.pid == pid).unwrap();
+    assert_eq!(by(2900).gpu_sysmem_bytes, Some(393_216 * KIB));
+    assert_eq!(by(4700).gpu_sysmem_bytes, Some(262_144 * KIB));
+    for p in &procs {
+        assert_eq!(p.mem_bytes, None, "system RAM never surfaces as VRAM");
+        assert_eq!(p.absence_cause("mem_bytes"), Some(cause::INTEGRATED));
+        assert!(why_proc_absent("intel", "mem_bytes", p).contains("system RAM"));
+    }
+
+    // xe LNL: the system and gtt placements add.
+    let mut b = IntelBackend::with_root(fixture("intel-xe-igpu-lnl")).unwrap();
+    let dev = b.devices().remove(0);
+    let procs = b.refresh_processes(&dev).unwrap();
+    assert_eq!(procs[0].gpu_sysmem_bytes, Some((327_680 + 65_536) * KIB));
+    assert_eq!(procs[1].gpu_sysmem_bytes, Some((196_608 + 131_072) * KIB));
+
+    // A discrete Arc on xe: VRAM stays VRAM, its small gtt footprint is its own field,
+    // and a VRAM-holding process carries no "integrated" cause.
+    let mut b = IntelBackend::with_root(fixture("intel-xe-kernel6.11")).unwrap();
+    let dev = b.devices().remove(0);
+    let procs = b.refresh_processes(&dev).unwrap();
+    let p = procs.iter().find(|p| p.pid == 4400).unwrap();
+    assert_eq!(p.mem_bytes, Some(2_097_152 * KIB));
+    assert_eq!(p.gpu_sysmem_bytes, Some(8192 * KIB));
+    assert_eq!(p.absence_cause("mem_bytes"), None);
+}

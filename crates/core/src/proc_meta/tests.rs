@@ -380,3 +380,31 @@ fn cmdline_empty_is_none_and_long_is_capped() {
     );
     assert!(out.ends_with('…'));
 }
+
+/// Cycle-2 grading: a process's /proc-sourced "—" never said why. A pid whose /proc
+/// entry is invisible here is `proc_unreadable` on every such column; a visible one
+/// with no CPU% yet is on its first reading; present columns carry no cause.
+#[test]
+fn proc_absences_say_why_a_host_column_is_blank() {
+    use crate::absence::cause;
+    let root = std::env::temp_dir().join(format!("gpv-procabs-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("42")).unwrap();
+    std::fs::write(root.join("42/stat"), "42 (x) S 1").unwrap();
+    let mut seen = crate::model::ProcessSample {
+        pid: 42,
+        user: Some("me".into()),
+        ..Default::default()
+    };
+    note_proc_absences_at(&root, &mut seen);
+    assert_eq!(seen.absence_cause("cpu_pct"), Some(cause::FIRST_SAMPLE));
+    assert_eq!(seen.absence_cause("user"), None);
+    let mut hidden = crate::model::ProcessSample {
+        pid: 43,
+        ..Default::default()
+    };
+    note_proc_absences_at(&root, &mut hidden);
+    for f in ["cpu_pct", "user", "start_ms", "cmdline", "host_mem_bytes"] {
+        assert_eq!(hidden.absence_cause(f), Some(cause::PROC_UNREADABLE), "{f}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}

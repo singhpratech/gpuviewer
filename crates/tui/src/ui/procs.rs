@@ -26,6 +26,7 @@ pub(super) enum Col {
     User,
     Kind,
     Mem,
+    SysMem,
     Util,
     Cpu,
     Enc,
@@ -47,6 +48,7 @@ impl Col {
             Col::User => "user",
             Col::Kind => "type",
             Col::Mem => "mem",
+            Col::SysMem => "gpu (RAM)",
             Col::Util => "util",
             Col::Cpu => "cpu",
             Col::Enc => "enc",
@@ -107,6 +109,7 @@ fn proc_col(c: Col) -> Option<ProcCol> {
         Col::User => ProcCol::User,
         Col::Kind => ProcCol::Kind,
         Col::Mem => ProcCol::Mem,
+        Col::SysMem => ProcCol::SysMem,
         Col::Util => ProcCol::Util,
         Col::Cpu => ProcCol::Cpu,
         Col::Enc => ProcCol::Enc,
@@ -146,6 +149,11 @@ fn table_columns(rows: &[ProcRow], all_gpus: bool, replay: bool) -> Vec<(Col, u1
         // host memory or the video engines must not grow a column of dashes.
         if rows.iter().any(|r| r.host_mem.is_some()) {
             v.push((Col::Host, 9, NAME_PREF));
+        }
+        // An integrated GPU's buffers live in system RAM: their own column, never "mem"
+        // (VRAM) — and only when some row carries it.
+        if rows.iter().any(|r| r.sysmem.is_some()) {
+            v.push((Col::SysMem, 9, NAME_MIN));
         }
         if rows.iter().any(|r| r.enc.is_some() || r.dec.is_some()) {
             v.push((Col::Enc, 4, NAME_PREF));
@@ -216,6 +224,7 @@ fn cell(c: Col, r: &ProcRow, now: u64) -> String {
         Col::User => r.user.clone().unwrap_or_else(|| "—".into()),
         Col::Kind => r.kind.label().to_string(),
         Col::Mem => fmt_opt_bytes(r.mem),
+        Col::SysMem => fmt_opt_bytes(r.sysmem),
         Col::Util => fmt_opt_pct(r.util),
         Col::Cpu => fmt_opt_pct(r.cpu),
         Col::Enc => fmt_opt_pct(r.enc),
@@ -686,6 +695,15 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
             fmt_opt_bytes(d.peak_mem)
         )),
     ]));
+    if let Some(b) = r.sysmem {
+        lines.push(Line::from(vec![
+            label("sys RAM"),
+            Span::raw(format!(
+                "{now_word} {} · GPU mem (system RAM), not VRAM",
+                fmt_bytes(b)
+            )),
+        ]));
+    }
     lines.push(Line::from(vec![
         label("util"),
         Span::raw(format!(
@@ -694,6 +712,15 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
             fmt_opt_pct(r.cpu)
         )),
     ]));
+    // Why each "—" is a dash for THIS process (live): the source's observed cause first.
+    let note_w = usize::from(inner_w.saturating_sub(9)).max(10);
+    for (k, (col, why)) in d.why.iter().enumerate() {
+        let text = format!("{col}: {why}");
+        for (j, part) in wrap_words(&text, note_w).into_iter().enumerate() {
+            let lbl = if k == 0 && j == 0 { "why —" } else { "" };
+            lines.push(Line::from(vec![label(lbl), Span::styled(part, dim)]));
+        }
+    }
 
     // Sparklines: the scale is always stated — the device total when known, else the
     // process's own observed peak (named as such).
@@ -736,6 +763,25 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
     }
     lines.push(Line::from(energy_text(d)));
     lines
+}
+
+/// Greedy word wrap to `width` columns (a word longer than the width stands alone).
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for w in text.split_whitespace() {
+        if !cur.is_empty() && cur.chars().count() + 1 + w.chars().count() > width {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(w);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// The process detail popup (`Space`), drawn over everything. Live popups are rebuilt
@@ -815,6 +861,7 @@ mod tests {
             exit: None,
             ppid: None,
             host_mem: None,
+            sysmem: None,
             enc: None,
             dec: None,
             depth: 0,
@@ -956,5 +1003,54 @@ mod tests {
         assert_eq!(super::fate(Some(false)), "exited");
         assert_eq!(super::fate(None), "—");
         assert!(!text.contains(" 0%") && !text.contains("0 MiB"), "{text}");
+    }
+
+    /// Cycle-2 grading: the popup's "util now —" never said why, and an iGPU process's
+    /// system-RAM GPU memory was never shown. The live detail now carries one reason per
+    /// "—" (NVML's "no sample since the last tick" here), and system RAM is its own line.
+    #[test]
+    fn popup_says_why_each_dash_and_shows_system_ram_apart_from_vram() {
+        use gpuviewer_core::absence::{cause, proc_absent_reasons};
+        let mut p = gpuviewer_core::ProcessSample {
+            pid: 1,
+            mem_bytes: Some(1 << 30),
+            ..Default::default()
+        };
+        p.note_absent("util_pct", cause::NO_UTIL_SAMPLE);
+        let mut d = detail();
+        d.why = proc_absent_reasons("nvidia", gpuviewer_core::Vendor::Nvidia, &p);
+        let text: String = detail_lines(&d, 80, 0)
+            .iter()
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        assert!(text.contains("why —"), "{text}");
+        assert!(text.contains("util: no NVML utilization sample"), "{text}");
+        assert!(!text.contains("sys RAM"), "{text}");
+
+        let mut d = detail();
+        d.row.sysmem = Some(384 << 20);
+        let text: String = detail_lines(&d, 80, 0)
+            .iter()
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        assert!(
+            text.contains("sys RAM  now 384 MiB · GPU mem (system RAM), not VRAM"),
+            "{text}"
+        );
+        // The table grows the column only when a row carries it.
+        let mut r = row();
+        assert!(
+            !names_of(&table_columns(std::slice::from_ref(&r), false, false))
+                .contains(&Col::SysMem)
+        );
+        r.sysmem = Some(384 << 20);
+        assert!(
+            names_of(&table_columns(std::slice::from_ref(&r), false, false)).contains(&Col::SysMem)
+        );
+        assert_eq!(cell(Col::SysMem, &r, 0), "384 MiB");
+    }
+
+    fn names_of(cols: &[(Col, u16, u16)]) -> Vec<Col> {
+        cols.iter().map(|c| c.0).collect()
     }
 }

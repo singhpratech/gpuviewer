@@ -130,7 +130,8 @@ pub fn view(app: &App) -> El<'_> {
                 .map(|(_, at)| format!("at {}", fmt::clock(at)))
                 .unwrap_or_else(|| "not attributed".into()),
             pal.vram,
-            "The driver does not attribute memory to this process here.",
+            r.why_of("vram")
+                .unwrap_or("The driver does not attribute memory to this process here."),
             pal,
         ),
         tile(
@@ -138,7 +139,8 @@ pub fn view(app: &App) -> El<'_> {
             r.mean_util.map(|u| fmt::pct(u as f32)),
             "per-process, over the run".into(),
             pal.util,
-            "No per-process utilization was reported for this process.",
+            r.why_of("util")
+                .unwrap_or("No per-process utilization was reported for this process."),
             pal,
         ),
         tile(
@@ -198,6 +200,18 @@ pub fn view(app: &App) -> El<'_> {
             pal,
         ),
     ];
+    let mut tiles = tiles;
+    if let Some(b) = r.sysmem {
+        // An integrated GPU's buffers: system RAM, never counted as VRAM.
+        tiles.push(tile(
+            "GPU mem (system RAM)",
+            Some(units.bytes(b)),
+            "last observed · not VRAM".into(),
+            pal.vram,
+            "",
+            pal,
+        ));
+    }
     let tiles = grid(tiles)
         .fluid(200)
         .spacing(10)

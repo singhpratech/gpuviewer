@@ -707,8 +707,8 @@ not a `default-members` entry (so bare `cargo run -- …` still means `gpuviewer
 builds don't compile it) — a bare `cargo test` silently skips the tray's and GUI's tests (the
 GUI likewise is a member, not a default member). The workflow sets
 `ICED_TEST_BACKEND=tiny-skia` and installs no apt packages. The Linux leg enforces a
-lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 47,
-intel_fixtures 60, nvml_stub_loader 5, registry_dedupe 7, enumerated via `cargo test --test
+lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 49,
+intel_fixtures 61, nvml_stub_loader 5, registry_dedupe 7, enumerated via `cargo test --test
 <t> -- --list`), a floor for every other target too (core lib 248, history lib 61,
 hostile_gpvr 4, tui bin 233, ndjson_contract 5, launch_artifacts 26, packaging 16, ipc 11,
 db_growth 1, real_enospc 1, gui no_display 2),

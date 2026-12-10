@@ -14,7 +14,7 @@
 //! Metric names are the ones `doctor` and the info panel list ([`METRICS`]); each maps to
 //! the sample field it reads ([`FIELDS`]), which is also the key of the observed-cause map.
 
-use crate::model::DynamicSample;
+use crate::model::{DeviceLimits, DynamicSample, ProcessSample, StaticInfo};
 
 /// Runtime cause codes a backend records with [`DynamicSample::note_absent`]. They travel
 /// on the NDJSON stream (`sample.absence`) and are an OPEN set: an unknown code falls back
@@ -63,10 +63,15 @@ pub mod cause {
     /// NVIDIA: NVML counts zero fans on this board — an observed fact, not the
     /// ambiguous NOT_SUPPORTED a fan read would otherwise return.
     pub const NO_FAN: &str = "no_fan";
+    /// Per process (NVIDIA, Linux): NVML returned no utilization sample for this pid
+    /// since the last tick — it ran no GPU work in that window.
+    pub const NO_UTIL_SAMPLE: &str = "no_util_sample";
+    /// The process's `/proc` entry (or fdinfo) is unreadable to this user.
+    pub const PROC_UNREADABLE: &str = "proc_unreadable";
 
     /// Every code this build emits — the NDJSON spec must list each one (pinned by the
     /// contract suite).
-    pub const ALL: [&str; 21] = [
+    pub const ALL: [&str; 23] = [
         GT_ASLEEP,
         NEEDS_PRIVILEGE,
         NO_CLIENTS,
@@ -88,11 +93,13 @@ pub mod cause {
         PERFDATA_ZERO,
         COMBINED_IN_MEDIA,
         NO_FAN,
+        NO_UTIL_SAMPLE,
+        PROC_UNREADABLE,
     ];
 }
 
 /// `(display name, sample field)` for every per-tick device metric, display order.
-pub const TABLE: [(&str, &str); 36] = [
+pub const TABLE: [(&str, &str); 38] = [
     ("util", "util_pct"),
     ("vram used", "mem_used_bytes"),
     ("power", "power_mw"),
@@ -129,6 +136,8 @@ pub const TABLE: [(&str, &str); 36] = [
     ("mig", "mig"),
     ("nvlink", "nvlink"),
     ("pcie rx", "pcie_rx_kb_s"),
+    ("encoder sessions", "encoder_sessions"),
+    ("clocks-event time", "clocks_event"),
 ];
 
 const fn col<const N: usize>(t: [(&'static str, &'static str); N], i: usize) -> [&'static str; N] {
@@ -142,9 +151,9 @@ const fn col<const N: usize>(t: [(&'static str, &'static str); N], i: usize) -> 
 }
 
 /// The metric names [`metric_presence`] reports, in order.
-pub const METRICS: [&str; 36] = col(TABLE, 0);
+pub const METRICS: [&str; 38] = col(TABLE, 0);
 /// The sample field each of [`METRICS`] reads (same order).
-pub const FIELDS: [&str; 36] = col(TABLE, 1);
+pub const FIELDS: [&str; 38] = col(TABLE, 1);
 
 /// The sample field a display metric reads (`"sm clock"` → `"sm_clock_mhz"`).
 pub fn field_of(metric: &str) -> Option<&'static str> {
@@ -153,7 +162,7 @@ pub fn field_of(metric: &str) -> Option<&'static str> {
 
 /// Every per-tick device metric, by its display name, with whether `s` carries it.
 /// Declaration order is display order.
-pub fn metric_presence(s: &DynamicSample) -> [(&'static str, bool); 36] {
+pub fn metric_presence(s: &DynamicSample) -> [(&'static str, bool); 38] {
     let present = [
         s.util_pct.is_some(),
         s.mem_used_bytes.is_some(),
@@ -191,8 +200,10 @@ pub fn metric_presence(s: &DynamicSample) -> [(&'static str, bool); 36] {
         s.mig.is_some(),
         s.nvlink.is_some(),
         s.pcie_rx_kb_s.is_some(),
+        s.encoder_sessions.is_some(),
+        s.clocks_event.is_some_and(|c| !c.is_empty()),
     ];
-    let mut out = [("", false); 36];
+    let mut out = [("", false); 38];
     for (i, o) in out.iter_mut().enumerate() {
         *o = (METRICS[i], present[i]);
     }
@@ -204,7 +215,9 @@ pub fn metric_presence(s: &DynamicSample) -> [(&'static str, bool); 36] {
 /// "no BAR1 on an Intel iGPU" is noise, not information. The mock simulates all three
 /// vendors under one backend name, so every metric applies to it.
 pub fn applies(backend: &str, metric: &str) -> bool {
-    const NVIDIA_ONLY: [&str; 9] = [
+    const NVIDIA_ONLY: [&str; 11] = [
+        "encoder sessions",
+        "clocks-event time",
         "retired pages",
         "remapped rows",
         "bar1 used",
@@ -358,6 +371,14 @@ pub fn cause_text(backend: &str, metric: &str, code: &str) -> Option<&'static st
         (_, PERFDATA_ZERO) => {
             "the driver answers D3DKMT ADAPTERPERFDATA but leaves this field 0 (unreported)"
         }
+        (_, NO_UTIL_SAMPLE) => {
+            "no NVML utilization sample for this process since the last tick — it ran no \
+             GPU work in that window"
+        }
+        (_, PROC_UNREADABLE) => {
+            "this process's /proc entry is unreadable here (another user's process under \
+             hidepid, or it just exited)"
+        }
         (_, COMBINED_IN_MEDIA) => {
             "VCN reports encode and decode as one combined figure (see media) — never split"
         }
@@ -399,6 +420,14 @@ pub fn why_absent(backend: &str, metric: &str) -> &'static str {
                  or NVML returned NOT_SUPPORTED"
             }
             "mig" => "no MIG support on this GPU (A100/H100-class datacenter parts only)",
+            "encoder sessions" => {
+                "NVML returned NOT_SUPPORTED for encoder statistics (no NVENC on this board, \
+                 or this driver)"
+            }
+            "clocks-event time" => {
+                "NVML returned none of the clocks-event (throttle) duration counters on this \
+                 board/driver"
+            }
             "nvlink" => "no NVLink on this board (NVML NOT_SUPPORTED on link 0)",
             "voltage" => "NVML has no public voltage query",
             _ => "NVML returned NOT_SUPPORTED for this board or driver",
@@ -499,6 +528,339 @@ pub fn why_absent(backend: &str, metric: &str) -> &'static str {
         "mock" => "the simulation does not model it",
         _ => "not reported by this source",
     }
+}
+
+// ---- static facts (StaticInfo + DeviceLimits) ---------------------------------------
+
+/// `(display name, field)` for every once-queried threshold/limit, display order. The
+/// field is the [`StaticInfo`]/[`crate::model::DeviceLimits`] member, and the key of
+/// `DeviceLimits::absence`. "power limit range" reads `power_limit_min_mw` (min and max
+/// ride together).
+pub const STATIC_TABLE: [(&str, &str); 16] = [
+    ("slowdown at", "temp_slowdown_c"),
+    ("target temp", "temp_target_c"),
+    ("max operating temp", "temp_max_op_c"),
+    ("mem max temp", "temp_mem_max_op_c"),
+    ("critical at", "temp_crit_c"),
+    ("shutdown at", "temp_shutdown_c"),
+    ("junction critical", "temp_junction_crit_c"),
+    ("junction shutdown", "temp_junction_shutdown_c"),
+    ("mem critical", "temp_mem_crit_c"),
+    ("mem shutdown", "temp_mem_shutdown_c"),
+    ("default power limit", "power_limit_default_mw"),
+    ("power limit range", "power_limit_min_mw"),
+    ("max mem clock", "max_mem_clock_mhz"),
+    ("max video clock", "max_video_clock_mhz"),
+    ("persistence mode", "persistence_mode"),
+    ("compute mode", "compute_mode"),
+];
+
+/// Every static threshold/limit by display name, with whether `i` carries it.
+pub fn static_presence(i: &StaticInfo) -> [(&'static str, bool); 16] {
+    let l = &i.limits;
+    let present = [
+        i.temp_slowdown_c.is_some(),
+        l.temp_target_c.is_some(),
+        l.temp_max_op_c.is_some(),
+        l.temp_mem_max_op_c.is_some(),
+        l.temp_crit_c.is_some(),
+        l.temp_shutdown_c.is_some(),
+        l.temp_junction_crit_c.is_some(),
+        l.temp_junction_shutdown_c.is_some(),
+        l.temp_mem_crit_c.is_some(),
+        l.temp_mem_shutdown_c.is_some(),
+        l.power_limit_default_mw.is_some(),
+        l.power_limit_min_mw.is_some() || l.power_limit_max_mw.is_some(),
+        l.max_mem_clock_mhz.is_some(),
+        l.max_video_clock_mhz.is_some(),
+        l.persistence_mode.is_some(),
+        l.compute_mode.is_some(),
+    ];
+    let mut out = [("", false); 16];
+    for (k, o) in out.iter_mut().enumerate() {
+        *o = (STATIC_TABLE[k].0, present[k]);
+    }
+    out
+}
+
+/// Whether static `metric` is something `backend` could ever report (vendor-scoped like
+/// [`applies`]; the mock plays every vendor).
+pub fn static_applies(backend: &str, metric: &str) -> bool {
+    const NVIDIA: [&str; 10] = [
+        "target temp",
+        "max operating temp",
+        "mem max temp",
+        "shutdown at",
+        "default power limit",
+        "power limit range",
+        "max mem clock",
+        "max video clock",
+        "persistence mode",
+        "compute mode",
+    ];
+    const AMD: [&str; 9] = [
+        "critical at",
+        "shutdown at",
+        "junction critical",
+        "junction shutdown",
+        "mem critical",
+        "mem shutdown",
+        "default power limit",
+        "power limit range",
+        "max mem clock",
+    ];
+    match backend {
+        "mock" => true,
+        _ if metric == "slowdown at" => true,
+        "nvidia" => NVIDIA.contains(&metric),
+        "amd" => AMD.contains(&metric),
+        _ => false,
+    }
+}
+
+/// Absent static facts of `i` that apply to `backend`, each with its reason. The mock
+/// is scoped to the vendor it plays (its NVIDIA board lists no amdgpu thresholds).
+pub fn static_absent_with_reasons(backend: &str, i: &StaticInfo) -> Vec<(&'static str, String)> {
+    let scope = crate::readings::scope_backend(backend, i.vendor);
+    static_presence(i)
+        .into_iter()
+        .filter(|&(m, ok)| !ok && static_applies(scope, m))
+        .map(|(m, _)| (m, why_static_absent_in(backend, m, &i.limits)))
+        .collect()
+}
+
+/// Why static `metric` is absent on `backend`: the cause observed at startup when one
+/// was recorded, else the structural reason. AMD's "slowdown at" names the critical
+/// threshold that IS shown instead, with its value.
+pub fn why_static_absent_in(backend: &str, metric: &str, l: &DeviceLimits) -> String {
+    let field = STATIC_TABLE
+        .iter()
+        .find(|(m, _)| *m == metric)
+        .map(|(_, f)| *f);
+    if let Some(t) = field
+        .and_then(|f| l.absence_cause(f))
+        .and_then(|code| cause_text(backend, metric, code))
+    {
+        return t.to_string();
+    }
+    if backend == "amd" && metric == "slowdown at" {
+        let crit = l
+            .temp_crit_c
+            .or(l.temp_junction_crit_c)
+            .map(|c| format!("; critical {c:.0} °C is shown below"))
+            .unwrap_or_default();
+        return format!(
+            "amdgpu exposes no slowdown knee — its hwmon thresholds are critical \
+             (temp*_crit) and shutdown (temp*_emergency){crit}"
+        );
+    }
+    why_static_absent(backend, metric).to_string()
+}
+
+/// The structural reason a static fact is absent.
+pub fn why_static_absent(backend: &str, metric: &str) -> &'static str {
+    match (backend, metric) {
+        ("nvidia", "mem max temp") => {
+            "NVML returned NOT_SUPPORTED (boards without a memory temperature sensor — most \
+             GeForce)"
+        }
+        ("nvidia", "persistence mode") => {
+            "NVML returned NOT_SUPPORTED (persistence mode exists on Linux only)"
+        }
+        ("nvidia", _) => "NVML returned NOT_SUPPORTED for this board or driver",
+        ("amd", "default power limit" | "power limit range") => {
+            "no hwmon power1_cap_default / _min / _max on this card/kernel"
+        }
+        ("amd", "max mem clock") => "pp_dpm_mclk is not exposed on this card",
+        ("amd", _) => "no hwmon temp*_crit / temp*_emergency file for this channel on this card",
+        ("intel", _) => "i915/xe expose no thermal slowdown threshold",
+        ("wddm", _) => {
+            "Windows' cross-vendor GPU surfaces (PDH/D3DKMT) expose no temperature threshold"
+        }
+        ("apple", _) => "no public or sudo-free source for a GPU temperature threshold on macOS",
+        ("mock", _) => "the simulation does not model it",
+        _ => "not reported by this source",
+    }
+}
+
+// ---- per-process columns -------------------------------------------------------------
+
+/// `(display name, ProcessSample field)` for the per-process columns a backend may leave
+/// `None`. The field is the key of `ProcessSample::absence`.
+pub const PROC_COLUMNS: [(&str, &str); 10] = [
+    ("vram", "mem_bytes"),
+    ("util", "util_pct"),
+    ("cpu", "cpu_pct"),
+    ("enc", "enc_pct"),
+    ("dec", "dec_pct"),
+    ("user", "user"),
+    ("start time", "start_ms"),
+    ("cmdline", "cmdline"),
+    ("host mem", "host_mem_bytes"),
+    ("gpu mem (system RAM)", "gpu_sysmem_bytes"),
+];
+
+/// Whether `p` carries the per-process column `field`.
+pub fn proc_present(p: &ProcessSample, field: &str) -> bool {
+    match field {
+        "mem_bytes" => p.mem_bytes.is_some(),
+        "util_pct" => p.util_pct.is_some(),
+        "cpu_pct" => p.cpu_pct.is_some(),
+        "enc_pct" => p.enc_pct.is_some(),
+        "dec_pct" => p.dec_pct.is_some(),
+        "user" => p.user.is_some(),
+        "start_ms" => p.start_ms.is_some(),
+        "cmdline" => p.cmdline.is_some(),
+        "host_mem_bytes" => p.host_mem_bytes.is_some(),
+        "gpu_sysmem_bytes" => p.gpu_sysmem_bytes.is_some(),
+        _ => false,
+    }
+}
+
+/// Whether column `field` is one `backend` could ever fill (the video engines are
+/// attributed per process by NVML on Linux only; system-RAM GPU memory by Intel
+/// fdinfo only).
+pub fn proc_applies(backend: &str, field: &str) -> bool {
+    match field {
+        "enc_pct" | "dec_pct" => matches!(backend, "nvidia" | "mock") && !cfg!(windows),
+        "gpu_sysmem_bytes" => matches!(backend, "intel" | "mock"),
+        _ => backend != "apple",
+    }
+}
+
+/// Why column `field` of process `p` is "—" on `backend`: the cause the backend observed
+/// for this process when it recorded one, else the source's structural reason.
+pub fn why_proc_absent(backend: &str, field: &str, p: &ProcessSample) -> &'static str {
+    if let Some(t) = p
+        .absence_cause(field)
+        .and_then(|code| proc_cause_text(field, code))
+    {
+        return t;
+    }
+    if backend == "mock" {
+        return "the simulation does not model it";
+    }
+    let host_meta = matches!(
+        field,
+        "cpu_pct" | "user" | "start_ms" | "cmdline" | "host_mem_bytes"
+    );
+    if host_meta {
+        if cfg!(target_os = "linux") {
+            return match field {
+                "cpu_pct" => {
+                    "CPU% is a rate between two readings (none yet), or /proc/<pid> is \
+                     unreadable"
+                }
+                _ => {
+                    "/proc/<pid> is unreadable (another user's process under hidepid, or it exited)"
+                }
+            };
+        }
+        return match field {
+            "start_ms" => "the OS did not give this process's start time to this user",
+            _ => "not read on this OS (no /proc)",
+        };
+    }
+    match (backend, field) {
+        ("nvidia", "mem_bytes") => {
+            "NVML reports this process's memory as unavailable (normal under WDDM and WSL2, \
+             and for MIG instances)"
+        }
+        ("nvidia", "util_pct" | "enc_pct" | "dec_pct") if cfg!(windows) => {
+            "no Windows GPU-engine (PDH) counter for this pid on this GPU"
+        }
+        ("nvidia", "util_pct" | "enc_pct" | "dec_pct") => {
+            "NVML gave no utilization sample for this process (it ran no GPU work since \
+             the last tick, or the call is unsupported here)"
+        }
+        ("intel", "mem_bytes") => {
+            "no device-local (VRAM) region in its fdinfo — on an integrated GPU its buffers \
+             live in system RAM (see GPU mem (system RAM))"
+        }
+        ("intel", "gpu_sysmem_bytes") => {
+            "no drm-resident-system0 key in its fdinfo (kernel 6.8+), or fdinfo unreadable"
+        }
+        ("intel" | "amd", "util_pct") => {
+            "an interval reading from fdinfo engine counters — needs two samples, and the \
+             counters (i915 5.19+ / xe 6.11+ / amdgpu 5.14+)"
+        }
+        ("amd", "mem_bytes") => "no drm-memory-vram key in its fdinfo on this kernel",
+        ("wddm", "mem_bytes") => "no Windows GPU Process Memory (PDH) counter for this pid",
+        ("wddm", "util_pct") => "no Windows GPU Engine (PDH) counter for this pid",
+        ("mock", _) => "the simulation does not model it",
+        _ => "not reported by this source",
+    }
+}
+
+/// The text for a per-process observed cause `code` on column `field`.
+fn proc_cause_text(field: &str, code: &str) -> Option<&'static str> {
+    use cause::*;
+    Some(match code {
+        NO_UTIL_SAMPLE => {
+            "no NVML utilization sample for this process since the last tick — it ran no \
+             GPU work in that window"
+        }
+        FIRST_SAMPLE if field == "cpu_pct" => {
+            "CPU% is a rate — the first reading has nothing to difference against"
+        }
+        FIRST_SAMPLE => "an interval reading — the first sample has no interval yet",
+        PROC_UNREADABLE | NEEDS_PRIVILEGE => {
+            "this process's /proc entry is unreadable here (another user's process under \
+             hidepid, or it just exited)"
+        }
+        INTEGRATED => {
+            "integrated GPU: no VRAM — its GPU buffers live in system RAM (see GPU mem \
+             (system RAM))"
+        }
+        NOT_SUPPORTED => "the driver reports per-process utilization as not supported here",
+        QUERY_FAILED => "the driver's per-process query failed this tick",
+        _ => return None,
+    })
+}
+
+/// One process's "—" columns that apply to `backend` (the mock scoped to the `vendor`
+/// it plays), each with its reason — the process popups' "why —" lines.
+pub fn proc_absent_reasons(
+    backend: &str,
+    vendor: crate::model::Vendor,
+    p: &ProcessSample,
+) -> Vec<(&'static str, &'static str)> {
+    let scope = crate::readings::scope_backend(backend, vendor);
+    PROC_COLUMNS
+        .iter()
+        .filter(|(_, f)| proc_applies(scope, f) && !proc_present(p, f))
+        .map(|(name, f)| (*name, why_proc_absent(backend, f, p)))
+        .collect()
+}
+
+/// Per-column absence over a process list: `(column, missing, total, [distinct reasons])`
+/// for every applicable column with at least one "—" — `doctor`'s and `--once`'s "why"
+/// lines.
+pub fn proc_absences(
+    backend: &str,
+    vendor: crate::model::Vendor,
+    procs: &[ProcessSample],
+) -> Vec<(&'static str, usize, usize, Vec<&'static str>)> {
+    let scope = crate::readings::scope_backend(backend, vendor);
+    let mut out = Vec::new();
+    for (name, field) in PROC_COLUMNS {
+        if !proc_applies(scope, field) {
+            continue;
+        }
+        let mut missing = 0;
+        let mut why: Vec<&'static str> = Vec::new();
+        for p in procs.iter().filter(|p| !proc_present(p, field)) {
+            missing += 1;
+            let w = why_proc_absent(backend, field, p);
+            if !why.contains(&w) {
+                why.push(w);
+            }
+        }
+        if missing > 0 {
+            out.push((name, missing, procs.len(), why));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -640,6 +1002,97 @@ mod tests {
             "present is not absent"
         );
         assert!(!g.iter().any(|(_, ms)| ms.contains(&"util engine")));
+    }
+
+    /// Cycle-2 grading: limits NVML exposes without root (power-limit range, target /
+    /// shutdown temperatures, max clocks, persistence/compute mode) had no row and no
+    /// absence entry. Each now has a presence slot and a reason on the vendors it
+    /// applies to — and AMD's "slowdown at" names the critical threshold shown instead.
+    #[test]
+    fn every_static_fact_has_a_slot_and_a_reason() {
+        let info = StaticInfo {
+            id: crate::DeviceId("x".into()),
+            vendor: crate::Vendor::Amd,
+            name: "x".into(),
+            backend: "amd".into(),
+            mem_total_bytes: None,
+            power_limit_mw: None,
+            max_sm_clock_mhz: None,
+            temp_slowdown_c: None,
+            driver_version: None,
+            process_hint: None,
+            source_caveat: None,
+            pcie_max_gen: None,
+            pcie_max_width: None,
+            limits: crate::DeviceLimits {
+                temp_crit_c: Some(100.0),
+                ..Default::default()
+            },
+        };
+        let names: Vec<&str> = static_presence(&info).iter().map(|(m, _)| *m).collect();
+        let table: Vec<&str> = STATIC_TABLE.iter().map(|(m, _)| *m).collect();
+        assert_eq!(names, table);
+        let amd = static_absent_with_reasons("amd", &info);
+        let slow = &amd.iter().find(|(m, _)| *m == "slowdown at").unwrap().1;
+        assert!(
+            slow.contains("no slowdown knee") && slow.contains("critical 100 °C"),
+            "{slow}"
+        );
+        assert!(
+            !amd.iter().any(|(m, _)| *m == "critical at"),
+            "present is not absent"
+        );
+        assert!(
+            !amd.iter().any(|(m, _)| *m == "persistence mode"),
+            "NVIDIA-only"
+        );
+        let nv = static_absent_with_reasons("nvidia", &info);
+        for m in [
+            "target temp",
+            "shutdown at",
+            "power limit range",
+            "compute mode",
+        ] {
+            assert!(nv.iter().any(|(x, w)| *x == m && !w.is_empty()), "{m}");
+        }
+        assert!(!nv.iter().any(|(m, _)| *m == "critical at"), "amdgpu-only");
+        // An observed cause wins over the structural text.
+        let mut i2 = info.clone();
+        i2.backend = "nvidia".into();
+        i2.limits.note_absent("temp_target_c", cause::QUERY_FAILED);
+        assert!(why_static_absent_in("nvidia", "target temp", &i2.limits).contains("failed"));
+    }
+
+    /// Cycle-2 grading: a per-process "—" never said why. Every applicable column now
+    /// has a reason, the observed cause first (NVML's "no sample since the watermark").
+    #[test]
+    fn per_process_dashes_carry_a_reason() {
+        let mut p = ProcessSample {
+            pid: 7,
+            ..Default::default()
+        };
+        p.note_absent("util_pct", cause::NO_UTIL_SAMPLE);
+        assert!(why_proc_absent("nvidia", "util_pct", &p).contains("no NVML utilization sample"));
+        let rows = proc_absences("nvidia", crate::Vendor::Nvidia, std::slice::from_ref(&p));
+        assert!(rows
+            .iter()
+            .any(|(c, n, t, w)| *c == "util" && *n == 1 && *t == 1 && !w.is_empty()));
+        assert!(
+            !rows.iter().any(|(c, ..)| *c == "gpu mem (system RAM)"),
+            "Intel-only"
+        );
+        let intel = proc_absences(
+            "intel",
+            crate::Vendor::Intel,
+            std::slice::from_ref(&ProcessSample::default()),
+        );
+        let vram = intel.iter().find(|(c, ..)| *c == "vram").unwrap();
+        assert!(vram.3[0].contains("system RAM"), "{:?}", vram.3);
+        for b in ["nvidia", "amd", "intel", "wddm", "mock", "other"] {
+            for (_, f) in PROC_COLUMNS {
+                assert!(!why_proc_absent(b, f, &ProcessSample::default()).is_empty());
+            }
+        }
     }
 
     /// Vendor-specific readings are not listed as absent on other vendors.

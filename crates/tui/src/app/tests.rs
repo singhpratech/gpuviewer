@@ -149,6 +149,8 @@ fn ghost_proc() -> ProcessSample {
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        gpu_sysmem_bytes: None,
+        absence: None,
     }
 }
 
@@ -224,6 +226,7 @@ fn viewer_over(path: &PathBuf, dev: &DeviceId) -> App {
         source_caveat: None,
         pcie_max_gen: None,
         pcie_max_width: None,
+        limits: Default::default(),
     }];
     let collector = crate::collector::Collector::stationary(infos, Some(path.clone()));
     App::viewer(collector, store, "incident.gpvr".into())

@@ -115,6 +115,8 @@ pub struct ProcRow {
     pub ppid: Option<u32>,
     /// HOST resident memory — CPU-side, never GPU memory.
     pub host_mem: Option<u64>,
+    /// GPU buffers in SYSTEM RAM (Intel fdinfo; integrated GPUs) — never VRAM.
+    pub sysmem: Option<u64>,
     /// Per-process video encoder / decoder share (NVML on Linux only).
     pub enc: Option<f32>,
     pub dec: Option<f32>,
@@ -142,6 +144,7 @@ impl ProcRow {
             exit: None,
             ppid: p.ppid,
             host_mem: p.host_mem_bytes,
+            sysmem: p.gpu_sysmem_bytes,
             enc: p.enc_pct,
             dec: p.dec_pct,
             depth: 0,
@@ -182,6 +185,7 @@ impl ProcRow {
             // Not recorded: the tree, host memory and the video engines are live-only.
             ppid: None,
             host_mem: None,
+            sysmem: None,
             enc: None,
             dec: None,
             depth: 0,
@@ -258,6 +262,9 @@ pub struct ProcDetail {
     pub replay: bool,
     /// The device's memory total, for the VRAM sparkline's scale.
     pub mem_total: Option<u64>,
+    /// Live: each "—" column of this process with its reason
+    /// (`gpuviewer_core::absence::proc_absent_reasons`). Empty in replay.
+    pub why: Vec<(&'static str, &'static str)>,
 }
 
 impl ProcDetail {
@@ -276,6 +283,7 @@ impl ProcDetail {
             others: 0,
             replay,
             mem_total: None,
+            why: Vec::new(),
         }
     }
 
@@ -297,6 +305,7 @@ impl ProcDetail {
             energy: rec.energy.clone(),
             replay: false,
             mem_total: None,
+            why: Vec::new(),
         }
     }
 }
@@ -535,28 +544,45 @@ impl ProcView {
 /// "—") when the ledger never saw it.
 pub fn live_detail(shared: &Shared, key: ProcKey) -> Option<ProcDetail> {
     let ledger = &shared.ledger;
-    let mem_total = shared.infos.get(key.dev).and_then(|i| i.mem_total_bytes);
-    let mut d = if key.gone_ms.is_none() {
+    let info = shared.infos.get(key.dev);
+    let mem_total = info.and_then(|i| i.mem_total_bytes);
+    let (mut d, sample) = if key.gone_ms.is_none() {
         if let Some(rec) = ledger.live(key.dev, key.pid) {
-            Some(ProcDetail::from_record(
-                ProcRow::from_sample(key.dev, &rec.sample),
-                rec,
+            Some((
+                ProcDetail::from_record(ProcRow::from_sample(key.dev, &rec.sample), rec),
+                &rec.sample,
             ))
         } else if let Some(e) = ledger.exited_one(key.dev, key.pid, None) {
-            Some(ProcDetail::from_record(ProcRow::from_exited(e), &e.rec))
+            Some((
+                ProcDetail::from_record(ProcRow::from_exited(e), &e.rec),
+                &e.rec.sample,
+            ))
         } else {
             shared
                 .processes
                 .get(key.dev)
                 .and_then(|ps| ps.iter().find(|p| p.pid == key.pid))
-                .map(|p| ProcDetail::from_row(ProcRow::from_sample(key.dev, p), false))
+                .map(|p| {
+                    (
+                        ProcDetail::from_row(ProcRow::from_sample(key.dev, p), false),
+                        p,
+                    )
+                })
         }
     } else {
-        ledger
-            .exited_one(key.dev, key.pid, key.gone_ms)
-            .map(|e| ProcDetail::from_record(ProcRow::from_exited(e), &e.rec))
+        ledger.exited_one(key.dev, key.pid, key.gone_ms).map(|e| {
+            (
+                ProcDetail::from_record(ProcRow::from_exited(e), &e.rec),
+                &e.rec.sample,
+            )
+        })
     }?;
     d.mem_total = mem_total;
+    // Why each "—" in the popup is a dash, for this process on this source (the mock
+    // scoped to the vendor it plays).
+    if let Some(i) = info {
+        d.why = gpuviewer_core::absence::proc_absent_reasons(&i.backend, i.vendor, sample);
+    }
     Some(d)
 }
 
@@ -650,6 +676,7 @@ mod tests {
             exit: None,
             ppid: None,
             host_mem: None,
+            sysmem: None,
             enc: None,
             dec: None,
             depth: 0,

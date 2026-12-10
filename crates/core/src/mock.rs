@@ -275,6 +275,19 @@ impl GpuBackend for MockBackend {
                 source_caveat: None,
                 pcie_max_gen: Some(4),
                 pcie_max_width: Some(16),
+                limits: crate::model::DeviceLimits {
+                    power_limit_default_mw: Some(450_000),
+                    power_limit_min_mw: Some(150_000),
+                    power_limit_max_mw: Some(600_000),
+                    temp_target_c: Some(83.0),
+                    temp_max_op_c: Some(90.0),
+                    temp_shutdown_c: Some(92.0),
+                    max_mem_clock_mhz: Some(10_501),
+                    max_video_clock_mhz: Some(2_415),
+                    persistence_mode: Some(false),
+                    compute_mode: Some("default".into()),
+                    ..Default::default()
+                },
             })
         } else if *dev == self.ids[1] {
             Ok(StaticInfo {
@@ -291,6 +304,17 @@ impl GpuBackend for MockBackend {
                 source_caveat: None,
                 pcie_max_gen: None,
                 pcie_max_width: None,
+                limits: crate::model::DeviceLimits {
+                    power_limit_default_mw: Some(355_000),
+                    power_limit_min_mw: Some(0),
+                    power_limit_max_mw: Some(402_000),
+                    temp_crit_c: Some(100.0),
+                    temp_shutdown_c: Some(105.0),
+                    temp_junction_crit_c: Some(110.0),
+                    temp_junction_shutdown_c: Some(115.0),
+                    max_mem_clock_mhz: Some(1_249),
+                    ..Default::default()
+                },
             })
         } else if *dev == self.ids[2] {
             Ok(StaticInfo {
@@ -308,6 +332,7 @@ impl GpuBackend for MockBackend {
                 source_caveat: None,
                 pcie_max_gen: None,
                 pcie_max_width: None,
+                limits: Default::default(),
             })
         } else {
             Err(BackendError::DeviceNotFound(dev.clone()))
@@ -472,6 +497,20 @@ impl TrainSim {
             rc6_pct: None,
             mig: None,
             nvlink: None,
+            // A training run encodes nothing: zero sessions observed, so no fps/latency
+            // average exists to show.
+            encoder_sessions: Some(0),
+            encoder_fps: None,
+            encoder_latency_us: None,
+            // The scripted throttle is thermal: the SW thermal slowdown counter holds the
+            // clocks for the whole interval while it runs.
+            clocks_event: Some(crate::model::ClocksEventTime {
+                sw_power_cap_pct: Some(0.0),
+                sync_boost_pct: Some(0.0),
+                sw_thermal_pct: Some(if self.throttling { 100.0 } else { 0.0 }),
+                hw_thermal_pct: Some(0.0),
+                hw_power_brake_pct: Some(0.0),
+            }),
             absence: (!pcie).then(|| {
                 [
                     ("pcie_tx_kb_s", crate::absence::cause::OPT_IN),
@@ -506,6 +545,8 @@ impl TrainSim {
                 host_mem_bytes: Some(14 * GIB + 200 * 1024 * 1024),
                 enc_pct: Some(0.0),
                 dec_pct: Some(0.0),
+                gpu_sysmem_bytes: None,
+                absence: None,
             },
             ProcessSample {
                 pid: 1203,
@@ -522,6 +563,8 @@ impl TrainSim {
                 host_mem_bytes: Some(180 * 1024 * 1024),
                 enc_pct: Some(0.0),
                 dec_pct: Some(0.0),
+                gpu_sysmem_bytes: None,
+                absence: None,
             },
         ]
     }
@@ -601,6 +644,10 @@ impl DesktopSim {
             rc6_pct: None,
             mig: None,
             nvlink: None,
+            encoder_sessions: None,
+            encoder_fps: None,
+            encoder_latency_us: None,
+            clocks_event: None,
             // Like the real backend: VCN is one combined figure, never split.
             absence: Some(
                 [
@@ -630,6 +677,8 @@ impl DesktopSim {
             host_mem_bytes: Some(420 * 1024 * 1024),
             enc_pct: None,
             dec_pct: None,
+            gpu_sysmem_bytes: None,
+            absence: None,
         }];
         if self.ollama_present {
             v.push(ProcessSample {
@@ -649,6 +698,8 @@ impl DesktopSim {
                 host_mem_bytes: Some(2 * GIB + 100 * 1024 * 1024),
                 enc_pct: None,
                 dec_pct: None,
+                gpu_sysmem_bytes: None,
+                absence: None,
             });
         }
         v
@@ -768,6 +819,10 @@ impl IntelSim {
             rc6_pct: Some((100.0 - peak).clamp(0.0, 100.0) as f32),
             mig: None,
             nvlink: None,
+            encoder_sessions: None,
+            encoder_fps: None,
+            encoder_latency_us: None,
+            clocks_event: None,
             absence: None,
         }
     }
@@ -791,6 +846,8 @@ impl IntelSim {
             host_mem_bytes: Some(GIB + 800 * 1024 * 1024),
             enc_pct: None,
             dec_pct: None,
+            gpu_sysmem_bytes: None,
+            absence: None,
         }];
         if let Some((pid, started)) = self.ffmpeg {
             v.push(ProcessSample {
@@ -810,6 +867,8 @@ impl IntelSim {
                 host_mem_bytes: Some(240 * 1024 * 1024),
                 enc_pct: None,
                 dec_pct: None,
+                gpu_sysmem_bytes: None,
+                absence: None,
             });
         }
         v

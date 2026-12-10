@@ -49,6 +49,9 @@ pub(super) struct WireInfo {
     pub(super) temp_slowdown_c: Option<f32>,
     pub(super) pcie_max_gen: Option<u32>,
     pub(super) pcie_max_width: Option<u32>,
+    /// Power-limit range, temperature thresholds, top clocks, persistence/compute mode —
+    /// every member nullable, with `absence` causes (additive, 0.3).
+    pub(super) limits: gpuviewer_core::DeviceLimits,
     pub(super) process_hint: Option<String>,
     pub(super) source_caveat: Option<String>,
 }
@@ -64,6 +67,7 @@ impl WireInfo {
             temp_slowdown_c: i.temp_slowdown_c,
             pcie_max_gen: i.pcie_max_gen,
             pcie_max_width: i.pcie_max_width,
+            limits: i.limits.clone(),
             process_hint: i.process_hint.clone(),
             source_caveat: i.source_caveat.clone(),
         }

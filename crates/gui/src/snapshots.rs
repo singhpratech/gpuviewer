@@ -46,6 +46,7 @@ fn info_of(s: &StaticInfo) -> DeviceInfo {
         temp_slowdown_c: s.temp_slowdown_c,
         pcie_max_gen: s.pcie_max_gen,
         pcie_max_width: s.pcie_max_width,
+        limits: s.limits.clone(),
         process_hint: s.process_hint.clone(),
         source_caveat: s.source_caveat.clone(),
     }

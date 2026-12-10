@@ -72,10 +72,18 @@ pub(super) struct FdinfoDrm {
     pub(super) vecs_cycles: Option<u64>,
     pub(super) ccs_cycles: Option<u64>,
     // Device-local memory, instance 0 only: i915 names the region "local0", xe names
-    // it "vram0". System-RAM regions are deliberately NOT read — an iGPU's buffers in
+    // it "vram0". System-RAM regions are NEVER folded in here — an iGPU's buffers in
     // system memory must not masquerade as VRAM.
     pub(super) total_local_bytes: Option<u64>,
     pub(super) resident_local_bytes: Option<u64>,
+    // GPU buffers in SYSTEM RAM, kept apart (`ProcessSample::gpu_sysmem_bytes`): i915's
+    // "system0" region (kernel 6.8+), xe's "system" and "gtt" TTM placements (a buffer
+    // sits in exactly one placement, so the two add). "stolen" is firmware-reserved
+    // memory, not the process's system RAM — never read.
+    pub(super) total_sys_bytes: Option<u64>,
+    pub(super) resident_sys_bytes: Option<u64>,
+    pub(super) total_gtt_bytes: Option<u64>,
+    pub(super) resident_gtt_bytes: Option<u64>,
     /// `drm-client-id`: one DRM client (open file description). Two fds dup'd from one
     /// open share it and print identical counters, so the device engine split counts
     /// each client id once.
@@ -107,6 +115,23 @@ impl FdinfoDrm {
         mx(&mut self.ccs_cycles, other.ccs_cycles);
         mx(&mut self.total_local_bytes, other.total_local_bytes);
         mx(&mut self.resident_local_bytes, other.resident_local_bytes);
+        mx(&mut self.total_sys_bytes, other.total_sys_bytes);
+        mx(&mut self.resident_sys_bytes, other.resident_sys_bytes);
+        mx(&mut self.total_gtt_bytes, other.total_gtt_bytes);
+        mx(&mut self.resident_gtt_bytes, other.resident_gtt_bytes);
+    }
+
+    /// GPU buffers in system RAM: per region `drm-total-*` preferred, `drm-resident-*`
+    /// the fallback (like [`Self::local_mem_bytes`]); xe's "system" and "gtt" placements
+    /// add (checked — a garbage sum is no reading). `None` when neither region is
+    /// reported (i915 before 6.8).
+    pub(super) fn sysmem_bytes(&self) -> Option<u64> {
+        let sys = self.total_sys_bytes.or(self.resident_sys_bytes);
+        let gtt = self.total_gtt_bytes.or(self.resident_gtt_bytes);
+        match (sys, gtt) {
+            (Some(a), Some(b)) => a.checked_add(b),
+            (a, b) => a.or(b),
+        }
     }
 
     /// `drm-total-<region>` (all buffers) preferred; `drm-resident-<region>` is the
@@ -175,6 +200,12 @@ pub(super) fn parse_fdinfo(contents: &str) -> FdinfoDrm {
             "drm-resident-local0" | "drm-resident-vram0" => {
                 out.resident_local_bytes = parse_mem_bytes(val);
             }
+            "drm-total-system0" | "drm-total-system" => out.total_sys_bytes = parse_mem_bytes(val),
+            "drm-resident-system0" | "drm-resident-system" => {
+                out.resident_sys_bytes = parse_mem_bytes(val);
+            }
+            "drm-total-gtt" => out.total_gtt_bytes = parse_mem_bytes(val),
+            "drm-resident-gtt" => out.resident_gtt_bytes = parse_mem_bytes(val),
             _ => {}
         }
     }

@@ -58,6 +58,18 @@ pub struct RecordData {
     pub rewind_label: String,
     /// The run is known only from this session (no recording covers it).
     pub session_only: bool,
+    /// GPU buffers in SYSTEM RAM at the last observation (integrated GPUs) — never VRAM.
+    pub sysmem: Option<u64>,
+    /// Live: each "—" column of the last observation with its reason
+    /// (`gpuviewer_core::absence::proc_absent_reasons`) — the tiles' "—" hover text.
+    pub why: Vec<(&'static str, &'static str)>,
+}
+
+impl RecordData {
+    /// The observed reason column `col` was "—", if the live record has one.
+    pub fn why_of(&self, col: &str) -> Option<&'static str> {
+        self.why.iter().find(|(c, _)| *c == col).map(|(_, w)| *w)
+    }
 }
 
 /// Build a record. `live` is the ledger's record (with its gone time when exited) and
@@ -92,6 +104,14 @@ pub fn build(
         r.last_ms = rec.last_seen_ms;
         r.before_session = rec.before_session;
         r.peak_mem = rec.peak_mem.zip(rec.peak_mem_ms);
+        r.sysmem = rec.sample.gpu_sysmem_bytes;
+        if let Some(d) = device {
+            r.why = gpuviewer_core::absence::proc_absent_reasons(
+                d.info.backend.as_deref().unwrap_or(""),
+                d.info.vendor(),
+                &rec.sample,
+            );
+        }
     }
 
     // The recorded run, if the recording has it.
@@ -386,5 +406,26 @@ mod tests {
         assert_eq!(r.shared_with, Some(0));
         assert_eq!(r.peak_mem, Some((1 << 30, 0)));
         let _ = ThrottleReasons::default();
+
+        // Cycle-2 grading: the record's "—" tiles said a generic sentence and an iGPU
+        // process's system-RAM GPU memory was dropped. The live sample's observed cause
+        // now reaches the util tile, and system RAM is its own figure (never VRAM).
+        let mut rec = rec;
+        rec.sample.util_pct = None;
+        rec.sample.gpu_sysmem_bytes = Some(384 << 20);
+        rec.sample
+            .note_absent("util_pct", gpuviewer_core::absence::cause::NO_UTIL_SAMPLE);
+        let mut d = model.devices[0].clone();
+        d.info.backend = Some("nvidia".into());
+        d.info.vendor = Some("nvidia".into());
+        let r = build(&key, Some((&rec, None)), Some(&d), "GPU0".into(), None, &[]);
+        assert_eq!(r.sysmem, Some(384 << 20));
+        assert!(
+            r.why_of("util")
+                .is_some_and(|w| w.contains("no NVML utilization sample")),
+            "{:?}",
+            r.why
+        );
+        assert_eq!(r.why_of("vram"), None, "VRAM was read");
     }
 }

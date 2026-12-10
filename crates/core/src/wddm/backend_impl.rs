@@ -105,6 +105,7 @@ impl GpuBackend for WddmBackend {
             // No public PCIe link API through the OS GPU surfaces (§3.4).
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         })
     }
 
@@ -181,6 +182,10 @@ impl GpuBackend for WddmBackend {
             rc6_pct: None,
             mig: None,
             nvlink: None,
+            encoder_sessions: None,
+            encoder_fps: None,
+            encoder_latency_us: None,
+            clocks_event: None,
             absence: None,
         };
         for (field, code) in perf.causes {
@@ -236,6 +241,8 @@ impl GpuBackend for WddmBackend {
                     host_mem_bytes: None,
                     enc_pct: None,
                     dec_pct: None,
+                    gpu_sysmem_bytes: None,
+                    absence: None,
                 }
             })
             .collect())

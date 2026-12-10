@@ -19,6 +19,7 @@ fn fdinfo_parser_never_panics_on_either_dialect() {
         let f = parse_fdinfo(&t);
         let _ = f.kind();
         let _ = f.local_mem_bytes();
+        let _ = f.sysmem_bytes();
         let _ = parse_mem_bytes(&t);
         let _ = status_grants_full_proc_scan(&t);
     }

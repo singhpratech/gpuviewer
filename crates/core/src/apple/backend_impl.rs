@@ -138,6 +138,7 @@ impl GpuBackend for AppleBackend {
             // Apple Silicon GPUs are on-die: there is no PCIe link to describe.
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         })
     }
 
@@ -197,6 +198,10 @@ impl GpuBackend for AppleBackend {
             rc6_pct: None,
             mig: None,
             nvlink: None,
+            encoder_sessions: None,
+            encoder_fps: None,
+            encoder_latency_us: None,
+            clocks_event: None,
             absence: None,
         };
         // Name the tier that did not answer — never "the tier is off" while it is live.

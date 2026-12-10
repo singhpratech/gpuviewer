@@ -65,6 +65,10 @@ pub struct DeviceInfo {
     pub pcie_max_gen: Option<u32>,
     #[serde(default)]
     pub pcie_max_width: Option<u32>,
+    /// Power-limit range, temperature thresholds, top clocks, persistence/compute mode
+    /// (additive, 0.3) — all `None` from an older binary.
+    #[serde(default)]
+    pub limits: gpuviewer_core::DeviceLimits,
     #[serde(default)]
     pub process_hint: Option<String>,
     #[serde(default)]

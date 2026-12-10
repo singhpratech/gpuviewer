@@ -293,6 +293,36 @@ fn procs_block(out: &mut String, info: &StaticInfo, procs: Option<&[ProcessSampl
             runtime(p.start_ms, now_ms),
         );
     }
+    // An integrated GPU's per-process memory is system RAM: its own line, never "mem".
+    let sys: Vec<String> = procs
+        .iter()
+        .filter_map(|p| {
+            p.gpu_sysmem_bytes
+                .map(|b| format!("{} {}", p.pid, fmt_bytes(b)))
+        })
+        .collect();
+    if !sys.is_empty() {
+        let _ = writeln!(
+            out,
+            "    GPU mem (system RAM, not VRAM): {}",
+            sys.join(" · ")
+        );
+    }
+    // Why each "—" in the table is a dash (the columns printed above only).
+    for (col, missing, total, why) in
+        gpuviewer_core::absence::proc_absences(&info.backend, info.vendor, procs)
+    {
+        if !matches!(col, "vram" | "util" | "cpu" | "user" | "start time") {
+            continue;
+        }
+        let col = if col == "start time" { "runtime" } else { col };
+        let shown = if col == "vram" { "mem" } else { col };
+        let _ = writeln!(
+            out,
+            "    why — {shown} ({missing} of {total}): {}",
+            why.join(" / ")
+        );
+    }
 }
 
 /// Widest user name printed before it is cut with an ellipsis.
@@ -338,6 +368,7 @@ mod tests {
             source_caveat: None,
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         }
     }
 
@@ -407,6 +438,73 @@ mod tests {
         );
         // An absent per-process CPU reads as a dash, never as 0%.
         assert!(!text.contains(" 0%"), "None must never print as 0:\n{text}");
+    }
+
+    /// Cycle-2 grading: a process "—" in `--once` never said why, and an iGPU process's
+    /// system-RAM GPU memory was dropped. Each dashed column now gets a "why —" line
+    /// with its count, and system RAM is printed apart from "mem".
+    #[test]
+    fn process_dashes_say_why_and_system_ram_is_not_vram() {
+        use gpuviewer_core::absence::cause;
+        let mut p = ProcessSample {
+            pid: 7,
+            name: "x".into(),
+            mem_bytes: Some(1 << 30),
+            user: Some("me".into()),
+            start_ms: Some(0),
+            ..Default::default()
+        };
+        p.note_absent("util_pct", cause::NO_UTIL_SAMPLE);
+        p.note_absent("cpu_pct", cause::FIRST_SAMPLE);
+        let mut i = info();
+        i.backend = "nvidia".into();
+        let text = format_snapshot(
+            &[i],
+            &[device(Some(DynamicSample::default()), Some(vec![p]))],
+            None,
+            0,
+            false,
+            false,
+        );
+        assert!(
+            text.contains("why — util (1 of 1): no NVML utilization sample"),
+            "{text}"
+        );
+        assert!(
+            text.contains("why — cpu (1 of 1): CPU% is a rate"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("why — mem"),
+            "present is not absent:\n{text}"
+        );
+
+        let mut i = info();
+        i.backend = "intel".into();
+        i.vendor = Vendor::Intel;
+        let mut p = ProcessSample {
+            pid: 9,
+            name: "mpv".into(),
+            gpu_sysmem_bytes: Some(384 << 20),
+            ..Default::default()
+        };
+        p.note_absent("mem_bytes", cause::INTEGRATED);
+        let text = format_snapshot(
+            &[i],
+            &[device(Some(DynamicSample::default()), Some(vec![p]))],
+            None,
+            0,
+            false,
+            false,
+        );
+        assert!(
+            text.contains("GPU mem (system RAM, not VRAM): 9 384 MiB"),
+            "{text}"
+        );
+        assert!(
+            text.contains("why — mem (1 of 1): integrated GPU"),
+            "{text}"
+        );
     }
 
     /// Cycle-1 grading: a user name over 10 characters shoved the type/mem columns of its

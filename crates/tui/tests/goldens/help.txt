@@ -1,4 +1,4 @@
-# style-digest: b7c9555e33396428
+# style-digest: f664e713f05efdda
   0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
 ┌ ▸ info — REPLAY:┌ gpuviewer help — keys by mode ──────────────────────────────────────────────────────────────────────────┐──────────────────┐
 │live readings are│Live                                                 Replay (10s rollups, 48h retention)                 │      util  cpu   │
@@ -19,9 +19,9 @@
 │fan           — ·│  v              cycle chart panels                  Timeline                                            │                  │
 │caveat        —  │  F2 / C         setup: columns & chart panels         t / Esc        back (live; replay in `view`)      │                  │
 │procs note    —  │  + / -          chart window narrower / wider         + / -          zoom in / out (1h … 7d)            │                  │
-│recorded at the c│  f              story filter: all/warnings+/facts     ←→ a/d         cursor one column                  │                  │
-│BAR1 peak     41 │                                                       PgUp/PgDn A/D  cursor ten columns                 │                  │
-│                 │Overview (o)                                           Home/End g/G   window edges                       │                  │
+│why —         slo│  f              story filter: all/warnings+/facts     ←→ a/d         cursor one column                  │                  │
+│recorded at the c│                                                       PgUp/PgDn A/D  cursor ten columns                 │                  │
+│BAR1 peak     41 │Overview (o)                                           Home/End g/G   window edges                       │                  │
 │                 │  ↑↓ w/s j/k     select a GPU                          Enter          drill into replay at the cursor    │                  │
 │                 │  Enter          open it on the dashboard              Tab [ ] 0-9    switch GPU (⇧Tab back; no panes)   │                  │
 │                 │  o / Esc        close (never quits)                   q              quit                               │                  │

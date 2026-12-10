@@ -106,13 +106,22 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
             ProcTab::Running => {
                 for r in led.running(&d.id) {
                     let p = &r.sample;
+                    let mut tag = tag_of(p.kind, p.container.as_deref());
+                    // An integrated GPU's buffers live in system RAM: named as such,
+                    // never put in the VRAM column.
+                    if let Some(b) = p.gpu_sysmem_bytes {
+                        tag.push_str(&format!(
+                            " · GPU mem (system RAM) {}",
+                            app.settings.units.bytes(b)
+                        ));
+                    }
                     rows.push(Row {
                         key: Some(r.key()),
                         live: real,
                         open: Some(Message::OpenProc(r.key())),
                         pid: p.pid,
                         cmd: p.cmdline.clone().unwrap_or_else(|| p.name.clone()),
-                        tag: tag_of(p.kind, p.container.as_deref()),
+                        tag,
                         user: p.user.clone(),
                         vram: p.mem_bytes,
                         gpu: p.util_pct,

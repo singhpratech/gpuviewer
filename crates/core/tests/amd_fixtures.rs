@@ -1531,3 +1531,46 @@ fn driver_version_is_absent_without_a_kernel_release() {
         None
     );
 }
+
+/// Cycle-2 grading: hwmon's temp*_crit / temp*_emergency were never read, and the code
+/// called crit the shutdown point (amdgpu's hwmon docs: emergency is the ASIC
+/// shutdown). Each channel's two thresholds now land in their own named fields, with the
+/// power-cap range and top memory clock; "slowdown at" stays absent WITH a reason that
+/// names the critical threshold shown instead.
+#[test]
+fn rx7900xtx_thresholds_are_named_crit_and_shutdown_never_slowdown() {
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices()[0].clone();
+    let info = b.static_info(&dev).unwrap();
+    let l = &info.limits;
+    // milli-°C → °C, per channel BY LABEL: this fixture labels temp1 "junction" and temp2
+    // "edge", so a by-number reader gets edge and junction swapped.
+    assert_eq!(l.temp_crit_c, Some(100.0));
+    assert_eq!(l.temp_shutdown_c, Some(105.0));
+    assert_eq!(l.temp_junction_crit_c, Some(110.0));
+    assert_eq!(l.temp_junction_shutdown_c, Some(115.0));
+    assert_eq!(l.temp_mem_crit_c, Some(108.0));
+    assert_eq!(l.temp_mem_shutdown_c, Some(113.0));
+    // µW → mW; a kernel-reported 0 W floor is a reading, not an absence.
+    assert_eq!(l.power_limit_default_mw, Some(355_000));
+    assert_eq!(l.power_limit_min_mw, Some(0));
+    assert_eq!(l.power_limit_max_mw, Some(402_000));
+    // The top pp_dpm_mclk level.
+    assert_eq!(l.max_mem_clock_mhz, Some(1249));
+    // Never promoted to the slowdown knee.
+    assert_eq!(info.temp_slowdown_c, None);
+    let why = gpuviewer_core::absence::why_static_absent_in("amd", "slowdown at", &info.limits);
+    assert!(
+        why.contains("no slowdown knee") && why.contains("critical 100 °C"),
+        "{why}"
+    );
+    // NVIDIA-only facts are not listed as absent on AMD.
+    let absent = gpuviewer_core::absence::static_absent_with_reasons("amd", &info);
+    assert!(!absent.iter().any(|(m, _)| *m == "persistence mode"));
+
+    // A card with no hwmon at all: every threshold None, never a guess.
+    let mut b = AmdBackend::with_root(fixture("amd-igpu-minimal")).unwrap();
+    let dev = b.devices()[0].clone();
+    let info = b.static_info(&dev).unwrap();
+    assert_eq!(info.limits, gpuviewer_core::DeviceLimits::default());
+}

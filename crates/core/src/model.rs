@@ -73,6 +73,125 @@ pub struct StaticInfo {
     /// design, so it is not a trustworthy baseline (see `events.rs` pcie_link_events).
     #[serde(default)]
     pub pcie_max_width: Option<u32>,
+    /// The device's configured limits and thresholds beyond the headline ones above —
+    /// power-limit range, the temperature thresholds the driver acts on, the top memory/
+    /// video clocks, persistence and compute mode. Read once at startup (like the rest of
+    /// `StaticInfo`); every field `None` where the source does not expose it, with an
+    /// observed cause in [`DeviceLimits::absence`] when the query failed for a reason the
+    /// structural text would not name. `serde(default)` for older streams.
+    #[serde(default)]
+    pub limits: DeviceLimits,
+}
+
+/// See [`StaticInfo::limits`]. Each threshold names the sensor it applies to, in the
+/// source's own terms: NVIDIA's are the GPU core sensor's; amdgpu's are per hwmon channel
+/// (edge / junction / mem). A threshold is what the DRIVER reports — never a datasheet
+/// figure filled in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceLimits {
+    /// The board's default power limit, milliwatts (NVML; amdgpu `power1_cap_default`).
+    #[serde(default)]
+    pub power_limit_default_mw: Option<u32>,
+    /// The lowest power limit the driver accepts, milliwatts.
+    #[serde(default)]
+    pub power_limit_min_mw: Option<u32>,
+    /// The highest power limit the driver accepts, milliwatts.
+    #[serde(default)]
+    pub power_limit_max_mw: Option<u32>,
+    /// NVIDIA's GPU target temperature — the one `nvidia-smi -q` prints as "GPU Target
+    /// Temperature" (`GPS_CURR`; the acoustic target `ACOUSTIC_CURR` where a board sets
+    /// that instead), °C.
+    #[serde(default)]
+    pub temp_target_c: Option<f32>,
+    /// NVIDIA's max operating temperature (`GPU_MAX`): above it the GPU may be held
+    /// below base clocks, °C.
+    #[serde(default)]
+    pub temp_max_op_c: Option<f32>,
+    /// NVIDIA's memory max operating temperature (`MEM_MAX`), °C.
+    #[serde(default)]
+    pub temp_mem_max_op_c: Option<f32>,
+    /// The temperature at which the hardware shuts down: NVIDIA's `SHUTDOWN` threshold;
+    /// amdgpu's edge `temp1_emergency` ("ASIC shutdown" in the amdgpu hwmon docs), °C.
+    #[serde(default)]
+    pub temp_shutdown_c: Option<f32>,
+    /// amdgpu's edge critical limit (`temp1_crit`), °C — the driver's "critical max",
+    /// not a slowdown point and not the shutdown point (that is `temp1_emergency`).
+    #[serde(default)]
+    pub temp_crit_c: Option<f32>,
+    /// amdgpu junction (hotspot) critical / shutdown (`temp2_crit` / `temp2_emergency`).
+    #[serde(default)]
+    pub temp_junction_crit_c: Option<f32>,
+    #[serde(default)]
+    pub temp_junction_shutdown_c: Option<f32>,
+    /// amdgpu memory critical / shutdown (`temp3_crit` / `temp3_emergency`).
+    #[serde(default)]
+    pub temp_mem_crit_c: Option<f32>,
+    #[serde(default)]
+    pub temp_mem_shutdown_c: Option<f32>,
+    /// Highest memory clock the device reports, MHz (NVML max clock; amdgpu's top
+    /// `pp_dpm_mclk` level).
+    #[serde(default)]
+    pub max_mem_clock_mhz: Option<u32>,
+    /// Highest video-engine clock, MHz (NVML).
+    #[serde(default)]
+    pub max_video_clock_mhz: Option<u32>,
+    /// NVIDIA persistence mode (the driver stays loaded with no client). Linux only;
+    /// Windows has no such mode (NOT_SUPPORTED → `None`).
+    #[serde(default)]
+    pub persistence_mode: Option<bool>,
+    /// NVIDIA compute mode: "default", "exclusive process", "exclusive thread" or
+    /// "prohibited" (who may create a compute context).
+    #[serde(default)]
+    pub compute_mode: Option<String>,
+    /// Observed causes for absent limits: field name → [`crate::absence::cause`] code,
+    /// like [`DynamicSample::absence`]. `None` when nothing was observed.
+    #[serde(default)]
+    pub absence: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl DeviceLimits {
+    /// Record that `field` is absent for the observed cause `code`.
+    pub fn note_absent(&mut self, field: &str, code: &str) {
+        self.absence
+            .get_or_insert_with(Default::default)
+            .insert(field.to_string(), code.to_string());
+    }
+
+    /// The observed cause recorded for `field`, if any.
+    pub fn absence_cause(&self, field: &str) -> Option<&str> {
+        self.absence.as_ref()?.get(field).map(String::as_str)
+    }
+}
+
+/// Share of the last interval the clocks were held down by each clocks-event reason, %
+/// — from NVML's cumulative per-reason counters (nvidia-smi's "Clocks Event Reasons
+/// Counters"), differenced between two ticks. The bitmask in [`DynamicSample::throttle`]
+/// says WHETHER a reason is active at the instant of the read; this says HOW MUCH of the
+/// interval it held the clocks. Each `None` where the counter is unreadable, on the first
+/// sample (needs two), or after a counter reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClocksEventTime {
+    #[serde(default)]
+    pub sw_power_cap_pct: Option<f32>,
+    #[serde(default)]
+    pub sync_boost_pct: Option<f32>,
+    #[serde(default)]
+    pub sw_thermal_pct: Option<f32>,
+    #[serde(default)]
+    pub hw_thermal_pct: Option<f32>,
+    #[serde(default)]
+    pub hw_power_brake_pct: Option<f32>,
+}
+
+impl ClocksEventTime {
+    /// True when no counter produced a reading.
+    pub fn is_empty(&self) -> bool {
+        self.sw_power_cap_pct.is_none()
+            && self.sync_boost_pct.is_none()
+            && self.sw_thermal_pct.is_none()
+            && self.hw_thermal_pct.is_none()
+            && self.hw_power_brake_pct.is_none()
+    }
 }
 
 /// Decoded throttle/clocks-event reasons. Decoding is tolerant: unknown future bits land in
@@ -289,6 +408,21 @@ pub struct DynamicSample {
     /// NVLink (NVML NOT_SUPPORTED on link 0) — never an empty list for "no NVLink".
     #[serde(default)]
     pub nvlink: Option<Vec<NvLinkState>>,
+    /// Active video-encoder sessions (NVML `nvmlDeviceGetEncoderStats`). `Some(0)` is an
+    /// observed "no session". `None` where unexposed.
+    #[serde(default)]
+    pub encoder_sessions: Option<u32>,
+    /// Average encode frame rate across the active sessions. `None` while no session
+    /// runs (NVML reports 0, which is "nothing to average", not "0 fps").
+    #[serde(default)]
+    pub encoder_fps: Option<u32>,
+    /// Average encode latency across the active sessions, µs; `None` like `encoder_fps`.
+    #[serde(default)]
+    pub encoder_latency_us: Option<u32>,
+    /// Share of the last interval each clocks-event reason held the clocks (see
+    /// [`ClocksEventTime`]). `None` where no counter is readable.
+    #[serde(default)]
+    pub clocks_event: Option<ClocksEventTime>,
     /// Why some absent metrics of THIS sample are absent, as the backend observed it at
     /// runtime: sample field name (`"sm_clock_mhz"`) → cause code (`"gt_asleep"`). Only
     /// causes a backend actually observed are listed; a metric missing here falls back to
@@ -449,6 +583,32 @@ pub struct ProcessSample {
     /// Video DECODER share, percent — same source and caveats as `enc_pct`.
     #[serde(default)]
     pub dec_pct: Option<f32>,
+    /// GPU buffers this process has resident in SYSTEM RAM, bytes — Intel fdinfo
+    /// `drm-resident-system0` (kernel 6.8+). On an integrated GPU that is where all of
+    /// its GPU memory lives. NEVER VRAM and never summed into `mem_bytes`: it is shown
+    /// as "GPU mem (system RAM)". `None` where the source has no such region.
+    #[serde(default)]
+    pub gpu_sysmem_bytes: Option<u64>,
+    /// Why some of this process's columns are absent, as the backend observed it:
+    /// column field name (`"util_pct"`) → [`crate::absence::cause`] code. A column
+    /// missing here falls back to [`crate::absence::why_proc_absent`]. `None` when
+    /// nothing was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absence: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl ProcessSample {
+    /// Record that column `field` is absent for the observed cause `code`.
+    pub fn note_absent(&mut self, field: &str, code: &str) {
+        self.absence
+            .get_or_insert_with(Default::default)
+            .insert(field.to_string(), code.to_string());
+    }
+
+    /// The observed cause recorded for `field`, if any.
+    pub fn absence_cause(&self, field: &str) -> Option<&str> {
+        self.absence.as_ref()?.get(field).map(String::as_str)
+    }
 }
 
 /// One per-tick sample of the HOST (not a GPU): whole-machine CPU and RAM, so a GPU

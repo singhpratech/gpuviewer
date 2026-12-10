@@ -65,9 +65,9 @@ pub use backend::{
 pub use events::{Confidence, Event, EventEngine, EventKind, Severity};
 pub use host::HostSampler;
 pub use model::{
-    fmt_bytes, normalize_pci_id, now_ms, DeviceId, DynamicSample, EngineUtil, HostSample,
-    MigInstance, MigState, NvLinkState, ProcessKind, ProcessSample, RemappedRows, StaticInfo,
-    ThrottleReasons, Vendor,
+    fmt_bytes, normalize_pci_id, now_ms, ClocksEventTime, DeviceId, DeviceLimits, DynamicSample,
+    EngineUtil, HostSample, MigInstance, MigState, NvLinkState, ProcessKind, ProcessSample,
+    RemappedRows, StaticInfo, ThrottleReasons, Vendor,
 };
 pub use options::{pcie_throughput_enabled, set_pcie_throughput};
 #[cfg(target_os = "linux")]

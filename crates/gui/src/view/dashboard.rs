@@ -200,7 +200,8 @@ pub fn live(app: &App) -> Dash {
     let s = d.latest().cloned().unwrap_or_default();
     let has = d.latest().is_some();
     let readings = live_readings(d, &s, has, units, pal);
-    let details = vendor_readings(d, &s, has, units, pal);
+    let mut details = vendor_readings(d, &s, has, units, pal);
+    details.extend(limit_readings(d, pal));
 
     // ---- window: live samples, with the recording filling anything older ----
     let (t0, t1) = app.live_window();

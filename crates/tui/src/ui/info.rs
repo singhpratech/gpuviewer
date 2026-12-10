@@ -271,11 +271,17 @@ pub(super) fn info_lines(
         row("fan", fan),
     ];
     // The vendor rows, shared with the GUI: only what this source could ever report.
+    let scope = gpuviewer_core::readings::scope_backend(&info.backend, info.vendor);
     if let Some(s) = s {
-        let scope = gpuviewer_core::readings::scope_backend(&info.backend, info.vendor);
         for r in gpuviewer_core::readings::vendor_rows(scope, s, &fmt_bytes) {
             lines.push(row(r.label, r.value.unwrap_or_else(|| "—".into())));
         }
+    }
+    // The once-read limits and thresholds (power-limit range, target / shutdown /
+    // critical temperatures, top clocks, persistence / compute mode) — static, so shown
+    // in replay too.
+    for r in gpuviewer_core::readings::limit_rows(scope, &info.limits) {
+        lines.push(row(r.label, r.value.unwrap_or_else(|| "—".into())));
     }
     let note_w = text_w.saturating_sub(LABEL_W);
     for (l, text) in [
@@ -301,11 +307,23 @@ pub(super) fn info_lines(
     }
     // Why each "—" above is a dash: the source's structural reason, grouped. A dash
     // with no reason reads as a broken device; this says which absences are normal.
-    if let Some(s) = s {
-        for (k, (why, metrics)) in gpuviewer_core::absence::absent_grouped(&info.backend, s)
-            .into_iter()
-            .enumerate()
-        {
+    let mut groups: Vec<(String, Vec<&'static str>)> = s
+        .map(|s| {
+            gpuviewer_core::absence::absent_grouped(&info.backend, s)
+                .into_iter()
+                .map(|(why, m)| (why.to_string(), m))
+                .collect()
+        })
+        .unwrap_or_default();
+    // The static facts' "—" reasons ("slowdown at" included), grouped the same way.
+    for (m, why) in gpuviewer_core::absence::static_absent_with_reasons(&info.backend, info) {
+        match groups.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, ms)) => ms.push(m),
+            None => groups.push((why, vec![m])),
+        }
+    }
+    {
+        for (k, (why, metrics)) in groups.into_iter().enumerate() {
             let text = format!("{}: {why}", metrics.join(", "));
             for (j, part) in wrap(&text, note_w).into_iter().enumerate() {
                 let lbl = if k == 0 && j == 0 { "why —" } else { "" };
@@ -513,6 +531,7 @@ mod tests {
             source_caveat: None,
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         }
     }
 
@@ -638,6 +657,7 @@ mod tests {
             power_limit_mw: Some(450_000),
             pcie_max_gen: Some(4),
             pcie_max_width: Some(16),
+            limits: Default::default(),
             source_caveat: Some("unified-memory working-set budget, not VRAM".into()),
             process_hint: Some("your processes only".into()),
             backend: "nvidia".into(),

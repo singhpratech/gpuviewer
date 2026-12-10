@@ -57,8 +57,8 @@ use nvml_wrapper::Nvml;
 use crate::absence::cause;
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
-    now_ms, DeviceId, DynamicSample, MigInstance, MigState, NvLinkState, ProcessKind,
-    ProcessSample, RemappedRows, StaticInfo, ThrottleReasons, Vendor,
+    now_ms, ClocksEventTime, DeviceId, DeviceLimits, DynamicSample, MigInstance, MigState,
+    NvLinkState, ProcessKind, ProcessSample, RemappedRows, StaticInfo, ThrottleReasons, Vendor,
 };
 
 /// Map any per-metric NVML error to `None` — absence is a normal outcome.
@@ -108,6 +108,141 @@ impl Causes {
             s.note_absent(f, c);
         }
     }
+}
+
+/// NVML field ids of the cumulative clocks-event (throttle) duration counters, in ns —
+/// nvidia-smi's "Clocks Event Reasons Counters". SW power cap and sync boost are aliases
+/// of the perf-policy fields (`NVML_FI_DEV_PERF_POLICY_POWER` = 74, `_SYNC_BOOST` = 76;
+/// on the dev RTX 4090 Laptop field 74 read 1139762560 while nvidia-smi printed
+/// "SW Power Capping: 1139762 us" — ns confirmed); the thermal/brake ones are
+/// `NVML_FI_DEV_CLOCKS_EVENT_REASON_*` 251–253. Order matches [`ClocksEventTime`].
+const CLOCKS_EVENT_FIELDS: [u32; 5] = [74, 76, 251, 252, 253];
+
+/// Turn two readings of the cumulative clocks-event counters (ns) `dt_ms` apart into
+/// the share of the interval each held the clocks, %. A counter that went backwards
+/// (driver reload) or is unread at either end is `None`; rounding past 100 clamps.
+fn clocks_event_shares(
+    prev: &[Option<u64>; 5],
+    cur: &[Option<u64>; 5],
+    dt_ms: u64,
+) -> Option<ClocksEventTime> {
+    if dt_ms == 0 {
+        return None;
+    }
+    let share = |k: usize| -> Option<f32> {
+        let d = cur[k]?.checked_sub(prev[k]?)?;
+        Some(((d as f64 / (dt_ms as f64 * 1e6)) * 100.0).clamp(0.0, 100.0) as f32)
+    };
+    let t = ClocksEventTime {
+        sw_power_cap_pct: share(0),
+        sync_boost_pct: share(1),
+        sw_thermal_pct: share(2),
+        hw_thermal_pct: share(3),
+        hw_power_brake_pct: share(4),
+    };
+    (!t.is_empty()).then_some(t)
+}
+
+/// A threshold as NVML reports it, °C — 0 (an unset slot on some boards) or anything
+/// outside a physical range is no reading.
+fn threshold_c(t: u32) -> Option<f32> {
+    (t > 0 && t < 150).then_some(t as f32)
+}
+
+/// NVML's compute mode in words.
+fn compute_mode_name(m: nvml_wrapper::enum_wrappers::device::ComputeMode) -> &'static str {
+    use nvml_wrapper::enum_wrappers::device::ComputeMode::*;
+    match m {
+        Default => "default",
+        ExclusiveThread => "exclusive thread",
+        Prohibited => "prohibited",
+        ExclusiveProcess => "exclusive process",
+    }
+}
+
+/// The once-read limits and thresholds ([`DeviceLimits`]). NOT_SUPPORTED leaves a field
+/// `None` for the structural reason; any other failure records its observed cause.
+fn device_limits(d: &nvml_wrapper::Device) -> DeviceLimits {
+    let mut l = DeviceLimits::default();
+    let got = |l: &mut DeviceLimits, field: &str, r: Result<u32, NvmlError>| match r {
+        Ok(v) => Some(v),
+        Err(e) => {
+            if let Some(c) = error_cause(&e) {
+                l.note_absent(field, c);
+            }
+            None
+        }
+    };
+    l.power_limit_default_mw = got(
+        &mut l,
+        "power_limit_default_mw",
+        d.power_management_limit_default(),
+    );
+    match d.power_management_limit_constraints() {
+        Ok(c) => {
+            l.power_limit_min_mw = Some(c.min_limit);
+            l.power_limit_max_mw = Some(c.max_limit);
+        }
+        Err(e) => {
+            if let Some(c) = error_cause(&e) {
+                l.note_absent("power_limit_min_mw", c);
+            }
+        }
+    }
+    // The "GPU Target Temperature" nvidia-smi prints is GPS_CURR (87 °C on the dev
+    // RTX 4090 Laptop, where ACOUSTIC_CURR answers NOT_SUPPORTED); the acoustic target
+    // is the fallback on boards that set one.
+    l.temp_target_c = got(
+        &mut l,
+        "temp_target_c",
+        d.temperature_threshold(TemperatureThreshold::GpsCurr)
+            .or_else(|_| d.temperature_threshold(TemperatureThreshold::AcousticCurr)),
+    )
+    .and_then(threshold_c);
+    l.temp_max_op_c = got(
+        &mut l,
+        "temp_max_op_c",
+        d.temperature_threshold(TemperatureThreshold::GpuMax),
+    )
+    .and_then(threshold_c);
+    l.temp_mem_max_op_c = got(
+        &mut l,
+        "temp_mem_max_op_c",
+        d.temperature_threshold(TemperatureThreshold::MemoryMax),
+    )
+    .and_then(threshold_c);
+    l.temp_shutdown_c = got(
+        &mut l,
+        "temp_shutdown_c",
+        d.temperature_threshold(TemperatureThreshold::Shutdown),
+    )
+    .and_then(threshold_c);
+    l.max_mem_clock_mhz = got(&mut l, "max_mem_clock_mhz", d.max_clock_info(Clock::Memory));
+    l.max_video_clock_mhz = got(
+        &mut l,
+        "max_video_clock_mhz",
+        d.max_clock_info(Clock::Video),
+    );
+    // Persistence mode is a Linux driver feature (nvml-wrapper exposes the query on
+    // Linux only); elsewhere it stays `None` with the structural reason.
+    #[cfg(target_os = "linux")]
+    match d.is_in_persistent_mode() {
+        Ok(v) => l.persistence_mode = Some(v),
+        Err(e) => {
+            if let Some(c) = error_cause(&e) {
+                l.note_absent("persistence_mode", c);
+            }
+        }
+    }
+    match d.compute_mode() {
+        Ok(m) => l.compute_mode = Some(compute_mode_name(m).to_string()),
+        Err(e) => {
+            if let Some(c) = error_cause(&e) {
+                l.note_absent("compute_mode", c);
+            }
+        }
+    }
+    l
 }
 
 /// NVLink links NVML can describe (NVML_NVLINK_MAX_LINKS in nvml.h, 18 since Hopper).
@@ -378,6 +513,9 @@ pub struct NvidiaBackend {
     /// host's other devices' pids every tick.
     #[cfg(target_os = "linux")]
     pids: crate::proc_meta::PidCaches,
+    /// Per device (NVML index): the previous clocks-event counter reading (ts ms,
+    /// counters ns), for the per-interval shares.
+    clocks_prev: HashMap<u32, (u64, [Option<u64>; 5])>,
 }
 
 /// An NVML init failure, classified: a missing library (no NVIDIA driver installed — the
@@ -486,6 +624,7 @@ impl NvidiaBackend {
             process_hint: wsl_process_hint(),
             #[cfg(target_os = "linux")]
             pids: crate::proc_meta::PidCaches::new(),
+            clocks_prev: HashMap::new(),
         })
     }
 
@@ -689,6 +828,7 @@ impl GpuBackend for NvidiaBackend {
             source_caveat,
             pcie_max_gen: opt(d.max_pcie_link_gen()),
             pcie_max_width: opt(d.max_pcie_link_width()),
+            limits: device_limits(&d),
         })
     }
 
@@ -809,6 +949,46 @@ impl GpuBackend for NvidiaBackend {
         // boards) and saves two calls a tick; an error (older driver, no symbol) leaves
         // the per-fan reads to answer for themselves.
         let fanless = matches!(d.num_fans(), Ok(0));
+        // Encoder sessions: 0 is an observed "none running", and then NVML's 0 fps / 0 µs
+        // averages are "nothing to average" — `None`, never a 0-fps reading.
+        let enc = causes.got("encoder_sessions", d.encoder_stats());
+        let enc_running = enc.as_ref().filter(|e| e.session_count > 0);
+        // Clocks-event duration counters: one field-value call for all five.
+        let ts_now = now_ms();
+        let counters: Option<[Option<u64>; 5]> = d
+            .field_values_for(&CLOCKS_EVENT_FIELDS.map(nvml_wrapper::structs::device::FieldId))
+            .ok()
+            .map(|v| {
+                let mut out = [None; 5];
+                for (k, r) in v.into_iter().enumerate().take(5) {
+                    out[k] = r.ok().and_then(|x| match x.value.ok()? {
+                        SampleValue::U64(n) => Some(n),
+                        SampleValue::U32(n) => Some(u64::from(n)),
+                        SampleValue::I64(n) => u64::try_from(n).ok(),
+                        SampleValue::F64(_) => None,
+                    });
+                }
+                out
+            })
+            .filter(|c| c.iter().any(Option::is_some));
+        let clocks_event = match (counters, self.clocks_prev.get(&i)) {
+            (Some(cur), Some((t0, prev))) => {
+                clocks_event_shares(prev, &cur, ts_now.saturating_sub(*t0))
+            }
+            (Some(_), None) => {
+                causes.note("clocks_event", cause::FIRST_SAMPLE);
+                None
+            }
+            (None, _) => None,
+        };
+        match counters {
+            Some(c) => {
+                self.clocks_prev.insert(i, (ts_now, c));
+            }
+            None => {
+                self.clocks_prev.remove(&i);
+            }
+        }
         let mut sample = DynamicSample {
             ts_ms: now_ms(),
             util_pct: util.as_ref().map(|u| u.gpu as f32),
@@ -888,6 +1068,10 @@ impl GpuBackend for NvidiaBackend {
             rc6_pct: None,
             mig,
             nvlink,
+            encoder_sessions: enc.as_ref().map(|e| e.session_count),
+            encoder_fps: enc_running.map(|e| e.average_fps),
+            encoder_latency_us: enc_running.map(|e| e.average_latency),
+            clocks_event,
             absence: None,
         };
         causes.apply(&mut sample);
@@ -967,6 +1151,8 @@ impl GpuBackend for NvidiaBackend {
                         host_mem_bytes: None,
                         enc_pct: None,
                         dec_pct: None,
+                        gpu_sysmem_bytes: None,
+                        absence: None,
                     });
             }
         }
@@ -981,18 +1167,32 @@ impl GpuBackend for NvidiaBackend {
         #[cfg(target_os = "linux")]
         {
             let since = self.last_util_ts.get(&i).copied().unwrap_or(0);
-            if let Ok(samples) = d.process_utilization_stats(since) {
-                let mut newest = since;
-                for s in samples {
-                    newest = newest.max(s.timestamp);
-                    if let Some(p) = by_pid.get_mut(&s.pid) {
-                        p.util_pct = Some(s.sm_util as f32);
-                        // The same sample carries the video engines: nvtop's ENC/DEC.
-                        p.enc_pct = Some(s.enc_util as f32);
-                        p.dec_pct = Some(s.dec_util as f32);
+            // Why a process's util/enc/dec stay "—": no sample for it since the watermark
+            // (it ran no GPU work — NVML's NOT_FOUND for "nothing ran" included), or the
+            // call itself failed.
+            let missing = match d.process_utilization_stats(since) {
+                Ok(samples) => {
+                    let mut newest = since;
+                    for s in samples {
+                        newest = newest.max(s.timestamp);
+                        if let Some(p) = by_pid.get_mut(&s.pid) {
+                            p.util_pct = Some(s.sm_util as f32);
+                            // The same sample carries the video engines: nvtop's ENC/DEC.
+                            p.enc_pct = Some(s.enc_util as f32);
+                            p.dec_pct = Some(s.dec_util as f32);
+                        }
                     }
+                    self.last_util_ts.insert(i, newest);
+                    cause::NO_UTIL_SAMPLE
                 }
-                self.last_util_ts.insert(i, newest);
+                Err(NvmlError::NotFound) => cause::NO_UTIL_SAMPLE,
+                Err(NvmlError::NotSupported) => cause::NOT_SUPPORTED,
+                Err(e) => error_cause(&e).unwrap_or(cause::QUERY_FAILED),
+            };
+            for p in by_pid.values_mut().filter(|p| p.util_pct.is_none()) {
+                for f in ["util_pct", "enc_pct", "dec_pct"] {
+                    p.note_absent(f, missing);
+                }
             }
         }
 
@@ -1007,6 +1207,7 @@ impl GpuBackend for NvidiaBackend {
                 p.cmdline = crate::proc_meta::cmdline_of(*pid);
                 (p.user, p.start_ms) = self.pids.identity(*pid);
                 (p.ppid, p.host_mem_bytes) = crate::proc_meta::host_of(*pid);
+                crate::proc_meta::note_proc_absences(p);
             }
         }
 
@@ -1064,6 +1265,8 @@ impl GpuBackend for NvidiaBackend {
                             host_mem_bytes: None,
                             enc_pct: None,
                             dec_pct: None,
+                            gpu_sysmem_bytes: None,
+                            absence: None,
                         },
                     );
                 }

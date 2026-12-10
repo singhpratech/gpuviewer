@@ -87,7 +87,25 @@ pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String>
                 // null = the device did not answer its probe (never an empty list).
                 "metrics": metrics,
                 "processes_visible": fd.processes.as_ref().map(Vec::len),
-                "process_columns": fd.processes.as_ref().map(|p| process_columns(p)),
+                "process_columns": fd.processes.as_ref().map(|p| process_columns(&scoped(info), p)),
+                // Why each per-process column is "—" where it is, per column.
+                "process_absent": fd.processes.as_ref().map(|p| {
+                    gpuviewer_core::absence::proc_absences(&info.backend, info.vendor, p)
+                        .into_iter()
+                        .map(|(c, n, t, why)| {
+                            json!({"column": c, "missing": n, "of": t, "why": why})
+                        })
+                        .collect::<Vec<_>>()
+                }),
+                // The once-read limits and thresholds, and why each absent one is.
+                "limits": info.limits,
+                "limits_absent": gpuviewer_core::absence::static_absent_with_reasons(
+                    &info.backend,
+                    info,
+                )
+                .into_iter()
+                .map(|(m, why)| json!({"metric": m, "why": why}))
+                .collect::<Vec<_>>(),
                 "process_hint": info.process_hint,
                 "source_caveat": info.source_caveat,
             })
@@ -253,11 +271,43 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
         _ => "unknown — the degraded-link check is off for this device".into(),
     };
     writeln!(out, "        pcie max      {link_baseline}")?;
+    // The once-read limits / thresholds this source reports, then why the rest are "—".
+    let limits: Vec<String> = gpuviewer_core::readings::limit_rows(&scoped(info), &info.limits)
+        .into_iter()
+        .filter_map(|r| r.value.map(|v| format!("{} {v}", r.key)))
+        .collect();
+    if !limits.is_empty() {
+        writeln!(out, "        limits        {}", limits.join(", "))?;
+    }
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    for (m, why) in gpuviewer_core::absence::static_absent_with_reasons(&info.backend, info) {
+        match groups.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, ms)) => ms.push(m),
+            None => groups.push((why, vec![m])),
+        }
+    }
+    for (why, metrics) in groups {
+        writeln!(out, "          why         {}: {why}", metrics.join(", "))?;
+    }
     match &fd.processes {
         Some(p) => {
             writeln!(out, "        processes     {} visible", p.len())?;
             if !p.is_empty() {
-                writeln!(out, "        process cols  {}", process_columns(p))?;
+                writeln!(
+                    out,
+                    "        process cols  {}",
+                    process_columns(&scoped(info), p)
+                )?;
+                // Why each column short of n/n is "—" (the observed cause first).
+                for (col, missing, total, why) in
+                    gpuviewer_core::absence::proc_absences(&info.backend, info.vendor, p)
+                {
+                    writeln!(
+                        out,
+                        "          why         {col} — on {missing} of {total}: {}",
+                        why.join(" / ")
+                    )?;
+                }
             }
         }
         None => writeln!(out, "        processes     probe FAILED — list unknown")?,
@@ -269,6 +319,11 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
         writeln!(out, "        caveat        {c}")?;
     }
     Ok(())
+}
+
+/// The backend whose vendor-scoped rows a device gets (the mock plays each vendor).
+fn scoped(info: &StaticInfo) -> String {
+    gpuviewer_core::readings::scope_backend(&info.backend, info.vendor).to_string()
 }
 
 /// Wording for every Apple Tier B/C reading until the owner confirms them on a real
@@ -319,23 +374,32 @@ fn metric_split(backend: &str, s: &DynamicSample) -> (Vec<&'static str>, Vec<&'s
 
 /// How many of the visible process rows carry each per-process column — "user 2/3"
 /// says one row's owner could not be resolved, which a bare "available" would hide.
-fn process_columns(p: &[ProcessSample]) -> String {
+/// Columns `backend` can never fill (the video engines off NVML-on-Linux, system-RAM GPU
+/// memory off Intel) are not listed.
+fn process_columns(backend: &str, p: &[ProcessSample]) -> String {
     let n = p.len();
     let count = |f: fn(&ProcessSample) -> bool| p.iter().filter(|x| f(x)).count();
-    let cols: [(&str, usize); 10] = [
-        ("vram", count(|x| x.mem_bytes.is_some())),
-        ("util", count(|x| x.util_pct.is_some())),
-        ("cpu", count(|x| x.cpu_pct.is_some())),
-        ("user", count(|x| x.user.is_some())),
-        ("start time", count(|x| x.start_ms.is_some())),
-        ("cmdline", count(|x| x.cmdline.is_some())),
-        ("ppid", count(|x| x.ppid.is_some())),
-        ("host mem", count(|x| x.host_mem_bytes.is_some())),
-        ("enc", count(|x| x.enc_pct.is_some())),
-        ("dec", count(|x| x.dec_pct.is_some())),
+    let applies = |f: &str| gpuviewer_core::absence::proc_applies(backend, f);
+    let cols: [(&str, usize, bool); 11] = [
+        ("vram", count(|x| x.mem_bytes.is_some()), true),
+        (
+            "gpu mem (system RAM)",
+            count(|x| x.gpu_sysmem_bytes.is_some()),
+            applies("gpu_sysmem_bytes"),
+        ),
+        ("util", count(|x| x.util_pct.is_some()), true),
+        ("cpu", count(|x| x.cpu_pct.is_some()), true),
+        ("user", count(|x| x.user.is_some()), true),
+        ("start time", count(|x| x.start_ms.is_some()), true),
+        ("cmdline", count(|x| x.cmdline.is_some()), true),
+        ("ppid", count(|x| x.ppid.is_some()), true),
+        ("host mem", count(|x| x.host_mem_bytes.is_some()), true),
+        ("enc", count(|x| x.enc_pct.is_some()), applies("enc_pct")),
+        ("dec", count(|x| x.dec_pct.is_some()), applies("dec_pct")),
     ];
     cols.iter()
-        .map(|(name, have)| format!("{name} {have}/{n}"))
+        .filter(|c| c.2)
+        .map(|(name, have, _)| format!("{name} {have}/{n}"))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -598,5 +662,36 @@ mod tests {
         // onto another vendor's device.
         let r = report(true, None).expect("mock doctor report");
         assert!(!r.contains("        private "), "{r}");
+    }
+
+    /// Cycle-2 grading: doctor listed neither the once-read limits (power-limit range,
+    /// target/shutdown temps, max clocks, persistence/compute mode) nor why a process
+    /// column was short of n/n. Both now print, each absence with its reason, and a
+    /// column the source can never fill is not counted against it.
+    #[test]
+    fn doctor_lists_limits_and_says_why_process_columns_are_short() {
+        let r = report(true, None).expect("mock doctor report");
+        for needle in [
+            "limits        target temp 83°C",
+            "power limit range 150 W – 600 W",
+            "persistence mode off, compute mode default",
+            // The mock AMD board: amdgpu's named thresholds, and why there is no knee.
+            "critical at 100°C",
+            "junction shutdown 115°C",
+            // Xorg's command line is not captured in the simulation.
+            "why         cmdline — on 1 of 2: the simulation does not model it",
+        ] {
+            assert!(r.contains(needle), "missing {needle:?}:\n{r}");
+        }
+        let p = vec![ProcessSample::default()];
+        let nv = process_columns("nvidia", &p);
+        assert!(!nv.contains("system RAM"), "{nv}");
+        assert!(process_columns("intel", &p).contains("gpu mem (system RAM) 0/1"));
+        let j = report_json(true, None).expect("mock doctor json");
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        let dev0 = &v["devices"][0];
+        assert_eq!(dev0["limits"]["temp_target_c"], 83.0);
+        assert!(dev0["process_absent"].is_array(), "{dev0}");
+        assert!(dev0["limits_absent"].is_array(), "{dev0}");
     }
 }

@@ -50,6 +50,8 @@ fn proc(util: Option<f32>) -> ProcessSample {
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        gpu_sysmem_bytes: None,
+        absence: None,
     }
 }
 
@@ -530,6 +532,7 @@ impl<F: Fn(u32) -> bool + Send> GpuBackend for PanickyBackend<F> {
             source_caveat: None,
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         })
     }
     fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {
@@ -788,6 +791,7 @@ impl<F: Fn(u32) -> bool + Send> GpuBackend for FlakyBackend<F> {
             source_caveat: None,
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         })
     }
     fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {
@@ -1188,6 +1192,7 @@ impl<F: Fn(u32) -> bool + Send> GpuBackend for SluggishBackend<F> {
             source_caveat: None,
             pcie_max_gen: None,
             pcie_max_width: None,
+            limits: Default::default(),
         })
     }
     fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {
@@ -2471,6 +2476,7 @@ fn a_signal_note_reaches_the_exit_narration() {
                 source_caveat: None,
                 pcie_max_gen: None,
                 pcie_max_width: None,
+                limits: Default::default(),
             })
         }
         fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {
