@@ -23,6 +23,8 @@ pub(super) struct PanelCtx<'a> {
     pub(super) x: XAxis<'a>,
     pub(super) hint: Line<'static>,
     pub(super) live: bool,
+    /// The latest live sample (its observed absence causes); `None` in replay.
+    pub(super) latest: Option<&'a DynamicSample>,
     pub(super) util_engine: Option<&'a str>,
     pub(super) mem_headline: String,
 }
@@ -76,8 +78,18 @@ pub(super) fn metric_series(
             .iter()
             .filter_map(|r| m.get(r).map(|v| (r.x, v)))
             .collect(),
-        avail: availability(ctx.rows, |r| m.get(r).is_some(), m.in_rollups()),
+        avail: ctx.explain(
+            availability(ctx.rows, |r| m.get(r).is_some(), m.in_rollups()),
+            m.absence_name(),
+        ),
         value: ctx.at.and_then(|r| m.get(r)).map(fmt),
+    }
+}
+
+impl PanelCtx<'_> {
+    /// [`explain`] with this frame's backend, latest sample and mode.
+    pub(super) fn explain(&self, avail: Avail, metric: &str) -> Avail {
+        explain(avail, metric, &self.info.backend, self.latest, self.live)
     }
 }
 
@@ -169,7 +181,7 @@ pub(super) fn util_pane(ctx: &PanelCtx) -> Pane {
         .unwrap_or_default();
     let headline = s.value.clone().unwrap_or_else(|| "—".into());
     let why = match s.avail {
-        Avail::NotOnDevice | Avail::LiveOnly => format!(" {}", s.avail.why()),
+        Avail::Unreported | Avail::Absent(_) | Avail::LiveOnly => format!(" {}", s.avail.why()),
         Avail::Data | Avail::NoData => String::new(),
     };
     let (y_bounds, y_labels) = pct_axis();
@@ -195,7 +207,7 @@ pub(super) fn power_pane(ctx: &PanelCtx) -> Pane {
     // as the startup value it is. Replay never borrows today's limit for the past — the
     // rollups do not record it, so it reads "live only".
     match (ctx.live, limit.avail, ctx.info.power_limit_mw) {
-        (true, Avail::NotOnDevice | Avail::NoData, Some(mw)) => {
+        (true, a, Some(mw)) if a.is_absent() || a == Avail::NoData => {
             let w = mw as f64 / 1000.0;
             hlines.push(HLine {
                 y: w,
@@ -342,7 +354,10 @@ pub(super) fn engine_pane(ctx: &PanelCtx) -> Pane {
             }
         }
     }
-    let avail = availability(ctx.rows, |r| r.engines.is_some(), false);
+    let avail = ctx.explain(
+        availability(ctx.rows, |r| r.engines.is_some(), false),
+        "engines",
+    );
     let mut series: Vec<Series> = names
         .iter()
         .take(MAX_ENGINE_LINES)
@@ -374,7 +389,7 @@ pub(super) fn engine_pane(ctx: &PanelCtx) -> Pane {
     }
     // No engine list anywhere in the window: one explained-away entry, not N blanks.
     // (A source that reports an EMPTY list has engines, just none named — still nothing
-    // to draw, and "n/a on this device" would be wrong, so it says "none reported".)
+    // to draw, and an absence reason would be wrong, so it says "none reported".)
     if series.is_empty() {
         match avail {
             Avail::Data => notes.push("none reported".into()),
@@ -401,7 +416,7 @@ pub(super) fn engine_pane(ctx: &PanelCtx) -> Pane {
     }
 }
 
-/// " name ■a 1W ■b 2W ━rule x  c, d n/a on this device  e live only TAG " — drawn series
+/// " name ■a 1W ■b 2W ━rule x  c, d no fan  e live only TAG " — drawn series
 /// first with their headline reading, then rules, then the explained-away series grouped
 /// by reason so "n/a" never repeats across a row of missing sensors.
 pub(super) fn pane_title(pane: &Pane, tag: &str) -> Line<'static> {
@@ -422,7 +437,16 @@ pub(super) fn pane_title(pane: &Pane, tag: &str) -> Line<'static> {
         spans.push(Span::styled("━", Style::default().fg(h.color)));
         spans.push(Span::raw(format!("{} ", h.label)));
     }
-    for why in [Avail::NotOnDevice, Avail::LiveOnly, Avail::NoData] {
+    // Absent series grouped by their reason (first-appearance order), then the tier
+    // and window gaps.
+    let mut whys: Vec<Avail> = Vec::new();
+    for s in &pane.series {
+        if s.avail.is_absent() && !whys.contains(&s.avail) {
+            whys.push(s.avail);
+        }
+    }
+    whys.extend([Avail::LiveOnly, Avail::NoData]);
+    for why in whys {
         let names: Vec<&str> = pane
             .series
             .iter()

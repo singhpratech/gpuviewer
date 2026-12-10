@@ -131,15 +131,23 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
     f.render_widget(line, area);
 }
 
-/// `text` plus as many WHOLE `" · "`-separated hint segments as fit in `width` columns:
-/// a hint is either shown entire or not at all ("Tab → st" read as a broken key).
 /// What the timeline window really holds. A recording younger than the zoom says its
 /// span; any window whose buckets do not cover its span says "N recorded of M" — the
 /// first-to-last span alone counted the hole between two sessions as recorded. "≤" when
 /// part of N is minute-granular (pruned 10s rows: a minute with one frame counts whole).
+/// A window with NO recorded bucket says so: buckets are 10 s or 1 min wide, so a
+/// covered span under a second can only be zero — "<1s recorded" read as a sliver of
+/// recording that does not exist.
 pub(crate) fn span_note(w: &crate::app::TimelineWindow) -> String {
     let span = w.to_ms.saturating_sub(w.recorded_from_ms);
     let (covered, upper_bound) = w.recorded_ms;
+    if covered == 0 {
+        return if span > 0 {
+            format!(" (nothing recorded in this {})", fmt_span(span))
+        } else {
+            " (nothing recorded)".into()
+        };
+    }
     let n = format!(
         "{}{}",
         if upper_bound { "≤" } else { "" },
@@ -190,6 +198,8 @@ pub(super) fn signal_prompt(c: &crate::app::SignalConfirm) -> String {
     format!(" {who}  {keys} · any other key cancels")
 }
 
+/// `text` plus as many WHOLE `" · "`-separated hint segments as fit in `width` columns:
+/// a hint is either shown entire or not at all ("Tab → st" read as a broken key).
 pub(super) fn with_hints(text: &str, hints: &str, width: usize) -> String {
     let mut out = text.to_string();
     let mut used = out.chars().count();
@@ -228,10 +238,43 @@ pub(super) fn context_hint(app: &App) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{signal_prompt, with_hints};
+    use super::{signal_prompt, span_note, with_hints};
     use crate::app::SignalConfirm;
     use crate::proc_view::{Mark, ProcKey};
     use gpuviewer_core::proc_signal::Sig;
+
+    /// Checklist 5.1 regression: a window holding no recorded bucket said "(<1s recorded
+    /// of 6h)" — zero formatted as a sub-second recording. Every shape of an empty
+    /// window says "nothing recorded"; a real figure is unchanged.
+    #[test]
+    fn an_empty_window_says_nothing_recorded_never_under_a_second() {
+        const H: u64 = 3_600_000;
+        let w = |from: u64, recorded_from: u64, to: u64, covered: u64, clamped: bool| {
+            crate::app::TimelineWindow {
+                from_ms: from,
+                to_ms: to,
+                tier: gpuviewer_history::Tier::OneMin,
+                clamped,
+                recorded_from_ms: recorded_from,
+                recorded_ms: (covered, false),
+                samples: Vec::new(),
+                events: Vec::new(),
+                recorded_since: None,
+            }
+        };
+        let empty = span_note(&w(10 * H, 10 * H, 16 * H, 0, false));
+        assert_eq!(empty, " (nothing recorded in this 6h)");
+        let degenerate = span_note(&w(10 * H, 10 * H, 10 * H, 0, true));
+        assert_eq!(degenerate, " (nothing recorded)");
+        for note in [empty, degenerate] {
+            assert!(!note.contains("<1s"), "{note}");
+        }
+        // Control: a real figure still reads "N recorded of M".
+        assert_eq!(
+            span_note(&w(10 * H, 10 * H, 16 * H, 30_000, false)),
+            " (30s recorded of 6h)"
+        );
+    }
 
     /// Cycle-3 grading: SIGSTOP, SIGCONT and SIGUSR1 do not END a process, so the `!`
     /// prompt asks "signal …?", never "end …?" — and (checklist 1.3) `K`'s "end …?"

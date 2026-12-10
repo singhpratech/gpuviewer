@@ -5,8 +5,11 @@
 //! Live reads the RAM ring — plus the 10s rollups where the zoomed window reaches past it
 //! (`App::live_backfill`) — and replay reads the cached rollup window around the cursor.
 //! One rule holds for every series in both: a metric the source never reported is NOT
-//! drawn, and its legend says why ("n/a on this device", or "live only" where the rollups
-//! do not record it). A flat line at zero would be a reading nobody took.
+//! drawn, and its legend says why: live, the cause the backend observed (the 'i' panel's,
+//! in a few words — "GT asleep (RC6)", "needs root (fdinfo)", "n/a on this device" only
+//! where the device has no such reading); "live only" where the rollups do not record
+//! it; "not recorded" otherwise in replay. A flat line at zero would be a reading nobody
+//! took.
 
 use gpuviewer_core::{fmt_bytes, DynamicSample, StaticInfo};
 use gpuviewer_history::{SampleRollup, Tier};
@@ -92,6 +95,7 @@ pub(super) fn render_charts(
         },
         hint: panel_hint(app, &format!("+/-:{zoom}{}", window.note)),
         live: true,
+        latest,
         // When the source's utilization is an engine headline (WDDM busiest engine),
         // the engine's name rides with the number — "Copy 97%" reads differently from
         // "3D 97%".
@@ -163,6 +167,7 @@ pub(super) fn render_charts_replay(
         },
         hint: panel_hint(app, "±5m"),
         live: false,
+        latest: None,
         util_engine: None,
         mem_headline: at_rollup
             .and_then(|r| r.mem_avg)
@@ -385,6 +390,24 @@ impl Metric {
         }
     }
 
+    /// The `gpuviewer_core::absence::METRICS` name — the key of the absence reason.
+    fn absence_name(self) -> &'static str {
+        match self {
+            Metric::Util => "util",
+            Metric::Power => "power",
+            Metric::Limit => "power limit",
+            Metric::Temp => "temp",
+            Metric::TempJunction => "junction temp",
+            Metric::TempMem => "mem temp",
+            Metric::SmClock => "sm clock",
+            Metric::MemClock => "mem clock",
+            Metric::Fan => "fan",
+            Metric::Enc => "encoder",
+            Metric::Dec => "decoder",
+            Metric::MemBw => "mem busy",
+        }
+    }
+
     /// Whether the 10s rollups record this metric at all (see `SampleRollup`).
     fn in_rollups(self) -> bool {
         matches!(
@@ -401,20 +424,58 @@ enum Avail {
     Data,
     /// The window holds no rows at all (nothing recorded yet / a recording gap).
     NoData,
-    /// Rows exist and none carries this metric: the source does not report it.
-    NotOnDevice,
+    /// Rows exist and none carries this metric: the source did not report it. Turned
+    /// into [`Avail::Absent`] with the reason by [`explain`] before it is drawn.
+    Unreported,
+    /// [`Avail::Unreported`], with the reason the legend shows.
+    Absent(&'static str),
     /// Only rollup rows exist and the rollups never record this metric.
     LiveOnly,
 }
+
+/// The legend's word for a live absence that no short form can name honestly — the
+/// structural reason lists several causes; the 'i' panel shows them all.
+const UNAVAILABLE_SEE_INFO: &str = "unavailable (i: why)";
+/// Replay: the recording holds no value, and why (then) is not known now.
+const NOT_RECORDED: &str = "not recorded";
 
 impl Avail {
     fn why(self) -> &'static str {
         match self {
             Avail::Data => "",
             Avail::NoData => "no data",
-            Avail::NotOnDevice => "n/a on this device",
+            Avail::Unreported => UNAVAILABLE_SEE_INFO,
+            Avail::Absent(why) => why,
             Avail::LiveOnly => "live only",
         }
+    }
+
+    /// Drawn nothing because the source did not report it (any reason).
+    fn is_absent(self) -> bool {
+        matches!(self, Avail::Unreported | Avail::Absent(_))
+    }
+}
+
+/// Give an [`Avail::Unreported`] series its reason: live, the cause the backend
+/// observed on the latest sample (the same one the 'i' panel and `doctor` name — a
+/// sleeping GT or a privilege wall is not "n/a on this device"), else the structural
+/// one where it names a single cause, else a neutral pointer at the 'i' panel. Replay
+/// says only "not recorded": the cause observed now need not have held then.
+/// `metric` is the `absence::METRICS` name.
+fn explain(
+    avail: Avail,
+    metric: &str,
+    backend: &str,
+    latest: Option<&DynamicSample>,
+    live: bool,
+) -> Avail {
+    match avail {
+        Avail::Unreported if live => Avail::Absent(
+            gpuviewer_core::absence::short_why_absent(backend, metric, latest)
+                .unwrap_or(UNAVAILABLE_SEE_INFO),
+        ),
+        Avail::Unreported => Avail::Absent(NOT_RECORDED),
+        other => other,
     }
 }
 
@@ -429,7 +490,7 @@ fn availability(rows: &[Row], present: impl Fn(&Row) -> bool, in_rollups: bool) 
     } else if !in_rollups && rows.iter().all(|r| r.rollup) {
         Avail::LiveOnly
     } else {
-        Avail::NotOnDevice
+        Avail::Unreported
     }
 }
 

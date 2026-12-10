@@ -1141,6 +1141,30 @@ fn timeline_footer_never_counts_the_hole_between_sessions() {
     cleanup(&path);
 }
 
+/// Checklist 5.1 regression, end to end: live, with a history db whose only buckets
+/// lie long before the zoomed window (the real-hardware case: last row 6h52m before
+/// the run, `t` at 6h), the strips are blank and the footer said "(<1s recorded of
+/// 6h)". Nothing is recorded in that window, and the footer now says exactly that.
+#[test]
+fn timeline_footer_says_nothing_recorded_when_the_window_holds_no_bucket() {
+    let (mut app, path) = seeded_app();
+    app.handle_key(KeyCode::Char('t'));
+    assert_eq!(app.mode, Mode::Timeline);
+    let w = app.timeline_window().expect("live builds a window");
+    assert_eq!(
+        w.recorded_ms.0, 0,
+        "every seeded bucket is years before now"
+    );
+    let zoom = TIMELINE_ZOOMS[app.timeline_zoom].label;
+    let screen = draw(&app);
+    assert!(
+        screen.contains(&format!("(nothing recorded in this {zoom})")),
+        "{screen}"
+    );
+    assert!(!screen.contains("<1s recorded"), "{screen}");
+    cleanup(&path);
+}
+
 /// Events land in the store the moment they happen, while their bucket may never be
 /// flushed (the recording can end first) — an event past the last flushed bucket
 /// must stretch the viewer's window so it still appears in the event lane.
