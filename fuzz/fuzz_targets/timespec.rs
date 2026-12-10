@@ -1,13 +1,12 @@
-//! `--since`/`--until` time specs (`crates/tui/src/timespec.rs`, compiled in by path —
-//! chrono is its only dependency): `30s`/`45m`/`12h`/`7d` or `HH:MM`. Never a panic, and a
+//! `--since`/`--until` time specs (`gpuviewer_tui::timespec`): `30s`/`45m`/`12h`/`7d`
+//! or `HH:MM`. Never a panic, and a
 //! resolved spec is never later than `now`, in any zone offset (the in-tree twin with a
 //! DST-shaped zone is `timespec::tests::fuzz_resolved_spec_is_never_in_the_future`).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 
-#[path = "../../crates/tui/src/timespec.rs"]
-mod timespec;
+use gpuviewer_tui::timespec;
 
 fuzz_target!(|data: &[u8]| {
     // 8 bytes of `now`, 3 of zone offset, the rest is the spec.

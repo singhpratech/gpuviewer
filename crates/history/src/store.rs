@@ -42,6 +42,9 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 mod lock;
 pub use lock::*;
 
+mod retention;
+pub use retention::*;
+
 mod rows;
 pub use rows::*;
 
@@ -1043,9 +1046,16 @@ impl SqliteStore {
     /// passed in (not read from the clock) so the caller can prune relative to the newest
     /// sample it has seen — and so tests are deterministic.
     pub fn prune(&mut self, now_ms: u64) -> Result<(), StoreError> {
-        let cut_10s = now_ms.saturating_sub(RETAIN_10S_MS) as i64;
-        let cut_1m = now_ms.saturating_sub(RETAIN_1M_MS) as i64;
-        let cut_events = now_ms.saturating_sub(RETAIN_EVENTS_MS) as i64;
+        self.prune_scaled(now_ms, 1)
+    }
+
+    /// [`Self::prune`] with every retention window divided by `divisor` (the
+    /// [`RETENTION_DIVISOR_ENV`] soak knob; 0 counts as 1).
+    pub fn prune_scaled(&mut self, now_ms: u64, divisor: u64) -> Result<(), StoreError> {
+        let d = divisor.max(1);
+        let cut_10s = sql_ms(now_ms.saturating_sub(RETAIN_10S_MS / d));
+        let cut_1m = sql_ms(now_ms.saturating_sub(RETAIN_1M_MS / d));
+        let cut_events = sql_ms(now_ms.saturating_sub(RETAIN_EVENTS_MS / d));
         let tx = self.conn.transaction()?;
         tx.execute(
             "DELETE FROM samples_10s WHERE bucket_ms < ?1",

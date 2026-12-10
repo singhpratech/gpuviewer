@@ -39,14 +39,19 @@ pub fn dir_in(state_dir: &Path) -> PathBuf {
     state_dir.join("signals")
 }
 
-fn file_name(n: &SignalNote) -> String {
+/// A note's file name, `pid-start-ts` (`x` for an unknown start): the reader's only
+/// parsed input besides the signal name ([`parse_note_name`] reads it back).
+pub fn note_file_name(n: &SignalNote) -> String {
     let start = n
         .start_ms
         .map_or_else(|| "x".to_string(), |s| s.to_string());
     format!("{}-{start}-{}", n.pid, n.ts_ms)
 }
 
-fn parse_name(name: &str) -> Option<(u32, Option<u64>, u64)> {
+/// `(pid, start_ms, ts_ms)` from a note's file name ([`note_file_name`]); `None` for
+/// anything else — a name in the notes directory is untrusted text (any local process of
+/// this user can create one), so junk is skipped and removed, never guessed at.
+pub fn parse_note_name(name: &str) -> Option<(u32, Option<u64>, u64)> {
     let mut it = name.split('-');
     let pid = it.next()?.parse().ok()?;
     let start = match it.next()? {
@@ -73,7 +78,7 @@ pub fn record(state_dir: &Path, note: &SignalNote) -> std::io::Result<()> {
     }
     let dir = dir_in(state_dir);
     prepare_private_dir(&dir)?;
-    let mut f = open_private_file(&dir.join(file_name(note)), Access::Replace)?;
+    let mut f = open_private_file(&dir.join(note_file_name(note)), Access::Replace)?;
     f.write_all(note.sig.as_bytes())
 }
 
@@ -109,7 +114,7 @@ pub fn read(state_dir: &Path, now_ms: u64) -> Vec<SignalNote> {
     let mut out = Vec::new();
     for e in entries.flatten() {
         let path = e.path();
-        let parsed = e.file_name().to_str().and_then(parse_name);
+        let parsed = e.file_name().to_str().and_then(parse_note_name);
         let Some((pid, start_ms, ts_ms)) = parsed else {
             let _ = std::fs::remove_file(&path);
             continue;
@@ -147,6 +152,37 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    /// The file-name grammar (the `ipc_text` cargo-fuzz target's invariant, fixed-seed
+    /// here): what `note_file_name` writes reads back exactly; anything else is `None`.
+    #[test]
+    fn note_names_round_trip_and_junk_is_none() {
+        for (pid, start_ms, ts_ms) in [(1, None, 0), (u32::MAX, Some(u64::MAX), u64::MAX)] {
+            let n = SignalNote {
+                pid,
+                start_ms,
+                sig: "SIGTERM".into(),
+                ts_ms,
+            };
+            assert_eq!(
+                parse_note_name(&note_file_name(&n)),
+                Some((pid, start_ms, ts_ms))
+            );
+        }
+        for junk in [
+            "",
+            "1-2",
+            "1-2-3-4",
+            "-1-x-3",
+            "4294967296-x-1",
+            "1-y-2",
+            "1--2",
+            "1-x-18446744073709551616",
+            " 1-x-2",
+        ] {
+            assert_eq!(parse_note_name(junk), None, "{junk:?}");
+        }
     }
 
     #[test]

@@ -29,7 +29,8 @@ pub use writer::{BackgroundRecorder, WriterLimits, WriterStats, WRITER_DRAIN_GRA
 
 pub use store::{
     DataSource, DeviceRow, ExportCounts, ProcessRollup, SampleExtras, SampleRollup, SqliteStore,
-    StoreError, Tier, RETAIN_10S_MS, RETAIN_1M_MS, RETAIN_EVENTS_MS, SCHEMA_VERSION,
+    StoreError, Tier, MAX_RETENTION_DIVISOR, RETAIN_10S_MS, RETAIN_1M_MS, RETAIN_EVENTS_MS,
+    RETENTION_DIVISOR_ENV, SCHEMA_VERSION,
 };
 
 /// `v.clamp(lo, hi)` that cannot panic. `u64::clamp` asserts `lo <= hi`, and a replay or
@@ -360,8 +361,9 @@ pub(crate) enum WriteOp {
     Samples(Tier, Vec<SampleRollup>),
     Processes(Vec<ProcessRollup>),
     Events(Vec<Event>),
-    /// Retention prune against this "now" (already bounded — see [`Fold::prune_now`]).
-    Prune(u64),
+    /// Retention prune against this "now" (already bounded — see [`Fold::prune_now`]),
+    /// windows divided by the soak knob's divisor (1 = the shipped windows).
+    Prune(u64, u64),
 }
 
 impl WriteOp {
@@ -370,7 +372,7 @@ impl WriteOp {
             WriteOp::Samples(tier, rows) => store.insert_sample_rollups(*tier, rows),
             WriteOp::Processes(rows) => store.insert_process_rollups(rows),
             WriteOp::Events(evs) => store.insert_events(evs),
-            WriteOp::Prune(now) => store.prune(*now),
+            WriteOp::Prune(now, divisor) => store.prune_scaled(*now, *divisor),
         }
     }
 }
@@ -386,9 +388,17 @@ pub(crate) struct Fold {
     /// The first frame's wall ts and the monotonic instant it was folded — the bound on
     /// how far "now" may have advanced for a retention cutoff (see [`Fold::prune_now`]).
     clock_anchor: Option<(u64, std::time::Instant)>,
+    /// The [`RETENTION_DIVISOR_ENV`] soak knob (0 and 1 = the shipped retention).
+    retention_divisor: u64,
 }
 
 impl Fold {
+    /// Completed 10s buckets between prunes: [`PRUNE_EVERY_FLUSHES`] (~hourly), divided
+    /// like the retention windows when the soak knob is set, never below one.
+    fn prune_every(&self) -> u64 {
+        (PRUNE_EVERY_FLUSHES / self.retention_divisor.max(1)).max(1)
+    }
+
     /// Fold one frame for `dev` into both tiers. When `s.ts_ms` falls into a later bucket than
     /// the one currently accumulating, the completed bucket's rows are returned first, then
     /// the new frame starts the next bucket. The 10s process bucket closes on the same 10s
@@ -471,9 +481,12 @@ impl Fold {
 
         if crossed_10s {
             self.flushes_since_prune += 1;
-            if self.flushes_since_prune >= PRUNE_EVERY_FLUSHES {
+            if self.flushes_since_prune >= self.prune_every() {
                 self.flushes_since_prune = 0;
-                ops.push(WriteOp::Prune(self.prune_now(s.ts_ms)));
+                ops.push(WriteOp::Prune(
+                    self.prune_now(s.ts_ms),
+                    self.retention_divisor.max(1),
+                ));
             }
         }
         ops
@@ -627,9 +640,27 @@ pub enum WriteTransition {
 
 impl Recorder {
     pub fn new(store: SqliteStore) -> Self {
+        let divisor =
+            store::retention_divisor_from(std::env::var(RETENTION_DIVISOR_ENV).ok().as_deref());
+        if divisor > 1 {
+            eprintln!(
+                "gpuviewer: TEST KNOB {RETENTION_DIVISOR_ENV}={divisor} is set: every \
+                 retention window is {divisor}x shorter and older history is DELETED; \
+                 unset it for a real recording"
+            );
+        }
+        Self::with_retention_divisor(store, divisor)
+    }
+
+    /// [`Self::new`] with an explicit retention divisor instead of the environment's
+    /// [`RETENTION_DIVISOR_ENV`] (tests; 1 = the shipped windows).
+    pub fn with_retention_divisor(store: SqliteStore, divisor: u64) -> Self {
         Self {
             store,
-            fold: Fold::default(),
+            fold: Fold {
+                retention_divisor: divisor.clamp(1, MAX_RETENTION_DIVISOR),
+                ..Fold::default()
+            },
             health: WriteHealth::default(),
         }
     }
@@ -707,5 +738,7 @@ impl Recorder {
     }
 }
 
+#[cfg(test)]
+mod retention_tests;
 #[cfg(test)]
 mod tests;

@@ -31,6 +31,8 @@ apple = [
 
 [dependencies]
 serde.workspace = true
+# wire.rs: the NDJSON v1 decoder the desktop GUI (and the cargo-fuzz ndjson_frame target) use.
+serde_json.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 # legacy-functions: nvidia.rs's Windows pre-R510 fallback calls the _v2 process-list

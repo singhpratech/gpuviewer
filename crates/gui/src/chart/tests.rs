@@ -983,3 +983,91 @@ fn nothing_the_chart_draws_shows_through_the_tooltip() {
         "the empty note shows through the tooltip"
     );
 }
+
+/// Grading cycle 4: on the shipped process-record screenshot the last two lane pills,
+/// "31" and "4", touched and read "314". Clusters start a new group 28 px from their
+/// FIRST dot, but a pill sits at its cluster's MIDPOINT (and the right-edge clamp pushes
+/// it further left). The drawn marks now never come within `LANE_GAP_PX`; every event
+/// is still counted exactly once.
+#[test]
+fn lane_pills_never_touch_and_every_event_is_counted_once() {
+    use super::lane::{lane_width, LANE_GAP_PX};
+    let size = Size::new(400.0, 200.0);
+    let span = 1_000_000u64;
+    let mut c: TimeChart<()> = TimeChart::new(0, span, Pal::DARK, Units::default());
+    c.axis = true;
+    let plot = c.layout(size).plot;
+    let at = |dx: f32| (f64::from(dx / plot.width) * span as f64) as u64;
+    let mk = |xs: Vec<f32>| -> Vec<Marker> {
+        xs.into_iter()
+            .map(|dx| Marker {
+                t: at(dx),
+                color: Pal::DARK.amber,
+                label: String::new(),
+            })
+            .collect()
+    };
+    let check = |c: &TimeChart<()>, what: &str| {
+        let map = c.layout(size);
+        let marks = c.lane_marks(&map);
+        let counted: usize = marks.iter().map(|m| m.members.len()).sum();
+        assert_eq!(counted, c.markers.len(), "{what}: every event counted once");
+        for m in &marks {
+            let (l, r) = m.extent();
+            assert!(
+                l >= plot.x - 0.01 && r <= plot.x + plot.width + 0.01,
+                "{what}: {m:?}"
+            );
+            assert!((m.w - lane_width(m.members.len())).abs() < 1e-3);
+        }
+        for pair in marks.windows(2) {
+            assert!(
+                pair[1].extent().0 >= pair[0].extent().1 + LANE_GAP_PX - 0.01,
+                "{what}: {:?} touches {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        marks
+    };
+    // The screenshot's shape: 31 events across 28 px, then 4 just past the cluster.
+    let mut xs: Vec<f32> = (0..31).map(|i| 100.0 + i as f32 * 28.0 / 30.0).collect();
+    xs.extend([128.2, 128.3, 128.4, 128.5]);
+    c.markers = mk(xs);
+    // The fixture reproduces the bug: drawn at the raw cluster midpoints, the pills
+    // would overlap.
+    let map = c.layout(size);
+    let raw = c.marker_clusters(&map);
+    assert_eq!(raw.len(), 2);
+    let (w0, w1) = (lane_width(raw[0].1.len()), lane_width(raw[1].1.len()));
+    assert!(
+        raw[1].0 - w1 / 2.0 < raw[0].0 + w0 / 2.0,
+        "the old layout overlapped"
+    );
+    let marks = check(&c, "31 then 4");
+    assert_eq!(marks.len(), 1, "merged into one counted pill");
+    assert_eq!(marks[0].label(), "35");
+    // The checklist's dots at plot-relative 0, 27 and 28.5.
+    c.markers = mk(vec![0.0, 27.0, 28.5]);
+    check(&c, "0/27/28.5");
+    // The right edge: the clamp used to push the last pill onto its neighbour.
+    let w = plot.width;
+    c.markers = mk(vec![w - 30.0, w - 29.0, w - 6.0, w - 3.0, w - 1.0, w]);
+    check(&c, "right edge");
+    c.markers = mk(vec![0.0, 0.5, 1.0, 14.0, 15.0]);
+    check(&c, "left edge");
+    // Seeded dense and sparse runs, up to "99+" pills.
+    let mut x: u64 = 0xC1A5;
+    for round in 0..200 {
+        let n = 1 + (round * 7) % 400;
+        c.markers = mk((0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % 10_000) as f32 / 10_000.0 * w
+            })
+            .collect());
+        check(&c, &format!("round {round}"));
+    }
+}

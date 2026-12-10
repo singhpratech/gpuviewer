@@ -33,7 +33,15 @@ const SECRET_HINTS: &[&str] = &[
 /// Whole name SEGMENTS (split on `-`, `_`, `.`) that mark a secret but are too short to
 /// match as substrings without redacting half of every ML command line (`--sigma` must
 /// stay readable; `--sig`, `sig=` and `GITHUB_PAT=` are signatures and tokens).
-const SECRET_NAMES: &[&str] = &["sig", "pw", "pat", "sas", "otp", "pin"];
+const SECRET_NAMES: &[&str] = &[
+    "sig", "pw", "pat", "sas", "otp", "pin", "playpath", "streamid",
+];
+
+/// Whole option names (after the leading dashes) whose value is a stream key although no
+/// segment says so: ffmpeg's RTMP `-rtmp_conn S:<key>` (the connect-object string some
+/// ingest servers take the key in). `-rtmp_playpath` and `-streamid` are caught by
+/// their [`SECRET_NAMES`] segments.
+const SECRET_OPTIONS: &[&str] = &["rtmp_conn"];
 
 /// HTTP auth schemes: the word AFTER one of these is a credential (`Bearer eyJ…`,
 /// `-H "Authorization: Basic dXNlcjpwYXNz"`, `Token abc`).
@@ -284,6 +292,7 @@ pub(crate) fn looks_secret(name: &str) -> bool {
         .trim_end_matches(':')
         .to_ascii_lowercase();
     SECRET_HINTS.iter().any(|h| n.contains(h))
+        || SECRET_OPTIONS.contains(&n.as_str())
         || n.split(['-', '_', '.'])
             .any(|seg| SECRET_NAMES.contains(&seg))
 }
@@ -384,6 +393,75 @@ fn redact_url(word: &str) -> Option<String> {
     Some(format!("{scheme}://{userinfo}{host}{path}"))
 }
 
+/// The length of a URL scheme followed by `://` at the start of `s` (`rtmp://` → 4), or
+/// `None`: RFC 3986's `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+fn scheme_len(s: &str) -> Option<usize> {
+    let end = s.find("://")?;
+    let scheme = &s[..end];
+    let mut chars = scheme.chars();
+    (chars.next()?.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+    .then_some(end)
+}
+
+/// `s` with a leading `[...]` option block (ffmpeg's tee muxer: `[f=flv]rtmp://…`)
+/// split off: `("[f=flv]", "rtmp://…")`; `("", s)` without one.
+fn split_tee_options(s: &str) -> (&str, &str) {
+    match s.strip_prefix('[').and_then(|r| r.find(']')) {
+        Some(i) => s.split_at(i + 2),
+        None => ("", s),
+    }
+}
+
+/// [`redact_url`] for every URL INSIDE a word, not only a word that is one:
+///
+/// - the value of a `name=value` word (`location=rtmp://…/<key>`, GStreamer's
+///   `rtmpsink`/`rtmp2sink`/`srtsink uri=…`, `--output=rtmp://…`): the URL starts at its
+///   scheme, wherever that sits in the word;
+/// - each output of ffmpeg's tee muxer, `rtmp://a/live/K1|[f=flv]rtmp://b/app/K2` (the
+///   standard multistream form): split at a `|` only where a URL (optionally behind a
+///   `[...]` option block) follows, so a `|` inside an ordinary query stays put.
+///
+/// `None` when the word holds no `scheme://`.
+fn redact_urls(word: &str) -> Option<String> {
+    if !word.contains("://") {
+        return None;
+    }
+    // Split points: a `|` followed by `[opts]scheme://` or `scheme://`.
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0;
+    for (i, _) in word.match_indices('|') {
+        let (_, rest) = split_tee_options(&word[i + 1..]);
+        if scheme_len(rest).is_some() {
+            parts.push(&word[start..i]);
+            start = i + 1;
+        }
+    }
+    parts.push(&word[start..]);
+    let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (opts, rest) = split_tee_options(part);
+        // The URL begins at the scheme in front of the first `://`; whatever precedes it
+        // (`location=`, `--output=`) is kept as written.
+        let Some(sep) = rest.find("://") else {
+            out.push(part.to_string());
+            continue;
+        };
+        let scheme_start = rest[..sep]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .last()
+            .map_or(sep, |(i, _)| i);
+        let (prefix, url) = rest.split_at(scheme_start);
+        match redact_url(url) {
+            Some(u) => out.push(format!("{opts}{prefix}{u}")),
+            None => out.push(part.to_string()),
+        }
+    }
+    Some(out.join("|"))
+}
+
 /// An RTMP path with its stream key (the last non-empty segment after the application
 /// name) replaced: `/live2/abcd-efgh` → `/live2/***`. A path of one segment is only the
 /// application name (`rtmp://host/live`) and stays.
@@ -444,7 +522,9 @@ fn redact_inner_assignments(word: &str) -> Option<String> {
                 .find(ends_inner_value)
                 .map_or(word.len(), |p| vstart + p),
         };
-        if vend > vstart && &word[vstart..vend] != "***" {
+        // A value an earlier pass already redacted is left alone, including the rest of
+        // the word it runs into (`streamid=***|[f=flv]rtmp://…`: the next tee output).
+        if vend > vstart && !word[vstart..vend].starts_with("***") {
             out.push_str(&word[copied..vstart]);
             out.push_str("***");
             copied = vend;
@@ -710,7 +790,7 @@ fn redact_args(args: &mut [String]) {
             redact_next = true;
             continue;
         }
-        if let Some(url) = redact_url(&a) {
+        if let Some(url) = redact_urls(&a) {
             args[i] = url;
             continue;
         }
@@ -770,7 +850,7 @@ fn redact_args(args: &mut [String]) {
 /// its one caller (`/proc/<pid>/environ`).
 #[cfg(target_os = "linux")]
 pub(crate) fn redact_value_word(word: &str) -> String {
-    let mut w = redact_url(word).unwrap_or_else(|| word.to_string());
+    let mut w = redact_urls(word).unwrap_or_else(|| word.to_string());
     for pass in [
         redact_inner_assignments,
         redact_userinfo,

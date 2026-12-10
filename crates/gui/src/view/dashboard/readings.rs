@@ -189,7 +189,7 @@ pub(super) fn live_readings(
 ) -> Vec<Reading> {
     let caveat = d.info.source_caveat.as_deref();
     let backend = d.info.backend.as_deref();
-    let slope = d.vram_slope_per_min(180_000);
+    let slope = d.vram_slope_per_min();
     let mut v = vec![
         Reading {
             metric: Some(Metric::Util),

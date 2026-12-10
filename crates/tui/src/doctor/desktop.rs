@@ -68,17 +68,6 @@ pub(super) fn session_line(get: impl Fn(&str) -> Option<String>) -> String {
     }
 }
 
-/// `NameHasOwner` as printed by `dbus-send --print-reply=literal` ("boolean true") or
-/// `gdbus call` ("(true,)"); `None` for anything else.
-pub(super) fn parse_name_has_owner(out: &str) -> Option<bool> {
-    let t = out.trim();
-    match t {
-        "boolean true" | "(true,)" => Some(true),
-        "boolean false" | "(false,)" => Some(false),
-        _ => None,
-    }
-}
-
 /// Is an SNI host (`org.kde.StatusNotifierWatcher`) on the session bus? The tray
 /// registers its icon there; without one the icon cannot appear anywhere (GNOME ships
 /// none until the AppIndicator extension is enabled), although recording still runs.
@@ -127,7 +116,7 @@ fn tray_host_line() -> String {
         let Some(out) = run_bounded(Path::new(prog), &args) else {
             continue;
         };
-        return match parse_name_has_owner(&out) {
+        return match gpuviewer_tui::doctor_parse::parse_name_has_owner(&out) {
             Some(true) => format!("yes — {WATCHER} is on the session bus"),
             Some(false) => format!(
                 "NO — nothing hosts tray icons on this session ({WATCHER} is absent): the \
@@ -342,16 +331,6 @@ mod tests {
             session_line(env(&[("DISPLAY", "\u{1b}[2J")])).starts_with("none"),
             "a control sequence is not a display"
         );
-    }
-
-    #[test]
-    fn name_has_owner_parses_both_helpers_and_nothing_else() {
-        assert_eq!(parse_name_has_owner("   boolean true\n"), Some(true));
-        assert_eq!(parse_name_has_owner("boolean false"), Some(false));
-        assert_eq!(parse_name_has_owner("(true,)\n"), Some(true));
-        assert_eq!(parse_name_has_owner("(false,)"), Some(false));
-        assert_eq!(parse_name_has_owner("Error org.freedesktop"), None);
-        assert_eq!(parse_name_has_owner(""), None);
     }
 
     /// "Did recording continue after the window closed?" needs an answer from the data:

@@ -1,4 +1,6 @@
-//! The NDJSON v1 contract (docs/spec/ndjson-v1.md) as the GUI reads it.
+//! The NDJSON v1 contract (docs/spec/ndjson-v1.md) as a typed consumer reads it — the
+//! desktop GUI's decoder. It lives in core (a library, beside the model it decodes into)
+//! so the cargo-fuzz `ndjson_frame` target calls the same code the window runs.
 //!
 //! The GUI never links the collector: it runs `gpuviewer --json` as a child and folds
 //! these lines, exactly like the tray. Deserialization reuses the core model types
@@ -8,7 +10,7 @@
 //! `"v"` is not 1 are skipped, and an event whose `kind` this build does not know is
 //! skipped rather than failing the stream (rule c).
 
-use gpuviewer_core::{DeviceId, DynamicSample, Event, HostSample, ProcessSample, Vendor};
+use crate::{DeviceId, DynamicSample, Event, HostSample, ProcessSample, Vendor};
 use serde::Deserialize;
 
 /// One frame line: every device sampled in one collection tick.
@@ -68,7 +70,7 @@ pub struct DeviceInfo {
     /// Power-limit range, temperature thresholds, top clocks, persistence/compute mode
     /// (additive, 0.3) — all `None` from an older binary.
     #[serde(default)]
-    pub limits: gpuviewer_core::DeviceLimits,
+    pub limits: crate::DeviceLimits,
     #[serde(default)]
     pub process_hint: Option<String>,
     #[serde(default)]
@@ -84,7 +86,7 @@ impl DeviceInfo {
             &mut self.process_hint,
             &mut self.source_caveat,
         ] {
-            gpuviewer_core::make_printable_opt(s);
+            crate::make_printable_opt(s);
         }
     }
 
@@ -150,14 +152,14 @@ pub fn parse_line(line: &str) -> Line {
 }
 
 impl Line {
-    /// Every display string cleaned at the load boundary ([`gpuviewer_core::printable`]):
+    /// Every display string cleaned at the load boundary ([`crate::printable`]):
     /// a process name another local user set with `prctl` (`"py\nGPU1 …"`), or a bidi
     /// override in a device name, must not forge or reorder text inside a row.
     fn printable(mut self) -> Self {
         match &mut self {
             Line::Frame(f) => {
                 for d in &mut f.devices {
-                    gpuviewer_core::make_printable(&mut d.name);
+                    crate::make_printable(&mut d.name);
                     if let Some(info) = &mut d.info {
                         info.make_printable();
                     }
@@ -247,7 +249,7 @@ pub fn parse_report(stdout: &str) -> Result<Report, String> {
     }
     let mut r: Report = serde_json::from_value(v).map_err(|e| format!("report shape: {e}"))?;
     for d in &mut r.devices {
-        gpuviewer_core::make_printable(&mut d.name);
+        crate::make_printable(&mut d.name);
     }
     for e in &mut r.events {
         e.make_printable();
@@ -258,7 +260,7 @@ pub fn parse_report(stdout: &str) -> Result<Report, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpuviewer_core::{Confidence, EventKind};
+    use crate::{Confidence, EventKind};
 
     const FRAME: &str = r#"{"v":1,"type":"frame","ts_ms":1780000000000,"devices":[
       {"id":"0000:01:00.0","name":"GeForce RTX 4090","mem_total_bytes":25769803776,
@@ -354,10 +356,11 @@ mod tests {
         assert!(parse_report(r#"{"type":"frame"}"#).is_err());
     }
 
-    /// Break-it: mutated/garbage stdout lines through the router and into the live model
-    /// (stamps at the u64 edges, wrong types, truncation). Never panics.
+    /// Break-it: mutated/garbage stdout lines through the router (stamps at the u64
+    /// edges, wrong types, truncation). Never panics, and the fast path agrees with the
+    /// loose route. The GUI's `live` tests feed the same mutations into its live model.
     #[test]
-    fn hostile_lines_never_panic_the_router_or_the_live_model() {
+    fn hostile_lines_never_panic_the_router() {
         let base = FRAME.replace('\n', "");
         let tokens = [
             "null",
@@ -381,8 +384,7 @@ mod tests {
             x ^= x << 17;
             x
         };
-        let mut m = crate::live::LiveModel::default();
-        for _ in 0..20_000 {
+        for _ in 0..if cfg!(miri) { 100 } else { 20_000 } {
             let mut t: Vec<char> = base.chars().collect();
             for _ in 0..=(next() % 4) {
                 let at = (next() as usize) % t.len().max(1);
@@ -405,17 +407,6 @@ mod tests {
             let (fast, loose) = (parse_line(&line), parse_via_value(line.trim()).printable());
             if !matches!(loose, Line::Ignored) {
                 assert_eq!(format!("{fast:?}"), format!("{loose:?}"), "{line:?}");
-            }
-            match fast {
-                Line::Frame(f) => m.fold_frame(*f),
-                Line::Event(e) => m.fold_event(*e),
-                Line::Ignored => {}
-            }
-            let now = next();
-            let _ = m.stale_for(now, 1000);
-            let _ = m.cadence_ms();
-            for d in &m.devices {
-                let _ = d.vram_slope_per_min(60_000);
             }
         }
     }

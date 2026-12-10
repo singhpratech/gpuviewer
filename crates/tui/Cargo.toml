@@ -12,6 +12,12 @@ categories = ["command-line-utilities", "hardware-support", "visualization"]
 repository.workspace = true
 description = "gpuviewer — the GPU task manager that remembers: terminal UI with history, replay and narrated events for NVIDIA, AMD, Intel and Apple GPUs"
 
+# The library half holds the pure parsers (config.toml, setup lists, time specs, the
+# doctor's OS-version readers) so the cargo-fuzz targets call them directly.
+[lib]
+name = "gpuviewer_tui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "gpuviewer"
 path = "src/main.rs"

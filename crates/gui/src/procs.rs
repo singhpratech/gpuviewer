@@ -294,28 +294,13 @@ pub fn tray_autostart(
         .into(),
     );
     let out = run_capture(bin, &args)?;
-    parse_autostart(&out)
-}
-
-pub fn parse_autostart(out: &str) -> Result<bool, String> {
-    match out.trim() {
-        "autostart: on" => Ok(true),
-        "autostart: off" => Ok(false),
-        other => Err(format!("unexpected answer from gpuviewer-tray: {other:?}")),
-    }
+    gpuviewer_ipc::parse_autostart_answer(&out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use iced::futures::StreamExt;
-
-    #[test]
-    fn autostart_answers_parse() {
-        assert_eq!(parse_autostart("autostart: on\n"), Ok(true));
-        assert_eq!(parse_autostart("autostart: off"), Ok(false));
-        assert!(parse_autostart("unknown flag").is_err());
-    }
 
     /// The open window hears another launch's raise request (and only once per request).
     #[test]

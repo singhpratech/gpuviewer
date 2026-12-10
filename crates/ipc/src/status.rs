@@ -12,7 +12,16 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::broadcast::Kind;
+/// What a line from the collector child is, as far as forwarding cares (the tray's
+/// broadcast hub forwards `Frame`/`Other` byte for byte and never a `NotV1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Frame,
+    /// Any other NDJSON v1 line (events, future types — forwarded unchanged).
+    Other,
+    /// Not an NDJSON v1 line (junk, a partial write): never forwarded.
+    NotV1,
+}
 
 /// The collector's adaptive-backoff cap: an idle child may stretch its cadence to this
 /// without saying so on the stream, so the staleness rule never assumes a faster one.
@@ -189,8 +198,7 @@ impl Status {
         }
     }
 
-    /// Fold one stdout line ([`parse_line`] + [`Self::apply_parsed`]; tests).
-    #[cfg(test)]
+    /// Fold one stdout line ([`parse_line`] + [`Self::apply_parsed`]).
     pub fn apply_line(&mut self, line: &str) -> Kind {
         self.apply_parsed(parse_line(line).as_ref())
     }
@@ -571,7 +579,6 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
 /// The full tooltip as one string, fitted to `max_chars` (Windows caps a notification-area
 /// tooltip at 127 UTF-16 units; `None` = no cap). Whole GPU lines are dropped from the end
 /// and replaced by "+N more" — never cut mid-number, never dropped silently.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn tooltip_text(s: &Status, now_ms: u64, max_chars: Option<usize>) -> String {
     let head = headline(s);
     let body = body_lines(s, now_ms);
@@ -612,5 +619,4 @@ pub fn tooltip_text(s: &Status, now_ms: u64, max_chars: Option<usize>) -> String
 }
 
 #[cfg(test)]
-#[path = "status/tests.rs"]
-pub(crate) mod tests;
+mod tests;

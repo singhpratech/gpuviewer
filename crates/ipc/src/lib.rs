@@ -60,6 +60,15 @@ pub mod gui_instance;
 /// keyboard-parity test derives the TUI's keys from it (one table, no hand copy).
 pub mod tui_keys;
 
+/// The desktop GUI's settings model (the `gui_*` keys of `config.toml`) and the units
+/// formatting it selects.
+pub mod gui_settings;
+
+/// The tray's fold of the collector's NDJSON v1 stream (status, lock-refusal parsing,
+/// tooltip and icon state) — here, in a library, so the cargo-fuzz `ndjson_frame`
+/// target calls it directly.
+pub mod status;
+
 /// The one-sentence identity every gpuviewer program leads its `--help` with (a test in
 /// each binary pins it): what it is AND the differentiator — it keeps the history and
 /// narrates the cause, with evidence.
@@ -69,6 +78,27 @@ pub const TAGLINE: &str = "the GPU task manager that remembers what happened and
 /// Distinct from every other failure (1 = could not run, 2 = bad arguments): the window
 /// launches the tray and must tell "one is already recording" from "it failed to start".
 pub const ALREADY_RUNNING_EXIT: u8 = 3;
+
+/// What `gpuviewer-tray --autostart on|off|status` prints on stdout: exactly one of
+/// these two lines. The GUI's "Start at login" setting reads it back with
+/// [`parse_autostart_answer`] — one source for both ends.
+pub fn autostart_answer(on: bool) -> &'static str {
+    if on {
+        "autostart: on"
+    } else {
+        "autostart: off"
+    }
+}
+
+/// Read the tray's `--autostart` answer ([`autostart_answer`]); anything else (an older
+/// tray's usage error, junk) is an `Err` quoting it, never a guessed state.
+pub fn parse_autostart_answer(out: &str) -> Result<bool, String> {
+    match out.trim() {
+        a if a == autostart_answer(true) => Ok(true),
+        a if a == autostart_answer(false) => Ok(false),
+        other => Err(format!("unexpected answer from gpuviewer-tray: {other:?}")),
+    }
+}
 
 /// The live-stream socket's file name inside the state directory (Unix).
 pub fn socket_name(mock: bool) -> &'static str {
@@ -380,6 +410,24 @@ impl Hello {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tray's `--autostart` answer and the GUI's reader are one contract.
+    #[test]
+    fn autostart_answers_round_trip_and_junk_is_an_error() {
+        for on in [true, false] {
+            let printed = format!("{}\n", autostart_answer(on));
+            assert_eq!(parse_autostart_answer(&printed), Ok(on));
+        }
+        assert_eq!(parse_autostart_answer("  autostart: on \r\n"), Ok(true));
+        for junk in [
+            "unknown flag",
+            "",
+            "autostart: maybe",
+            "autostart: on\nautostart: off",
+        ] {
+            assert!(parse_autostart_answer(junk).is_err(), "{junk:?}");
+        }
+    }
 
     #[test]
     fn naming_is_stable() {

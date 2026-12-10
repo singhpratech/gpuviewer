@@ -5,8 +5,14 @@
 # own collector, live-only beside the tray — exactly the "TUI opened beside the tray" case).
 #
 # usage: tools/soak.sh [minutes=120] [--mock] [--no-gui] [--no-tui] [--out DIR]
+#                      [--retention-divisor N]
 #
 #   --mock     simulated GPUs instead of this machine's real ones
+#   --retention-divisor N   TEST KNOB: exports GPV_TEST_RETENTION_DIVISOR=N to the recorder,
+#              dividing every retention window AND the ~hourly prune cadence by N (96 →
+#              10s detail kept 30 min, a prune every 30 s), so a soak of an hour really
+#              DELETES rows; the summary then reports the row counts and db size before
+#              and after the first deleting prune. Never a real recording's setting.
 #   --no-gui   skip the GUI (no Xvfb needed)        --no-tui  skip the TUI (no `script`)
 #   --out DIR  where samples.csv / summary.md / the recording land (default: a mktemp dir)
 #
@@ -18,7 +24,8 @@
 #
 # Output (in DIR):
 #   samples.csv  minute,role,pid,cpu_pct_last_interval,rss_kib,hwm_kib,threads,fds,
-#                db_bytes,wal_bytes
+#                db_bytes,wal_bytes,rows_10s,rows_proc,oldest_10s_age_s
+#                (the last three on the collector row, when sqlite3 is installed)
 #                one row per process per sample; cpu_pct is the share of ONE core over the
 #                interval since the previous sample (from /proc/<pid>/stat utime+stime)
 #   summary.md   per role: warm-up (first 60 s) and steady-state CPU, RSS at start / end /
@@ -33,13 +40,14 @@
 # state (crates/history/tests/db_growth.rs measures growth per day instead).
 set -euo pipefail
 
-minutes=120 mock=0 gui=1 tui=1 out=""
+minutes=120 mock=0 gui=1 tui=1 out="" divisor=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --mock) mock=1 ;;
     --no-gui) gui=0 ;;
     --no-tui) tui=0 ;;
     --out) out="$2"; shift ;;
+    --retention-divisor) divisor="$2"; shift ;;
     [0-9]*) minutes="$1" ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -66,6 +74,11 @@ mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 mkdir -m 0700 -p "$XDG_RUNTIME_DIR"
 unset GPUVIEWER_BIN
 export GPUVIEWER_BIN="$bindir/gpuviewer"
+if [ "$divisor" != 1 ]; then
+  export GPV_TEST_RETENTION_DIVISOR="$divisor"
+else
+  unset GPV_TEST_RETENTION_DIVISOR
+fi
 
 src=()
 db="$XDG_DATA_HOME/gpuviewer/history.db"
@@ -147,7 +160,14 @@ declare -A last
 for i in "${!roles[@]}"; do last[$i]="$(ticks "${rpids[$i]}")"; done
 last_t="$(date +%s.%N)"
 
-echo "minute,role,pid,cpu_pct,rss_kib,hwm_kib,threads,fds,db_bytes,wal_bytes" >"$out/samples.csv"
+echo "minute,role,pid,cpu_pct,rss_kib,hwm_kib,threads,fds,db_bytes,wal_bytes,rows_10s,rows_proc,oldest_10s_age_s" >"$out/samples.csv"
+# Row counts through a READ-ONLY connection (WAL readers never block the recorder).
+rows() {
+  command -v sqlite3 >/dev/null && [ -f "$db" ] || { echo ",,"; return; }
+  sqlite3 -separator , "file:$db?mode=ro" \
+    "SELECT (SELECT count(*) FROM samples_10s), (SELECT count(*) FROM processes_10s), (SELECT CAST(strftime('%s','now') AS INTEGER) - min(bucket_ms) / 1000 FROM samples_10s)" \
+    2>/dev/null || echo ",,"
+}
 sample() { # $1 = minute label
   local now dt
   now="$(date +%s.%N)"
@@ -159,11 +179,13 @@ sample() { # $1 = minute label
       continue
     fi
     t="$(ticks "$p")"
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$1" "${roles[$i]}" "$p" \
+    local extra=",,"
+    [ "${roles[$i]}" = collector ] && extra="$(rows)"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$1" "${roles[$i]}" "$p" \
       "$(awk -v a="${last[$i]}" -v b="$t" -v hz="$hz" -v dt="$dt" 'BEGIN { printf "%.3f", (b-a)/hz/dt*100 }')" \
       "$(status_kib "$p" VmRSS)" "$(status_kib "$p" VmHWM)" "$(status_kib "$p" Threads)" \
       "$(ls "/proc/$p/fd" 2>/dev/null | wc -l)" "$(fsize "$db")" "$(fsize "$db-wal")" \
-      >>"$out/samples.csv"
+      "$extra" >>"$out/samples.csv"
     last[$i]="$t"
   done
   last_t="$now"
@@ -222,7 +244,33 @@ trap - EXIT
   # reuses the file at its high-water size instead of truncating it.) A checkpoint that
   # only rewrites existing pages does not grow the file, hence "at least".
   echo "WAL checkpoints seen (main db file grew between samples): at least $(awk -F, 'NR > 1 && $2 == "collector" && $9 != "" { if (prev != "" && $9 > prev) c++; prev = $9 } END { print c + 0 }' "$out/samples.csv")"
-  echo "retention prunes due: $(( minutes * 6 / 360 )) (one per 360 ten-second buckets)"
+  every=$(( 360 / divisor )); [ "$every" -ge 1 ] || every=1
+  echo "retention prunes due: $(( minutes * 6 / every )) (one per $every ten-second buckets)"
+  if [ "$divisor" != 1 ]; then
+    echo
+    echo "TEST KNOB: GPV_TEST_RETENTION_DIVISOR=$divisor (10s detail kept $(( 48 * 60 / divisor )) min, 1m rows and events $(( 30 * 24 * 60 / divisor )) min)."
+    # A prune deleted 10s rows once the count stops GROWING (the recorder writes one row
+    # per device per 10 s): at a short cadence (÷96 = every 30 s) the deletes are
+    # continuous, so the count plateaus rather than falls — and the oldest row's age stays
+    # pinned at the retention window while the run goes on. Deleted ≈ written − present,
+    # with written = rows at the first sample + rows_per_min × minutes since.
+    awk -F, -v keep_s="$(( 48 * 3600 / divisor ))" 'NR > 1 && $2 == "collector" && $11 != "" {
+        if (first == "") { first = $11; fm = $1 }
+        if (prev != "" && $11 <= prev && !held) {
+          printf "first deleting prune between minute %d and %d: samples_10s %d -> %d (stopped growing), processes_10s %d -> %d, oldest 10s row %d s -> %d s (window %d s), collector RSS %.1f -> %.1f MiB, db %d -> %d KiB + WAL %d -> %d KiB\n", pm, $1, prev, $11, pp, $12, pa, $13, keep_s, prss/1024, $5/1024, pdb/1024, $9/1024, pwal/1024, $10/1024
+          held = 1
+          if (pm > fm) grow = (prev - first) / (pm - fm)
+        }
+        prev = $11; pp = $12; pm = $1; pa = $13; prss = $5; pdb = $9; pwal = $10; last = $0
+      }
+      END {
+        if (!held) print "no prune deleted a 10s row during the run"
+        split(last, f, ",")
+        printf "at the last sample: samples_10s %d, processes_10s %d, oldest 10s row %d s old, collector RSS %.1f MiB\n", f[11], f[12], f[13], f[5]/1024
+        if (held && grow > 0)
+          printf "10s rows deleted by pruning by the end: about %d (written ~%d at %.1f/min from minute %d, %d present)\n", first + grow * (pm - fm) - f[11], first + grow * (pm - fm), grow, fm, f[11]
+      }' "$out/samples.csv"
+  fi
 } >"$out/summary.md"
 cat "$out/summary.md"
 

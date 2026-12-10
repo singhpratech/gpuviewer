@@ -2,7 +2,8 @@
 
 A monitor that eats the machine it watches is lying about that machine. This page holds
 measured numbers only — each with the command that produced it, so you can run the same
-thing on your hardware and compare. Nothing here is a projection.
+thing on your hardware and compare. Nothing here is a projection, except the one row
+labeled **extrapolated** in [Disk](#disk), which says what it was extrapolated from.
 
 **The machine** (all real-hardware rows below): a laptop with an NVIDIA GeForce RTX 4090
 Laptop GPU (proprietary driver, NVML) and an Intel iGPU (i915), 20 logical CPUs, 31 GiB
@@ -39,6 +40,21 @@ loaded (load average 18–23 from other jobs), so read the tails as contention, 
 |---|---|---|---|---|---|
 | recording off (control, same load) | 20.01 ms | 57.12 ms | 76.15 ms | 92.77 ms | 20.75 ms |
 | recording on | 17.75 ms | 46.89 ms | 206.43 ms | 224.39 ms | 17.75 ms |
+
+**One real device, recording off and on (2026-12-10).** The same two bench tests, back to
+back, with the NVIDIA GPU in an error state (`nvidia-smi`: "Unable to determine the device
+handle … Unknown Error"), so the i915 iGPU was the only real device; load average 30–33
+from other jobs throughout:
+
+| setup (119 ticks at 1 s) | p50 | p95 | p99 | max | CPU per tick (all threads) |
+|---|---|---|---|---|---|
+| 1 real device (Intel), recording off | 16.72 ms | 25.88 ms | 31.77 ms | 34.28 ms | 16.58 ms |
+| 1 real device (Intel), recording on | 17.65 ms | 28.25 ms | 37.55 ms | 46.93 ms | 16.92 ms |
+
+Recording added under a millisecond at the median and 0.3 ms of CPU per tick (the
+writer's SQLite work); the p99/max gap is 1–2 ticks of 119 on a machine with ~30 runnable
+jobs, so it is contention at that load, not a measured recording cost. Almost all of the
+tick is the Intel fdinfo walk below.
 
 The tick never waits on the disk (the writer thread does, behind a bounded queue that
 sheds rather than blocks), so the medians match; the CPU column includes the writer
@@ -128,6 +144,26 @@ recording on through the real background writer):
 |---|---|---|---|---|---|---|
 | 16 GPUs × 5,000 processes, recording on | 143.64 ms | 209.32 ms | 264.91 ms | 379.19 ms | 227.5 ms | 548 MiB |
 
+**Recording off vs on (2026-12-10).** The same harness twice, back to back, first with
+`GPV_SCALE_NO_PERSIST=1` (live-only: no recorder, no writer thread), then recording on —
+at load average 26–33 from other jobs on the 20-CPU box (the run above was quieter, so
+compare the two rows below with each other, not with it):
+
+| setup (900 ticks) | p50 | p95 | p99 | max | CPU per tick (all threads) | RSS at end |
+|---|---|---|---|---|---|---|
+| 16 GPUs × 5,000 processes, recording **off** | 248.26 ms | 297.61 ms | 311.66 ms | 335.32 ms | 310.2 ms | 370 MiB |
+| 16 GPUs × 5,000 processes, recording **on** | 238.09 ms | 322.06 ms | 366.75 ms | 397.31 ms | 346.3 ms | 423 MiB |
+
+What the tail is: the medians match, so the tick's own work does not change with
+recording; the recording run's CPU per tick is 36 ms higher — the writer thread's
+SQLite inserts of 80,000 process rows per 10 s bucket, which run beside the tick (the
+writer shed nothing: `dropped_process_rows: 0`). Its p95–max sit 25–60 ms higher
+because that thread competes with the tick for a core on a box with ~30 runnable jobs;
+the worst tick (#860 of 900) still fit the 1 s interval with 600 ms to spare (the
+harness asserts every tick does). The extra ~53 MiB RSS is the writer's bounded queue
+and SQLite's page cache. Neither run's RSS grew after the 10-minute windows filled
+(off: 369 MiB at minute 11, 370 at the end; on: 424 at minute 11, 423–424 at the end).
+
 This is the stress ceiling, not a typical machine: 80,000 process rows per tick through
 event derivation, the session ledger and the recorder. The writer shed nothing
 (`dropped_process_rows: 0`). RSS is dominated by the per-process session ledger and
@@ -173,6 +209,14 @@ contention.
 | 4 GPUs, 4 processes each | 28.9 MiB | 79.0 MiB | 186 |
 | 16 GPUs, 4 processes each | 115.8 MiB | 315.5 MiB | 187 |
 
+**A real recording, extrapolated (not measured over a day).** The 75-minute soak below
+recorded 296 KiB on the RTX 4090 Laptop + Intel box (2 devices, 904 process rows, nothing
+pruned yet — a fresh db). Scaled linearly to 24 h that is **~5.6 MiB per day**
+(296 KiB × 1440/75), against the synthetic 9.9 MiB/day for 1 GPU with 6 processes
+above: this desktop had fewer GPU processes. It is an extrapolation of one 75-minute
+run on one machine — a day with more GPU processes writes more (~180 B per process row
+per 10 s), and the 10s tier stops growing after 48 h when retention starts deleting.
+
 ## Long run: the whole stack for 75 minutes
 
 `tools/soak.sh 75` (2026-12-09, 18:43–19:58 local) — the tray, its recorder child, the
@@ -209,6 +253,59 @@ Notes on what the soak exercises:
 - **The GUI.** Its ~228 MiB RSS is mostly the renderer, and it stayed flat for the whole
   run. It renders on the NVIDIA GPU even under Xvfb: the recorder itself logged
   `gpuviewer-gui … attached to GPU0, using 67 MiB`.
+
+## Idle CPU per binary
+
+Steady state (past the first minute) on real GPUs, % of one core, each from the soak runs
+on this page — the newest run per binary:
+
+| binary | role | idle CPU | RSS | from |
+|---|---|---|---|---|
+| `gpuviewer --json` | the tray's recorder child, recording on | 0.37% | 7.1 MiB | soak 2026-12-10 (Intel only, below) |
+| `gpuviewer-tray` | supervisor + live re-broadcast | 0.02% | 3.5 MiB | soak 2026-12-10 |
+| `gpuviewer` (TUI) | its own live collector beside the tray | 0.57% | 10.2 MiB | soak 2026-12-10 |
+| `gpuviewer-gui` | live via the tray, 1440×900 under Xvfb | 0.84% | 228 MiB | soak 2026-12-09 (NVIDIA + Intel, above) |
+
+The GUI was not re-measured on 2026-12-10: the NVIDIA GPU it renders on was in an error
+state that day (see [The GUI by window size](#the-gui-by-window-size)), and a software-
+rendered number would not be the idle cost. The 2026-12-10 numbers had one real device
+(the i915 iGPU), so the recorder and TUI walk the same fdinfo but make no NVML calls;
+compare with the two-device rows in the 75-minute table above.
+
+## Long run across a retention prune (test knob)
+
+The 75-minute soak above crossed one scheduled prune but had nothing old enough to
+delete. To measure memory and file size across prunes that really **delete** rows,
+`tools/soak.sh 65 --no-gui --retention-divisor 96` (2026-12-10, 03:35–04:39 local) set
+the **test-only** knob `GPV_TEST_RETENTION_DIVISOR=96`
+(`crates/history/src/store/retention.rs`; the recorder prints a warning on stderr while
+it is set, and no shipped path sets it): every retention window and the prune cadence
+divided by 96 — 10s detail kept **30 min** instead of 48 h, 1m rows and events 7.5 h,
+a prune every 3 buckets (30 s) instead of every 360. Real GPUs: the i915 iGPU only (the
+NVIDIA GPU was in an error state), so one 10s row per 10 s and no GPU processes;
+load average ~30 from other jobs.
+
+| collector (`gpuviewer --json`, the tray's recorder) | minute 2 | minute 30 (before the first delete) | minute 32 (deleting) | end (minute 65) |
+|---|---|---|---|---|
+| 10s rows in the db | 12 | 179 | 180 | 180 |
+| oldest 10s row | 129 s | 1,803 s | 1,804 s | 1,807 s |
+| RSS | 10.6 MiB | 7.1 MiB | 7.1 MiB | 7.1 MiB |
+| db file + WAL | 4 KiB + 270 KiB | 4 KiB + 1.8 MiB | 4 KiB + 2.0 MiB | 84 KiB + 3.9 MiB |
+
+From minute 31 the 10s row count stopped growing at 180 (30 min × 6) and the oldest
+row's age stayed pinned at the 1,800 s window: at a 30 s prune cadence the deletes are
+continuous, so the count plateaus rather than drops. About **197** ten-second rows were
+deleted by the end (~377 written at 5.8/min, 180 present). The recorder's RSS did not
+move across the boundary (7.1 MiB from minute 30 to the end; the minute-2 figure is
+start-up, peak VmHWM 21.4 MiB). File size: the main db stayed 4 KiB until SQLite's first
+automatic checkpoint at minute 59 (the WAL reached its ~4 MiB auto-checkpoint size) and
+was 84 KiB after it; deleted pages are reused, not returned, so a pruned db stops growing
+rather than shrinking. The tray (0.02%, 3.5 MiB) and the TUI (0.57%, 10.2 MiB) were
+flat too; nothing died; the stop mark landed.
+
+What this run does **not** show: process-row pruning (the iGPU had no GPU clients, so
+`processes_10s` stayed empty — the retention unit tests cover that table), and the 1m
+tier's deletes (its 7.5 h window was never reached).
 
 ## Simulated whole stack, for comparison
 
@@ -276,6 +373,8 @@ cargo test --release -p gpuviewer-tui --bin gpuviewer -- --ignored bench_ --noca
 GPV_BENCH_REAL=1 tools/bench-idle.sh 300
 tools/bench-gui.sh 120 1440x900   # inside an X session; needs xdotool
 tools/soak.sh 75             # needs dbus-run-session, xvfb-run, script (util-linux)
+GPV_SCALE_NO_PERSIST=1 cargo test --release -p gpuviewer-tui --bin gpuviewer scale_ -- --nocapture
+tools/soak.sh 65 --no-gui --retention-divisor 96   # TEST KNOB: deleting prunes within the hour
 ```
 
 A hardware report with these numbers from an AMD card, an Arc, or another NVIDIA

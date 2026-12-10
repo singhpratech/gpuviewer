@@ -121,49 +121,30 @@ pub(super) fn pcie_link_events(
     max: Option<(u32, u32)>,
     out: &mut Vec<Event>,
 ) {
-    let (Some((max_gen, max_width)), Some(gen)) = (max, sample.pcie_gen) else {
-        st.pcie = None; // no baseline or a blind tick: the "unbroken" premise is gone
-        return;
-    };
-    let width = sample.pcie_width;
-    if gen >= max_gen {
+    // The run (unbroken: below the max generation AND busy, every tick) is
+    // `session::PcieRun` — the same code the GUI's banner runs over its series.
+    let step = st.pcie.observe(sample, max.map(|(g, _)| g));
+    if step == crate::session::PcieStep::AtMax {
         // Observed at full generation: the episode (and the narrated latch) are over.
-        st.pcie = None;
         st.pcie_narrated = false;
+    }
+    if step != crate::session::PcieStep::Running || st.pcie_narrated {
         return;
     }
-    let busy = sample.util_pct.filter(|u| *u >= PCIE_BUSY_UTIL_PCT);
-    let Some(util) = busy else {
-        st.pcie = None; // idle link power management is normal — never a story
+    let Some((max_gen, max_width)) = max else {
         return;
     };
-    if st.pcie_narrated {
+    let Some(held) = st
+        .pcie
+        .degraded_since(sample.ts_ms)
+        .map(|t| sample.ts_ms.saturating_sub(t))
+    else {
         return;
-    }
-    let ep = st.pcie.get_or_insert(PcieEpisode {
-        start_ms: sample.ts_ms,
-        util_sum: 0.0,
-        util_n: 0,
-        min_gen: gen,
-        min_width: width.unwrap_or(0),
-    });
-    ep.util_sum += util as f64;
-    ep.util_n += 1;
-    ep.min_gen = ep.min_gen.min(gen);
-    if let Some(w) = width {
-        ep.min_width = if ep.min_width == 0 {
-            w
-        } else {
-            ep.min_width.min(w)
-        };
-    }
-    let held = sample.ts_ms.saturating_sub(ep.start_ms);
-    if held < PCIE_DEGRADED_MIN_MS {
-        return;
-    }
-    let mean = ep.util_sum / ep.util_n.max(1) as f64;
-    let width_note = if ep.min_width > 0 {
-        format!(" x{}", ep.min_width)
+    };
+    let ep = &st.pcie;
+    let mean = ep.mean_util();
+    let width_note = if ep.min_width() > 0 {
+        format!(" x{}", ep.min_width())
     } else {
         String::new()
     };
@@ -175,7 +156,7 @@ pub(super) fn pcie_link_events(
         confidence: Confidence::Likely,
         title: format!(
             "{name} PCIe link likely degraded — Gen{}{width_note} under load for {} (supports Gen{max_gen})",
-            ep.min_gen,
+            ep.min_gen(),
             fmt_dur_ms(held)
         ),
         evidence: format!(
@@ -184,10 +165,10 @@ pub(super) fn pcie_link_events(
              (width x{max_width} reported max, not judged). Links slow down at idle by \
              design, so only a busy GPU is judged; a riser, a loose seat, or signal \
              integrity are common causes",
-            ep.min_gen,
+            ep.min_gen(),
             fmt_dur_ms(held)
         ),
     });
-    st.pcie = None;
+    st.pcie = crate::session::PcieRun::default();
     st.pcie_narrated = true;
 }

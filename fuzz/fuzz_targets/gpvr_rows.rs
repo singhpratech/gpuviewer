@@ -44,6 +44,7 @@ fn db() -> &'static Mutex<Db> {
         // the parse, would otherwise set the pace.
         let shm = std::path::Path::new("/dev/shm");
         let dir = if shm.is_dir() {
+            gpuviewer_fuzz::reap_stale_scratch(shm, "gpv-fuzz-rows-");
             let d = shm.join(format!("gpv-fuzz-rows-{}", std::process::id()));
             std::fs::create_dir_all(&d).expect("tmpfs scratch");
             d
@@ -161,8 +162,20 @@ fn cell(u: &mut Unstructured, table: &str, col: &str) -> ArbResult<Value> {
     })
 }
 
+/// Write one input's rows. `Err` = the input is rejected (nothing is read).
+///
+/// SQLite can end the transaction ITSELF: a hostile `events.id = i64::MAX` in the
+/// AUTOINCREMENT table makes the next NULL-id insert fail with SQLITE_FULL ("database or
+/// disk is full"), and SQLITE_FULL rolls the whole transaction back. The harness used to
+/// `commit().expect(..)` regardless and panicked ("cannot commit - no transaction is
+/// active") — a harness crash on a 14-byte input (`fuzz/regressions/gpvr_rows/`) that hid
+/// every real finding behind it. Such an input is now rejected, like any other row set
+/// SQLite refuses as a whole.
 fn fill(d: &mut Db, u: &mut Unstructured) -> ArbResult<()> {
     let tx = d.conn.transaction().expect("tx");
+    // AUTOINCREMENT remembers the largest id ever used, across DELETEs: one input's
+    // i64::MAX id would otherwise make every LATER input's inserts fail as well.
+    let _ = tx.execute("DELETE FROM sqlite_sequence", []);
     for (table, cols) in &d.cols {
         tx.execute(&format!("DELETE FROM {table}"), [])
             .expect("delete");
@@ -178,9 +191,15 @@ fn fill(d: &mut Db, u: &mut Unstructured) -> ArbResult<()> {
                 .map(|c| cell(u, table, c))
                 .collect::<ArbResult<_>>()?;
             let _ = tx.execute(&sql, rusqlite::params_from_iter(vals));
+            if tx.is_autocommit() {
+                // SQLite rolled the transaction back on its own (see above).
+                return Err(libfuzzer_sys::arbitrary::Error::IncorrectFormat);
+            }
         }
     }
-    tx.commit().expect("commit");
+    if tx.commit().is_err() {
+        return Err(libfuzzer_sys::arbitrary::Error::IncorrectFormat);
+    }
     Ok(())
 }
 

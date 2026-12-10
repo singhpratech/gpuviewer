@@ -27,7 +27,6 @@ mod bench;
 #[cfg(target_os = "linux")]
 mod capture;
 mod collector;
-mod config;
 mod doctor;
 #[cfg(test)]
 mod goldens;
@@ -37,13 +36,15 @@ mod manual;
 mod os_capture;
 mod proc_ledger;
 mod proc_view;
-mod setup;
 mod signals;
 mod snapshot;
-mod timespec;
 #[cfg(test)]
 mod torture;
 mod ui;
+
+// The pure parsers live in the library half of this package (src/lib.rs), so the
+// cargo-fuzz targets run the same code; `crate::config` etc. keep their paths.
+use gpuviewer_tui::{config, setup, timespec};
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -6,7 +6,7 @@
 //! - `Confidence::Likely` events are inferences (extrapolated OOM ETA, suspected dataloader
 //!   stall) and must always read as hedged.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use crate::model::{
     fmt_bytes, DeviceId, DynamicSample, ProcessKind, ProcessSample, ThrottleReasons,
@@ -129,8 +129,8 @@ impl Event {
 }
 
 /// VRAM-trend window length and event cooldown.
-const VRAM_WINDOW_MS: u64 = 180_000;
-const VRAM_MIN_SPAN_MS: u64 = 60_000;
+pub(crate) const VRAM_WINDOW_MS: u64 = 180_000;
+pub(crate) const VRAM_MIN_SPAN_MS: u64 = 60_000;
 pub const VRAM_PRESSURE_FRAC: f64 = 0.85;
 pub const VRAM_MIN_SLOPE_BYTES_PER_MIN: f64 = 16.0 * 1024.0 * 1024.0;
 const VRAM_COOLDOWN_MS: u64 = 90_000;
@@ -191,15 +191,17 @@ struct DevState {
     /// whenever the throttle began on the first loaded tick (the normal power-cap
     /// pattern), and "recovered to 210 MHz" off that was a false fact.
     throttle_peak_clock: Option<u32>,
-    vram_window: VecDeque<(u64, u64)>,
+    /// The VRAM trend window (`session::VramTrend`: one implementation with the GUI's).
+    vram: crate::session::VramTrend,
     last_pressure_evt: Option<u64>,
     /// Last OBSERVED enforced power limit — a blind tick (`None`) keeps the previous value,
     /// so a hiccup is never narrated as a change.
     last_power_limit_mw: Option<u32>,
     /// Last observed volatile uncorrectable-ECC count, and whether one was ever observed.
     last_ecc: Option<u64>,
-    /// An under-load PCIe-link episode in flight (see [`PcieEpisode`]).
-    pcie: Option<PcieEpisode>,
+    /// An under-load PCIe-link run in flight (`session::PcieRun`: one implementation
+    /// with the GUI's banner).
+    pcie: crate::session::PcieRun,
     /// Latched once a degraded-link episode was narrated; cleared only when the link is
     /// observed back at its maximum, so one bad seat narrates once, not once per minute.
     pcie_narrated: bool,
@@ -265,16 +267,6 @@ struct HangEpisode {
     util_n: u32,
     /// Latched once the event has been emitted, so a sustained hang narrates exactly once.
     fired: bool,
-}
-
-/// A sustained under-load window with the PCIe link below its maximum.
-struct PcieEpisode {
-    start_ms: u64,
-    util_sum: f64,
-    util_n: u32,
-    /// Lowest generation and width seen during the episode, for the narration.
-    min_gen: u32,
-    min_width: u32,
 }
 
 /// A CPU-spillover assessment in flight for one freshly-attached big-memory process.
@@ -471,10 +463,6 @@ fn severity_for(t: &ThrottleReasons) -> Severity {
     } else {
         Severity::Warning
     }
-}
-
-fn t_span(a: &(u64, u64), b: &(u64, u64)) -> u64 {
-    b.0.saturating_sub(a.0)
 }
 
 fn fmt_dur_ms(ms: u64) -> String {

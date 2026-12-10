@@ -69,6 +69,25 @@ fn effective_interval_caps_at_ten_seconds() {
     );
 }
 
+/// The cap never makes the backoff FASTER than the configured interval: `--interval
+/// 20000` used to "stretch" to min(100 s, 10 s) = 10 s once idle — polling (and waking
+/// the GPU) twice as often as asked, exactly what the backoff exists to avoid.
+#[test]
+fn backoff_never_polls_faster_than_the_configured_interval() {
+    for secs in [10, 20, 60] {
+        let interval = Duration::from_secs(secs);
+        assert_eq!(
+            effective_interval(interval, BACKOFF_AFTER_IDLE_TICKS),
+            interval,
+            "--interval {secs}s"
+        );
+        assert_eq!(
+            gpuviewer_core::session::backoff_cadence_ms(secs * 1000),
+            secs * 1000
+        );
+    }
+}
+
 #[test]
 fn device_is_idle_requires_low_device_and_process_util() {
     // Device below 5% and no busy process → idle.

@@ -194,7 +194,10 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   `PowerPoint`, `interval_energy`, `EnergyTally`, the ledger caps, the generic
   `Ledger<K>` both UIs' process ledgers are, `throttle_badge`, and `session::why::verdict`
   — ONE ranked "why" (throttle, hang suspected, CPU-bound, …) the TUI badge and the GUI
-  banner both wrap; the TUI `proc_ledger.rs` and GUI `ledger.rs` keep only their own
+  banner both wrap; `session::premise` holds the series rules themselves — `PcieRun`
+  (≥50% busy at a below-max link generation, unbroken), `VramTrend` (180 s window, reset
+  by a sharp drop, ≥60 s span) and `low_power_cadence`/`backoff_cadence_ms` — run by the
+  event engine AND by the GUI banner over its own series, never re-derived; the TUI `proc_ledger.rs` and GUI `ledger.rs` keep only their own
   bookkeeping on top. In core, not a new crate: both
   frontends already depend on core for the types it is written over, and it adds no dep), the NVIDIA Xid kernel-log reader (`kmsg.rs` — pure `parse_xid` on every OS,
   a non-blocking `/dev/kmsg` `XidWatcher` on Linux that starts at the buffer END; needs
@@ -208,8 +211,10 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   lines)), `os_capture.rs` (`doctor --capture` on macOS/Windows: IOReport/PerformanceStatistics
   and raw PDH items in the fixture formats the tests parse), `wddm.rs` (Windows cross-vendor DXGI/PDH/D3DKMT), `apple.rs` (macOS: Tier A
   public Metal, Tier B IOKit `PerformanceStatistics`, Tier C IOReport via `dlopen2` — B/C
-  live but labeled hardware-unverified). serde is the only unconditional dep (`libc` is linux-only, for
-  `kmsg.rs`); features `nvidia`/`wddm`/`apple`
+  live but labeled hardware-unverified). `wire.rs` is the NDJSON v1 decoder the GUI
+  reads the stream with (a skipping router + typed frames; in core so the fuzz target
+  and Miri reach it — the GUI binary cannot start under Miri). serde + serde_json are the
+  only unconditional deps (`libc` is linux-only, for `kmsg.rs`); features `nvidia`/`wddm`/`apple`
   (all default-on) pull target-gated deps — `nvml-wrapper` 0.12 (linux/windows,
   `legacy-functions`), `windows` 0.62 minor-pinned (windows), the objc2 family + `dlopen2` +
   `core-foundation` (macos; objc2's `exception` feature is **banned** — it compiles a C shim,
@@ -224,7 +229,12 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   check), `euid`/`peer_uid` (unix), the Windows SID owner check, the `Hello` handshake,
   and `signals` — the private note (`<state_dir>/signals/`, 10 min TTL) that the TUI/GUI
   write after delivering a signal, so the collector's `EventEngine::note_signal` can say
-  "process exited — after you sent SIGTERM from gpuviewer" (start time must match).
+  "process exited — after you sent SIGTERM from gpuviewer" (start time must match);
+  also `status` (the tray's NDJSON status fold — it skips the process arrays) and
+  `gui_settings` (the GUI's `gui_*` settings keys, units and formatting; the GUI
+  re-exports them), and the tray's `--autostart` answer (`autostart_answer` /
+  `parse_autostart_answer`) — parsers live in libraries so fuzz targets and Miri use
+  the real code, never a `#[path]` include.
 - `crates/history` — `DeviceHistory` ring + `HistoryStore` (events log), plus the shipped
   SQLite tier: `SqliteStore` (`store.rs` — 10s/1m rollups, event log, WAL, retention, `.gpvr`
   export) and `Recorder` (folds frames into buckets; deliberately swallows store errors so a
@@ -297,7 +307,7 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   SID (the default pipe DACL grants Everyone read), `FILE_FLAG_FIRST_PIPE_INSTANCE`,
   `PIPE_REJECT_REMOTE_CLIENTS`, overlapped writes. Threat model: `docs/architecture.md`.
 - `crates/gui` — `gpuviewer-gui` (iced `=0.14.0`, not a default member). Same split as the
-  tray: live data = NDJSON v1 (`wire.rs`; static facts come from the additive per-device
+  tray: live data = NDJSON v1 (`gpuviewer_core::wire`; static facts come from the additive per-device
   `info` object) from `livesource.rs` — the tray's re-broadcast when its `hello` matches
   (same mock flavor, same db, tray interval ≤ ours; endpoint verified ours from this end
   too: private dir, our-uid socket + peer uid / pipe owner SID, Identification QoS), else a
@@ -721,14 +731,16 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   the AppImage mount while a detached child still runs from it.
 - Parser fuzzing is hand-rolled and fixed-seed (no proptest dep): `gpuviewer_core::fuzz::Rng`
   (`#[cfg(test)]` in `lib.rs`) drives a `mod fuzz` in proc_meta/host/kmsg/amd/intel/apple/
-  events; tray `status.rs`, gui `wire.rs`/`settings.rs` and tui `config.rs` carry their own
+  events; ipc `status.rs`/`gui_settings.rs`, core `wire.rs` and tui `config.rs` carry their own
   inline xorshift. Invariants: never panic; utilizations `None` or finite 0..=100; garbage
   reads as `None`, never a wrapped/saturated number. Add a case when adding a parser.
   Coverage-guided on top: `fuzz/` is a cargo-fuzz crate OUTSIDE the workspace (root
-  `exclude`; own lockfile) with 17 targets (`gpvr_rows` = hostile rows in a valid store); core exposes private parsers to it only under
-  `cfg(fuzzing)` (`amd::fuzzing`/`intel::fuzzing`, declared in core's `check-cfg`), and the
-  NDJSON/config/settings/timespec targets `#[path]`-include the gui/tray/tui source with
-  tiny shims (tui `timespec.rs` exists as its own chrono-only module for this).
+  `exclude`; own lockfile) with 20 targets (`gpvr_rows` = hostile rows in a valid store; crash
+  inputs are committed under `fuzz/regressions/<target>/`, which `run-all.sh` replays); core exposes private parsers to it only under
+  `cfg(fuzzing)` (`amd::fuzzing`/`intel::fuzzing`, declared in core's `check-cfg`); every
+  other target links a library (no `#[path]` includes): core `wire`, ipc `status`/
+  `gui_settings`/`signals`, and the `gpuviewer_tui` LIBRARY target (`crates/tui/src/lib.rs`:
+  `config`, `prefs`, `setup`, `timespec`, `doctor_parse` — the binary uses them from it).
   `fuzz/seed-corpora.sh [gpuviewer]` then `fuzz/run-all.sh [secs]` (nightly + cargo-fuzz);
   a crash fails the run with its input in `fuzz/artifacts/<t>/`.
 - Goldens: `crates/tui/src/goldens.rs` (cell text + FNV style digest, `tests/goldens/*.txt`
@@ -740,8 +752,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   linux-x86_64 is recorded so far). Both re-exec the test binary as a child with `TZ=UTC` (chrono
   Local) — the GUI also with `FONTCONFIG_FILE` → an empty font dir on Linux so system fonts
   cannot leak in. `UPDATE_GOLDENS=1` re-records; review the diff like code.
-- Per push (ci.yml): `fuzz-smoke` (every target 4 s), `miri` (the parser subset below plus
-  tray status, tui config/timespec), `tsan` (history writer + tray broadcast), `deny`.
+- Per push (ci.yml): `fuzz-smoke` (every target 4 s, the deep
+  gpvr/gpvr_rows/proc_meta 32 s and required to add coverage — ~2.7 min), `miri` (the parser subset below plus
+  ipc status/gui_settings, core wire, the tui lib's config/timespec/doctor_parse), `tsan` (history writer + tray broadcast), `deny`.
 - Deep checks (`.github/workflows/deep-checks.yml`, daily + manual): fuzz (~20 s/target),
   Miri over core's pure parser tests + the ipc hello (sysconf-backed tests are
   `cfg_attr(miri, ignore)`, `page_size`/`clk_tck` return None under Miri), ASan over
@@ -749,7 +762,10 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   (`tools/soak.sh 30 --mock`, fails on a dead process or RSS growth > `GPV_SOAK_MAX_GROWTH_PCT`).
   What each covers is tabled in `docs/architecture.md`; real-hardware numbers in
   `docs/performance.md` (bench: `cargo test --release -p gpuviewer-tui --bin gpuviewer --
-  --ignored bench_ --nocapture`; soak: `tools/soak.sh 75` was the published run).
+  --ignored bench_ --nocapture`; soak: `tools/soak.sh 75` was the published run;
+  `tools/soak.sh N --retention-divisor D` sets the TEST-ONLY `GPV_TEST_RETENTION_DIVISOR`
+  (history `store/retention.rs`: every retention window and the prune cadence ÷D, announced
+  on stderr) so a soak of an hour crosses a prune that really deletes rows).
 - Scale: `collector::scale` (16 GPUs × 5,000 processes, synthetic 1 s clock) is ignored in
   debug builds only and runs in CI's Linux leg as `cargo test --release -p gpuviewer-tui
   --bin gpuviewer scale_ -- --nocapture` (`GPV_SCALE_TICKS`/`GPV_SCALE_DB`/

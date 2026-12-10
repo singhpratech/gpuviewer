@@ -16,6 +16,7 @@ use iced::{keyboard, mouse};
 use crate::fmt::{self, Units};
 use crate::theme::Pal;
 
+mod lane;
 mod program;
 pub use program::*;
 
@@ -160,8 +161,9 @@ pub fn segments(pts: &[Pt], gap_ms: u64) -> Vec<Vec<(u64, f64)>> {
 /// The most event lines a hover tooltip lists (the rest are counted).
 pub const TOOLTIP_EVENTS: usize = 5;
 
-/// Event dots within this many px of a cluster's first merge into one counted dot —
-/// wider than the widest count pill ("99+"), so pills never touch.
+/// Event dots within this many px of a cluster's first merge into one counted dot. The
+/// drawn pills are then laid out by [`TimeChart::lane_marks`], which merges any that
+/// would still touch (a cluster's pill sits at its midpoint, not its first dot).
 pub const MARKER_CLUSTER_PX: f32 = 28.0;
 
 /// One column of a dense path: its x, the highest (`top`) and lowest (`bottom`) y in
@@ -943,28 +945,22 @@ impl<Message> TimeChart<Message> {
         }
         // Event lane: dots closer than a dot's width merge into one with its count
         // (1,090 events over 8 h were one continuous band); a cluster takes the most
-        // severe colour in it.
+        // severe colour in it. The marks are laid out so no two touch (`lane_marks`).
         if !self.markers.is_empty() {
             let y = base + 9.0;
-            for (x, members) in self.marker_clusters(map) {
-                let color = members
+            for mark in self.lane_marks(map) {
+                let color = mark
+                    .members
                     .iter()
                     .map(|&i| self.markers[i].color)
                     .max_by_key(|c| severity_rank(*c, p))
                     .unwrap_or(p.muted);
-                if members.len() == 1 {
-                    frame.fill(&Path::circle(Point::new(x, y), 4.5), color);
+                let (x, w) = (mark.x, mark.w);
+                if mark.members.len() == 1 {
+                    frame.fill(&Path::circle(Point::new(x, y), w / 2.0), color);
                     continue;
                 }
-                let label = if members.len() > 99 {
-                    "99+".to_string()
-                } else {
-                    members.len().to_string()
-                };
-                let w = (label.len() as f32 * 5.6 + 6.0).max(13.0);
-                // Kept inside the plot: an edge cluster was cut in half.
-                let right = (plot.x + plot.width - w / 2.0).max(plot.x + w / 2.0);
-                let x = x.clamp(plot.x + w / 2.0, right);
+                let label = mark.label();
                 frame.fill(
                     &Path::rounded_rectangle(
                         Point::new(x - w / 2.0, y - 6.5),

@@ -52,10 +52,36 @@ pub fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/core/tests/fixtures")
 }
 
+/// Remove `<dir>/<prefix><pid>` scratch directories whose fuzzer process is gone.
+///
+/// libFuzzer ends a run with `exit()` (time budget, crash, `-runs`), so no destructor
+/// ever removes a per-process scratch dir: every run used to leave one behind (in
+/// `/dev/shm`, RAM). Each new process reaps its dead predecessors instead; a live
+/// sibling (`-jobs`/`-workers`) keeps its own, since its `/proc/<pid>` still exists.
+pub fn reap_stale_scratch(dir: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(prefix))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() && !Path::new("/proc").join(pid.to_string()).exists() {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// A private scratch directory for this fuzzer process.
 pub fn scratch() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
+        reap_stale_scratch(&std::env::temp_dir(), "gpv-fuzz-");
         let d = std::env::temp_dir().join(format!("gpv-fuzz-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).expect("scratch dir");

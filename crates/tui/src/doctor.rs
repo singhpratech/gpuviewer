@@ -571,7 +571,7 @@ fn os_line() -> String {
         let distro = ["/etc/os-release", "/usr/lib/os-release"]
             .iter()
             .find_map(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| os_release_pretty(&t))
+            .and_then(|t| gpuviewer_tui::doctor_parse::os_release_pretty(&t))
             .unwrap_or_else(|| "distribution unknown".into());
         let libc = glibc_version()
             .map(|v| format!("glibc {v}"))
@@ -586,7 +586,7 @@ fn os_line() -> String {
     {
         let ver = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
             .ok()
-            .and_then(|p| macos_version(&p))
+            .and_then(|p| gpuviewer_tui::doctor_parse::macos_version(&p))
             .unwrap_or_else(|| "version unknown".into());
         format!("{os} {arch}, {ver}")
     }
@@ -602,7 +602,9 @@ fn os_line() -> String {
             .creation_flags(0x0800_0000)
             .output()
             .ok()
-            .and_then(|o| windows_version(&String::from_utf8_lossy(&o.stdout)))
+            .and_then(|o| {
+                gpuviewer_tui::doctor_parse::windows_version(&String::from_utf8_lossy(&o.stdout))
+            })
             .unwrap_or_else(|| "version unknown".into());
         format!("{os} {arch}, {ver}")
     }
@@ -610,90 +612,6 @@ fn os_line() -> String {
     {
         format!("{os} {arch}")
     }
-}
-
-/// "macOS 15.2 (build 24C101)" from SystemVersion.plist's XML; `None` when either key
-/// is missing or not plain text.
-#[cfg(any(target_os = "macos", test))]
-fn macos_version(plist: &str) -> Option<String> {
-    let key = |k: &str| -> Option<String> {
-        let after = plist.split_once(&format!("<key>{k}</key>"))?.1;
-        let v = after
-            .split_once("<string>")?
-            .1
-            .split_once("</string>")?
-            .0
-            .trim();
-        let ok = !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_graphic());
-        ok.then(|| v.to_string())
-    };
-    let ver = key("ProductVersion")?;
-    Some(match key("ProductBuildVersion") {
-        Some(b) => format!("macOS {ver} (build {b})"),
-        None => format!("macOS {ver}"),
-    })
-}
-
-/// "Windows 11 Pro 24H2 (build 26100.2605)" from `reg query` of the CurrentVersion key.
-/// Lines are `    <Name>    <REG_TYPE>    <data>`: the names and types are never
-/// localized. `ProductName` still says "Windows 10" on Windows 11 (Microsoft never
-/// changed it), so build ≥ 22000 corrects it. `None` without a numeric CurrentBuild.
-#[cfg(any(windows, test))]
-fn windows_version(reg: &str) -> Option<String> {
-    let value = |name: &str| -> Option<String> {
-        reg.lines().find_map(|l| {
-            let mut it = l.split_whitespace();
-            (it.next()? == name).then_some(())?;
-            let ty = it.next()?;
-            if !ty.starts_with("REG_") {
-                return None;
-            }
-            let data = it.collect::<Vec<_>>().join(" ");
-            let ok = !data.is_empty()
-                && data.len() <= 64
-                && data.chars().all(|c| c.is_ascii_graphic() || c == ' ');
-            ok.then_some(data)
-        })
-    };
-    let build = value("CurrentBuildNumber").or_else(|| value("CurrentBuild"))?;
-    let build_n: u32 = build.parse().ok()?;
-    // UBR is a REG_DWORD, printed as hex ("0xa2d").
-    let ubr = value("UBR").and_then(|u| {
-        u32::from_str_radix(u.trim_start_matches("0x"), 16)
-            .ok()
-            .filter(|_| u.starts_with("0x"))
-            .or_else(|| u.parse().ok())
-    });
-    let mut product = value("ProductName").unwrap_or_else(|| "Windows".into());
-    if build_n >= 22_000 && product.starts_with("Windows 10") {
-        product = product.replacen("Windows 10", "Windows 11", 1);
-    }
-    let display = value("DisplayVersion")
-        .map(|d| format!(" {d}"))
-        .unwrap_or_default();
-    let full = match ubr {
-        Some(u) => format!("{build}.{u}"),
-        None => build,
-    };
-    Some(format!("{product}{display} (build {full})"))
-}
-
-/// `PRETTY_NAME` from os-release (quotes and escapes per the spec's shell-like syntax,
-/// kept simple: one quoted or bare value), printable and bounded.
-#[cfg(any(target_os = "linux", test))]
-fn os_release_pretty(text: &str) -> Option<String> {
-    let raw = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("PRETTY_NAME="))?
-        .trim();
-    let v = raw
-        .strip_prefix('"')
-        .and_then(|r| r.strip_suffix('"'))
-        .or_else(|| raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
-        .unwrap_or(raw)
-        .replace("\\\"", "\"");
-    let ok = !v.is_empty() && v.len() <= 80 && v.chars().all(|c| !c.is_control());
-    ok.then_some(v)
 }
 
 /// The running C library's version (`gnu_get_libc_version`); `None` off glibc.
@@ -736,64 +654,11 @@ fn wsl_note() -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// Cycle-1 grading: the doctor's os line carried no OS version off Linux, so a
-    /// macOS/Windows hardware report could not be placed against a release.
-    #[test]
-    fn os_versions_parse_from_each_platforms_own_source() {
-        let plist = "<?xml version=\"1.0\"?><plist><dict>\n\t<key>ProductBuildVersion</key>\n\t<string>24C101</string>\n\t<key>ProductName</key>\n\t<string>macOS</string>\n\t<key>ProductVersion</key>\n\t<string>15.2</string>\n</dict></plist>";
-        assert_eq!(
-            macos_version(plist).as_deref(),
-            Some("macOS 15.2 (build 24C101)")
-        );
-        assert_eq!(macos_version("<plist></plist>"), None);
-        assert_eq!(
-            macos_version("<key>ProductVersion</key><string>15\u{1b}[2J</string>"),
-            None,
-            "terminal controls are not a version"
-        );
-        assert_eq!(windows_version("garbage"), None);
-    }
-
-    /// Grading cycle 2: the Windows line parsed `ver`'s "[Version …]", which a French
-    /// Windows prints as "[version …]" — those reports read "version unknown". The
-    /// registry's value names are never localized (this is a French machine's output).
-    #[test]
-    fn windows_version_reads_the_registry_not_localized_text() {
-        let reg = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\r\n\
-            \x20   SystemRoot    REG_SZ    C:\\WINDOWS\r\n\
-            \x20   CurrentBuild    REG_SZ    26100\r\n\
-            \x20   CurrentBuildNumber    REG_SZ    26100\r\n\
-            \x20   DisplayVersion    REG_SZ    24H2\r\n\
-            \x20   ProductName    REG_SZ    Windows 10 Professionnel\r\n\
-            \x20   UBR    REG_DWORD    0xa2d\r\n";
-        assert_eq!(
-            windows_version(reg).as_deref(),
-            Some("Windows 11 Professionnel 24H2 (build 26100.2605)")
-        );
-        // `ver` on French Windows: no registry lines, so no version — never a guess.
-        assert_eq!(
-            windows_version("Microsoft Windows [version 10.0.26100.2605]"),
-            None
-        );
-        // Windows 10 stays 10; a control sequence in a value is not printed.
-        let w10 =
-            "    CurrentBuild    REG_SZ    19045\n    ProductName    REG_SZ    Windows 10 Pro\n";
-        assert_eq!(
-            windows_version(w10).as_deref(),
-            Some("Windows 10 Pro (build 19045)")
-        );
-        let hostile =
-            "    CurrentBuild    REG_SZ    19045\n    ProductName    REG_SZ    \u{1b}[2J\n";
-        assert_eq!(
-            windows_version(hostile).as_deref(),
-            Some("Windows (build 19045)")
-        );
-    }
-
     /// Grading cycle 2: the Linux line named no distribution or C library, which
     /// deb/rpm/AppImage reports need against the glibc 2.35 floor.
     #[test]
     fn linux_line_names_the_distribution_and_glibc() {
+        use gpuviewer_tui::doctor_parse::os_release_pretty;
         let rel = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
         assert_eq!(
             os_release_pretty(rel).as_deref(),
@@ -981,87 +846,6 @@ mod tests {
         assert_eq!(dev0["limits"]["temp_target_c"], 83.0);
         assert!(dev0["process_absent"].is_array(), "{dev0}");
         assert!(dev0["limits_absent"].is_array(), "{dev0}");
-    }
-
-    /// Break-it (grading cycle 3, row 4): the three OS-version readers take text from
-    /// outside the process (os-release, `reg query` output, SystemVersion.plist). Seeded
-    /// mutations of real inputs plus junk: never panic (byte slicing across a multi-byte
-    /// char was the risk), and whatever comes back is bounded, printable text.
-    #[test]
-    fn os_version_readers_survive_hostile_text() {
-        let mut state: u64 = 0x0000_57e1_ea5e;
-        let mut rnd = |n: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % n.max(1) as u64) as usize
-        };
-        const SEEDS: [&str; 3] = [
-            "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n",
-            "    ProductName    REG_SZ    Windows 10 Pro\n    CurrentBuildNumber    REG_SZ    \
-             26100\n    UBR    REG_DWORD    0xa2d\n    DisplayVersion    REG_SZ    24H2\n",
-            "<plist><dict><key>ProductVersion</key><string>15.2</string>\
-             <key>ProductBuildVersion</key><string>24C101</string></dict></plist>",
-        ];
-        const PIECES: [&str; 16] = [
-            "PRETTY_NAME=",
-            "\"",
-            "'",
-            "\\\"",
-            "\n",
-            "\r\n",
-            "\u{0}",
-            "\u{1b}[2J",
-            "é",
-            "日本",
-            "🚀",
-            "\u{202e}",
-            "REG_SZ",
-            "0x",
-            "<string>",
-            "</key>",
-        ];
-        for _ in 0..4_000 {
-            let mut t: Vec<char> = SEEDS[rnd(3)].chars().collect();
-            for _ in 0..=rnd(6) {
-                let at = rnd(t.len() + 1);
-                match rnd(4) {
-                    0 if !t.is_empty() => {
-                        let end = (at + rnd(8)).min(t.len());
-                        t.drain(at.min(end)..end);
-                    }
-                    1 => {
-                        let piece = PIECES[rnd(PIECES.len())];
-                        t.splice(at..at, piece.chars());
-                    }
-                    2 => {
-                        let n = rnd(200);
-                        t.splice(at..at, std::iter::repeat_n('x', n));
-                    }
-                    _ => {
-                        let c = char::from_u32(rnd(0x3000) as u32).unwrap_or('?');
-                        t.insert(at, c);
-                    }
-                }
-            }
-            let text: String = t.into_iter().collect();
-            if let Some(v) = os_release_pretty(&text) {
-                assert!(v.len() <= 80 && !v.chars().any(char::is_control), "{v:?}");
-            }
-            if let Some(v) = windows_version(&text) {
-                assert!(
-                    v.len() <= 220 && v.is_ascii() && !v.chars().any(|c| c.is_control()),
-                    "{v:?}"
-                );
-                assert!(v.contains("(build "), "{v:?}");
-            }
-            if let Some(v) = macos_version(&text) {
-                assert!(
-                    v.len() <= 90 && v.is_ascii() && !v.chars().any(|c| c.is_control()),
-                    "{v:?}"
-                );
-            }
-        }
     }
 
     /// Cycle-3 grading, doctor-level: the owner's real i915 iGPU (the committed capture,

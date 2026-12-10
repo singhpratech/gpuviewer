@@ -11,7 +11,7 @@ bin="${1:-target/release/gpuviewer}"
 [ -x "$bin" ] || { echo "build first: cargo build --release -p gpuviewer-tui ($bin missing)" >&2; exit 1; }
 fx=crates/core/tests/fixtures
 c=fuzz/corpus
-mkdir -p "$c"/{fdinfo_amd,fdinfo_intel,gpu_metrics,sysfs_amd,sysfs_intel,proc_meta,host_proc,kmsg_xid,ndjson_hello,ndjson_frame,config_toml,gpvr,gpvr_rows,apple_parse,wddm_instance,timespec,gui_settings}
+mkdir -p "$c"/{fdinfo_amd,fdinfo_intel,gpu_metrics,sysfs_amd,sysfs_intel,proc_meta,host_proc,kmsg_xid,ndjson_hello,ndjson_frame,config_toml,gpvr,gpvr_rows,apple_parse,wddm_instance,timespec,gui_settings,doctor_parse,ipc_text,wddm_capture}
 
 n=0
 for f in "$fx"/amd-*/proc/*/fdinfo/*; do
@@ -85,5 +85,21 @@ done
 
 printf '# gpuviewer-gui settings\ntheme = dark\nmemory_units = decimal\ntemperature_units = fahrenheit\ninterval_ms = 2000\nkeep_recording_in_tray = false\ndevice_rail = collapsed\ndrawer = closed\nui_scale = 125%%\n' \
   >"$c/gui_settings/full"
+
+printf 'NAME="Ubuntu"\nPRETTY_NAME="Ubuntu 24.04.1 LTS"\nID=ubuntu\n' >"$c/doctor_parse/os-release"
+grab /etc/os-release "$c/doctor_parse/os-release-here"
+printf '<?xml version="1.0"?><plist><dict>\n\t<key>ProductBuildVersion</key>\n\t<string>24C101</string>\n\t<key>ProductVersion</key>\n\t<string>15.2</string>\n</dict></plist>\n' \
+  >"$c/doctor_parse/systemversion-plist"
+printf '\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\r\n    CurrentBuild    REG_SZ    26100\r\n    CurrentBuildNumber    REG_SZ    26100\r\n    DisplayVersion    REG_SZ    24H2\r\n    ProductName    REG_SZ    Windows 10 Pro\r\n    UBR    REG_DWORD    0xa2d\r\n' \
+  >"$c/doctor_parse/reg-query"
+printf 'boolean true\n' >"$c/doctor_parse/name-has-owner"
+
+printf 'autostart: on\n' >"$c/ipc_text/autostart"
+printf '4242-1699999000000-1700000000000\n77-x-1700000000001\n' >"$c/ipc_text/signal-notes"
+
+printf 'pdh|0|\\GPU Engine(*)\\Utilization Percentage|pid_1001_luid_0x00000000_0x0000C739_phys_0_eng_3_engtype_3D|0x00000000|12.5\npdh|3|\\GPU Adapter Memory(*)\\Dedicated Usage|luid_0x00000000_0x0000C739_phys_0|0x00000000|1048576\n' \
+  >"$c/wddm_capture/pdh"
+printf 'adapter|0|0x10de|0x2757|0|0x0000c739|17179869184|8589934592|0000:01:00.0|NVIDIA GeForce RTX 4090 Laptop GPU\nperf|0|451|0|8001000000|-\n' \
+  >"$c/wddm_capture/adapters"
 
 for d in "$c"/*; do echo "$(ls "$d" | wc -l) seeds  $d"; done
