@@ -901,6 +901,16 @@ impl App {
     /// The periodic work (the heartbeat, and every live delivery): the recording status
     /// and the cached history every 10 s, a stale report, a running record, toasts.
     fn periodic(&mut self) -> Task<Message> {
+        // CI launch smoke test: close like the window's close button would. Checked on
+        // every periodic beat — the pacer's heartbeat AND each live delivery — so it
+        // fires whether or not a child is feeding frames.
+        if self
+            .opts
+            .smoke_exit_after_s
+            .is_some_and(|s| cli::process_age().as_secs() >= s)
+        {
+            return iced::exit();
+        }
         let now = self.now();
         let mut task = Task::none();
         if now.saturating_sub(self.last_db_poll) >= 10_000 {

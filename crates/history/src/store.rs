@@ -689,15 +689,17 @@ impl SqliteStore {
     /// unrecognized token). Works on read-only connections — a viewer may want to label
     /// what a file holds without ever claiming it.
     pub fn data_source(&self) -> Result<Option<DataSource>, StoreError> {
-        let v: Option<String> = self
+        // Decoded through `decode::text`: a hostile `.gpvr` can hold an INTEGER or BLOB
+        // here, which is an unrecognized token (None), not a read error.
+        let v: Option<Option<String>> = self
             .conn
             .query_row(
                 "SELECT value FROM meta WHERE key = 'data_source'",
                 [],
-                |r| r.get(0),
+                |r| Ok(crate::decode::text(r, 0)),
             )
             .optional()?;
-        Ok(v.as_deref().and_then(DataSource::parse))
+        Ok(v.flatten().as_deref().and_then(DataSource::parse))
     }
 
     // ---- open helpers ----

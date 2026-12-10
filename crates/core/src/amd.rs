@@ -1480,7 +1480,11 @@ impl GpuBackend for AmdBackend {
                 let Ok(fds) = fs::read_dir(entry.path().join("fdinfo")) else {
                     continue;
                 };
+                let fd_dir = entry.path().join("fd");
                 for fd in fds.flatten() {
+                    if !crate::proc_meta::fd_may_be_drm(&fd_dir.join(fd.file_name())) {
+                        continue;
+                    }
                     let Ok(contents) = fs::read_to_string(fd.path()) else {
                         continue;
                     };
@@ -2098,6 +2102,52 @@ mod tests {
             Some("AMD Radeon RX 7900 XT")
         );
         assert_eq!(amdgpu_ids_name(ids, "744c", "ff"), None);
+    }
+}
+
+/// cargo-fuzz entry points for the private parsers (`fuzz/fuzz_targets/`). Compiled only
+/// under `--cfg fuzzing`, which cargo-fuzz sets — never part of a shipped build.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// One fdinfo blob per fd of the same client, max-merged as the scan does. Every
+    /// derived value must be `None` or a non-wrapped number.
+    pub fn fdinfo(blobs: &[&str]) {
+        let mut merged = FdinfoDrm::default();
+        for b in blobs {
+            merged.merge_max(parse_fdinfo(b));
+        }
+        if let (Some(kib), Some(bytes)) = (merged.vram_legacy_kib, merged.vram_bytes()) {
+            if merged.vram_resident_bytes.is_none() {
+                assert_eq!(
+                    Some(bytes),
+                    kib.checked_mul(1024),
+                    "legacy KiB scaled wrong"
+                );
+            }
+        }
+        std::hint::black_box((&merged.pdev, &merged.pre_5_19_pdev, merged.engine_ns));
+    }
+
+    /// The sysfs value helpers: DPM tables, DRM sizes, percent/fan/power conversions.
+    pub fn values(text: &str) {
+        let _ = std::hint::black_box((dpm_current_mhz(text), dpm_max_mhz(text)));
+        for line in text.lines() {
+            let _ = std::hint::black_box((dpm_line_mhz(line), parse_drm_size_bytes(line)));
+            if let Ok(v) = line.trim().parse::<f32>() {
+                if let Some(p) = pct_reading(v) {
+                    assert!(p.is_finite() && (0.0..=100.0).contains(&p));
+                }
+                if let Some(p) = fan_pct_of_max(v, v * 0.5) {
+                    assert!(p.is_finite() && (0.0..=100.0).contains(&p));
+                }
+            }
+            if let Ok(uw) = line.trim().parse::<u64>() {
+                let _ = std::hint::black_box(uw_to_mw(uw));
+            }
+        }
     }
 }
 

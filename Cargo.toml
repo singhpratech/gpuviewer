@@ -8,6 +8,8 @@ members = [
     "crates/tray",
     "crates/gui",
 ]
+# cargo-fuzz targets (nightly-only, libfuzzer-sys): their own workspace, never a member.
+exclude = ["fuzz"]
 # The tray is a member but NOT a default member: with two binaries in the default set,
 # a bare `cargo run -- …` (every dev command in CLAUDE.md) stops knowing which to run, and
 # release.yml's `cargo build --release --locked` would start compiling an unpackaged GUI

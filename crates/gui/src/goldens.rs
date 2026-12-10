@@ -1,0 +1,148 @@
+//! Golden image hashes of the GUI's key screens: the SHA-256 of every pixel iced_test's
+//! tiny-skia renderer draws for the `snapshots.rs` fixture (seeded mock recording + live
+//! frames, `fixed_now`), compared with
+//! `crates/gui/tests/goldens/<screen>-<os>-<arch>-tiny-skia.sha256`.
+//! A layout, colour, font or wording change fails here.
+//!
+//! After an intended change:
+//!
+//! ```sh
+//! UPDATE_GOLDENS=1 cargo test -p gpuviewer-gui goldens
+//! ```
+//!
+//! On a mismatch the rendered PNG is written to the temp dir (path in the message) so the
+//! change can be looked at before accepting it.
+//!
+//! Determinism: the renders run in a CHILD test process with `TZ=UTC` (wall-clock text is
+//! local time) and `ICED_TEST_BACKEND=tiny-skia` pinned. On Linux the child also gets a
+//! `FONTCONFIG_FILE` naming one EMPTY font dir, so the bundled Fira fonts are the only
+//! fonts (cosmic-text otherwise loads every system font, and a glyph's fallback face —
+//! and so its pixels — would depend on what the machine has installed). Windows and
+//! macOS always load their system font dirs, and tiny-skia's SIMD paths differ between
+//! x86_64 and aarch64, so hashes are kept per OS + architecture. A pair with no recorded
+//! hashes yet (or a machine whose local zone is not UTC on an OS that ignores TZ) skips
+//! with a note rather than passing silently; record one on that platform with
+//! UPDATE_GOLDENS=1. Committed today: linux-x86_64.
+
+use std::path::{Path, PathBuf};
+
+use crate::app::{Message, Screen};
+use crate::snapshots::{app_on, render};
+
+const CHILD_ENV: &str = "GPV_GUI_GOLDEN_CHILD";
+
+fn golden_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens")
+}
+
+fn screens() -> Vec<(&'static str, crate::app::App)> {
+    vec![
+        ("dashboard", app_on(Screen::Live, false)),
+        ("dashboard-light", app_on(Screen::Live, true)),
+        ("replay", app_on(Screen::Replay, false)),
+        ("timeline", {
+            let mut a = app_on(Screen::Timeline, false);
+            let _ = a.update(Message::TlZoom(2));
+            a
+        }),
+        ("process-record", app_on(Screen::Record, false)),
+        ("overview", app_on(Screen::Overview, false)),
+    ]
+}
+
+#[test]
+#[ignore = "run by gui_goldens_match in a TZ=UTC, tiny-skia child process"]
+fn gui_goldens_child() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    use chrono::{Offset, TimeZone};
+    let utc = chrono::Local
+        .timestamp_millis_opt(1_781_100_000_000)
+        .single()
+        .is_some_and(|t| t.offset().fix().local_minus_utc() == 0);
+    if !utc {
+        eprintln!("GUI goldens skipped: local time is not UTC and TZ=UTC was not honored");
+        return;
+    }
+    let update = std::env::var_os("UPDATE_GOLDENS").is_some();
+    let arch = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let dir = golden_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for (name, app) in screens() {
+        let snap = render(&app, &[]);
+        // iced_test names the file `<stem>-<renderer>.sha256`.
+        let stem = dir.join(format!("{name}-{arch}.golden"));
+        let file = dir.join(format!("{name}-{arch}-tiny-skia.sha256"));
+        if update {
+            let _ = std::fs::remove_file(&file);
+            assert!(snap.matches_hash(&stem).unwrap());
+            continue;
+        }
+        if !file.exists() {
+            eprintln!("GUI golden {name}: no hash recorded for {arch} yet — skipped");
+            continue;
+        }
+        checked += 1;
+        if !snap.matches_hash(&stem).unwrap() {
+            let out = std::env::temp_dir().join(format!("gpuviewer-gui-golden-{name}.png"));
+            let _ = std::fs::remove_file(&out);
+            let _ = snap.matches_image(&out);
+            failures.push(format!(
+                "{name}: pixels changed (render written next to {})",
+                out.display()
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "GUI goldens changed (UPDATE_GOLDENS=1 cargo test -p gpuviewer-gui goldens to accept):\n{}",
+        failures.join("\n")
+    );
+    eprintln!("GUI goldens: {checked} screen(s) compared on {arch}");
+}
+
+#[test]
+fn gui_goldens_match() {
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([
+        "--exact",
+        "goldens::gui_goldens_child",
+        "--ignored",
+        "--nocapture",
+    ])
+    .env(CHILD_ENV, "1")
+    .env("TZ", "UTC")
+    .env("ICED_TEST_BACKEND", "tiny-skia");
+    if cfg!(target_os = "linux") {
+        // fontconfig with one empty font dir: no system font can reach a pixel.
+        let dir =
+            std::env::temp_dir().join(format!("gpuviewer-gui-goldens-{}", std::process::id()));
+        let fonts = dir.join("no-fonts");
+        std::fs::create_dir_all(&fonts).unwrap();
+        let conf = dir.join("fonts.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "<?xml version=\"1.0\"?>\n<fontconfig><dir>{}</dir></fontconfig>\n",
+                fonts.display()
+            ),
+        )
+        .unwrap();
+        cmd.env("FONTCONFIG_FILE", &conf);
+    }
+    let out = cmd.output().expect("spawn the golden child");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("1 passed"),
+        "the golden child did not run: {text}"
+    );
+}

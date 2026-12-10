@@ -518,7 +518,11 @@ fn scan_fdinfo(root: &Path, pci: &str) -> FdinfoScan {
         let Ok(fds) = fs::read_dir(entry.path().join("fdinfo")) else {
             continue;
         };
+        let fd_dir = entry.path().join("fd");
         for fd in fds.flatten() {
+            if !crate::proc_meta::fd_may_be_drm(&fd_dir.join(fd.file_name())) {
+                continue;
+            }
             let Ok(contents) = fs::read_to_string(fd.path()) else {
                 continue;
             };
@@ -1417,6 +1421,36 @@ impl GpuBackend for IntelBackend {
 mod tests {
     use super::*;
 
+    /// The per-tick walk reads fdinfo only for fds whose link is a device node: reading
+    /// every fd's fdinfo cost ~35 ms per tick on a ~600-process desktop. pid 12's only fd
+    /// is a socket whose fdinfo carries a DRM blob (a decoy no kernel prints): reading it
+    /// would list pid 12. pid 11 has no `fd/` links at all (unreadable): its fdinfo is
+    /// still read, exactly as before.
+    #[test]
+    fn fdinfo_walk_skips_fds_that_are_not_device_nodes() {
+        let root = std::env::temp_dir().join(format!("gpv-intel-fdlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let blob = "drm-driver:\ti915\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t7\n";
+        for (pid, fd, link) in [
+            (10, 3, Some("/dev/dri/renderD128")),
+            (11, 5, None),
+            (12, 4, Some("socket:[4242]")),
+        ] {
+            let p = root.join(format!("proc/{pid}"));
+            fs::create_dir_all(p.join("fdinfo")).unwrap();
+            fs::write(p.join(format!("fdinfo/{fd}")), blob).unwrap();
+            if let Some(target) = link {
+                fs::create_dir_all(p.join("fd")).unwrap();
+                std::os::unix::fs::symlink(target, p.join(format!("fd/{fd}"))).unwrap();
+            }
+        }
+        let scan = scan_fdinfo(&root, "0000:00:02.0");
+        let mut pids: Vec<u32> = scan.by_pid.keys().copied().collect();
+        pids.sort_unstable();
+        assert_eq!(pids, vec![10, 11]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn engine_classes_parse_in_both_dialects() {
         let i915 = parse_fdinfo(
@@ -1644,6 +1678,52 @@ mod tests {
             None,
             "iGPUs fall back to the PCI id"
         );
+    }
+}
+
+/// cargo-fuzz entry points for the private parsers (`fuzz/fuzz_targets/`). Compiled only
+/// under `--cfg fuzzing`, which cargo-fuzz sets — never part of a shipped build.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    fn pct_ok(v: Option<f32>) {
+        if let Some(v) = v {
+            assert!(v.is_finite() && (0.0..=100.0).contains(&v), "util {v}");
+        }
+    }
+
+    /// Two sightings of one client (`prev`, `cur`; both i915 and xe dialects), `dt_ms`
+    /// apart: every utilization the rate math derives is `None` or a finite 0..=100.
+    pub fn fdinfo(prev: &str, cur: &str, dt_ms: u64) {
+        let (a, b) = (parse_fdinfo(prev), parse_fdinfo(cur));
+        let _ = std::hint::black_box((a.local_mem_bytes(), b.local_mem_bytes(), b.kind()));
+        for (p, c) in [
+            (a.render_ns, b.render_ns),
+            (a.video_ns, b.video_ns),
+            (a.venh_ns, b.venh_ns),
+            (a.compute_ns, b.compute_ns),
+        ] {
+            if let (Some(p), Some(c), Some(cap)) = (p, c, class_capacity(b.render_capacity)) {
+                pct_ok(engine_util_pct(p, 1_000, c, 1_000 + dt_ms, cap));
+            }
+        }
+        if let (Some(pc), Some(pt), Some(cc), Some(ct), Some(cap)) = (
+            a.rcs_cycles,
+            a.rcs_total_cycles,
+            b.rcs_cycles,
+            b.rcs_total_cycles,
+            class_capacity(b.rcs_capacity),
+        ) {
+            pct_ok(cycles_util_pct(pc, pt, cc, ct, cap));
+        }
+        let mut merged = a;
+        merged.merge_max(b);
+        let _ = std::hint::black_box(merged.local_mem_bytes());
+        if let Some(mw) = energy_delta_mw(0, 0, dt_ms.wrapping_mul(1_000_003), dt_ms) {
+            std::hint::black_box(mw);
+        }
     }
 }
 

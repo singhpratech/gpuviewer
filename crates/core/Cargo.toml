@@ -76,3 +76,9 @@ dlopen2 = { version = "0.8", optional = true }
 objc2 = { version = "0.6", optional = true }
 objc2-metal = { version = "0.3", optional = true }
 objc2-foundation = { version = "0.3", optional = true }
+
+# `cfg(fuzzing)` is set by cargo-fuzz (fuzz/, outside the workspace): it exposes the
+# private parsers' entry points (`amd::fuzzing`, `intel::fuzzing`) and the any-OS apple
+# parse layer to the fuzz targets. Never set in a shipped build.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

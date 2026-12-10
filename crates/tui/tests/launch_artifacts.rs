@@ -1688,3 +1688,148 @@ fn pcie_throughput_is_opt_in_from_flag_and_config() {
     assert!(cfg["pcie_tx_kb_s"].as_u64().is_some(), "{cfg}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// kill -9 survival: a recording session SIGKILLed at a randomized point — mid-tick,
+/// mid-write on the writer thread, before or after a WAL checkpoint — must leave a
+/// database that (1) passes `PRAGMA quick_check`, (2) holds only rows inside the time the
+/// sessions actually ran (nothing from the future, nothing wrapped), and (3) makes the
+/// NEXT session narrate the unclean end in its `recording_started` mark. Seeded from the
+/// clock and printed in every message; `GPV_KILL_SEED=<n>` replays one sequence.
+#[cfg(unix)]
+#[test]
+fn sigkill_at_random_points_leaves_a_sound_db_and_an_honest_next_start() {
+    use std::io::{BufRead, BufReader};
+    let seed: u64 = std::env::var("GPV_KILL_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| now_ms() | 1);
+    let mut x = seed;
+    let mut rand = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let dir = scratch_dir("sigkill");
+    let db = dir.join("killed.db");
+    let t_start = now_ms();
+    const KILLS: usize = 6;
+    for round in 0..=KILLS {
+        let mut child = bin_hermetic(&dir)
+            .args(["--json", "--mock", "--interval", "100", "--db"])
+            .arg(&db)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        // Up to 40 lines past this session's start mark (0–4 s of 100 ms ticks, so some
+        // kills land while 10 s buckets are being written), plus a random sub-tick delay
+        // so the kill is not tick-aligned.
+        let extra = rand(40);
+        let mut start_title: Option<String> = None;
+        let mut after = 0;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
+            if v["type"] == "event" && v["kind"] == "recording_started" {
+                start_title = v["title"].as_str().map(str::to_string);
+            } else if start_title.is_some() {
+                after += 1;
+            }
+            line.clear();
+            if start_title.is_some() && after >= extra {
+                break;
+            }
+        }
+        let start_title = start_title
+            .unwrap_or_else(|| panic!("seed {seed} round {round}: no recording_started line"));
+        if round > 0 {
+            assert!(
+                start_title.contains("previous session ended without a stop mark"),
+                "seed {seed} round {round}: the session after a SIGKILL must narrate the \
+                 unclean end, got {start_title:?}"
+            );
+        }
+        if round == KILLS {
+            // The last session ends cleanly and proves the file still records.
+            Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status()
+                .expect("kill");
+            let mut rest = String::new();
+            std::io::Read::read_to_string(&mut reader, &mut rest).unwrap();
+            assert!(
+                child.wait().unwrap().success(),
+                "seed {seed}: clean last stop"
+            );
+            assert_eq!(
+                event_kinds(&rest).last().map(String::as_str),
+                Some("recording_stopped"),
+                "seed {seed}: the last session's stop mark is its final line"
+            );
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(rand(100)));
+            child.kill().expect("SIGKILL");
+            child.wait().expect("reap");
+        }
+
+        let c =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open after kill");
+        let check: String = c
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .expect("quick_check runs");
+        assert_eq!(
+            check, "ok",
+            "seed {seed} round {round}: integrity after kill"
+        );
+        let now = now_ms() as i64;
+        for (table, col, slack) in [
+            ("samples_10s", "bucket_ms", 10_000),
+            ("samples_1m", "bucket_ms", 60_000),
+            ("processes_10s", "bucket_ms", 10_000),
+            ("events", "ts_ms", 0),
+        ] {
+            let (lo, hi): (Option<i64>, Option<i64>) = c
+                .query_row(
+                    &format!("SELECT MIN({col}), MAX({col}) FROM {table}"),
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            if let (Some(lo), Some(hi)) = (lo, hi) {
+                assert!(
+                    lo >= t_start as i64 - slack && hi <= now + 1_000,
+                    "seed {seed} round {round}: {table}.{col} spans {lo}..{hi}, outside \
+                     the sessions' {t_start}..{now}"
+                );
+            }
+        }
+        let (starts, stops): (i64, i64) = c
+            .query_row(
+                "SELECT SUM(kind = 'recording_started'), SUM(kind = 'recording_stopped') \
+                 FROM events",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            starts,
+            round as i64 + 1,
+            "seed {seed}: one start mark per session"
+        );
+        let want_stops = i64::from(round == KILLS);
+        assert_eq!(
+            stops, want_stops,
+            "seed {seed}: a SIGKILLed session writes no stop mark"
+        );
+    }
+    // The survivor reads back through the real read path, too.
+    let store = SqliteStore::open_readonly(&db).expect("readonly");
+    assert!(
+        store.latest_bucket_ms().unwrap().is_some(),
+        "seed {seed}: rows were recorded"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

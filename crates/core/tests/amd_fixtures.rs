@@ -1081,6 +1081,42 @@ fn fdinfo_standardized_resident_vram_scales_bytes_kib_mib() {
     assert_eq!(mem(3004), Some(4_194_304));
 }
 
+/// The walk readlinks `/proc/<pid>/fd/<n>` first and reads fdinfo only for device
+/// nodes (reading every fd's fdinfo cost ~35 ms per tick on a busy desktop). A socket
+/// fd carrying a copy of a real client's DRM fdinfo (a decoy no kernel prints) must not
+/// list its pid; the fixture's own clients, which have no `fd/` links, still read.
+#[test]
+fn fdinfo_walk_skips_fds_whose_link_is_not_a_device_node() {
+    fn copy(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for e in std::fs::read_dir(src).unwrap().flatten() {
+            let to = dst.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), to).unwrap();
+            }
+        }
+    }
+    let root = std::env::temp_dir().join(format!("gpv-amd-fdlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    copy(&fixture("amd-fdinfo-kernel6.13"), &root);
+    let decoy = root.join("proc/3999");
+    std::fs::create_dir_all(decoy.join("fdinfo")).unwrap();
+    std::fs::create_dir_all(decoy.join("fd")).unwrap();
+    std::fs::copy(root.join("proc/3001/fdinfo/8"), decoy.join("fdinfo/9")).unwrap();
+    std::fs::write(decoy.join("comm"), "decoy\n").unwrap();
+    std::os::unix::fs::symlink("socket:[4242]", decoy.join("fd/9")).unwrap();
+
+    let mut b = AmdBackend::with_root(&root).unwrap();
+    let dev = b.devices().remove(0);
+    let procs = b.refresh_processes(&dev).unwrap();
+    let mut pids: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+    pids.sort_unstable();
+    assert_eq!(pids, vec![3001, 3002, 3003, 3004]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn fdinfo_client_without_engine_lines_is_none_not_zero() {
     let mut b = AmdBackend::with_root(fixture("amd-fdinfo-kernel6.13")).unwrap();

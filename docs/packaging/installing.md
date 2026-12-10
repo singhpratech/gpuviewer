@@ -39,8 +39,11 @@ brew install singhpratech/tap/gpuviewer
 The tap installs the prebuilt release archive on Apple Silicon Macs and x86_64 Linux,
 and builds from source on Intel Macs (Rust is pulled in automatically). Homebrew sets no
 `com.apple.quarantine` attribute, so Gatekeeper never blocks the unsigned binaries.
-`brew upgrade` picks up a new release once the tap's formula has been bumped to it — a
-manual step of each release, so the tap can trail a fresh GitHub release by a little.
+`brew upgrade` picks up a new release once the tap's formula has been bumped to it. That
+is automatic: the tap's `bump.yml` workflow checks the latest GitHub release daily (and
+on demand), takes each platform's checksum from the release's own `SHA256SUMS-<target>`
+asset, and commits the new formula only after `brew audit`, `brew install` and
+`brew test` pass on it. A fresh release can take up to a day to reach `brew upgrade`.
 
 ## One-line install
 

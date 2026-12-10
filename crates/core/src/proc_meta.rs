@@ -147,6 +147,21 @@ pub fn cmdline_of(pid: u32) -> Option<String> {
     parse_cmdline(&raw)
 }
 
+/// Whether `/proc/<pid>/fd/<n>` (`link`) may be a DRM device fd, i.e. its target is a
+/// path under `/dev/`. The per-tick client walk (AMD and Intel) used to read EVERY fd's
+/// fdinfo, which the kernel formats on each read: on a desktop with ~600 processes that
+/// was ~35 ms of CPU per tick (docs/performance.md). A readlink first skips sockets,
+/// pipes, anon inodes and regular files. A link that cannot be read (another user's
+/// process, an fd closed mid-scan, a fixture tree without `fd/` links) answers `true`, so
+/// the fdinfo read decides exactly as before — this only ever skips provable non-devices.
+pub fn fd_may_be_drm(link: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    match std::fs::read_link(link) {
+        Ok(target) => target.as_os_str().as_bytes().starts_with(b"/dev/"),
+        Err(_) => true,
+    }
+}
+
 /// Longest command line kept, in chars. The table truncates anyway; this bounds what a
 /// `--json` consumer and the history db carry for a process with a 100 KB argv.
 pub const CMDLINE_MAX_CHARS: usize = 240;
@@ -542,6 +557,10 @@ pub fn parse_statm_resident_pages(statm: &str) -> Option<u64> {
 /// `sysconf(_SC_PAGESIZE)`, `None` if the call fails — statm counts pages, and a resident
 /// size is never computed against a made-up page size.
 pub fn page_size() -> Option<u64> {
+    // Miri cannot interpret sysconf: there the call "fails" (the documented None path).
+    if cfg!(miri) {
+        return None;
+    }
     // SAFETY: sysconf takes no pointers and has no preconditions.
     let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     (v > 0).then_some(v as u64)
@@ -589,6 +608,10 @@ pub fn start_ms_from(starttime_ticks: u64, btime_s: u64, clk_tck: u64) -> Option
 /// `sysconf(_SC_CLK_TCK)` — the unit of `/proc/<pid>/stat` times. `None` if the call
 /// fails (returns ≤ 0), so a start time is never computed against a made-up rate.
 pub fn clk_tck() -> Option<u64> {
+    // Miri cannot interpret sysconf: there the call "fails" (the documented None path).
+    if cfg!(miri) {
+        return None;
+    }
     // SAFETY: sysconf takes no pointers and has no preconditions.
     let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     (v > 0).then_some(v as u64)
@@ -1096,6 +1119,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "sysconf(_SC_CLK_TCK) is FFI Miri cannot run")]
     fn clk_tck_is_a_real_rate_here() {
         // Every Linux arch gpuviewer ships on reports a positive USER_HZ.
         assert!(clk_tck().is_some_and(|hz| hz > 0));
@@ -1174,6 +1198,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "start time needs sysconf(_SC_CLK_TCK), FFI Miri cannot run"
+    )]
     fn proc_identity_on_the_live_system_names_ourselves() {
         // Our own process is always readable: a start time in the past and SOME user
         // resolution attempt that does not panic (CI runners may lack a passwd row).
@@ -1200,6 +1228,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "resident bytes need sysconf(_SC_PAGESIZE), FFI Miri cannot run"
+    )]
     fn host_fields_parse_and_read_for_this_process() {
         assert_eq!(
             parse_statm_resident_pages("1000 250 30 1 0 400 0"),

@@ -33,6 +33,8 @@ mod why;
 mod wire;
 
 #[cfg(test)]
+mod goldens;
+#[cfg(test)]
 mod snapshots;
 #[cfg(test)]
 mod torture;
@@ -42,6 +44,7 @@ mod ux_tests;
 use app::App;
 
 fn main() {
+    let _ = cli::process_age(); // start the clock `--smoke-exit-after` measures from
     let opts = match cli::parse(std::env::args().skip(1)) {
         Ok(cli::Parsed::Run(o)) => o,
         Ok(cli::Parsed::Help) => {

@@ -14,6 +14,10 @@ pub struct Options {
     pub interval_ms: Option<u64>,
     /// Explicit path to the `gpuviewer` binary.
     pub gpuviewer: Option<PathBuf>,
+    /// `--smoke-exit-after <secs>`: quit cleanly (as the menu's Quit) after this long.
+    /// For CI launch smoke tests on real desktops; never forwarded to the child, the
+    /// viewer or the autostart entry.
+    pub smoke_exit_after_s: Option<u64>,
 }
 
 pub enum Parsed {
@@ -40,6 +44,8 @@ pub fn help_text() -> String {
          \x20 --interval <ms>     collector tick interval (gpuviewer's default otherwise)\n\
          \x20 --gpuviewer <path>  the gpuviewer binary (default: $GPUVIEWER_BIN, then the\n\
          \x20                     one next to this executable, then PATH)\n\
+         \x20 --smoke-exit-after <secs>\n\
+         \x20                     quit cleanly after <secs> (CI launch smoke tests)\n\
          \x20 --autostart <on|off|status>\n\
          \x20                     set or print start-at-login for a tray launched with\n\
          \x20                     these flags, then exit (no tray is started)\n\
@@ -75,6 +81,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
                     .parse::<u64>()
                     .map_err(|e| format!("--interval: invalid value {v:?}: {e}"))?;
                 o.interval_ms = Some(ms);
+            }
+            "--smoke-exit-after" => {
+                let v = value("--smoke-exit-after")?;
+                let secs = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("--smoke-exit-after: invalid value {v:?}: {e}"))?;
+                o.smoke_exit_after_s = Some(secs);
             }
             "--autostart" => {
                 autostart = Some(match value("--autostart")?.as_str() {
@@ -376,6 +389,25 @@ mod tests {
         assert!(parse(["--interval".to_string(), "x".to_string()]).is_err());
         assert!(matches!(parse(["-h".to_string()]), Ok(Parsed::Help)));
         assert!(matches!(parse(["-V".to_string()]), Ok(Parsed::Version)));
+    }
+
+    /// `--smoke-exit-after` (CI launch smoke tests) parses, refuses junk, and is never
+    /// handed on: not to the recorder child, the viewer, or the autostart entry (a
+    /// login-launched tray that quit after 10 s would be a silent recording gap).
+    #[test]
+    fn smoke_exit_after_parses_and_is_never_forwarded() {
+        let o = opts(&["--mock", "--smoke-exit-after", "10"]);
+        assert_eq!(o.smoke_exit_after_s, Some(10));
+        for args in [o.child_args(false), o.tui_args(), o.self_args()] {
+            assert!(
+                !strs(args).iter().any(|a| a.contains("smoke")),
+                "--smoke-exit-after leaked"
+            );
+        }
+        let p = |a: &[&str]| parse(a.iter().map(|s| s.to_string()));
+        assert!(p(&["--smoke-exit-after", "soon"]).is_err());
+        assert!(p(&["--smoke-exit-after"]).is_err());
+        assert!(help_text().contains("--smoke-exit-after"));
     }
 
     #[test]

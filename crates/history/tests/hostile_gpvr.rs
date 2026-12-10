@@ -92,16 +92,58 @@ fn seed(path: &Path, dev: &DeviceId) {
         };
         rec.observe(dev, &s, &[p]);
     }
-    rec.record_events(&[Event {
-        ts_ms: T0 + 30_000,
-        device: dev.clone(),
-        kind: EventKind::ThrottleStart,
-        severity: Severity::Warning,
-        confidence: Confidence::Fact,
-        title: "thermal throttle".into(),
-        evidence: "bit set".into(),
-    }]);
+    // Enough events, of both tiers, that a mutation aimed at "row k" of the events table
+    // usually lands (one event made the events mutations almost always miss).
+    let kinds = [
+        (
+            EventKind::ThrottleStart,
+            Severity::Warning,
+            Confidence::Fact,
+        ),
+        (EventKind::ProcessAttached, Severity::Info, Confidence::Fact),
+        (
+            EventKind::VramPressure,
+            Severity::Warning,
+            Confidence::Likely,
+        ),
+        (EventKind::IdleGap, Severity::Info, Confidence::Likely),
+        (EventKind::ThrottleEnd, Severity::Info, Confidence::Fact),
+        (EventKind::ProcessExited, Severity::Info, Confidence::Fact),
+        (
+            EventKind::HangSuspected,
+            Severity::Critical,
+            Confidence::Likely,
+        ),
+        (
+            EventKind::RecordingStopped,
+            Severity::Info,
+            Confidence::Fact,
+        ),
+    ];
+    let events: Vec<Event> = kinds
+        .iter()
+        .enumerate()
+        .map(|(i, &(kind, severity, confidence))| Event {
+            ts_ms: T0 + 10_000 + i as u64 * 20_000,
+            device: dev.clone(),
+            kind,
+            severity,
+            confidence,
+            title: format!("event {i}"),
+            evidence: "raw evidence".into(),
+        })
+        .collect();
+    rec.record_events(&events);
     rec.flush();
+    drop(rec);
+    // The meta keys an exported `.gpvr` carries beside the recorder's own stamps.
+    let c = rusqlite::Connection::open(path).unwrap();
+    c.execute_batch(&format!(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES \
+           ('export_from_ms', '{T0}'), ('export_to_ms', '{}')",
+        T0 + 200_000
+    ))
+    .unwrap();
 }
 
 const SAMPLE_COLS: &[&str] = &[
@@ -149,6 +191,15 @@ const EVENT_COLS: &[&str] = &[
     "evidence",
 ];
 const DEVICE_COLS: &[&str] = &["device_id", "name", "vendor", "mem_total_bytes"];
+const META_COLS: &[&str] = &["key", "value"];
+/// Every key the readers look up, so a mutation can plant one that was never written.
+const META_KEYS: &[&str] = &[
+    "schema_version",
+    "data_source",
+    "created_ms",
+    "export_from_ms",
+    "export_to_ms",
+];
 
 /// SQL literals a hostile writer can put in any cell. `9e999` is +inf in SQLite.
 const HOSTILE: &[&str] = &[
@@ -168,6 +219,18 @@ const HOSTILE: &[&str] = &[
     "NULL",
     "1e15",
     "253402300800000",
+    // Text-column hostiles: unknown enum strings, a neighbour's enum token, invalid
+    // UTF-8 stored as TEXT, an embedded NUL, a 100 000-character string.
+    "'bogus_kind'",
+    "'Fact'",
+    "'likely'",
+    "'critical'",
+    "'mock'",
+    "'real'",
+    "'999'",
+    "CAST(x'fffe41' AS TEXT)",
+    "'a' || char(0) || 'b'",
+    "hex(zeroblob(50000))",
 ];
 
 fn mutate(path: &Path, rng: &mut Rng, edits: usize) {
@@ -181,8 +244,26 @@ fn mutate(path: &Path, rng: &mut Rng, edits: usize) {
                 "processes_10s",
                 "events",
                 "devices",
+                "meta",
             ]);
             let _ = c.execute_batch(&format!("DROP TABLE IF EXISTS {t}"));
+            continue;
+        }
+        if roll < 10 {
+            // Plant (or overwrite) a meta key with a hostile value: UPDATE alone can only
+            // touch the keys this file happens to carry.
+            let key = rng.pick(META_KEYS);
+            let val = rng.pick(HOSTILE);
+            let _ = c.execute(
+                &format!("INSERT OR REPLACE INTO meta(key, value) VALUES ('{key}', {val})"),
+                [],
+            );
+            continue;
+        }
+        if roll < 12 {
+            // The schema stamp itself (`PRAGMA user_version`): negative, newer, absurd.
+            let v = rng.pick(&["-1", "0", "1", "3", "4", "5", "2147483647"]);
+            let _ = c.execute_batch(&format!("PRAGMA user_version = {v}"));
             continue;
         }
         let (table, cols) = *rng.pick(&[
@@ -190,7 +271,9 @@ fn mutate(path: &Path, rng: &mut Rng, edits: usize) {
             ("samples_1m", SAMPLE_COLS),
             ("processes_10s", PROC_COLS),
             ("events", EVENT_COLS),
+            ("events", EVENT_COLS),
             ("devices", DEVICE_COLS),
+            ("meta", META_COLS),
         ]);
         let col = rng.pick(cols);
         let val = rng.pick(HOSTILE);
@@ -290,8 +373,31 @@ fn read_everything(path: &Path, dev: &DeviceId, case: u64) {
             }
         }
     }
-    for e in store.events_between(0, u64::MAX).unwrap_or_default() {
+    // meta: a hostile cell reads as "unknown", never as an error that refuses the file
+    // (and never as a guessed flavor).
+    // (A file with no meta table at all may error: that is a missing table, not a cell.)
+    if store_row_count(path, "meta").is_some() {
+        assert!(
+            store.data_source().is_ok(),
+            "case {case}: a hostile meta.data_source made the read fail: {:?}",
+            store.data_source()
+        );
+    }
+    let _ = store.schema_version();
+    // events: every returned row decoded whole, in time order; a row with an unknown
+    // kind/severity/confidence or an unusable key is skipped, never defaulted.
+    let events = store.events_between(0, u64::MAX).unwrap_or_default();
+    for w in events.windows(2) {
+        assert!(w[0].ts_ms <= w[1].ts_ms, "case {case}: events out of order");
+    }
+    for e in &events {
         assert!(e.ts_ms <= MAX_TS_MS, "case {case}: event ts {}", e.ts_ms);
+    }
+    if let Some(n) = store_row_count(path, "events") {
+        assert!(
+            events.len() <= n,
+            "case {case}: more events read than stored"
+        );
     }
     // Export reads through the same path and must not panic either.
     let out = path.with_extension("out.gpvr");
@@ -299,12 +405,22 @@ fn read_everything(path: &Path, dev: &DeviceId, case: u64) {
     let _ = std::fs::remove_file(&out);
 }
 
+fn store_row_count(path: &Path, table: &str) -> Option<usize> {
+    let c = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()?;
+    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .ok()
+    .and_then(|n| usize::try_from(n).ok())
+}
+
 #[test]
 fn seeded_mutations_never_panic_or_fabricate() {
     let dev = DeviceId("0000:01:00.0".into());
     let base = scratch("base");
     seed(&base, &dev);
-    for case in 0..160u64 {
+    for case in 0..320u64 {
         let path = scratch(&format!("c{case}"));
         std::fs::copy(&base, &path).unwrap();
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (case + 1).wrapping_mul(0x2545_F491_4F6C_DD1D));
@@ -377,5 +493,40 @@ fn hostile_metric_cells_read_as_unknown() {
         assert_eq!((p.mem_max, p.util_avg, p.cpu_avg), (None, None, None));
     }
     assert_eq!(store.devices().unwrap()[0].mem_total_bytes, None);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A meta cell of the wrong storage class (an INTEGER or BLOB where the stamp's TEXT
+/// belongs) is an unrecognized token: `data_source` documents `None` for that, and it
+/// used to be an `Err` (rusqlite's InvalidColumnType) instead.
+#[test]
+fn hostile_meta_value_reads_as_unknown() {
+    let dev = DeviceId("0000:01:00.0".into());
+    let path = scratch("meta");
+    seed(&path, &dev);
+    for val in [
+        "42",
+        "x'00ff'",
+        "9e999",
+        "'bogus'",
+        "NULL",
+        "CAST(x'fffe' AS TEXT)",
+    ] {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute(
+            &format!("INSERT OR REPLACE INTO meta(key, value) VALUES ('data_source', {val})"),
+            [],
+        )
+        .unwrap();
+        drop(c);
+        let store = SqliteStore::open_readonly(&path).unwrap();
+        assert_eq!(
+            store.data_source().unwrap(),
+            None,
+            "meta.data_source = {val}"
+        );
+        // ...and the rest of the file still reads.
+        assert!(!store.events_between(0, u64::MAX).unwrap().is_empty());
+    }
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

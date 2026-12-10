@@ -455,9 +455,14 @@ These are the collector's and recorder's own costs over three simulated GPUs. A 
 backend adds its driver calls on top (NVML's PCIe-throughput calls alone block ~20 ms
 each, which is why they are not polled by default — `--pcie-throughput` or
 `pcie_throughput = true` opts in, costing ~40 ms of blocking per NVIDIA GPU per tick for TX
-plus RX; without it the readings show "off unless --pcie-throughput"), and the idle backoff divides that
-cost by five as well. Not yet measured on real GPUs: `GPV_BENCH_REAL=1
-tools/bench-idle.sh 300` runs the same measurement against your hardware.
+plus RX; without it the readings show "off unless --pcie-throughput"), and the idle backoff
+divides that cost by five as well. On real GPUs (an RTX 4090 Laptop + Intel iGPU) the same
+recorder measured 1.6–2.0% of a core at the 1 s cadence and 0.35–0.89% over the following
+240 s (two runs; the lower one is when the backoff engaged), about 25 MiB peak RSS —
+per-tick percentiles, a 75-minute soak of the whole stack, the scale run and why the
+backoff does not always engage on that laptop are in [performance.md](performance.md).
+`GPV_BENCH_REAL=1 tools/bench-idle.sh 300` runs the same measurement against your
+hardware.
 
 **Writes never stall collection.** SQLite writes run on a dedicated writer thread fed by a
 bounded queue. If the disk cannot keep up, the queue sheds its OLDEST pending per-process
