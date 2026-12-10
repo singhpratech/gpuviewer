@@ -1,0 +1,743 @@
+//! End a process the user picked in a process list — only when it is THEIRS and still the
+//! same process the row showed. Shared by the TUI's `K` and the GUI's process actions, so
+//! both front ends refuse exactly the same things in exactly the same words.
+//!
+//! The guards, in order, each refusing with a plain reason rather than trying anyway:
+//! - pid 0/1 and the calling process itself are never signalled ([`Outcome::Protected`]);
+//! - the pid must still exist ([`Outcome::Gone`]);
+//! - when the row knew the process's start time, the pid's CURRENT start time must match
+//!   it — a pid recycled between the row being drawn and the confirm is a different
+//!   process ([`Outcome::Recycled`]), and signalling it would end something the user never
+//!   chose. Unknown now but known then is NOT a match;
+//! - the target's REAL owner must be the caller ([`Outcome::NotOwned`]) — gpuviewer never
+//!   leans on root, CAP_KILL or admin rights to end another user's job, even when it has
+//!   them.
+//!
+//! How the target is pinned between the checks and the signal ([`guard`]):
+//! - **Linux ≥ 5.3**: a pidfd (`pidfd_open`) is taken FIRST, the checks read
+//!   `/proc/<pid>` while it is held, a null signal through the pidfd then proves the pidfd's
+//!   process still owns the pid (so what was read was that process), and the real signal
+//!   goes through the pidfd (`pidfd_send_signal`) — it cannot reach a recycled pid.
+//! - **Windows**: the process HANDLE pins the process object the same way; creation time
+//!   and owner SID are read from it, and `TerminateProcess` goes through it. Windows has no
+//!   SIGTERM: both choices end the process without cleanup, and the notice says so.
+//! - **macOS, and Linux kernels without pidfd**: the start-time and owner checks run, then
+//!   `kill(2)` by pid — a microseconds-wide reuse window remains, and the notice says so.
+//!
+//! A platform where none of this can be done safely reports [`Outcome::Unsupported`]
+//! instead of signalling unguarded.
+
+/// Which signal the confirm step chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sig {
+    /// SIGTERM — ask the process to exit (it may clean up, or ignore it). On Windows there
+    /// is no such request: it ends the process like [`Sig::Kill`] (the notice says so).
+    Term,
+    /// SIGKILL — the kernel ends it; no cleanup.
+    Kill,
+}
+
+impl Sig {
+    pub fn name(self) -> &'static str {
+        match self {
+            Sig::Term => "SIGTERM",
+            Sig::Kill => "SIGKILL",
+        }
+    }
+}
+
+/// The confirm step's choices in this OS's terms (the TUI footer and the GUI dialog both
+/// show it): Windows has no SIGTERM, so it never offers one by that name.
+pub fn confirm_choices() -> &'static str {
+    if cfg!(windows) {
+        "y or K end it (Windows: TerminateProcess, no graceful stop)"
+    } else {
+        "y SIGTERM · K SIGKILL"
+    }
+}
+
+/// What pins the target between the checks and the signal on this host
+/// (module doc). Probed once and cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guard {
+    /// Linux pidfd: the signal cannot reach a recycled pid.
+    Pidfd,
+    /// Windows process handle: same property.
+    Handle,
+    /// Start-time + owner check, then signal by pid — a tiny reuse window remains.
+    StartTimeCheck,
+    /// Ending processes is not available in this build.
+    Unavailable,
+}
+
+/// What happened, phrased for a notice by [`Outcome::notice`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Sent,
+    Gone,
+    Recycled,
+    NotOwned,
+    Protected,
+    Failed(String),
+    Unsupported,
+}
+
+impl Outcome {
+    /// One line for the footer/toast. A delivered signal states how the target was
+    /// pinned whenever that guard leaves a window (module doc).
+    pub fn notice(&self, sig: Sig, pid: u32, name: &str) -> String {
+        notice_for(self, sig, pid, name, guard())
+    }
+}
+
+/// [`Outcome::notice`] for an explicit guard — pure, so every platform's wording is
+/// tested on every OS.
+pub fn notice_for(outcome: &Outcome, sig: Sig, pid: u32, name: &str, guard: Guard) -> String {
+    match outcome {
+        Outcome::Sent => match guard {
+            Guard::Handle => format!(
+                "ended {name} (pid {pid}) with TerminateProcess — Windows has no SIGTERM, \
+                 so it got no chance to clean up"
+            ),
+            Guard::StartTimeCheck => format!(
+                "sent {} to {name} (pid {pid}) — start time checked; no pidfd here, so a \
+                 tiny pid-reuse window remained",
+                sig.name()
+            ),
+            Guard::Pidfd | Guard::Unavailable => {
+                format!("sent {} to {name} (pid {pid})", sig.name())
+            }
+        },
+        Outcome::Gone => format!("pid {pid} already exited — nothing sent"),
+        Outcome::Recycled => format!("pid {pid} is now a different process — nothing sent"),
+        Outcome::NotOwned => format!("{name} (pid {pid}) is not your process — nothing sent"),
+        Outcome::Protected => format!("pid {pid} is never signalled from here"),
+        Outcome::Failed(e) => format!("{} to pid {pid} failed: {e}", sig.name()),
+        Outcome::Unsupported => {
+            "ending processes is not supported in this build — nothing sent".into()
+        }
+    }
+}
+
+/// Send `sig` to `pid` if every guard in the module doc passes. `expected_start_ms` is
+/// the start time the row showed (`None` = the row never knew it; then only the
+/// existence and ownership guards apply).
+pub fn send(pid: u32, expected_start_ms: Option<u64>, sig: Sig) -> Outcome {
+    if pid <= 1 || pid == std::process::id() {
+        return Outcome::Protected;
+    }
+    imp::send(pid, expected_start_ms, sig)
+}
+
+/// The OS's own record of when `pid` started, wall-clock unix ms, in exactly the unit
+/// [`send`] compares `expected_start_ms` against. `None` when unreadable or unsupported.
+pub fn start_ms(pid: u32) -> Option<u64> {
+    imp::start_ms(pid)
+}
+
+/// What pins the target on this host (cached after the first call).
+pub fn guard() -> Guard {
+    static GUARD: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
+    *GUARD.get_or_init(imp::probe_guard)
+}
+
+/// The start-time rule: a row that knew its start time matches only the same, KNOWN
+/// start time now.
+fn start_matches(expected: Option<u64>, now: Option<u64>) -> bool {
+    match expected {
+        None => true,
+        Some(want) => now == Some(want),
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::{start_matches, Guard, Outcome, Sig};
+    use crate::proc_meta;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::io::AsRawFd;
+
+    fn btime() -> Option<u64> {
+        std::fs::read_to_string("/proc/stat")
+            .ok()
+            .as_deref()
+            .and_then(proc_meta::parse_btime)
+    }
+
+    pub(super) fn start_ms(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        start_ms_of(&stat)
+    }
+
+    fn start_ms_of(stat: &str) -> Option<u64> {
+        let t = proc_meta::parse_stat_starttime(stat)?;
+        proc_meta::start_ms_from(t, btime()?, proc_meta::clk_tck()?)
+    }
+
+    /// `pidfd_open(pid, 0)`.
+    fn pidfd_open(pid: libc::pid_t) -> std::io::Result<OwnedFd> {
+        // SAFETY: pidfd_open takes a pid and a flags word, no pointers; the kernel returns
+        // a new fd or -1 with errno.
+        let rc = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let Ok(fd) = i32::try_from(rc) else {
+            return Err(std::io::Error::other("pidfd out of range"));
+        };
+        // SAFETY: `fd` was just returned by the kernel, is open, and nothing else owns it.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// `pidfd_send_signal(fd, signo, NULL, 0)`; signal 0 = existence probe.
+    fn pidfd_signal(fd: &OwnedFd, signo: i32) -> std::io::Result<()> {
+        // SAFETY: the fd is open for the call's duration (borrowed); info is NULL, which
+        // the kernel documents as "behave like kill(2)"; flags 0.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                signo,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// pidfd is usable when we can open one on ourselves. ENOSYS (kernel < 5.3) and
+    /// EPERM (an old container seccomp profile) mean "not here".
+    pub(super) fn probe_guard() -> Guard {
+        // SAFETY: getpid has no preconditions and cannot fail.
+        let me = unsafe { libc::getpid() };
+        match pidfd_open(me) {
+            Ok(_) => Guard::Pidfd,
+            Err(_) => Guard::StartTimeCheck,
+        }
+    }
+
+    /// The identity checks over what `/proc/<pid>` said: start time, then real uid.
+    pub(super) fn verdict(
+        status: &str,
+        expected: Option<u64>,
+        now_start: Option<u64>,
+        me: u32,
+    ) -> Result<(), Outcome> {
+        if !start_matches(expected, now_start) {
+            return Err(Outcome::Recycled);
+        }
+        if real_uid(status) != Some(me) {
+            return Err(Outcome::NotOwned);
+        }
+        Ok(())
+    }
+
+    /// The REAL uid (first `Uid:` field) — who started the process, which a setuid
+    /// binary's effective uid would hide.
+    pub(super) fn real_uid(status: &str) -> Option<u32> {
+        let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+        line.split_whitespace().next()?.parse().ok()
+    }
+
+    fn read_proc(pid: u32) -> Option<(String, String)> {
+        let dir = format!("/proc/{pid}");
+        Some((
+            std::fs::read_to_string(format!("{dir}/stat")).ok()?,
+            std::fs::read_to_string(format!("{dir}/status")).ok()?,
+        ))
+    }
+
+    fn signo(sig: Sig) -> i32 {
+        match sig {
+            Sig::Term => libc::SIGTERM,
+            Sig::Kill => libc::SIGKILL,
+        }
+    }
+
+    fn euid() -> u32 {
+        // SAFETY: geteuid takes no arguments, has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    fn os_failure(e: std::io::Error) -> Outcome {
+        match e.raw_os_error() {
+            Some(libc::ESRCH) => Outcome::Gone,
+            _ => Outcome::Failed(e.to_string()),
+        }
+    }
+
+    pub(super) fn send(pid: u32, expected: Option<u64>, sig: Sig) -> Outcome {
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            return Outcome::Protected;
+        };
+        if super::guard() == Guard::Pidfd {
+            send_pidfd(pid, raw, expected, sig)
+        } else {
+            send_by_pid(pid, raw, expected, sig)
+        }
+    }
+
+    /// The pinned path (module doc): pidfd first, then read, then prove the read was of
+    /// the pidfd's process, then signal through the pidfd.
+    pub(super) fn send_pidfd(
+        pid: u32,
+        raw: libc::pid_t,
+        expected: Option<u64>,
+        sig: Sig,
+    ) -> Outcome {
+        let fd = match pidfd_open(raw) {
+            Ok(fd) => fd,
+            Err(e) => return os_failure(e),
+        };
+        let Some((stat, status)) = read_proc(pid) else {
+            return Outcome::Gone;
+        };
+        let now_start = start_ms_of(&stat);
+        // While the pidfd's process exists (zombie included) it owns the pid, so a live
+        // probe AFTER the read proves the read described it. EPERM = alive but not
+        // signallable by us — the ownership check below names that.
+        match pidfd_signal(&fd, 0) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {}
+            Err(e) => return os_failure(e),
+        }
+        if let Err(refusal) = verdict(&status, expected, now_start, euid()) {
+            return refusal;
+        }
+        match pidfd_signal(&fd, signo(sig)) {
+            Ok(()) => Outcome::Sent,
+            Err(e) => os_failure(e),
+        }
+    }
+
+    /// Kernels without pidfd: check, then kill(2) by pid (the notice states the window).
+    pub(super) fn send_by_pid(
+        pid: u32,
+        raw: libc::pid_t,
+        expected: Option<u64>,
+        sig: Sig,
+    ) -> Outcome {
+        let Some((stat, status)) = read_proc(pid) else {
+            return Outcome::Gone;
+        };
+        if let Err(refusal) = verdict(&status, expected, start_ms_of(&stat), euid()) {
+            return refusal;
+        }
+        // SAFETY: kill takes two plain integers and no pointers; `raw` > 1 (checked by
+        // `send`), so it can never address a process group or every process.
+        let rc = unsafe { libc::kill(raw, signo(sig)) };
+        if rc == 0 {
+            Outcome::Sent
+        } else {
+            os_failure(std::io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::{start_matches, Guard, Outcome, Sig};
+
+    /// `proc_pidinfo(PROC_PIDTBSDINFO)`: real uid + start time, or `None` (no such pid).
+    fn bsdinfo(pid: u32) -> Option<(u32, u64)> {
+        let raw = i32::try_from(pid).ok()?;
+        // SAFETY: proc_bsdinfo is a plain-old-data C struct; all-zero is a valid value.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>();
+        let size_c = i32::try_from(size).ok()?;
+        // SAFETY: the buffer is a live, writable proc_bsdinfo of exactly `size_c` bytes;
+        // the kernel writes at most that many and returns the count.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                raw,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size_c,
+            )
+        };
+        if usize::try_from(n).ok()? != size {
+            return None;
+        }
+        let ms = info
+            .pbi_start_tvsec
+            .checked_mul(1000)?
+            .checked_add(info.pbi_start_tvusec / 1000)?;
+        Some((info.pbi_ruid, ms))
+    }
+
+    pub(super) fn start_ms(pid: u32) -> Option<u64> {
+        bsdinfo(pid).map(|(_, ms)| ms)
+    }
+
+    pub(super) fn probe_guard() -> Guard {
+        Guard::StartTimeCheck
+    }
+
+    pub(super) fn send(pid: u32, expected: Option<u64>, sig: Sig) -> Outcome {
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            return Outcome::Protected;
+        };
+        let Some((ruid, started)) = bsdinfo(pid) else {
+            return Outcome::Gone;
+        };
+        if !start_matches(expected, Some(started)) {
+            return Outcome::Recycled;
+        }
+        // SAFETY: geteuid takes no arguments, has no preconditions and cannot fail.
+        if ruid != unsafe { libc::geteuid() } {
+            return Outcome::NotOwned;
+        }
+        let signo = match sig {
+            Sig::Term => libc::SIGTERM,
+            Sig::Kill => libc::SIGKILL,
+        };
+        // SAFETY: kill takes two plain integers and no pointers; `raw` > 1 (checked by
+        // `send`), so it can never address a process group or every process.
+        if unsafe { libc::kill(raw, signo) } == 0 {
+            return Outcome::Sent;
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::ESRCH) => Outcome::Gone,
+            _ => Outcome::Failed(e.to_string()),
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "wddm"))]
+mod imp {
+    use super::{start_matches, Guard, Outcome, Sig};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
+    };
+    use windows::Win32::Security::{
+        EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+        TerminateProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_TERMINATE,
+    };
+
+    /// `STILL_ACTIVE` from GetExitCodeProcess (winbase.h).
+    const STILL_ACTIVE: u32 = 259;
+    /// 100 ns ticks between 1601-01-01 and 1970-01-01, in ms.
+    const EPOCH_DIFF_MS: u64 = 11_644_473_600_000;
+
+    /// Closes the handle on every path.
+    struct Owned(HANDLE);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by us and is closed exactly once, here.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> windows::core::Result<Owned> {
+        // SAFETY: plain value arguments; failure is an Err, never UB.
+        unsafe { OpenProcess(access, false, pid) }.map(Owned)
+    }
+
+    pub(super) fn filetime_to_unix_ms(ft: FILETIME) -> Option<u64> {
+        let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+        (ticks / 10_000).checked_sub(EPOCH_DIFF_MS)
+    }
+
+    fn created_ms(h: &Owned) -> Option<u64> {
+        let (mut c, mut e, mut k, mut u) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        // SAFETY: the handle is open with QUERY_LIMITED_INFORMATION; the four out-params
+        // are live, writable FILETIMEs.
+        unsafe { GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u) }.ok()?;
+        filetime_to_unix_ms(c)
+    }
+
+    fn alive(h: &Owned) -> bool {
+        let mut code = 0u32;
+        // SAFETY: open handle with QUERY_LIMITED_INFORMATION; `code` is a live u32.
+        unsafe { GetExitCodeProcess(h.0, &mut code) }.is_ok() && code == STILL_ACTIVE
+    }
+
+    /// The token-user SID bytes of a process handle (`None` = unreadable).
+    fn owner_sid(process: HANDLE) -> Option<Vec<u64>> {
+        let mut tok = HANDLE::default();
+        // SAFETY: `process` is open (or the current-process pseudo-handle); `tok` is a
+        // live out-param.
+        unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut tok) }.ok()?;
+        let tok = Owned(tok);
+        let mut need = 0u32;
+        // SAFETY: size query — null buffer with length 0 is the documented probe; the
+        // call "fails" with ERROR_INSUFFICIENT_BUFFER and fills `need`.
+        let _ = unsafe { GetTokenInformation(tok.0, TokenUser, None, 0, &mut need) };
+        if need == 0 {
+            return None;
+        }
+        // u64 backing so the TOKEN_USER at its start is suitably aligned.
+        let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+        // SAFETY: `buf` is live, writable and at least `need` bytes long.
+        unsafe {
+            GetTokenInformation(
+                tok.0,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                need,
+                &mut need,
+            )
+        }
+        .ok()?;
+        Some(buf)
+    }
+
+    fn same_owner(target: HANDLE) -> Option<bool> {
+        // SAFETY: GetCurrentProcess returns a pseudo-handle; never closed, always valid.
+        let mine = owner_sid(unsafe { GetCurrentProcess() })?;
+        let theirs = owner_sid(target)?;
+        // SAFETY: both buffers start with a TOKEN_USER written by GetTokenInformation,
+        // whose Sid points INSIDE the same buffer, alive for this scope.
+        let equal = unsafe {
+            let a = &*(mine.as_ptr().cast::<TOKEN_USER>());
+            let b = &*(theirs.as_ptr().cast::<TOKEN_USER>());
+            EqualSid(a.User.Sid, b.User.Sid).is_ok()
+        };
+        Some(equal)
+    }
+
+    pub(super) fn start_ms(pid: u32) -> Option<u64> {
+        created_ms(&open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?)
+    }
+
+    pub(super) fn probe_guard() -> Guard {
+        Guard::Handle
+    }
+
+    pub(super) fn send(pid: u32, expected: Option<u64>, _sig: Sig) -> Outcome {
+        let h = match open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE) {
+            Ok(h) => h,
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Outcome::Gone,
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                // Tell a foreign process from an own-but-elevated one.
+                let owned = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                    .ok()
+                    .and_then(|q| same_owner(q.0));
+                return match owned {
+                    Some(false) => Outcome::NotOwned,
+                    _ => Outcome::Failed("Windows denied access".into()),
+                };
+            }
+            Err(e) => return Outcome::Failed(e.message()),
+        };
+        // The handle pins THIS process object: a recycled pid cannot be reached through it.
+        if !alive(&h) {
+            return Outcome::Gone;
+        }
+        if !start_matches(expected, created_ms(&h)) {
+            return Outcome::Recycled;
+        }
+        if same_owner(h.0) != Some(true) {
+            return Outcome::NotOwned;
+        }
+        // SAFETY: open handle with PROCESS_TERMINATE.
+        match unsafe { TerminateProcess(h.0, 1) } {
+            Ok(()) => Outcome::Sent,
+            Err(e) => Outcome::Failed(e.message()),
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(target_os = "windows", feature = "wddm")
+)))]
+mod imp {
+    use super::{Guard, Outcome, Sig};
+
+    pub(super) fn send(_pid: u32, _expected: Option<u64>, _sig: Sig) -> Outcome {
+        Outcome::Unsupported
+    }
+    pub(super) fn start_ms(_pid: u32) -> Option<u64> {
+        None
+    }
+    pub(super) fn probe_guard() -> Guard {
+        Guard::Unavailable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_pids_are_never_signalled() {
+        assert_eq!(send(0, None, Sig::Term), Outcome::Protected);
+        assert_eq!(send(1, None, Sig::Kill), Outcome::Protected);
+        assert_eq!(
+            send(std::process::id(), None, Sig::Kill),
+            Outcome::Protected
+        );
+    }
+
+    #[test]
+    fn start_time_rule_refuses_unknown_now() {
+        assert!(start_matches(None, None));
+        assert!(start_matches(None, Some(5)));
+        assert!(start_matches(Some(5), Some(5)));
+        assert!(!start_matches(Some(5), Some(6)));
+        assert!(!start_matches(Some(5), None), "unknown now is not a match");
+    }
+
+    /// Every guard's wording, on every OS: the racy and the no-SIGTERM paths say so.
+    #[test]
+    fn notices_state_the_guard() {
+        let sent = |g| notice_for(&Outcome::Sent, Sig::Term, 42, "train", g);
+        assert_eq!(sent(Guard::Pidfd), "sent SIGTERM to train (pid 42)");
+        assert!(sent(Guard::StartTimeCheck).contains("pid-reuse window"));
+        let win = sent(Guard::Handle);
+        assert!(win.contains("TerminateProcess") && win.contains("no SIGTERM"));
+        assert!(
+            notice_for(&Outcome::Unsupported, Sig::Kill, 4, "x", Guard::Unavailable)
+                .contains("nothing sent")
+        );
+        assert!(
+            notice_for(&Outcome::NotOwned, Sig::Kill, 4, "x", Guard::Pidfd)
+                .contains("not your process")
+        );
+    }
+
+    /// The live OS start time and the one `send` checks are the same number (a backend
+    /// that fills `start_ms` from [`start_ms`] can never trip the Recycled guard).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn own_start_time_is_readable() {
+        let child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
+            .args(if cfg!(windows) {
+                &["/C", "ping -n 5 127.0.0.1 >NUL"][..]
+            } else {
+                &["30"][..]
+            })
+            .spawn();
+        let Ok(mut child) = child else { return };
+        let got = start_ms(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let now = crate::now_ms();
+        let got = got.expect("our own child's start time is readable");
+        assert!(got <= now + 1_000 && now - got < 60_000, "{got} vs {now}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    /// The regression the pidfd rework exists for: on any kernel ≥ 5.3 (every CI runner)
+    /// the pinned path is the one in use, not the check-then-kill fallback.
+    #[test]
+    fn linux_uses_the_pidfd_guard() {
+        assert_eq!(guard(), Guard::Pidfd);
+    }
+
+    fn spawn_sleep() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep")
+    }
+
+    /// A recycled pid (start time no longer matches the row) is refused and the process
+    /// survives; the matching identity is signalled and dies of exactly that signal.
+    /// Both the pidfd path and the fallback behave identically.
+    #[test]
+    fn signals_only_the_same_owned_process() {
+        type Path = fn(u32, libc::pid_t, Option<u64>, Sig) -> Outcome;
+        for (label, path) in [
+            ("pidfd", imp::send_pidfd as Path),
+            ("by-pid", imp::send_by_pid as Path),
+        ] {
+            let mut child = spawn_sleep();
+            let pid = child.id();
+            let raw = pid as libc::pid_t;
+            let start = start_ms(pid).expect("our own child's start time is readable");
+            assert_eq!(
+                path(pid, raw, Some(start + 10_000), Sig::Term),
+                Outcome::Recycled,
+                "{label}"
+            );
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{label}: refused means untouched"
+            );
+            assert_eq!(
+                path(pid, raw, Some(start), Sig::Term),
+                Outcome::Sent,
+                "{label}"
+            );
+            let st = child.wait().unwrap();
+            assert_eq!(st.signal(), Some(libc::SIGTERM), "{label}");
+            // Reaped: the pid is gone now.
+            assert_eq!(path(pid, raw, None, Sig::Term), Outcome::Gone, "{label}");
+        }
+    }
+
+    /// The pidfd outlives the process it names: once it is reaped, a signal through it
+    /// can never land on whatever reuses the number.
+    #[test]
+    fn a_reaped_target_is_gone_not_signalled() {
+        let mut child = spawn_sleep();
+        let pid = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(send(pid, None, Sig::Kill), Outcome::Gone);
+    }
+
+    #[test]
+    fn verdict_checks_start_then_owner() {
+        let status = "Name:\tx\nUid:\t1000\t0\t0\t0\n";
+        assert_eq!(imp::verdict(status, Some(1), Some(1), 1000), Ok(()));
+        assert_eq!(
+            imp::verdict(status, Some(1), Some(2), 1000),
+            Err(Outcome::Recycled)
+        );
+        assert_eq!(
+            imp::verdict(status, None, None, 0),
+            Err(Outcome::NotOwned),
+            "root is no exception; a setuid-root binary started by uid 1000 is not root's"
+        );
+        assert_eq!(
+            imp::verdict("Name:\tx\n", None, None, 1000),
+            Err(Outcome::NotOwned),
+            "unreadable owner is not ours"
+        );
+    }
+
+    /// Another user's process is refused even when the kernel would allow the signal
+    /// (a root test run): ownership is gpuviewer's own rule, not the kernel's.
+    #[test]
+    fn another_users_process_is_refused() {
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let foreign = std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|&p| p > 1)
+            .find(|p| {
+                std::fs::read_to_string(format!("/proc/{p}/status"))
+                    .ok()
+                    .and_then(|s| imp::real_uid(&s))
+                    .is_some_and(|u| u != me)
+            });
+        if let Some(p) = foreign {
+            assert_eq!(send(p, None, Sig::Term), Outcome::NotOwned);
+        }
+    }
+}

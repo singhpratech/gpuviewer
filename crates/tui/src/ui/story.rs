@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::{fmt_clock, severity_marker};
-use crate::app::{App, ReplayWindow};
+use crate::app::{App, Focus, ReplayWindow};
 use crate::collector::Shared;
 
 pub(super) fn render_story(f: &mut Frame, area: Rect, app: &App, shared: &Shared) {
@@ -51,12 +51,12 @@ pub(super) fn render_story(f: &mut Frame, area: Rect, app: &App, shared: &Shared
         items
     };
 
+    let mark = super::focus_mark(app, Focus::Story);
     let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
+        super::pane_block(app, Focus::Story)
             .title(match app.story_filter.label() {
-                Some(l) => format!(" story — what changed and why [{l}] "),
-                None => " story — what changed and why ".to_string(),
+                Some(l) => format!(" {mark}story — what changed and why [{l}] "),
+                None => format!(" {mark}story — what changed and why "),
             })
             .title_style(Style::default().add_modifier(Modifier::BOLD)),
     );
@@ -134,10 +134,10 @@ pub(super) fn render_story_replay(f: &mut Frame, area: Rect, app: &App, w: &Repl
         .collect();
 
     let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
+        super::pane_block(app, Focus::Story)
             .title(format!(
-                " story — events {}–{}{} ",
+                " {}story — events {}–{}{} ",
+                super::focus_mark(app, Focus::Story),
                 fmt_clock(w.from_ms),
                 fmt_clock(w.to_ms),
                 app.story_filter

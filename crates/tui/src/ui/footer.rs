@@ -8,7 +8,7 @@ use ratatui::text::Line;
 use ratatui::Frame;
 
 use super::{fmt_clock, fmt_span};
-use crate::app::{App, Mode, ReplayBlock, TIMELINE_ZOOMS};
+use crate::app::{App, Focus, Mode, ReplayBlock, TIMELINE_ZOOMS};
 use crate::collector::Shared;
 
 pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Shared) {
@@ -45,12 +45,11 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
         // promise take its place. Provenance is unstated, so no mock/live claim either.
         Mode::Replay => match app.view_file() {
             Some(file) => format!(
-                " REPLAY {}  viewing {file} (read-only) · ? help · q quit · ←→ scrub · \
-                 enter jump",
+                " REPLAY {}  viewing {file} (read-only) · ? help · q quit · ←→ scrub",
                 fmt_clock(app.cursor_ms)
             ),
             None => format!(
-                " REPLAY {}{mock_tag}  ? help · esc live · ←→ scrub · enter jump",
+                " REPLAY {}{mock_tag}  ? help · esc live · ←→ scrub",
                 fmt_clock(app.cursor_ms)
             ),
         },
@@ -123,8 +122,10 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
     };
     if let Some(c) = &app.signal_confirm {
         let line = Line::from(format!(
-            " end {} (pid {})?  y SIGTERM · K SIGKILL · any other key cancels",
-            c.name, c.pid
+            " end {} (pid {})?  {} · any other key cancels",
+            c.name,
+            c.pid,
+            gpuviewer_core::proc_signal::confirm_choices()
         ))
         .style(
             Style::default()
@@ -152,11 +153,15 @@ pub(super) fn context_hint(app: &App) -> &'static str {
     if app.mode == Mode::Timeline {
         return "";
     }
-    if app.story_selected.is_some() {
-        " · e event detail"
-    } else if app.procs.selected.is_some() {
-        " · space detail · j/k move · S/R sort · / filter"
-    } else {
-        " · j/k select a process · ↑↓ select an event"
+    // The arrows act on the focused pane (Tab cycles), so the hint names that pane.
+    match app.focus {
+        Focus::Story if app.story_selected.is_some() => {
+            " · ↑↓ events · Enter jump · e detail · Tab → processes"
+        }
+        Focus::Story => " · ↑↓ select an event · Tab → processes",
+        Focus::Procs if app.procs.selected.is_some() => {
+            " · ↑↓ move · Enter detail · S/R sort · / filter · K end · Tab → story"
+        }
+        Focus::Procs => " · ↑↓ select a process · Tab → story",
     }
 }

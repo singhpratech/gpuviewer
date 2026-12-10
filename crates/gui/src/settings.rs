@@ -1,7 +1,11 @@
-//! GUI preferences, persisted as flat `key = value` lines in `gui.conf` beside the TUI's
-//! `config.toml` (same env-var-only directory chain, so tests and CI can redirect it).
-//! Like the TUI's config, a bad file can never stop startup: unknown keys and bad values
-//! are ignored with defaults kept.
+//! GUI preferences, persisted in the ONE config file the TUI uses too — `config.toml`,
+//! as `gui_*` keys (`gui_theme = dark`), through `gpuviewer_ipc::config`, which edits
+//! the file in place so the TUI's keys and the user's comments survive every save. The
+//! pre-0.3 `gui.conf` is migrated into it once (and renamed `gui.conf.migrated`).
+//! [`Settings::parse`]/[`Settings::render`] keep speaking the unprefixed `key = value`
+//! text; the prefix is added and stripped at the file boundary. Like the TUI's config, a
+//! bad file can never stop startup: unknown keys and bad values are ignored with defaults
+//! kept.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -63,31 +67,14 @@ pub fn rail_collapsed(saved: bool, width: f32, narrow_open: bool) -> bool {
 
 /// `$XDG_CONFIG_HOME/gpuviewer` else `~/.config/gpuviewer` (Linux); Application Support
 /// (macOS); `%APPDATA%\gpuviewer` else `%USERPROFILE%\AppData\Roaming\gpuviewer`
-/// (Windows). Empty variables count as unset.
+/// (Windows). Empty variables count as unset. One copy, shared with the TUI.
 pub fn config_dir_from(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let var = |k: &str| get(k).filter(|v| !v.is_empty());
-    if cfg!(windows) {
-        var("APPDATA")
-            .map(|v| PathBuf::from(v).join("gpuviewer"))
-            .or_else(|| {
-                var("USERPROFILE").map(|v| {
-                    PathBuf::from(v)
-                        .join("AppData")
-                        .join("Roaming")
-                        .join("gpuviewer")
-                })
-            })
-    } else if cfg!(target_os = "macos") {
-        var("HOME").map(|v| PathBuf::from(v).join("Library/Application Support/gpuviewer"))
-    } else {
-        var("XDG_CONFIG_HOME")
-            .map(|v| PathBuf::from(v).join("gpuviewer"))
-            .or_else(|| var("HOME").map(|v| PathBuf::from(v).join(".config/gpuviewer")))
-    }
+    gpuviewer_ipc::config::config_dir_from(get)
 }
 
+/// The shared `config.toml` (the GUI's keys are its `gui_*` lines).
 pub fn default_path() -> Option<PathBuf> {
-    config_dir_from(|k| std::env::var_os(k)).map(|d| d.join("gui.conf"))
+    gpuviewer_ipc::config::config_path()
 }
 
 impl Settings {
@@ -181,18 +168,25 @@ impl Settings {
     }
 
     pub fn load() -> Settings {
-        default_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|t| Settings::parse(&t))
-            .unwrap_or_default()
+        let Some(dir) = config_dir_from(|k| std::env::var_os(k)) else {
+            return Settings::default();
+        };
+        let (text, note) = gpuviewer_ipc::config::load_gui_text(&dir);
+        if let Some(n) = note {
+            eprintln!("gpuviewer-gui: settings: {n}");
+        }
+        Settings::parse(&text)
     }
 
+    /// Write this window's keys into the shared `config.toml` (as `gui_*`), leaving
+    /// every other line — the TUI's keys, comments — as it was.
     pub fn save(&self) -> Result<(), String> {
         let p = default_path().ok_or("no config directory ($HOME unset)")?;
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-        }
-        std::fs::write(&p, self.render()).map_err(|e| format!("{}: {e}", p.display()))
+        let text = self.render();
+        gpuviewer_ipc::config::update_file(&p, |doc| {
+            gpuviewer_ipc::config::set_gui_section(doc, &text)
+        })
+        .map_err(|e| format!("{}: {e}", p.display()))
     }
 }
 
@@ -249,6 +243,30 @@ mod tests {
             !d.rail_collapsed && d.drawer_open,
             "defaults: rail open, drawer open"
         );
+    }
+
+    /// The settings survive the trip through the SHARED file: rendered, written as
+    /// `gui_*` beside the TUI's keys (which stay untouched), and read back.
+    #[test]
+    fn settings_round_trip_through_the_shared_config_file() {
+        use gpuviewer_ipc::config::{gui_section, set_gui_section, Doc};
+        let s = Settings {
+            theme: ThemePref::Dark,
+            interval_ms: 5000,
+            drawer_open: false,
+            ..Settings::default()
+        };
+        let mut doc = Doc::parse("# tui\ncolor = \"never\"   # mine\n");
+        set_gui_section(&mut doc, &s.render());
+        let text = doc.to_text();
+        assert!(
+            text.starts_with("# tui\ncolor = \"never\"   # mine\n"),
+            "{text}"
+        );
+        assert!(text.contains("gui_theme = dark\n"), "{text}");
+        assert!(!text.contains("\ntheme ="), "always prefixed: {text}");
+        let back = Settings::parse(&gui_section(&Doc::parse(&text)));
+        assert_eq!(back, s);
     }
 
     #[test]

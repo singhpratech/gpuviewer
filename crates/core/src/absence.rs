@@ -227,6 +227,16 @@ pub fn applies(backend: &str, metric: &str) -> bool {
     }
 }
 
+/// How many readings `backend` could ever provide — the denominator for "N of M
+/// readings unavailable" ("pcie rx" rides with "pcie throughput", so it is not counted
+/// twice; vendor-specific readings of other vendors are not counted at all).
+pub fn applicable_count(backend: &str) -> usize {
+    METRICS
+        .iter()
+        .filter(|&&m| m != "pcie rx" && applies(backend, m))
+        .count()
+}
+
 /// Absent metrics of `s` that apply to `backend`, each with its reason — the observed
 /// cause when the backend recorded one, else the source's structural reason.
 pub fn absent_with_reasons(backend: &str, s: &DynamicSample) -> Vec<(&'static str, &'static str)> {

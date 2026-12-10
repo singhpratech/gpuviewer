@@ -3102,7 +3102,7 @@ mod tests {
             .open(&lock_path)
             .unwrap();
         // The same fork-inheritance window this test is about can hit THIS acquire: a
-        // sibling test thread forking a child (e.g. the proc_signal tests' `sleep`) holds
+        // sibling test thread forking a child (any test that spawns a process) holds
         // the just-dropped engine's fd for a few microseconds. Wait it out the same way.
         let mut held = false;
         for _ in 0..500 {

@@ -84,8 +84,12 @@ must be the first argument** (`gpuviewer --mock report` fails with "unknown flag
 
 `config.toml` (`config.rs`, hand-parsed flat `key = value` — no toml crate, so no MSRV/lock
 risk): keys `interval_ms`, `chart_style`, `story_filter`, `mouse`, `color`, `no_backoff`,
-`pcie_throughput`;
-precedence CLI flag > config > `NO_COLOR` env > default. Path is env-var-only like the data
+`pcie_throughput`, `process_columns`, `chart_panels` (the last two written by the F2/`C` setup screen,
+`setup.rs` + `ui/setup.rs`); precedence CLI flag > config > `NO_COLOR` env > default. The
+file is SHARED with the GUI, whose keys are `gui_*` (the TUI skips them silently): the
+location, lexical layer and comment-preserving editor (`Doc`, `update_file` — temp file +
+rename) live ONCE in `gpuviewer_ipc::config`; the GUI's pre-0.3 `gui.conf` is migrated
+into it on first load and renamed `gui.conf.migrated`. Path is env-var-only like the data
 dir (empty var = unset): Linux `$XDG_CONFIG_HOME/gpuviewer/` else `~/.config/gpuviewer/`;
 macOS `~/Library/Application Support/gpuviewer/`; Windows `%APPDATA%\gpuviewer\` else
 `%USERPROFILE%\AppData\Roaming\gpuviewer\`. A config file can NEVER stop startup:
@@ -302,9 +306,14 @@ dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented
   device energy while attached, recently-exited list capped at 50 — fed by the collector
   beside `Shared::processes`), `proc_view.rs` (process pane state: identity-keyed
   selection, sort + `R` reverse (None still last), `T` ppid tree (`tree_order`, live only),
-  filter, exited/all-GPUs toggles, popup, row building), `proc_signal.rs` (`K` → confirm →
-  SIGTERM/SIGKILL, Linux only; refuses pid ≤1/self, a recycled pid (start time no longer
-  matches the row) and any process whose real uid ≠ our euid — even as root). The `e`
+  filter, exited/all-GPUs toggles, popup, row building), `K` → confirm → SIGTERM/SIGKILL
+  through `gpuviewer_core::proc_signal::send(pid, expected_start_ms, Sig)` (shared with the
+  GUI; refuses pid ≤1/self, a recycled pid (start time no longer matches the row) and any
+  process whose REAL owner is not us — even as root/admin; Linux pins the target with a
+  pidfd (`pidfd_open` → read `/proc` → null-signal proof → `pidfd_send_signal`), Windows
+  with the process HANDLE (creation time + token SID, `TerminateProcess` — no SIGTERM
+  there, the notice says so), macOS and pidfd-less kernels check then `kill(2)` and the
+  notice states the remaining reuse window). The `e`
   event popup (`App::event_popup`, a COPY of the event) shows kind, fact-vs-likely and raw
   evidence; story and process rows are mouse-clickable through `hit_test`, which shares
   `replay_story_rows`/`live_story_skip`/`split_exited`/`proc_row_at` with the renderer so a
@@ -359,15 +368,19 @@ dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented
 
 ## Key map (0.3 — keep `ui/help.rs` SECTIONS, `docs/guide.md`, and this in sync)
 
-Live: `q`/`Esc` quit · Tab/←→/`a``d` GPU · `0`-`9` GPU by tab index (chips count from 0,
-so NOT 1-9) · `o` overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close —
-Esc never quits there) · `i` info panel (Esc closes it before quitting) · `p` pause ·
-↑↓/`w``s` story · Enter replay at event · `r` replay · `t` timeline · `c` chart style ·
-`v` chart panel set · `[`/`]` live zoom 1m/5m/15m/1h · `f` story filter · `?` help.
-Processes (live+replay, never timeline): `j`/`k` select · `S` sort · `/` filter input ·
+Live: `q`/`Esc` quit · ←→/`a``d`/`[``]` GPU · `0`-`9` GPU by tab index (chips count from 0,
+so NOT 1-9) · **focus model**: Tab/⇧Tab toggles `App::focus` between the process list
+(default) and the story feed (title "▸", cyan border); ↑↓ and Enter act on the focused pane
+(procs: select / detail popup; story: select / replay at event), `j``k` are ALWAYS processes
+and `w``s` ALWAYS story; a click/wheel on a pane focuses it, `e` focuses the story · `o`
+overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close — Esc never quits
+there) · `i` info panel (Esc closes it before quitting) · `p` pause · `r` replay · `t`
+timeline · `c` chart style · `v` chart panel set (the shown ones) · `F2`/`C` setup screen (columns + panels, modal, saves on close) · `+`/`-` live zoom 1m/5m/15m/1h · `f` story
+filter · `?` help. Processes (live+replay, never timeline): `S` sort · `/` filter input ·
 `Space` detail popup (Enter = replay at first sighting) · `x` exited section · `u` all GPUs;
-Esc with an active filter clears it before quitting/leaving replay. Replay adds `A`/`D`/`g`/`G`,
-`0`-`9`, `i`, `v`; timeline `+`/`-`, `0`-`9`. **Overlay precedence** (top of
+Esc with an active filter clears it before quitting/leaving replay. Replay: ←→ scrub, adds
+`A`/`D`/`g`/`G`, Tab focus, `[``]`/`0`-`9` GPU, `i`, `v`; timeline `+`/`-`, Tab/`[``]`/`0`-`9`
+GPU (no panes to focus). **Overlay precedence** (top of
 `App::handle_key`): help > process popup > filter input > mode handlers; `?` opens help from
 anywhere except inside the filter input (literal '?'); the overview disables the process keys
 (it owns j/k). Mouse: tab click, wheel over story/process list, click/wheel on timeline
@@ -554,7 +567,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   never stolen, end-to-end over a real socket), and (unix) the supervisor against a fake gpuviewer script
   (those tests are serialized: write-a-script-then-exec beside parallel forks is an ETXTBSY
   flake — any new test that execs a file it just wrote needs the same care).
-- The GUI (`crates/gui`, 103 tests on Linux; CI floor 86 = Windows — `--list` counts
+- The GUI (`crates/gui`, 104 tests on Linux; CI floor 86 = Windows — `--list` counts
   the ignored screenshot dump; `tests/no_display.rs` runs the real binary with no/an
   unreachable display): NDJSON folding, live source (hello match rules, foreign/loose
   endpoints refused, flavor-mismatch fallback, own-child→tray handover and back), ledger,
@@ -620,7 +633,7 @@ GUI likewise is a member, not a default member). The workflow sets
 lying-green guard: fixture-suite test counts must stay ≥ committed floors (amd_fixtures 46,
 intel_fixtures 60, nvml_stub_loader 5, enumerated via `cargo test --test <t> -- --list`), and
 every leg checks the tray's test count ≥ 62, the GUI's ≥ 86 and the ipc crate's ≥ 3 (the
-Windows counts; Linux enumerates 76, 103 and 5); the Linux leg mounts a 4 MiB tmpfs and runs
+Windows counts; Linux enumerates 76, 104 and 11); the Linux leg mounts a 4 MiB tmpfs and runs
 the ignored `real_enospc` test (a REAL full disk: Degraded → Recovered, file intact); the macOS leg also runs `apple_backend_real` as its own
 `--nocapture` step (exactly one test must match) so the log carries the real Apple readings — **raise** the floors when adding tests; never lower them
 without a recorded reason. Two more jobs: `msrv` (`cargo +1.95.0 check --workspace

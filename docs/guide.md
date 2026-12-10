@@ -84,7 +84,8 @@ and its history behind it.
   util now and at peak with sparklines (their scale stated), and the **device energy
   while it ran**. `Enter` there jumps to replay at the moment the process was first seen.
 - **Multi-GPU overview.** `o` shows one card per GPU — util, VRAM, temperature,
-  power/limit, fan, clock, process count, LOST/STALE status — plus host CPU and RAM. `0`-`9`
+  power/limit, fan, clock, process count, LOST/STALE status, and util + VRAM sparklines of
+  the last 5 minutes (a collection gap is a blank, never a zero) — plus host CPU and RAM. `0`-`9`
   jump straight to a GPU in any mode.
 - **The "why" badge.** The selected GPU's tab says why it is where it is: `THERMAL
   THROTTLE`, `POWER CAP`, `HW SLOWDOWN` (driver facts, shown plainly), or a recent
@@ -93,8 +94,11 @@ and its history behind it.
 - **Device info panel.** `i` lists everything the driver will say: PCIe link as
   "Gen4 x8 of Gen4 x16" (width shown, never judged), power limit now vs at startup,
   clocks, P-state, memory-controller busy, ECC, edge/junction/memory temps, voltage, fan
-  % and rpm. Every unreadable field is "—".
-- **Chart panels.** `v` cycles util·VRAM → power·temp → clocks·fan → engines; `[`/`]`
+  % and rpm. Every unreadable field is "—", with its per-source reason. When at least
+  half of a device's readings are "—" (an Intel iGPU has no hwmon, for one), the live
+  dashboard prints the most common reason on a line above the gauges, so the dashes
+  explain themselves without pressing `i`.
+- **Chart panels.** `v` cycles util·VRAM → power·temp → clocks·fan → engines; `+`/`-`
   zoom the live window from 1m to 1h, backfilled from the 10s rollups once it reaches
   past the in-memory ring (and labeled as such). A throttle strip under the chart marks
   throttled time in red, readable-and-quiet time as a dim dot, and unobservable time as
@@ -288,10 +292,25 @@ mouse = true
 color = "auto"             # "auto" | "always" | "never" (auto honors NO_COLOR)
 no_backoff = false
 pcie_throughput = false    # true = --pcie-throughput (NVIDIA PCIe TX/RX, ~40 ms/GPU/tick)
+process_columns = "pid,name,mem,util,cpu,runtime"   # shown columns, in order
+chart_panels = "util_vram,power_temp"               # the panels `v` cycles
 ```
 
 Command-line flags win over the file. An unknown key or bad value is a warning, never a
 failed start; `gpuviewer config` prints the effective values and where each came from.
+
+**Setup screen.** `F2` (or `C`) in live or replay opens it, like nvtop's: `↑` `↓` move,
+`Space` shows or hides a process column or a chart panel, `[` / `]` move the row, and
+`Esc` / `F2` close it and write `process_columns` / `chart_panels` into `config.toml`
+— only those two lines change; comments and every other key stay as they were. The
+name column always shows, one chart panel always stays on, and a column still appears
+only where it can carry data (`gpu` in the all-GPUs list, `user`/`runtime` live,
+`host_mem`/`enc`/`dec` when the source reports them).
+
+**One file for both apps.** The desktop app keeps its settings in the same
+`config.toml`, as `gui_*` keys (`gui_theme`, `gui_interval_ms`, `gui_ui_scale`, …),
+edited in place the same way. A `gui.conf` from an earlier version is copied in once
+and renamed `gui.conf.migrated`.
 
 ## Scripting and agents
 
@@ -323,17 +342,21 @@ instead of quitting.
 | Live | |
 |---|---|
 | `q` / `Esc` | quit (`Esc` first closes the info panel / clears a process filter) |
-| `←` `→` / `a` `d` / `Tab` / `Shift-Tab` | switch device |
+| `←` `→` / `a` `d` / `[` `]` | switch device |
+| `Tab` / `Shift-Tab` | move focus between the process list and the story feed (the focused pane's title carries `▸`) |
+| `↑` `↓` | move the selection in the focused pane — the process list by default, like nvtop/htop and the GUI |
 | `0`–`9` | jump to GPU N (the number on its tab) |
 | `o` | multi-GPU overview (`↑` `↓` / `j` `k` select, `Enter` opens, `o` / `Esc` close) |
 | `i` | device info panel |
 | `p` | pause/resume collection |
-| `↑` `↓` / `w` `s` then `Enter` | jump to a story-feed event |
+| `w` `s` (any focus), or `↑` `↓` with the story focused | select a story-feed event |
+| `Enter` | story focused: replay at the selected event; processes focused: the process detail |
 | `e` | event detail: kind, fact vs likely inference, and the raw evidence (`Enter` replays from it) |
 | `r` | replay at the newest recorded moment |
 | `t` | timeline overview |
-| `v` | chart panels: util·VRAM · power·temp · clocks·fan · engines |
-| `[` / `]` | live chart window wider / narrower (1m · 5m · 15m · 1h) |
+| `v` | chart panels: util·VRAM · power·temp · clocks·fan · engines (the ones the setup screen left on) |
+| `F2` / `C` | setup screen: process columns (show, hide, order) and chart panels — saved to `config.toml` |
+| `+` / `-` | live chart window narrower / wider (1m · 5m · 15m · 1h) |
 | `c` | chart style: braille ↔ solid |
 | `f` | story filter: all · warnings+ · facts only |
 | `?` | help overlay |
@@ -341,11 +364,11 @@ instead of quitting.
 
 | Processes (live and replay) | |
 |---|---|
-| `j` / `k` | select a process row |
+| `↑` `↓` (processes focused) / `j` `k` (any focus) | select a process row |
 | `S` | sort: mem · util · cpu · pid · name · runtime |
 | `R` | reverse the sort direction (unknown values stay last) |
 | `T` | process tree by parent pid (live) |
-| `K` | end the selected live process — confirm with `y` (SIGTERM) or `K` (SIGKILL); only your own processes, and refused if the pid now belongs to a different process (Linux) |
+| `K` | end the selected live process — confirm with `y` (SIGTERM) or `K` (SIGKILL); only your own processes, and refused if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
 | `/` | filter (name, command line, user, container, pid); `Enter` keeps it, `Esc` clears it |
 | `Space` | process detail; `Enter` there rewinds to its first sighting, `Esc` closes |
 | `x` | show/hide recently exited processes (live) |
@@ -359,9 +382,10 @@ instead of quitting.
 | `PgUp` / `PgDn` / `A` / `D` | scrub 5m |
 | `Home` / `g` | oldest recorded moment |
 | `End` / `G` | newest recorded moment |
-| `↑` `↓` / `w` `s` then `Enter` | jump to the selected event |
+| `Tab` / `Shift-Tab` | focus the process list ⇄ the story feed |
+| `↑` `↓` (focused pane) / `w` `s` (story) then `Enter` | jump to the selected event (`Enter` on a process opens its detail) |
 | `e` | event detail with raw evidence (`Enter` seeks to it) |
-| `0`–`9` / `i` / `v` | jump to GPU · info panel · chart panels |
+| `[` `]` / `0`–`9` / `i` / `v` | switch GPU · jump to GPU · info panel · chart panels |
 | `t` / `c` / `f` | timeline · chart style · story filter |
 
 | Timeline | |
@@ -371,7 +395,7 @@ instead of quitting.
 | `←` `→` / `a` `d` | move the time cursor (footer shows the nearest event) |
 | `PgUp` / `PgDn` / `A` / `D` | jump 10 columns |
 | `Home` / `End` / `g` / `G` | window edges |
-| `Tab` / `Shift-Tab` / `0`–`9` | switch device |
+| `Tab` / `Shift-Tab` / `[` `]` / `0`–`9` | switch device (the timeline has no panes to focus) |
 | `Enter` | **drill into replay at the cursor** |
 | click / wheel | move the time cursor |
 

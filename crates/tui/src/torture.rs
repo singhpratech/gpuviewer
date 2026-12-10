@@ -417,12 +417,13 @@ fn key_pool() -> Vec<KeyCode> {
         KeyCode::Home,
         KeyCode::End,
         KeyCode::F(1),
+        KeyCode::F(2),
         KeyCode::F(12),
         KeyCode::Null,
         KeyCode::CapsLock,
     ]);
     // Weight the mode/overlay keys up so the mash actually spends time in every mode.
-    for c in "rtoi?/ xujkSq".chars() {
+    for c in "rtoi?/ xujkSqC[]".chars() {
         for _ in 0..4 {
             v.push(KeyCode::Char(c));
         }
@@ -494,6 +495,20 @@ fn check_invariants(app: &App, n_before: usize, ctx: &str) {
     if app.mode != Mode::Live {
         assert!(!app.overview_active(), "{ctx}: overview outside live");
     }
+    // The setup screen: its cursor stays on a row, the name column never hides, at
+    // least one chart panel stays on, and the panel showing is one that is on.
+    if let Some(st) = &app.setup {
+        assert!(st.cursor < app.layout.row_count(), "{ctx}: setup cursor");
+    }
+    assert!(
+        app.layout.col_shown(crate::setup::ProcCol::Name),
+        "{ctx}: the name column was hidden"
+    );
+    assert!(
+        app.layout.shown_panels().contains(&app.chart_panel),
+        "{ctx}: chart panel {:?} is hidden",
+        app.chart_panel
+    );
 }
 
 fn mash(seed: u64, n: usize, events: usize) {
