@@ -495,8 +495,14 @@ def encode(seq, out_path, colors=256):
             # Per file: a 100 fps image demuxer, so no frame is shorter than its own
             # nominal 1/25 s duration (those were silently dropped).
             lines.append(f"file '{p}'\noption framerate 100\nduration {ms / 1000:.3f}\n")
-        # The concat demuxer drops the last entry's duration unless it is repeated.
-        lines.append(f"file '{tmp / f'f{len(seq) - 1:04d}.png'}'\n")
+        # The concat demuxer drops the last entry's duration unless it is repeated, and
+        # the repeat itself is encoded with a ~10 ms delay: repeating the last frame
+        # straight after its own entry left the final step's hold at 10 ms (every reel's
+        # last caption flashed by before the loop). A short closing copy carries that
+        # cost instead; it is the same picture, so nothing visible is added.
+        last = tmp / f"f{len(seq) - 1:04d}.png"
+        lines.append(f"file '{last}'\noption framerate 100\nduration 0.020\n")
+        lines.append(f"file '{last}'\n")
         (tmp / "list.txt").write_text("".join(lines))
         graph = (
             f"[0:v]split[a][b];[a]palettegen=max_colors={colors}:stats_mode=full[p];"
@@ -512,8 +518,15 @@ def encode(seq, out_path, colors=256):
     # nominal frame duration used to vanish — the tooltip frame of the tray reel did).
     with Image.open(out_path) as gif:
         n = getattr(gif, "n_frames", 1)
-    if n != len(seq):
-        raise SystemExit(f"{out_path.name}: {len(seq)} frames composed, {n} encoded")
+        gif.seek(min(len(seq), n) - 1)
+        last_ms = gif.info.get("duration", 0)
+    if n != len(seq) + 1:
+        raise SystemExit(f"{out_path.name}: {len(seq)} frames composed (+1 closing copy), "
+                         f"{n} encoded")
+    # The final step keeps its hold (it used to be encoded as 10 ms).
+    want = seq[-1][1]
+    if abs(last_ms - want) > 10:
+        raise SystemExit(f"{out_path.name}: last frame held {last_ms} ms, composed {want} ms")
 
 
 def main():

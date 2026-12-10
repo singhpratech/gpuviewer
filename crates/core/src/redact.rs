@@ -693,7 +693,9 @@ fn redact_args(args: &mut [String]) {
 
 /// One VALUE word (an environment variable's value, `proc_env`) through the same
 /// shape-based passes as a command-line word: URL credentials/webhook paths, secret
-/// `key=value` pairs and DSN userinfo inside it, then bare vendor tokens.
+/// `key=value` pairs and DSN userinfo inside it, then bare vendor tokens. Linux-only, like
+/// its one caller (`/proc/<pid>/environ`).
+#[cfg(target_os = "linux")]
 pub(crate) fn redact_value_word(word: &str) -> String {
     let mut w = redact_url(word).unwrap_or_else(|| word.to_string());
     for pass in [

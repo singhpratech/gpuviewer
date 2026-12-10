@@ -31,6 +31,9 @@ mod fmt {
     }
 }
 
+/// `settings::refit_window` names the default window size from the GUI's crate root.
+const WINDOW_SIZE: (f32, f32) = (1440.0, 940.0);
+
 mod theme {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub enum ThemePref {

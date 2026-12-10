@@ -15,7 +15,10 @@ fuzz_target!(|data: &[u8]| {
         (&b"\0aws_secret_access_key\0ZZSECRETZZ\0"[..], "ZZSECRETZZ"),
         (b"\0--hf-token=ZZSECRETZZ\0", "ZZSECRETZZ"),
         (b"\0sk_live_ZZSECRETZZabcdefgh\0", "ZZSECRETZZ"),
-        (b"\0eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1ZZSECRETZZ.c2lnbmF0dXJl\0", "ZZSECRETZZ"),
+        (
+            b"\0eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1ZZSECRETZZ.c2lnbmF0dXJl\0",
+            "ZZSECRETZZ",
+        ),
     ] {
         // The input itself may spell the marker (libFuzzer learns it from the compare):
         // then it is data, not the secret under test.

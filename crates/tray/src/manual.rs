@@ -146,8 +146,10 @@ fn manual_frames() {
          "cursor": "item:3", "caption": "Pause recording: live view stays, nothing is written", "hold_ms": 1700},
         {"scene": {"icon": current, "tooltip": false, "menu": {"paused": false, "hover": 4}},
          "cursor": "item:4", "caption": "Start at login: record from the moment you log in", "hold_ms": 1700},
-        {"scene": {"icon": current, "tooltip": false, "menu": {"paused": false, "hover": 6}},
-         "cursor": "item:6", "caption": "Quit stops recording (cleanly, with a stop mark)", "hold_ms": 1700},
+        {"scene": {"icon": current, "tooltip": false, "menu": {"paused": false, "hover": 5}},
+         "cursor": "item:5", "caption": "About gpuviewer: version, license and credits", "hold_ms": 1700},
+        {"scene": {"icon": current, "tooltip": false, "menu": {"paused": false, "hover": 7}},
+         "cursor": "item:7", "caption": "Quit stops recording (cleanly, with a stop mark)", "hold_ms": 1700},
     ]);
     let script = json!({
         "name": "tray-menu",

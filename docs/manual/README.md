@@ -107,14 +107,14 @@ rail on that GPU. Click a card to switch GPU. `0`–`9` pick a GPU by its index,
 ### Processes & events drawer
 
 **What it is.** The drawer under the chart has the processes on this GPU (running
-and recently exited) and *What happened*, the narrated event feed. Each event is
+and those that left the GPU — exited, or still running without it) and *What happened*, the narrated event feed. Each event is
 marked **FACT** (the driver said so) or **LIKELY** (an inference, with its evidence
 on hover).
 
 **Why it matters.** The feed tells you what changed and why, in sentences, so you
 don't have to read it off the graphs.
 
-**Keys / clicks.** The *Running* / *Recently exited* tabs switch the list. *All* /
+**Keys / clicks.** The *Running* / *Left the GPU* tabs switch the list. *All* /
 *Warnings* / *Facts* filter the feed. Click the drawer's title to fold it to a
 one-line summary; the app remembers the choice. `Tab` moves keyboard focus between
 processes and events.
@@ -288,10 +288,11 @@ detail, end a process) and adds a per-process run record.
 
 **Keys.** `j` / `k` (or `↑` / `↓`) select, `S` cycles the sort column and `R`
 reverses it, `/` starts a filter (`Enter` keeps it, `Esc` clears it). `Space` opens
-the detail: seen for, peak VRAM, device energy while it ran. `x` shows recently
-exited processes, `u` lists every GPU's processes together, `T` shows the parent
-tree. `K` ends **your** selected process after a confirm in the footer: `i` SIGINT,
-`y` SIGTERM, `K` SIGKILL, any other key cancels. On simulated data `K` is refused;
+the detail: seen for, peak VRAM, device energy while it ran. `x` shows processes
+that left the GPU (and whether each is still running), `u` lists every GPU's processes together, `T` shows the parent
+tree. `m` marks rows for one `K`. `K` ends **your** selected (or marked) process after a
+confirm in the footer: `i` SIGINT, `y` SIGTERM, `K` SIGKILL, `m` for more signals
+(SIGHUP, SIGUSR1/2, SIGSTOP, SIGCONT), any other key cancels. On simulated data `K` is refused;
 the confirm frame shows the footer as a real process gets it, and the only key sent
 is `Esc`, which sends nothing.
 

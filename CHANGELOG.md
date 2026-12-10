@@ -64,6 +64,26 @@ tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over on
   consumers); process `ppid`/`host_mem_bytes`/`enc_pct`/`dec_pct`; the `report` object.
   The JSON Schema is now validated against the live stream by the contract suite.
 - `GPV_MOCK_SCENARIO=idle` — a parked simulation for measuring idle self-impact.
+- NVIDIA limits and thresholds (power-limit default/min/max, target, max-operating,
+  memory-max and shutdown temperatures, max memory/video clocks, persistence and compute
+  mode), encoder sessions/fps/latency, and each clocks-event reason's share of the
+  interval; AMD critical/shutdown temperatures per labeled sensor, power-cap range and top
+  memory clock; an integrated GPU's per-process system-RAM GPU memory (never shown as
+  VRAM). NDJSON `info.limits`. Every per-process "—" carries its reason (process popup,
+  `--once`, `doctor`, GUI record).
+- TUI: the process popup charts CPU and host memory too, shows host memory, video engines,
+  parent and the signals you sent; `m` marks several processes for one `K`; `K` → `m`
+  offers SIGHUP/SIGUSR1/SIGUSR2/SIGSTOP/SIGCONT; `e` in the detail shows the process's
+  environment (your own processes only, redacted, never recorded); a first-run note in
+  replay/timeline while the recording is young; the info panel scrolls (wheel, ↑↓, Tab).
+- GUI: one window per user (a second launch raises it, `--about` opens About in it); wheel
+  zoom / drag pan on the timeline, Shift+←→ pan, clickable report events and chart dots;
+  TUI-parity keys (`/ S R x u Space a d f e i p q`); the tray menu's "About gpuviewer".
+- An animated training manual (`docs/manual/`), rendered from the real app code over mock
+  data.
+- `deny.toml` bans network crates (a CI `deny` job) and a runtime check that no binary
+  opens an inet socket; fuzz smoke, Miri and TSan jobs on every push; per-OS test-count
+  floors for every target.
 
 ### Changed
 - `--json` runs the same adaptive idle backoff as the TUI (`--no-backoff` disables it).
@@ -81,6 +101,13 @@ tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over on
 - Temperatures are labelled by each source's own sensor (NVIDIA core, AMD edge, Intel package).
 - A throttle end never claims "recovered" off an idle clock.
 - Vendors with no device here stay silent at launch (`doctor` still lists them).
+- A process that only released the GPU is "left the GPU" (with whether it is still
+  running), not "exited", and returns to the live list when it re-attaches.
+- An idle gap is attributed only to a holder that was working before it — a ~0%
+  bystander is never blamed.
+- A power cap marks the power gauge, not the temperature gauge.
+- Idle backoff absorbs a brief light blip (hysteresis); `--pcie-throughput` warns and
+  stretches its cadence when its measured cost would dominate the interval.
 
 ### Fixed
 - A hostile or corrupted `.gpvr`/history file can no longer crash `view` or surface
@@ -92,6 +119,11 @@ tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over on
 - `view`/`report`/`export`/`doctor` refuse a FIFO, socket or device path instead of
   blocking on it.
 - `--once` aligns its user column; the TUI info panel's labels no longer collide.
+- GUI: chart series are drawn where the axes say (clipped analytically), recorded history
+  loads with the first frame instead of reading as "not recorded", an empty chart on a
+  recorded GPU says why, the end-process confirm is a centred dialog, a scale change refits
+  the window, and the process drawer stacks before its table would squeeze to nothing.
+- The timeline's "(N recorded)" counts from the first recorded bucket.
 
 ### Security
 - History databases, locks, pid notes and logs are owner-only (`0600`) in `0700`
@@ -103,7 +135,11 @@ tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over on
 - Command-line redaction also covers `az login -p`, positional login tokens of `wandb`,
   `huggingface-cli`/`hf` and `replicate`, Stripe `sk_live_`/`rk_live_`, Groq `gsk_`,
   `npm_`, `pypi-`, Replicate `r8_`, Google `AIza`, Slack `xoxe-`/`xoxs-`, bare JWTs and
-  40-hex Weights & Biases keys (full list in the guide).
+  40-hex Weights & Biases keys (full list in the guide); then secret `key=value` pairs and
+  DSN userinfo inside a word, `xai-`/`glsa_`/`dop_v1_`/SendGrid/Telegram tokens, login
+  CLIs behind an interpreter, and process NAMES (re-applied by `export` to old
+  recordings). `report`, `--once` and `doctor` flatten newlines in every untrusted field, so
+  a hostile name cannot forge an output line.
 - The GUI's "quit the tray" goes through the same guarded signal path as ending a process,
   with a pid-note age check — never a bare `kill`; the tray's macOS launch script is
   private and uniquely named.

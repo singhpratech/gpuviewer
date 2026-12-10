@@ -99,7 +99,8 @@ jobs:
       # most signal/pty launch tests are unix (some Linux-only); the no-display test is
       # Linux-only. `--list` includes ignored tests (the GUI screenshot dump, db_growth,
       # real_enospc). RAISE a floor when tests land; never lower one without a recorded
-      # reason in this comment.
+      # reason in this comment. Re-counted the same way after the cycle-2 lane merge
+      # (2026-12-10); no_network is a Linux-only /proc probe.
       - name: Test-count floors (every target, every OS)
         shell: bash
         run: |
@@ -125,21 +126,22 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 260   170  149  -p gpuviewer-core --lib
+          floor 281   188  165  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
-          floor  61    58   61  -p gpuviewer-history --lib
+          floor  62    59   62  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
-          floor 250   241  242  -p gpuviewer-tui --bin gpuviewer
-          floor   5     5    5  -p gpuviewer-tui --test ndjson_contract
-          floor  27    21   24  -p gpuviewer-tui --test launch_artifacts
+          floor 272   260  261  -p gpuviewer-tui --bin gpuviewer
+          floor   6     6    6  -p gpuviewer-tui --test ndjson_contract
+          floor  28    23   25  -p gpuviewer-tui --test launch_artifacts
           floor  27    17   26  -p gpuviewer-tui --test packaging
-          floor   2     1    2  -p gpuviewer-tui --test hostile_inputs
-          floor  15    12   15  -p gpuviewer-ipc
-          floor  78    63   78  -p gpuviewer-tray
-          floor 140   126  138  -p gpuviewer-gui --bin gpuviewer-gui
-          floor   2     -    -  -p gpuviewer-gui --test no_display
+          floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
+          floor   2     -    -  -p gpuviewer-tui --test no_network
+          floor  18    14   18  -p gpuviewer-ipc
+          floor  80    65   80  -p gpuviewer-tray
+          floor 175   161  173  -p gpuviewer-gui --bin gpuviewer-gui
+          floor   3     -    -  -p gpuviewer-gui --test no_display
 
       # The Homebrew tap's bump script (staged in packaging/homebrew-tap until the owner
       # copies it into singhpratech/homebrew-tap): its unit tests run here too, so the
@@ -213,8 +215,10 @@ jobs:
           # Floors = enumerated counts on 2026-12-08 (+1 each: the two-device per-pid cache test;
           # +1 each again: the garbage-sysfs / energy-leap break-it tests). intel 61 in
           # grading cycle 2: the real i915 capture (intel-i915-rpl-p-captured-kernel7.0).
-          check_floor amd_fixtures 48
-          check_floor intel_fixtures 61
+          # Cycle-2 merge (2026-12-10): amd 50 (+ redacted process names, crit/shutdown
+          # thresholds), intel 63 (+ redacted process names, iGPU system-RAM memory).
+          check_floor amd_fixtures 50
+          check_floor intel_fixtures 63
           check_floor nvml_stub_loader 5
           check_floor registry_dedupe 7
 

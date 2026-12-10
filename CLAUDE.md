@@ -142,8 +142,12 @@ a supervisor + systemd's cgroup kill must not lose the tail), a later one exits 
 is caught in every mode, so a write past `ulimit -f` degrades the recording instead of killing
 the process. In raw mode Ctrl-C arrives as a key, and the event loop quits on it before dispatch.
 
-Process command lines (`proc_meta::parse_cmdline`) have argv0 reduced to its basename and
-secret-looking argument values redacted to `***` **at capture**; `export` writes them NULL
+Process command lines (`core::redact::parse_cmdline`, re-exported by `proc_meta`, every OS)
+have argv0 reduced to its basename and secret-looking argument values redacted to `***`
+**at capture**; process NAMES go through `redact_process_name` too (and `export` re-applies
+it to old recordings); the TUI's environment view (`core::proc_env`) uses the same rules
+per value (`redact_value_word`). Every pattern must be listed in `docs/guide.md` (pinned by
+`every_redaction_pattern_is_documented_in_the_guide`). `export` writes command lines NULL
 unless `--keep-cmdline` — a `.gpvr` is made to be shared, so redaction is never relied on.
 
 MSRV is **1.95**, pinned once at the workspace root (`[workspace.package] rust-version`) and
@@ -319,7 +323,10 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   tray's "Open gpuviewer", which always just spawns the GUI — writes `gui*.raise`, prints
   "already open" and exits 0; the window polls for it (`procs::RAISE_POLL`, 500 ms) and
   un-minimizes + `gain_focus` + `request_user_attention` (Wayland compositors may refuse
-  the focus and only flag it). An unusable lock opens anyway, with a stderr note.
+  the focus and only flag it). An unusable lock opens anyway, with a stderr note. The
+  request carries `about` (`gui_instance::Raise`): the tray's "About gpuviewer" runs
+  `gpuviewer-gui --about`, and with a window already open that launch must open the About
+  box THERE (`Message::Raise(true)`), not just raise it.
   Live/replay layout (`view/dashboard.rs`): a device rail (collapsible, persisted as
   `device_rail`; auto-collapses below 900 px), ONE hero chart whose legend chips are the
   readings and the series toggles (each series on its own scale; a second distinct scale
@@ -419,20 +426,22 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
 ## Key map (0.3 — keep `ui/help.rs` SECTIONS, `docs/guide.md`, and this in sync)
 
 Live: `q`/`Esc` quit · ←→/`a``d`/`[``]` GPU · `0`-`9` GPU by tab index (chips count from 0,
-so NOT 1-9) · **focus model**: Tab/⇧Tab toggles `App::focus` between the process list
-(default) and the story feed (title "▸", cyan border); ↑↓ and Enter act on the focused pane
+so NOT 1-9) · **focus model**: Tab/⇧Tab cycle `App::focus` (`Focus::cycled`) through the
+process list (default), the story feed and — while open — the `i` info panel (title "▸",
+cyan border); ↑↓ and Enter act on the focused pane
 (procs: select / detail popup; story: select / replay at event), `j``k` are ALWAYS processes
 and `w``s` ALWAYS story; a click/wheel on a pane focuses it, `e` focuses the story · `o`
 overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close — Esc never quits
-there) · `i` info panel (opens focused, ↑↓ scroll it; Tab cycles procs → story → info; Esc
-closes it before quitting) · `p` pause · `r` replay · `t`
+there) · `i` info panel (opens focused, ↑↓ or the wheel over it scroll every reading and
+"—" reason, `App::scroll_info` clamped to `info_max_scroll`; Esc closes it before quitting,
+in replay too) · `p` pause · `r` replay · `t`
 timeline · `c` chart style · `v` chart panel set (the shown ones) · `F2`/`C` setup screen (columns + panels, modal, saves on close) · `+`/`-` live zoom 1m/5m/15m/1h · `f` story
 filter · `?` help. Processes (live+replay, never timeline): `S` sort (skips columns the
 width hides) · `/` filter input · `Space` detail popup (Enter = replay at first sighting,
 `e` = its environment: live, own uid, redacted via `core::proc_env`) · `x` exited section ·
 `u` all GPUs · `m` mark (live; one `K` signals every mark) · `K` confirm (`m` there = more
-signals: HUP/USR1/USR2/STOP/CONT); the `i` panel joins the Tab focus cycle and scrolls with
-↑↓; `gpuviewer about` prints the credits (also the end of `?`);
+signals: HUP/USR1/USR2/STOP/CONT); `gpuviewer about` prints the credits (also the end of
+`?`);
 Esc with an active filter clears it before quitting/leaving replay. Replay: ←→ scrub, adds
 `A`/`D`/`g`/`G`, Tab focus, `[``]`/`0`-`9` GPU, `i`, `v`; timeline `+`/`-`, Tab/`[``]`/`0`-`9`
 GPU (no panes to focus). **Overlay precedence** (top of
@@ -446,7 +455,11 @@ GUI (`crates/gui/src/app.rs` `on_key` + `SHORTCUTS`, the `?` list — pinned by
 ←→ step 10 s in Replay), Tab focus processes ↔ events, ↑↓ in the focused pane, `j``k`
 processes and `w``s` events in any focus, Enter opens, `K` end process, `+`/`-`/Ctrl+0
 chart zoom (the range presets are buttons, no key), `t`/`r`/`o`, Ctrl+1-4 screens, Ctrl+,
-settings (Cmd on macOS), Esc, `?`. Tests send modifiers as `Modifiers::COMMAND`.
+settings (Cmd on macOS), Esc, `?`; Shift+←→ pans the chart (and the timeline) a quarter
+window; TUI-parity keys `/ S R x u Space a d f e i p q` (`i` GPU facts dialog, `e` the
+event in full, `p` freezes the live chart — the caption says "held at"); the `?` list
+names the TUI-only keys (`T`, `m`, `c`/`v`) with a reason. Tests send modifiers as
+`Modifiers::COMMAND`.
 
 ## Roadmap sequencing (do not reorder casually)
 

@@ -596,9 +596,9 @@ fn reel_drawer() {
     r.cursor = Some(r.locate("Running · "));
     r.shot("Scroll down: the processes on this GPU, live", 1800);
     let m = r.click(
-        "Recently exited · ",
-        "Recently exited: processes that left",
-        "Exited processes stay listed (none yet in this session)",
+        "Left the GPU · ",
+        "Left the GPU: processes that released it",
+        "They stay listed, with whether each is still running (none yet)",
     );
     assert!(has(&m, |m| matches!(m, Message::ProcTab(_))));
     r.scroll_to("What happened", 90.0);

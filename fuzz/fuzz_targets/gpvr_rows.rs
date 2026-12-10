@@ -115,16 +115,30 @@ fn cell(u: &mut Unstructured, table: &str, col: &str) -> ArbResult<Value> {
         ])?),
         6 => Value::Text(u.arbitrary::<String>()?),
         7 => Value::Text(
-            (*u.choose(&["12", "1e5", "nan", "-0", "0x10", " 7", "9223372036854775808"])?)
-                .to_string(),
+            (*u.choose(&[
+                "12",
+                "1e5",
+                "nan",
+                "-0",
+                "0x10",
+                " 7",
+                "9223372036854775808",
+            ])?)
+            .to_string(),
         ),
         8 => Value::Blob(u.arbitrary::<Vec<u8>>()?),
         // Plausible values: what makes the reads return rows.
         _ if col == "device_id" => Value::Text((*u.choose(&DEVICES)?).to_string()),
         _ if ts_like => Value::Integer(NOW_MS - i64::from(u.int_in_range(0u32..=86_400_000)?)),
         _ if col == "key" && table == "meta" => Value::Text(
-            (*u.choose(&["data_source", "created_ms", "export_from_ms", "export_to_ms", "x"])?)
-                .to_string(),
+            (*u.choose(&[
+                "data_source",
+                "created_ms",
+                "export_from_ms",
+                "export_to_ms",
+                "x",
+            ])?)
+            .to_string(),
         ),
         _ if col == "value" && table == "meta" => {
             Value::Text((*u.choose(&["mock", "real", "", "1796000000000"])?).to_string())
@@ -150,7 +164,8 @@ fn cell(u: &mut Unstructured, table: &str, col: &str) -> ArbResult<Value> {
 fn fill(d: &mut Db, u: &mut Unstructured) -> ArbResult<()> {
     let tx = d.conn.transaction().expect("tx");
     for (table, cols) in &d.cols {
-        tx.execute(&format!("DELETE FROM {table}"), []).expect("delete");
+        tx.execute(&format!("DELETE FROM {table}"), [])
+            .expect("delete");
         let rows = u.int_in_range(0u8..=6)?;
         let list = cols.join(", ");
         let marks = vec!["?"; cols.len()].join(", ");
