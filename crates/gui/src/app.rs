@@ -251,6 +251,8 @@ pub enum Message {
     /// The window opened (or its scale factor changed): ask for its scale and monitor.
     WindowSeen(iced::window::Id),
     DisplayInfo {
+        /// The window to refit (`None` in tests).
+        id: Option<iced::window::Id>,
         os: f32,
         monitor: Option<iced::Size>,
         /// The interface scale in effect when the monitor size was measured.
@@ -479,6 +481,8 @@ pub struct App {
     /// The end-process confirm dialog is open.
     pub kill: Option<KillAsk>,
     pub display: Display,
+    /// The window size (layout units) last requested after a scale change (tests read it).
+    pub refit: Option<(f32, f32)>,
     /// Tells the live feed's pacer what the window shows (see `pace.rs`).
     pub pace: crate::pace::Pace,
     /// The last live delivery was a held batch (the chart caption says so).
@@ -606,6 +610,7 @@ impl App {
             proc_menu: None,
             kill: None,
             display: Display::default(),
+            refit: None,
             pace: crate::pace::Pace::default(),
             paced: false,
         }
@@ -862,6 +867,7 @@ impl App {
                 let scale_then = self.ui_scale();
                 return iced::window::scale_factor(id).then(move |os| {
                     iced::window::monitor_size(id).map(move |monitor| Message::DisplayInfo {
+                        id: Some(id),
                         os,
                         monitor,
                         scale_then,
@@ -869,15 +875,30 @@ impl App {
                 });
             }
             Message::DisplayInfo {
+                id,
                 os,
                 monitor,
                 scale_then,
             } => {
+                let before = self.ui_scale();
                 self.display = Display {
                     os_scale: Some(os),
                     monitor_px_w: monitor
                         .map(|m| crate::settings::physical_width(m.width, os, scale_then)),
                 };
+                // A new interface scale keeps the window's physical size, so a 4K panel
+                // at ×2 opened a 720×470 compact layout. Refit it to the default
+                // workspace at the new scale (within the monitor).
+                let fit = crate::settings::refit_window(
+                    monitor.map(|m| (m.width, m.height)),
+                    scale_then,
+                    before,
+                    self.ui_scale(),
+                );
+                self.refit = fit;
+                if let (Some(id), Some((w, h))) = (id, fit) {
+                    return iced::window::resize(id, iced::Size::new(w, h));
+                }
             }
             Message::KeyWith(k, m) => return self.on_key(k, m),
             Message::Chart(g) => self.on_gesture(g),

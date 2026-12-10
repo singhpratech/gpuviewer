@@ -73,6 +73,31 @@ pub fn effective_scale(
     a * f32::from(manual_pct.clamp(50, 300)) / 100.0
 }
 
+/// The window size (layout units) to request after the interface scale moved from
+/// `before` to `now`: the default workspace ([`crate::WINDOW_SIZE`]) at the new scale,
+/// fitted inside the monitor (`monitor_then` in layout units at `scale_then`, as iced
+/// measured it) with a margin for panels and decorations. `None` when the scale did not
+/// change (nothing to refit) or the monitor is unknown at a smaller-than-default size.
+pub fn refit_window(
+    monitor_then: Option<(f32, f32)>,
+    scale_then: f32,
+    before: f32,
+    now: f32,
+) -> Option<(f32, f32)> {
+    if (now - before).abs() < 0.01 || !(now.is_finite() && now > 0.0) {
+        return None;
+    }
+    let (w, h) = crate::WINDOW_SIZE;
+    let Some((mw, mh)) = monitor_then else {
+        // No monitor to fit: only a smaller scale is safe to grow into.
+        return (now < before).then_some((w, h));
+    };
+    // The monitor in layout units at the NEW scale (the OS factor cancels out).
+    let k = scale_then / now;
+    let (mw, mh) = (mw * k, mh * k);
+    Some((w.min(mw * 0.92).max(320.0), h.min(mh * 0.88).max(240.0)))
+}
+
 /// A monitor width iced reported in layout units back in physical pixels: iced divides
 /// by the OS factor AND the app's own factor in effect at that moment.
 pub fn physical_width(layout_w: f32, os_scale: f32, app_scale_then: f32) -> f32 {

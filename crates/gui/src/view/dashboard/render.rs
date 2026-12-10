@@ -54,8 +54,14 @@ pub(super) fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
         }
     }
     if has_device {
+        let rail_w = if collapsed { RAIL_W_COLLAPSED } else { RAIL_W };
         main = main.push(if compact {
-            hero_compact(app, d, compact_chart_height(size.height))
+            hero_compact(
+                app,
+                d,
+                compact_chart_height(size.height),
+                name_chars(size.width - rail_w),
+            )
         } else {
             // The details row lives inside the hero's share: the chart gives up its
             // height, so the drawer below never moves for it.
@@ -131,13 +137,21 @@ pub(super) fn range_row<'a>(app: &'a App, d: &Dash) -> El<'a> {
     tail.wrap().vertical_spacing(6).into()
 }
 
+/// How many characters of a GPU name fit the compact hero's device line in a main column
+/// `main_w` layout px wide (13 px semibold ≈ 7.5 px a character; the paddings, the index
+/// badge and the scrollbar come off first). A name is cut by the room it has — a fixed
+/// 18 cut "GeForce RTX 4090 ..." beside empty space on a 720 px window.
+pub fn name_chars(main_w: f32) -> usize {
+    ((main_w - 80.0) / 7.5).floor().clamp(8.0, 80.0) as usize
+}
+
 /// The hero for a small window: device line, chart, then the ranges and readings.
-pub(super) fn hero_compact<'a>(app: &'a App, d: &Dash, chart_h: f32) -> El<'a> {
+pub(super) fn hero_compact<'a>(app: &'a App, d: &Dash, chart_h: f32, chars: usize) -> El<'a> {
     let pal = app.pal();
     let mut head = row![].spacing(8).align_y(Alignment::Center);
     if let Some(c) = d.cards.get(d.sel) {
         head = head.push(idx_badge(c.idx, vendor_color(c.vendor, pal), pal));
-        head = head.push(semi(fmt::ellipsize(&c.name, 18), 13.0, pal.text));
+        head = head.push(semi(fmt::ellipsize(&c.name, chars), 13.0, pal.text));
     }
     // The "why" banner goes right under the chart here: on one line with the device it
     // would wrap and push the chart off a 240 px window.

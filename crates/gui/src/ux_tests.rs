@@ -599,6 +599,7 @@ fn the_header_width_and_auto_dpi_follow_the_scale() {
     // The display: OS scale 1, a monitor iced measured at 1920 layout px while the app
     // scale was 2 → 3840 physical px → auto ×2, times the manual 200%.
     let _ = app.update(Message::DisplayInfo {
+        id: None,
         os: 1.0,
         monitor: Some(iced::Size::new(1920.0, 1080.0)),
         scale_then: 2.0,
@@ -615,6 +616,7 @@ fn the_header_width_and_auto_dpi_follow_the_scale() {
     // An OS that scales the display itself is trusted: nothing is added.
     let _ = app.update(Message::SetAutoDpi(true));
     let _ = app.update(Message::DisplayInfo {
+        id: None,
         os: 2.0,
         monitor: Some(iced::Size::new(960.0, 540.0)),
         scale_then: 2.0,

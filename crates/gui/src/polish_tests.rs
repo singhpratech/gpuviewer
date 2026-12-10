@@ -242,3 +242,58 @@ fn the_end_process_confirm_is_a_centred_dialog() {
         );
     }
 }
+
+/// Cycle-2 grading: on a 3840 px monitor at OS scale 1 auto-DPI picks ×2, but the window
+/// kept its 1440×940 physical size — a 720×470 compact layout on first launch. The
+/// display report now refits the window to the default workspace at the new scale.
+#[test]
+fn auto_dpi_refits_the_window_to_the_default_workspace() {
+    use crate::settings::refit_window;
+    let mut app = fresh_app();
+    assert_eq!(app.ui_scale(), 1.0);
+    // iced measured the 3840×2160 monitor in layout units at scale 1.
+    let _ = app.update(Message::DisplayInfo {
+        id: None,
+        os: 1.0,
+        monitor: Some(iced::Size::new(3840.0, 2160.0)),
+        scale_then: 1.0,
+    });
+    assert_eq!(app.ui_scale(), 2.0);
+    assert_eq!(
+        app.refit,
+        Some(crate::WINDOW_SIZE),
+        "1440x940 layout = 2880x1880 physical, inside the 4K panel"
+    );
+    // Nothing changes on a monitor that needs no scaling: no resize.
+    let mut plain = fresh_app();
+    let _ = plain.update(Message::DisplayInfo {
+        id: None,
+        os: 1.0,
+        monitor: Some(iced::Size::new(1920.0, 1080.0)),
+        scale_then: 1.0,
+    });
+    assert_eq!(plain.refit, None);
+    // Fitted to a monitor smaller than the default at the new scale (×3 on a 5760 px
+    // ultra-wide only 1200 tall → 400 layout px tall).
+    let (w, h) = refit_window(Some((5760.0, 1200.0)), 1.0, 1.0, 3.0).unwrap();
+    assert_eq!(w, 1440.0);
+    assert!(h <= 400.0 * 0.88 + 0.01, "{h}");
+    assert_eq!(refit_window(Some((3840.0, 2160.0)), 1.0, 2.0, 2.0), None);
+}
+
+/// Compact mode cut every name at 18 characters, beside empty space. The cut follows the
+/// room: a 720 px window shows a whole "GeForce RTX 4090 (mock)".
+#[test]
+fn the_compact_device_line_cuts_names_by_width() {
+    use crate::view::dashboard::name_chars;
+    assert!(name_chars(720.0 - 64.0) >= "GeForce RTX 4090 (mock)".len());
+    assert!(name_chars(320.0 - 64.0) < 30);
+    assert!(name_chars(0.0) >= 8);
+    let mut app = crate::snapshots::app_on(Screen::Live, false);
+    app.win_w = 720.0;
+    let mut sim = crate::snapshots::simulator((720.0, 470.0), crate::view::view(&app));
+    assert!(
+        crate::snapshots::has_text(&mut sim, "GeForce RTX 4090 (mock)"),
+        "the whole name on a 720x470 window"
+    );
+}
