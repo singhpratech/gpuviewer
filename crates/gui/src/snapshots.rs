@@ -824,6 +824,16 @@ fn the_about_box_credits_everyone() {
         assert!(has_text(&mut sim, c.name), "credit {} not shown", c.name);
     }
     drop(sim);
+    // The × in the top-right corner closes it (no bottom Close button).
+    let mut sim = simulator((1440.0, 2400.0), view::view(&app));
+    assert!(has_text(&mut sim, "×"), "the corner close button");
+    assert!(!has_text(&mut sim, "Close"), "no separate Close button");
+    let _ = sim.click("×");
+    let msgs: Vec<Message> = sim.into_messages().collect();
+    assert!(
+        msgs.iter().any(|m| matches!(m, Message::About(false))),
+        "{msgs:?}"
+    );
     let _ = app.update(Message::Key(Key::Named(Named::Escape)));
     assert!(!app.about_open, "Esc closes it");
     let _ = app.update(Message::Key(Key::Named(Named::F1)));

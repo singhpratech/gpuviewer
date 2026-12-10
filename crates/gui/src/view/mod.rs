@@ -224,17 +224,26 @@ fn about_box(app: &App) -> El<'_> {
             pal.text
         ),
         credits,
-        row![
-            Space::new().width(Length::Fill),
-            button(t("Close", 13.0, pal.link))
-                .style(pal.link_btn())
-                .on_press(Message::About(false)),
-        ],
     ]
     .spacing(12)
     .width(Length::Fixed(600.0));
+    // The × stays pinned in the top-right corner while the credits scroll beneath it.
+    let close = tip(
+        button(t("×", 22.0, pal.muted))
+            .padding([0, 8])
+            .style(pal.ghost())
+            .on_press(Message::About(false)),
+        "Close (Esc)".to_string(),
+        pal,
+    );
     // The modal bounds the height to the window, so a small window scrolls the credits.
-    scrollable(body).height(Length::Shrink).into()
+    stack![
+        scrollable(body).height(Length::Shrink),
+        container(close)
+            .width(Length::Fixed(600.0))
+            .align_x(iced::alignment::Horizontal::Right),
+    ]
+    .into()
 }
 
 fn text_of<'a>(label: &'static str, on: bool, pal: Pal) -> El<'a> {
