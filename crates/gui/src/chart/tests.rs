@@ -751,3 +751,43 @@ fn a_series_with_nothing_in_view_gets_no_axis() {
     ));
     assert!(late.left_axis().is_none());
 }
+
+/// Cycle-2 grading: the live hero's event dots were not clickable (only Replay had a
+/// click). A click on a dot publishes its event's time; a click elsewhere publishes
+/// nothing; a drag across a dot still selects.
+#[test]
+fn a_click_on_an_event_dot_reaches_its_event() {
+    #[derive(Debug, PartialEq)]
+    enum N {
+        G(Gesture),
+        Marker(u64),
+    }
+    let mut c: TimeChart<N> = TimeChart::new(0, 100_000, Pal::DARK, Units::default());
+    c.on_gesture = Some(Box::new(N::G));
+    c.on_marker = Some(Box::new(N::Marker));
+    c.markers.push(Marker {
+        t: 40_000,
+        color: Pal::DARK.red,
+        label: "GPU0 began throttling".into(),
+    });
+    let m = |a: Option<canvas::Action<N>>| a.and_then(|a| a.into_inner().0);
+    // x=40 is t=40 s (100 px plot); a click 3 px off still hits it.
+    let mut s = ChartState::default();
+    assert!(m(c.handle(&mut s, &PRESS, B, at(43.0))).is_none());
+    assert_eq!(
+        m(c.handle(&mut s, &RELEASE, B, at(43.0))),
+        Some(N::Marker(40_000))
+    );
+    // Far from any dot: nothing (no on_click on the live chart).
+    let mut s = ChartState::default();
+    let _ = c.handle(&mut s, &PRESS, B, at(80.0));
+    assert!(m(c.handle(&mut s, &RELEASE, B, at(80.0))).is_none());
+    // A drag that starts on the dot is a selection, not a click.
+    let mut s = ChartState::default();
+    let _ = c.handle(&mut s, &PRESS, B, at(40.0));
+    let _ = c.handle(&mut s, &moved(70.0), B, at(70.0));
+    assert!(matches!(
+        m(c.handle(&mut s, &RELEASE, B, at(70.0))),
+        Some(N::G(Gesture::Select(..)))
+    ));
+}

@@ -12,7 +12,10 @@ use crate::fmt;
 pub const MAX_EVENTS: usize = 14;
 
 /// The events the feed shows, newest first, filtered. Live: this session's feed for the
-/// selected device (plus host-wide ones); Replay: the recorded window around the cursor.
+/// selected device, merged with what the recording holds for the chart's window (the
+/// drawer counts both, and the chart draws both as dots — a feed of only this session
+/// said "nothing has happened" beside 28 recorded dots); Replay: the recorded window
+/// around the cursor.
 pub fn events(app: &App, replay_at: Option<u64>) -> Vec<Event> {
     let mut v: Vec<Event> = match replay_at {
         Some(at) => {
@@ -34,7 +37,25 @@ pub fn events(app: &App, replay_at: Option<u64>) -> Vec<Event> {
         }
         None => {
             let dev = app.model.devices.get(app.sel).map(|d| d.id.clone());
-            app.model.events_for(dev.as_ref()).cloned().collect()
+            let mut v: Vec<Event> = app.model.events_for(dev.as_ref()).cloned().collect();
+            let cache = &app.range_cache;
+            if dev.is_some() && cache.dev == dev {
+                let (t0, t1) = app.live_window();
+                let recorded: Vec<Event> = cache
+                    .events
+                    .iter()
+                    .filter(|e| e.ts_ms >= t0 && e.ts_ms <= t1)
+                    .filter(|e| dev.as_ref().is_some_and(|d| e.device == *d))
+                    .filter(|e| !v.iter().any(|x| same_event(x, e)))
+                    .cloned()
+                    .collect();
+                if !recorded.is_empty() {
+                    v.extend(recorded);
+                    // Newest first; a stable sort keeps the session's own order on ties.
+                    v.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms));
+                }
+            }
+            v
         }
     };
     v.retain(|e| app.feed_filter.keeps(e));
@@ -49,6 +70,16 @@ pub fn visible_keys(app: &App) -> Vec<EvKey> {
         .take(MAX_EVENTS)
         .map(EvKey::of)
         .collect()
+}
+
+/// The same narrated event (the recording's dedupe key, less the kind it implies).
+fn same_event(a: &Event, b: &Event) -> bool {
+    a.ts_ms == b.ts_ms && a.device == b.device && a.title == b.title
+}
+
+/// Live: this event came from the recording, not from this session's feed.
+pub fn is_recorded(app: &App, e: &Event) -> bool {
+    !app.model.events.iter().any(|x| same_event(x, e))
 }
 
 fn host_wide(e: &Event) -> bool {
@@ -107,6 +138,14 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+        if replay_at.is_none() && is_recorded(app, e) {
+            // Before this window opened: from the recording, not this session.
+            title = title.push(tip(
+                t("recorded", 11.0, pal.muted),
+                "From the recording (before this window opened)".into(),
+                pal,
+            ));
+        }
         let dev_name = app.device_label(&e.device);
         title = title.push(Space::new().width(Length::Fill));
         let body = column![
@@ -161,7 +200,7 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         let msg = match (replay_at, app.feed_filter) {
             (_, FeedFilter::All) if replay_at.is_some() => "No events recorded around this moment.",
             (_, FeedFilter::All) => {
-                "Nothing has happened yet this session — quiet is the normal case."
+                "Nothing has happened in this window — quiet is the normal case."
             }
             _ => "No events match this filter.",
         };

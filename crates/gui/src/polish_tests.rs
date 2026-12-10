@@ -297,3 +297,40 @@ fn the_compact_device_line_cuts_names_by_width() {
         "the whole name on a 720x470 window"
     );
 }
+
+/// Cycle-2 grading: a fresh window over a recording said "28 events in range" with 28
+/// dots on the chart while "What happened" said "Nothing has happened yet this
+/// session". The live feed now merges the recording's events in the chart's window,
+/// each marked "recorded".
+#[test]
+fn the_live_feed_agrees_with_the_chart_and_the_drawer() {
+    use crate::view::dashboard::{drawer_summary, live};
+    let mut app = fresh_app();
+    let _ = app.update(frame_msg(last_frame()));
+    assert!(app.model.events.is_empty(), "no event this session yet");
+    let _ = app.update(Message::Range(crate::app::Range::H1));
+    let d = live(&app);
+    assert!(
+        d.events_in_range > 0,
+        "the recording has events in the hour"
+    );
+    let evs = crate::view::feed::events(&app, None);
+    assert!(
+        evs.len() >= d.events_in_range,
+        "the feed lists what the drawer counts: {} vs {}",
+        evs.len(),
+        d.events_in_range
+    );
+    assert!(
+        evs.windows(2).all(|w| w[0].ts_ms >= w[1].ts_ms),
+        "newest first"
+    );
+    assert!(evs.iter().all(|e| crate::view::feed::is_recorded(&app, e)));
+    assert!(drawer_summary(&app, &d).contains(&format!("{} events", d.events_in_range)));
+    let mut sim = crate::snapshots::simulator(crate::snapshots::SNAP_SIZE, crate::view::view(&app));
+    assert!(crate::snapshots::has_text(&mut sim, "recorded"));
+    assert!(!crate::snapshots::has_text(
+        &mut sim,
+        "Nothing has happened"
+    ));
+}

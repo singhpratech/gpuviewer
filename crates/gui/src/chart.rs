@@ -43,6 +43,8 @@ pub const MAX_SPAN_MS: u64 = 30 * 86_400_000;
 
 /// Width of one character of the 11 px monospace axis labels (a slight overestimate).
 const MONO_11_ADVANCE: f32 = 7.0;
+/// A click this close (px, horizontally) to an event marker hits it.
+pub const MARKER_HIT_PX: f32 = 6.0;
 /// The least gap between two time labels.
 const LABEL_GAP: f32 = 8.0;
 /// Half the height of a 10 px axis label: the top label (centred on the plot's top
@@ -497,6 +499,8 @@ pub struct TimeChart<Message> {
     pub now_label: bool,
     /// What a click at time t means (drill into replay, move the replay cursor).
     pub on_click: Option<Box<dyn Fn(u64) -> Message>>,
+    /// What a click on an event marker means (its time): checked before `on_click`.
+    pub on_marker: Option<Box<dyn Fn(u64) -> Message>>,
     /// Shown centered when no series has a single value in view.
     pub empty_note: Option<String>,
     /// Hover tooltips (off for tiny sparklines inside clickable rows).
@@ -526,6 +530,7 @@ impl<Message> TimeChart<Message> {
             y_labels: false,
             now_label: false,
             on_click: None,
+            on_marker: None,
             empty_note: None,
             hover: true,
             on_gesture: None,
@@ -630,6 +635,17 @@ impl<Message> TimeChart<Message> {
                 height: (size.height - lane - axis - top).max(1.0),
             },
         }
+    }
+
+    /// The event marker within [`MARKER_HIT_PX`] of `x` (the nearest), inside the window.
+    pub fn marker_at(&self, x: f32, map: &Map) -> Option<&Marker> {
+        self.markers
+            .iter()
+            .filter(|m| m.t >= self.t0 && m.t <= self.t1)
+            .map(|m| (m, (map.x(m.t) - x).abs()))
+            .filter(|&(_, d)| d <= MARKER_HIT_PX)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(m, _)| m)
     }
 
     fn has_data(&self) -> bool {

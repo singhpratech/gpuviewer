@@ -494,7 +494,10 @@ pub(super) fn hero<'a>(app: &'a App, d: &Dash, chart_h: f32, compact: bool) -> E
             Space::new().width(Length::Fill),
             t(
                 if d.replay_at.is_none() {
-                    format!("{} · wheel zooms, drag selects", d.source_note)
+                    format!(
+                        "{} · wheel zooms, drag selects, click a dot to rewind",
+                        d.source_note
+                    )
                 } else {
                     "click to move the cursor · wheel zooms, drag selects".into()
                 },
@@ -641,6 +644,10 @@ pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
     c.empty_note = Some(hero_empty_note(app, d, none_on));
     if d.replay_at.is_some() {
         c.on_click = Some(Box::new(Message::ReplayAt));
+    } else {
+        // A dot on the live chart rewinds to its event, like a row in the feed.
+        let dev = app.model.devices.get(app.sel).map(|d| d.id.clone());
+        c.on_marker = Some(Box::new(move |t| Message::Rewind(dev.clone(), t)));
     }
     c.on_gesture = Some(Box::new(Message::Chart));
     container(canvas(c).width(Length::Fill).height(h))
