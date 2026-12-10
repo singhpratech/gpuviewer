@@ -214,8 +214,10 @@ pub(super) fn help_text() -> String {
     each device's available/unavailable metrics from a real two-tick probe, the Xid\n    \
     kernel-log status, and the history database, each absent metric with its reason.\n    \
     Records nothing; paste it into bug reports. --json prints one JSON object instead.\n    \
-    --capture <dir> (Linux) copies the AMD/Intel sysfs, hwmon, gpu_metrics and DRM fdinfo\n    \
-    files the backends read into <dir>, pids renumbered, for a test fixture\n\n\
+    --capture <dir> writes what the GPU interfaces answered into <dir>, for a test\n    \
+    fixture: Linux copies the AMD/Intel sysfs, hwmon, gpu_metrics and DRM fdinfo files;\n    \
+    macOS writes the IOReport channels, PerformanceStatistics and DVFS table; Windows the\n    \
+    DXGI/D3DKMT adapters and one PDH collection. Pids renumbered\n\n\
     view — replay a .gpvr file read-only: no backends, no recording, no live mode.\n    \
     q quits; ←→ or a/d scrub (A/D pages, g/G ends); Tab hands ↑↓ to the story, where\n    \
     enter jumps to the selected event\n\n\

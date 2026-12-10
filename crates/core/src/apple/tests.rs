@@ -824,3 +824,84 @@ fn apple_backend_real_readings_are_honest() {
     assert!(b.static_info(&bogus).is_err());
     assert!(b.refresh_dynamic(&bogus).is_err());
 }
+
+/// Grading cycle 3, row 8: an Apple Silicon reporter — the platform labeled "live but
+/// unverified" — could not hand back a fixture (only the unshipped macos_probe example
+/// wrote `channel|`, nothing wrote `stat|` or the DVFS hex). `doctor --capture` writes
+/// all three, and what it writes parses back to the very values it was given — over the
+/// committed fixtures, so a capture is committable as-is.
+#[test]
+fn capture_files_round_trip_through_the_fixture_parsers() {
+    let chans = parse_channels(&fixture("channels-m2.txt"));
+    let stats = parse_perf_stat_lines(&fixture("perfstats-m1.txt"));
+    let dvfs = parse_hex(&fixture("voltage-states9-m2.hex")).unwrap();
+    assert!(!chans.is_empty() && !stats.is_empty() && !dvfs.is_empty());
+    let files = capture::files_from("test header", Some(&chans), Some(&stats), Some(&dvfs));
+    let get = |p: &str| {
+        files
+            .iter()
+            .find(|f| f.path == p)
+            .unwrap_or_else(|| panic!("{p}"))
+            .contents
+            .clone()
+    };
+    assert_eq!(parse_channels(&get(capture::CHANNELS_FILE)), chans);
+    assert_eq!(parse_perf_stat_lines(&get(capture::PERFSTATS_FILE)), stats);
+    assert_eq!(parse_hex(&get(capture::DVFS_FILE)).unwrap(), dvfs);
+    assert_eq!(
+        parse_voltage_states(&parse_hex(&get(capture::DVFS_FILE)).unwrap()),
+        parse_voltage_states(&dvfs)
+    );
+    // A fractional statistic, and a key holding a pipe, survive too.
+    let frac = vec![("Odd key|with pipe".to_string(), 0.5)];
+    let t = capture::perfstats_text("h", Some(&frac));
+    assert_eq!(parse_perf_stat_lines(&t), frac);
+}
+
+/// A source that did not answer still gets its file, saying so, and parses as empty —
+/// never as a made-up reading. A newline inside a name cannot split a line.
+#[test]
+fn capture_records_absence_and_never_splits_a_line() {
+    let files = capture::files_from("h", None, None, None);
+    assert_eq!(files.len(), 3);
+    for f in &files {
+        assert!(
+            f.contents.contains("# absent: "),
+            "{}: {}",
+            f.path,
+            f.contents
+        );
+    }
+    assert!(parse_channels(&files[0].contents).is_empty());
+    assert!(parse_perf_stat_lines(&files[1].contents).is_empty());
+    assert_eq!(parse_hex(&files[2].contents), Some(Vec::new()));
+    let hostile = vec![ChannelDesc {
+        group: "Energy\nModel".into(),
+        subgroup: String::new(),
+        channel: "GPU Energy".into(),
+        unit: "mJ".into(),
+    }];
+    let t = capture::channels_text("h", Some(&hostile));
+    let back = parse_channels(&t);
+    assert_eq!(back.len(), 1, "{t}");
+    assert_eq!(back[0].group, "Energy?Model");
+    assert!(capture::channels_text("h", Some(&[])).contains("# absent: "));
+}
+
+/// macOS CI leg (and a real Mac): the live capture runs, writes the three files, and
+/// every line it writes is one the parsers accept. Printed, so the CI log is a fixture.
+#[cfg(all(feature = "apple", target_os = "macos"))]
+#[test]
+fn apple_live_capture_writes_parseable_fixtures() {
+    let files = crate::os_capture::files();
+    assert_eq!(files.len(), 3);
+    for f in &files {
+        println!("== {} ==\n{}", f.path, f.contents);
+        for line in f.contents.lines().filter(|l| !l.starts_with('#')) {
+            let ok = ChannelDesc::from_line(line).is_some()
+                || !parse_perf_stat_lines(line).is_empty()
+                || parse_hex(line).is_some();
+            assert!(ok, "{}: unparseable line {line:?}", f.path);
+        }
+    }
+}

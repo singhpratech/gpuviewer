@@ -14,7 +14,22 @@ macmon's `sources.rs` (MIT) — the prior art named in `docs/design/cross-platfo
 
 ## How to capture real fixtures
 
-Run the one-off CI probe (manual `macos-probe` job, or locally on a Mac):
+On any Apple Silicon Mac with gpuviewer installed (what the hardware-report form asks
+for):
+
+```sh
+gpuviewer doctor --capture ~/gpv-capture
+```
+
+It writes `ioreport/channels.txt` (`channel|` lines), `ioreport/perfstats.txt` (`stat|`
+lines) and `ioreport/voltage-states9.hex` in exactly the formats below
+(`apple::capture`, round-trip tested against these fixtures); a source that did not
+answer gets its file with a `# absent: …` line. Rename them to the
+`<kind>-<chip>-<macos>` names below when committing. GPUPH residency (`state|`) is still
+not captured (it needs two IOReport samples and the raw delta).
+
+From a checkout, the one-off CI probe does the channel part too (manual `macos-probe`
+job, or locally on a Mac):
 
 ```sh
 cargo run -p gpuviewer-core --example macos_probe
@@ -32,8 +47,8 @@ tick); commit the `stat|` lines verbatim as `perfstats-<chip>-<macos>.txt`:
 cargo test -p gpuviewer-core --lib apple_backend_real -- --nocapture
 ```
 
-Residency (`state|…`) and `voltage-states9` captures are still hand-made; the Tier C
-plumbing does not print them yet.
+Residency (`state|…`) captures are still hand-made; `voltage-states9` comes from
+`doctor --capture` above.
 
 ## File formats (must stay line-compatible with `apple::parse` and the probe)
 

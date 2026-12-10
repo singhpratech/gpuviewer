@@ -162,6 +162,10 @@ pub fn device_id_for(metal_name: &str) -> DeviceId {
 
 pub mod parse;
 
+/// `doctor --capture` on macOS: the fixture files this Mac's interfaces answer with
+/// ([`crate::os_capture`]). Writers pure (every OS); extraction macOS-only.
+pub mod capture;
+
 /// Tier A — public Metal static info, the floor that always renders (design §4.1).
 #[cfg(all(feature = "apple", target_os = "macos"))]
 mod metal;

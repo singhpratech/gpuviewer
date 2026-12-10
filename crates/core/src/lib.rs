@@ -45,6 +45,7 @@ pub mod model;
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 pub mod nvidia;
 pub mod options;
+pub mod os_capture;
 #[cfg(target_os = "linux")]
 pub mod proc_meta;
 // Ending a user-chosen process behind identity/ownership guards (TUI `K`, GUI actions).

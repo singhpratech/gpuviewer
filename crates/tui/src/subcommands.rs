@@ -181,7 +181,9 @@ pub(super) fn run_doctor(it: impl Iterator<Item = String>) -> Result<()> {
 }
 
 /// `doctor --capture <dir>`: copy the AMD/Intel sysfs and fdinfo files into a fixture
-/// tree (capture.rs). Linux only — the other OSes have no file tree behind their GPUs.
+/// tree (capture.rs) on Linux; elsewhere write what the OS's GPU interfaces answered
+/// (IOReport/IOKit on macOS; DXGI, D3DKMT and PDH on Windows) in the fixture line
+/// formats (os_capture.rs, `gpuviewer_core::os_capture`).
 #[cfg(target_os = "linux")]
 fn run_capture(out: &std::path::Path) -> Result<()> {
     let cap = crate::capture::capture(std::path::Path::new("/"), out)?;
@@ -190,11 +192,11 @@ fn run_capture(out: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_capture(_out: &std::path::Path) -> Result<()> {
-    bail!(
-        "--capture copies Linux sysfs/fdinfo trees; this OS reads its GPUs through system \
-         APIs with no files to copy — attach `gpuviewer doctor --json` instead"
-    )
+fn run_capture(out: &std::path::Path) -> Result<()> {
+    let files = gpuviewer_core::os_capture::files();
+    let summary = crate::os_capture::write(out, &files, gpuviewer_core::os_capture::source_name())?;
+    emit(&summary);
+    Ok(())
 }
 
 // ===========================================================================================

@@ -474,8 +474,8 @@ pub fn summary(out: &Path, cap: &Capture) -> String {
     );
     if cap.cards.is_empty() {
         s.push_str(
-            "no AMD or Intel card here — NVIDIA (NVML) and Windows/macOS have no file tree to \
-             capture; attach `gpuviewer doctor --json` instead\n",
+            "no AMD or Intel card here — NVIDIA (NVML) has no file tree to capture; attach \
+             `gpuviewer doctor --json` instead\n",
         );
     }
     let _ = writeln!(

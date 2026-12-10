@@ -882,6 +882,17 @@ fn hardware_report_form_asks_for_a_capture_and_the_tray_promise() {
     let t = read(".github/ISSUE_TEMPLATE/hardware-report.yml");
     assert!(t.contains("id: capture"));
     assert!(t.contains("gpuviewer doctor --capture"));
+    // Grading cycle 3: the capture was Linux-only, so the Apple Silicon reporter (the
+    // platform labeled "live but unverified") could hand back no fixture. The form asks
+    // every OS, and the code behind each OS's line exists.
+    let cap = &t[t.find("id: capture").unwrap()..];
+    let cap = &cap[..cap.find("  - type:").unwrap_or(cap.len())];
+    for os in ["Linux AMD / Intel", "macOS (Apple Silicon)", "Windows"] {
+        assert!(cap.contains(os), "capture section lacks {os}");
+    }
+    assert!(read("crates/core/src/apple/capture.rs").contains("pub fn live_files()"));
+    assert!(read("crates/core/src/wddm/capture.rs").contains("pub fn live_files()"));
+    assert!(!read("crates/tui/src/subcommands.rs").contains("--capture copies Linux"));
     assert!(t.contains("recording continued after closing the window"));
     assert!(t.contains("recording did NOT continue after closing the window"));
     // The doctor section it points at exists.
