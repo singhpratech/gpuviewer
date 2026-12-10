@@ -254,6 +254,12 @@ impl App {
             }
             Message::Key(k) => return self.on_key(k, keyboard::Modifiers::empty()),
             Message::DismissToast => self.toast = None,
+            Message::Shortcuts(open) => {
+                self.shortcuts_open = open;
+                if open {
+                    self.about_open = false;
+                }
+            }
             Message::About(open) => {
                 self.about_open = open;
                 if open {

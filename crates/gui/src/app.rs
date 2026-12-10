@@ -380,6 +380,8 @@ pub enum Message {
     CloseOverlay,
     SetAutoDpi(bool),
     DismissToast,
+    /// Open / close the shortcut list (`?`, or the header's `?` button).
+    Shortcuts(bool),
     /// Open / close the About box (logo click, F1, Settings, the shortcut list).
     About(bool),
     /// Open one of the About box's links in the system browser.
@@ -891,12 +893,7 @@ impl App {
         let mut subs = vec![
             // `listen` only sees keys no widget captured, so typing in the process filter
             // never navigates. Ctrl+, (Cmd+, on macOS) opens Settings, as in most apps.
-            keyboard::listen().filter_map(|e| match e {
-                keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                    Some(shortcut(key, modifiers))
-                }
-                _ => None,
-            }),
+            keyboard::listen().filter_map(shortcuts::key_message),
             iced::window::resize_events().map(|(_, size)| Message::Resized(size.width)),
             iced::system::theme_changes()
                 .map(|m| Message::SystemDark(m == iced::theme::Mode::Dark)),
