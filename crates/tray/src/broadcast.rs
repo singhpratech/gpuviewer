@@ -28,10 +28,14 @@ pub const QUEUE_LINES: usize = 64;
 /// Bytes queued per subscriber (line bytes not yet written to it) before it counts as
 /// slow and is dropped. [`QUEUE_LINES`] alone bounds memory only while lines are small:
 /// at the documented scale (16 GPUs × 5,000 processes) a frame is tens of MB, and 64 of
-/// them queued behind one stuck viewer would pin gigabytes. Three maximal lines: the
-/// connect-time hello + latest frame always fit, and a viewer about three max-size
-/// frames behind is dropped (it reconnects onto the newest frame).
-pub const QUEUE_BYTES: usize = 3 * crate::supervisor::MAX_LINE_BYTES;
+/// them queued behind one stuck viewer would pin gigabytes. Two maximal lines (the line
+/// cap is sized from the LARGEST documented-scale frame, ~199 MB, so this is 512 MiB):
+/// the connect-time hello + latest frame always fit, a viewer writing one max-size frame
+/// can have the next queued, and one further behind is dropped (it reconnects onto the
+/// newest frame). Queued lines are `Arc`-shared, so stuck viewers pin one backlog of
+/// frames between them, not a copy each; at a typical 42 MB frame the 64-line
+/// [`QUEUE_LINES`] bound and this one drop a viewer about a dozen frames behind.
+pub const QUEUE_BYTES: usize = 2 * crate::supervisor::MAX_LINE_BYTES;
 /// A single write blocked this long ends the subscriber (its socket buffer is full and
 /// it is not reading).
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);

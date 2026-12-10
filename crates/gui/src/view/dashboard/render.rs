@@ -398,12 +398,40 @@ pub fn recording_note(app: &App) -> String {
     const TRAY_RECORDS: &str =
         "Closing this window keeps recording in the tray. Quit from the tray icon.";
     if !app.tray_owns_recording() {
-        return if app.tray_running() {
-            "gpuviewer-tray is still running and keeps recording in the background (Settings \
-             can quit it)."
-        } else {
-            "Recording runs in this window's collector (no tray): it stops when the window \
-             closes."
+        use crate::live::ChildRecording;
+        if app.tray_running() {
+            return "gpuviewer-tray is still running and keeps recording in the background \
+                    (Settings can quit it)."
+                .into();
+        }
+        // Another gpuviewer holds this database's recording lock: our child lost it and
+        // records nothing, and closing this window does not stop that recording (the
+        // header pill names the same holder).
+        if let Some(h) = app.foreign_recorder() {
+            return format!(
+                "{h} is recording this database (it holds the recording lock); this \
+                 window's collector records nothing and closing it does not stop that \
+                 recording."
+            );
+        }
+        return match app.model.child_recording {
+            ChildRecording::Recording => {
+                "Recording runs in this window's collector (no tray): it stops when the \
+                 window closes."
+            }
+            ChildRecording::Degraded => {
+                "This window's collector (no tray) is failing to write history; what it \
+                 records stops when the window closes."
+            }
+            ChildRecording::Stopped => {
+                "Not recording: this window's collector (no tray) stopped recording."
+            }
+            // Before our collector announces its recording (or while nothing at all
+            // writes this database): never claim a recording that is not shown to run.
+            ChildRecording::Unknown => {
+                "Waiting for this window's collector (no tray) to start recording; it \
+                 records only while the window is open."
+            }
         }
         .into();
     }

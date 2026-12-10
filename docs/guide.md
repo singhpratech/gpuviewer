@@ -180,7 +180,9 @@ there is missing here):
   contains token/secret/pass/pwd/key/auth/credential/private/bearer/cookie/session/
   signature/cert/jwt, or has a `sig`/`pw`/`pat`/`sas`/`otp`/`pin`/`playpath`/`streamid`
   segment (`--hf-token=…`, `--password …`, `GITHUB_PAT=…`, ffmpeg's `-rtmp_playpath …`
-  and `-streamid …`), or is ffmpeg's `rtmp_conn` (`-rtmp_conn S:…`), including
+  and `-streamid …`), or is ffmpeg's `rtmp_conn` (`-rtmp_conn S:…`) or librtmp's
+  `conn`/`jtv` written inside the URL argument (`rtmp://host/app/x conn=S:…` →
+  `conn=***`; the whole name only, so `--max-conn 8` stays), including
   `Name: value` header words.
 - **Secret-named positional words.** The word after `token`, `secret`, `password`,
   `apikey`, `key` and similar names (`aws configure set aws_secret_access_key X`,
@@ -188,7 +190,9 @@ there is missing here):
 - **Auth headers and URLs.** The word after an auth scheme (`Bearer`, `Basic`, `Token`,
   `Digest`, `ApiKey`, `OAuth`, `Splunk`, `SSWS`, `Negotiate`, `NTLM`, `HOBA`, `Mutual`,
   `vapid`, `DPoP`, `GNAP`, `PrivateToken`); after an `Authorization:` /
-  `Proxy-Authorization:` / `Authorization=` header name, a scheme NOT in that list is
+  `Proxy-Authorization:` / `Authorization=` header name (the word itself, curl's glued
+  `-HAuthorization:`, or after `header=`; a flag such as `--authorization=none` is not a
+  header, so only its value goes), a scheme NOT in that list is
   redacted together with the word after it (`Authorization: *** ***` — a scheme and a
   credential look alike), URL userinfo (`https://user:pw@host`), secret query parameters,
   and the whole path of a webhook URL on `hooks.slack.com`, `discord.com`,

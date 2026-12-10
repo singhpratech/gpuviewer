@@ -216,3 +216,6 @@ pub(super) fn emit_stop_mark(engine: &mut Engine) {
 // ===========================================================================================
 // report subcommand — a plain-text (no ANSI) digest of recorded history.
 // ===========================================================================================
+
+#[cfg(test)]
+mod tests;

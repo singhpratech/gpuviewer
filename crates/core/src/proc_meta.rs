@@ -56,9 +56,14 @@ pub fn parse_cgroup(content: &str) -> Option<String> {
         }
 
         // `lxc/<name>` (cgroupfs driver) and `lxc.payload.<name>` (newer LXC) both name the
-        // container in a segment rather than an opaque id; surface the human name as-is.
+        // container in a segment rather than an opaque id; surface the human name as-is
+        // (cut at `LABEL_MAX_BYTES` with an ellipsis: it rides on every process row).
         if let Some(name) = lxc_name(path) {
-            return Some(format!("lxc:{name}"));
+            return Some(crate::redact::cap_text(
+                &format!("lxc:{name}"),
+                usize::MAX,
+                crate::redact::LABEL_MAX_BYTES,
+            ));
         }
 
         // kubepods anywhere in the path means k8s even when no recognizable container id
@@ -231,7 +236,8 @@ pub fn parse_status_uid(status: &str) -> Option<u32> {
 /// Comments, blank lines, NIS `+`/`-` include lines and malformed rows are skipped; when a
 /// uid appears twice the FIRST row wins, as `getpwuid` resolves it. Users that live only in
 /// LDAP/SSSD are not in the file and resolve to nothing — the caller reports `None`, never
-/// a guessed name.
+/// a guessed name. A name past `LABEL_MAX_BYTES` is cut with an ellipsis (it rides on every
+/// process row of every frame).
 pub fn parse_passwd(content: &str) -> HashMap<u32, String> {
     let mut out = HashMap::new();
     for line in content.lines() {
@@ -251,7 +257,9 @@ pub fn parse_passwd(content: &str) -> HashMap<u32, String> {
             continue;
         };
         if !name.is_empty() {
-            out.entry(uid).or_insert_with(|| name.to_string());
+            out.entry(uid).or_insert_with(|| {
+                crate::redact::cap_text(name, usize::MAX, crate::redact::LABEL_MAX_BYTES)
+            });
         }
     }
     out

@@ -167,11 +167,12 @@ const LONG_FILES: &[(&str, usize, &str)] = &[
     ),
     (
         "tui/tests/packaging.rs",
-        1_780,
+        1_830,
         "every forking packaging test holds one in-file exec lock (the ETXTBSY race) and \
          forks_outside_the_lock_are_never_added scans this one file for unguarded forks \
          (cycle 4: + the per-crate `cargo package --list` allowlist and release-day pins; \
-         checklist cycle 2: + the tap-dispatch and CHANGELOG signal-key pins)",
+         checklist cycle 2: + the tap-dispatch and CHANGELOG signal-key pins; cycle 3: + the \
+         CI-soak docs pin)",
     ),
     (
         "core/tests/intel_fixtures.rs",

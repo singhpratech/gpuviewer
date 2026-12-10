@@ -962,6 +962,50 @@ fn deep_checks_run_on_pull_requests_before_the_release_merges() {
     }
 }
 
+/// Checklist cycle 3 (6.2): docs/performance.md still said CI soaked "for 30 minutes
+/// daily" and judged "RSS growth past 25%" after deep-checks.yml had moved to a 75-minute
+/// soak, on pull requests too, judged from minute 62. The docs that describe the CI soak
+/// must quote the workflow's own length, threshold and baseline minute.
+#[test]
+fn docs_describe_the_ci_soak_the_workflow_runs() {
+    let w = read(".github/workflows/deep-checks.yml");
+    let job = &w[w.find("\n  soak:").expect("a soak job")..];
+    let after = |key: &str| -> String {
+        let at = job
+            .find(key)
+            .unwrap_or_else(|| panic!("{key} in the soak job"));
+        job[at + key.len()..]
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
+            .collect()
+    };
+    let minutes = after("tools/soak.sh ");
+    let pct = after("GPV_SOAK_MAX_GROWTH_PCT:");
+    let from = after("GPV_SOAK_GROWTH_FROM:");
+    assert!(
+        job.contains(&format!("tools/soak.sh {minutes} --mock")),
+        "{job}"
+    );
+    let perf = read("docs/performance.md");
+    for want in [
+        format!("{minutes}-minute mock soak (`tools/soak.sh {minutes} --mock`"),
+        format!("over {pct}% from minute {from} to the end"),
+        format!("`GPV_SOAK_GROWTH_FROM={from}`"),
+        "daily and on every pull request that touches code".to_string(),
+    ] {
+        assert!(perf.contains(&want), "docs/performance.md lacks {want:?}");
+    }
+    assert!(!perf.contains("30 minutes daily"), "the old soak claim");
+    let arch = read("docs/architecture.md");
+    for want in [
+        format!("**{minutes}-minute soak** (`GPV_SOAK_GROWTH_FROM={from} tools/soak.sh {minutes} --mock`)"),
+        format!(">{pct}% from minute {from} to the end"),
+    ] {
+        assert!(arch.contains(&want), "docs/architecture.md lacks {want:?}");
+    }
+}
+
 /// Grading cycle 2, row 10 + the owner's notices request: every release job writes its
 /// target's THIRD-PARTY-NOTICES.txt, ships it with OFL.txt in every asset, and RUNS what
 /// it ships (archive binaries, the installer against a local mirror) before checksumming.

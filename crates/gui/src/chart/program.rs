@@ -410,26 +410,29 @@ impl<Message> TimeChart<Message> {
         {
             let t = map.t_at(at.x);
             let x = map.x(t);
-            frame.stroke(
-                &Path::line(
-                    Point::new(x, map.plot.y),
-                    Point::new(x, map.plot.y + map.plot.height),
-                ),
-                Stroke::default()
-                    .with_color(Pal::alpha(p.text, 0.45))
-                    .with_width(1.0),
-            );
+            // A FILLED 1 px column, not a stroked `Path::line`: iced_tiny_skia's damage
+            // takes a primitive's PATH bounds without the stroke width, so a vertical
+            // line was a zero-width rectangle the CPU renderer's partial redraw never
+            // painted — and, once the pointer left, never cleared.
+            let top = Point::new(x - 0.5, map.plot.y);
+            let line = Size::new(1.0, map.plot.height);
+            damage_pad(&mut frame, top, line);
+            frame.fill_rectangle(top, line, Pal::alpha(p.text, 0.45));
             for s in &self.series {
                 if let Some(Pt { t, v: Some(v) }) = nearest(&s.pts, t, s.gap_ms / 2) {
-                    frame.fill(
-                        &Path::circle(Point::new(map.x(t), map.y(v, s.lo, s.hi)), 3.5),
-                        s.color,
+                    let c = Point::new(map.x(t), map.y(v, s.lo, s.hi));
+                    damage_pad(
+                        &mut frame,
+                        Point::new(c.x - 3.5, c.y - 3.5),
+                        Size::new(7.0, 7.0),
                     );
+                    frame.fill(&Path::circle(c, 3.5), s.color);
                 }
             }
             if !hint {
                 let lines = self.tooltip_lines(t, Some((at.x, &map)));
                 let (bx, by, w, h) = tooltip_box(&lines, at, bounds.size());
+                damage_pad(&mut frame, Point::new(bx, by), Size::new(w, h));
                 let bg = Path::rounded_rectangle(Point::new(bx, by), Size::new(w, h), 6.0.into());
                 frame.fill(&bg, bg_color);
                 frame.stroke(&bg, Stroke::default().with_color(p.border).with_width(1.0));
@@ -451,6 +454,7 @@ impl<Message> TimeChart<Message> {
             let h = 24.0;
             let bx = map.plot.x + ((map.plot.width - w) / 2.0).max(0.0);
             let by = map.plot.y + ((map.plot.height - h) / 2.0).max(0.0);
+            damage_pad(&mut frame, Point::new(bx, by), Size::new(w, h));
             let bg = Path::rounded_rectangle(Point::new(bx, by), Size::new(w, h), 6.0.into());
             frame.fill(&bg, bg_color);
             frame.stroke(&bg, Stroke::default().with_color(p.border).with_width(1.0));
@@ -495,6 +499,26 @@ impl<Message> TimeChart<Message> {
             mouse::Interaction::default()
         }
     }
+}
+
+/// How far beyond a hover-layer mark its damage reaches, in logical px.
+const DAMAGE_PAD: f32 = 2.0;
+
+/// A fully transparent, non-antialiased rectangle `DAMAGE_PAD` px wider than the mark at
+/// `top_left`/`size` on every side. It paints nothing; it exists for the CPU renderer's
+/// partial redraw, which repaints only the PATH bounds of what changed: the anti-aliased
+/// fringe of a circle, a rounded box's 1 px border stroke (half of it outside the path)
+/// and glyph ink a pixel outside its text box would otherwise be left behind when the
+/// hover moves or ends, until the next live frame forced a whole redraw.
+fn damage_pad(frame: &mut Frame, top_left: Point, size: Size) {
+    frame.fill_rectangle(
+        Point::new(top_left.x - DAMAGE_PAD, top_left.y - DAMAGE_PAD),
+        Size::new(
+            size.width + 2.0 * DAMAGE_PAD,
+            size.height + 2.0 * DAMAGE_PAD,
+        ),
+        Color::TRANSPARENT,
+    );
 }
 
 /// The hover tooltip's box `(x, y, w, h)` for `lines` at the pointer `at`: right of the

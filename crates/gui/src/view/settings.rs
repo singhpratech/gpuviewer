@@ -105,6 +105,17 @@ pub fn tray_note(app: &App) -> (String, bool) {
             ),
             CAN_QUIT,
         ),
+        // Another gpuviewer won this database's recording lock: our collector records
+        // nothing, and closing the window does not stop that recording.
+        _ if app.foreign_recorder().is_some() => (
+            format!(
+                "{off_why}: {} holds this database's recording lock and records it; this \
+                 window's collector records nothing, and closing the window does not stop \
+                 that recording.",
+                app.foreign_recorder().unwrap_or_default()
+            ),
+            false,
+        ),
         Some(TrayState::Unknown(e)) => (
             format!(
                 "{off_why}: this window's collector records, and recording stops when the window \

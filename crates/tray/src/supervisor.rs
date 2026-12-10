@@ -414,16 +414,18 @@ fn spawn_child(
     })
 }
 
-/// The longest line the tray holds from its child (stdout or stderr). Sized from the
-/// documented scale, not from a typical frame: a frame carries EVERY attached process,
-/// ~300 bytes each with a short command line and ~550 with a full
-/// 240-char-capped one (core `CMDLINE_MAX_CHARS`), so 16 GPUs × 5,000 processes is
-/// ~25–45 MB (`a_documented_scale_frame_is_folded_and_forwarded` builds one and checks
-/// it fits with room to spare). The old 1 MiB cap silently dropped every frame past
-/// ~4,000 processes — the tray went stale and a tray-fed GUI never painted. The cap
-/// still keeps a child that never writes a newline (a bug, a hostile `--gpuviewer`
+/// The longest line the tray holds from its child (stdout or stderr): the shared
+/// [`gpuviewer_ipc::NDJSON_MAX_LINE_BYTES`], sized from the LARGEST frame the format
+/// allows at the documented scale (16 GPUs × 5,000 processes, every per-process string
+/// at its byte cap — ~199 MB measured by the gpuviewer-tui test
+/// `the_largest_documented_scale_frame_fits_the_line_cap`), not from a typical one: an
+/// ASCII frame is ~44 MB, a CJK/U+FFFD one ~82 MB
+/// (`a_multibyte_documented_scale_frame_fits_the_line_cap_and_folds`). The old 1 MiB cap
+/// dropped every frame past ~4,000 processes, and the 64 MiB one every frame with
+/// non-ASCII command lines — the tray went stale and a tray-fed GUI never painted. The
+/// cap still keeps a child that never writes a newline (a bug, a hostile `--gpuviewer`
 /// binary) from growing the reader's buffer without bound.
-pub const MAX_LINE_BYTES: usize = 64 << 20;
+pub const MAX_LINE_BYTES: usize = gpuviewer_ipc::NDJSON_MAX_LINE_BYTES;
 
 /// What [`read_line_bounded`] read.
 #[derive(Debug, PartialEq, Eq)]
@@ -576,7 +578,7 @@ mod line_tests {
         );
         let note = too_long_note("stdout", 2_000_000);
         assert!(
-            note.contains("2000000-byte") && note.contains("stdout") && note.contains("64 MiB")
+            note.contains("2000000-byte") && note.contains("stdout") && note.contains("256 MiB")
         );
     }
 }
@@ -843,13 +845,16 @@ while :; do sleep 0.05; done
     /// Cycle 3 (row 4/6): the documented scale — 16 GPUs × 5,000 processes, full command
     /// lines — is one ~45 MB frame line. The old 1 MiB cap dropped every frame past
     /// ~4,000 processes whole: the tray went stale and a tray-fed GUI never painted. The
-    /// frame must be folded (16 GPU rows) and reach a viewer byte for byte.
+    /// frame must be folded (16 GPU rows) and reach a viewer byte for byte. Checklist
+    /// cycle 3 (4.2): the frame here carries U+FFFD command lines (a non-UTF-8 path as
+    /// captured, 3 bytes a char) — ~82 MB, which the old 64 MiB cap discarded.
     #[test]
     fn a_documented_scale_frame_is_folded_and_forwarded() {
         let _serial = serial();
         let dir = scratch("sup-scale");
         std::fs::create_dir_all(&dir).unwrap();
-        let big = crate::scale_frame::documented_scale_frame(16, 5_000, 2);
+        let big = crate::scale_frame::documented_scale_frame_multibyte(16, 5_000, 2, '\u{FFFD}');
+        assert!(big.len() > 64 << 20, "past the old cap: {}", big.len());
         let path = dir.join("frame.ndjson");
         std::fs::write(&path, format!("{big}\n")).unwrap();
         let bin = fake_gpuviewer(

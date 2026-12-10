@@ -22,6 +22,7 @@ fn cmdline_parser_bounds_redacts_and_never_panics() {
             ),
             Some(out) => {
                 assert!(out.chars().count() <= CMDLINE_MAX_CHARS + 1);
+                assert!(out.len() <= CMDLINE_MAX_BYTES + "…".len(), "{}", out.len());
                 assert!(!out.contains(&secret), "secret leaked: {out:?}");
                 assert!(!out.contains('\0'));
             }
@@ -473,6 +474,27 @@ fn streaming_keys_are_redacted() {
             "ffmpeg -f mpegts -streamid LEAKKEYD srt://h:9000",
             "ffmpeg -f mpegts -streamid *** srt://h:9000",
         ),
+        // Checklist cycle 3: the same connect object written librtmp-style inside the
+        // URL argument (`"rtmp://h/app/x conn=S:<key>"`) kept the key; so did librtmp's
+        // Justin.tv `jtv=<token>`.
+        (
+            "ffmpeg -f flv rtmp://h/app/x conn=S:LEAKCN01",
+            "ffmpeg -f flv rtmp://h/app/*** conn=***",
+        ),
+        (
+            "rtmpdump -r rtmp://h/app conn=B:1 conn=S:LEAKCN02 -o out.flv",
+            "rtmpdump -r rtmp://h/app conn=*** conn=*** -o out.flv",
+        ),
+        (
+            "rtmpdump -r rtmp://h/app jtv=LEAKJTV1 -o out.flv",
+            "rtmpdump -r rtmp://h/app jtv=*** -o out.flv",
+        ),
+        // Readability: only the WHOLE names `conn`/`jtv` are stream options — a
+        // connection-count flag or a `conn_timeout=` setting stays as written.
+        (
+            "tool --max-conn 8 in.bin conn_timeout=5",
+            "tool --max-conn 8 in.bin conn_timeout=5",
+        ),
         // A `|` that is not a tee separator stays inside its URL, query rules intact.
         (
             "curl https://h/x?a=1|b&token=LEAKTOKEN",
@@ -569,6 +591,26 @@ fn authorization_headers_lose_the_credential_whatever_the_scheme() {
             "curl -H Authorization: LEAKAB -d KEEPAB",
             "curl -H Authorization: *** -d KEEPAB",
         ),
+        // curl's glued `-H` form is a header name too.
+        (
+            "curl -HAuthorization: Custom LEAKAC https://h/KEEPAC",
+            "curl -HAuthorization: *** *** https://h/KEEPAC",
+        ),
+        // Checklist cycle 3 (regression from the unknown-scheme rule): a FLAG that ends in
+        // `authorization=` is not a header name. Its value goes by the secret-name rule;
+        // the next, unrelated argument (the input file) must stay readable.
+        (
+            "prog --authorization=none input.txt",
+            "prog --authorization=*** input.txt",
+        ),
+        (
+            "prog --use-authorization=true model.bin",
+            "prog --use-authorization=*** model.bin",
+        ),
+        (
+            "prog --authorization: none input.txt",
+            "prog --authorization: *** input.txt",
+        ),
     ] {
         let got = parse_cmdline(raw.replace(' ', "\0").as_bytes()).unwrap();
         assert_eq!(got, want, "{raw:?}");
@@ -576,4 +618,47 @@ fn authorization_headers_lose_the_credential_whatever_the_scheme() {
         let name = redact_process_name(raw);
         assert!(!name.contains("LEAK"), "{name:?}");
     }
+}
+
+/// Checklist cycle 3 (4.2): command lines were capped in CHARS only, so a CJK line, a
+/// Latin-1 path (each invalid byte decodes to a 3-byte U+FFFD) or an emoji line carried
+/// 3–4× the bytes of an ASCII one — and the tray's NDJSON line cap was sized from ASCII.
+/// Every command line and process name is now bounded in bytes too, cut on a char
+/// boundary, with the ellipsis marking the cut.
+#[test]
+fn command_lines_are_capped_in_bytes_as_well_as_chars() {
+    let max = CMDLINE_MAX_BYTES + "…".len();
+    let cjk = "訓練".repeat(300);
+    let emoji = "\u{1F680}".repeat(300);
+    for (label, raw) in [
+        ("cjk", cjk.as_bytes().to_vec()),
+        ("latin-1", vec![0xE9u8; 400]),
+        ("emoji", emoji.as_bytes().to_vec()),
+    ] {
+        let out = parse_cmdline(&raw).unwrap();
+        assert!(out.len() <= max, "{label}: {} bytes", out.len());
+        assert!(out.ends_with('…'), "{label}: the cut is marked");
+        let name = redact_process_name(&String::from_utf8_lossy(&raw));
+        assert!(name.len() <= max, "{label} name: {} bytes", name.len());
+    }
+    // A BMP script keeps its full char budget: 3 bytes per char fits exactly.
+    let out = parse_cmdline(cjk.as_bytes()).unwrap();
+    assert_eq!(out.chars().count(), CMDLINE_MAX_CHARS + 1);
+    let out = parse_cmdline(&[0xE9u8; 400]).unwrap();
+    assert_eq!(out.chars().count(), CMDLINE_MAX_CHARS + 1);
+    // Astral chars hit the byte cap first: 180 four-byte chars, then the ellipsis.
+    let out = parse_cmdline(emoji.as_bytes()).unwrap();
+    assert_eq!(out.chars().count(), CMDLINE_MAX_BYTES / 4 + 1);
+    // ASCII is unchanged: 240 chars, and a short line is never touched.
+    let out = parse_cmdline("x".repeat(500).as_bytes()).unwrap();
+    assert_eq!(out, format!("{}…", "x".repeat(CMDLINE_MAX_CHARS)));
+    assert_eq!(
+        parse_cmdline(b"python\0train.py").unwrap(),
+        "python train.py"
+    );
+    // The helper itself: a cut never splits a char and is always marked.
+    assert_eq!(cap_text("ab", 2, 2), "ab");
+    assert_eq!(cap_text("abc", 2, 9), "ab…");
+    assert_eq!(cap_text("aé", 9, 2), "a…");
+    assert_eq!(cap_text("", 0, 0), "");
 }

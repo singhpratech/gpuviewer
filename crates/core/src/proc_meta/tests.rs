@@ -408,3 +408,30 @@ fn proc_absences_say_why_a_host_column_is_blank() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Checklist cycle 3 (4.2): user names and LXC labels ride on every process row of every
+/// NDJSON frame, so they are bounded in bytes (an ellipsis marks the cut) like command
+/// lines — a hand-edited passwd row or a `NAME_MAX` cgroup directory cannot grow a frame
+/// without bound. Ordinary ones are untouched.
+#[test]
+fn user_names_and_lxc_labels_are_byte_capped() {
+    let max = crate::redact::LABEL_MAX_BYTES + "…".len();
+    let long = "u".repeat(300);
+    let users = parse_passwd(&format!(
+        "{long}:x:1000:1000::/home/x:/bin/sh\nbob:x:1001:1001::/:/bin/sh\n"
+    ));
+    let cut = &users[&1000];
+    assert!(cut.len() <= max, "{}", cut.len());
+    assert!(cut.ends_with('…') && cut.starts_with("uuu"));
+    assert_eq!(users[&1001], "bob");
+    let label = parse_cgroup(&format!("0::/lxc.payload.{}\n", "容".repeat(85))).unwrap();
+    assert!(
+        label.starts_with("lxc:容") && label.ends_with('…'),
+        "{label}"
+    );
+    assert!(label.len() <= max, "{}", label.len());
+    assert_eq!(
+        parse_cgroup("0::/lxc.payload.web01\n").as_deref(),
+        Some("lxc:web01")
+    );
+}

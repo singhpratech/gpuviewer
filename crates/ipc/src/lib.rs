@@ -79,6 +79,20 @@ pub const TAGLINE: &str = "the GPU task manager that remembers what happened and
 /// launches the tray and must tell "one is already recording" from "it failed to start".
 pub const ALREADY_RUNNING_EXIT: u8 = 3;
 
+/// The longest NDJSON v1 line a consumer of `gpuviewer --json` must accept (the tray's
+/// child reader holds lines up to this and discards longer ones whole). Sized from the
+/// LARGEST frame the format allows at the documented scale — 16 GPUs × 5,000 processes —
+/// not from a typical one: every per-process string is bounded at capture in BYTES
+/// (core `redact::CMDLINE_MAX_BYTES` for the command line and the name,
+/// `redact::LABEL_MAX_BYTES` for the user and the container), so the worst process row,
+/// with JSON escaping and the absence map, is ~2.5 KB and the worst frame ~199 MB; the
+/// gpuviewer-tui test `the_largest_documented_scale_frame_fits_the_line_cap` serializes
+/// that frame through the real `--json` structs and requires this cap to hold it with
+/// ≥ 25% to spare. A typical 16 × 5,000 frame is ~44 MB (~82 MB with CJK command
+/// lines). The cap still bounds what a child that never writes a newline (a bug, a
+/// hostile `--gpuviewer` binary) can make the reader buffer.
+pub const NDJSON_MAX_LINE_BYTES: usize = 256 << 20;
+
 /// What `gpuviewer-tray --autostart on|off|status` prints on stdout: exactly one of
 /// these two lines. The GUI's "Start at login" setting reads it back with
 /// [`parse_autostart_answer`] — one source for both ends.
