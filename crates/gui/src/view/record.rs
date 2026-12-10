@@ -182,9 +182,9 @@ pub fn view(app: &App) -> El<'_> {
             "Mean GPU util",
             r.mean_util.map(|u| fmt::pct(u as f32)),
             if r.mean_util.is_some() {
-                "this process's own, over the run".into()
+                "this process only".into()
             } else {
-                "not attributed to this process".into()
+                "not attributed to it".into()
             },
             pal.util,
             r.why_of("util").unwrap_or(

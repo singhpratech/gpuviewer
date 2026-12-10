@@ -48,7 +48,7 @@ pub fn view(app: &App) -> El<'_> {
         layers = layers.push(shortcuts_overlay(app));
     }
     if app.about_open {
-        layers = layers.push(modal(app, about_box(app)));
+        layers = layers.push(about_modal(app));
     }
     if app.info_open {
         layers = layers.push(modal(app, detail::info_box(app)));
@@ -135,11 +135,31 @@ fn nav_btn<'a>(
 }
 
 /// The `?` overlay: every shortcut, from the same table the handlers bind.
-fn shortcuts_overlay(app: &App) -> El<'_> {
+pub(crate) fn shortcuts_overlay(app: &App) -> El<'_> {
     let pal = app.pal();
+    // The key column: 190 px beside its description on a roomy window; on a narrow one
+    // (a 320 px window left the descriptions ~70 px, one word a line) each key sits
+    // above its description instead.
+    let narrow = app.layout_width() < SHORTCUTS_NARROW_W;
+    let entry = |k: &'static str, what: &'static str, kc, wc, size| -> El<'_> {
+        if narrow {
+            column![mono_b(k, 12.0, kc), t(what, size, wc)]
+                .spacing(2)
+                .into()
+        } else {
+            row![
+                container(mono_b(k, 12.0, kc)).width(Length::Fixed(190.0)),
+                t(what, size, wc),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+        }
+    };
     // Close sits beside the title, so a mouse user never has to scroll for it.
     let mut rows = column![row![
-        container(semi("Keyboard shortcuts", 15.0, pal.text)).width(Length::Fixed(190.0 + 12.0)),
+        semi("Keyboard shortcuts", 15.0, pal.text),
+        Space::new().width(Length::Fixed(12.0)),
         button(t("Close", 12.0, pal.link))
             .style(pal.link_btn())
             .on_press(Message::Shortcuts(false)),
@@ -147,39 +167,54 @@ fn shortcuts_overlay(app: &App) -> El<'_> {
     .align_y(Alignment::Center)]
     .spacing(8);
     for (k, what) in crate::app::SHORTCUTS {
-        rows = rows.push(
-            row![
-                container(mono_b(*k, 12.0, pal.text)).width(Length::Fixed(190.0)),
-                t(*what, 13.0, pal.muted),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        );
+        rows = rows.push(entry(k, what, pal.text, pal.muted, 13.0));
     }
     // The TUI keys this window does not bind, each with its reason (never silently).
     rows = rows.push(semi("Terminal app (gpuviewer) only", 13.0, pal.text));
     for (k, why) in crate::app::TUI_ONLY {
-        rows = rows.push(
-            row![
-                container(mono_b(*k, 12.0, pal.muted)).width(Length::Fixed(190.0)),
-                t(*why, 12.0, pal.muted),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        );
+        rows = rows.push(entry(k, why, pal.muted, pal.muted, 12.0));
     }
     rows = rows.push(t("Esc or ? closes this", 12.0, pal.muted));
-    // Scrolls on a short window: the list is longer than a 640×480 screen.
+    // Scrolls on a short window: the list is longer than a 640×480 screen. The content
+    // keeps clear of the floating scrollbar, so no text runs under it.
     container(
-        container(scrollable(rows).height(Length::Shrink))
+        container(scrollable(scroll_gutter(rows)).height(Length::Shrink))
             .padding(20)
             .style(pal.tooltip()),
     )
     .width(Length::Fill)
     .height(Length::Fill)
+    .padding(8)
     .center_x(Length::Fill)
     .center_y(Length::Fill)
     .into()
+}
+
+/// Below this layout width the `?` list stacks each key above its description.
+pub const SHORTCUTS_NARROW_W: f32 = 560.0;
+
+/// The room [`scroll_gutter`] keeps for a floating scrollbar (10 px + air).
+pub const SCROLL_GUTTER: f32 = 14.0;
+
+/// A scrollable's content with room on its right for the floating scrollbar: text never
+/// runs under the bar.
+pub(crate) fn scroll_gutter<'a>(content: impl Into<El<'a>>) -> El<'a> {
+    container(content)
+        .padding(iced::Padding::ZERO.right(SCROLL_GUTTER))
+        .into()
+}
+
+/// The About box's content width on a window `layout_w` layout px wide: 600, less when
+/// the window is narrower than the box plus the modal's margin (12) and padding (20) on
+/// each side and the scrollbar's gutter — at 4K ×2 in a 1280×800 window the fixed 600
+/// ran the NVML note under the scrollbar.
+pub fn about_width(layout_w: f32) -> f32 {
+    (layout_w - 64.0 - SCROLL_GUTTER).clamp(160.0, 600.0)
+}
+
+/// The About box in its modal (the layer drawn over the page).
+pub(crate) fn about_modal(app: &App) -> El<'_> {
+    modal(app, about_box(app))
 }
 
 /// The About box: the mark, version, tagline, author, license, links, the NVML note and
@@ -194,9 +229,12 @@ fn about_box(app: &App) -> El<'_> {
             .style(pal.link_btn())
             .on_press(Message::OpenUrl(url))
     };
+    // The box fits the window: 600 px, less on a window too narrow for it (the modal's
+    // 12 px margin and 20 px padding, and the scrollbar's gutter, come off first).
+    let box_w = about_width(app.layout_width());
     // A two-column table: the project (a link) in a fixed-width column, its license
     // left-aligned right beside it, and what gpuviewer uses it for under the name.
-    const NAME_W: f32 = 250.0;
+    let name_w = (box_w * 0.42).min(250.0);
     let mut credits = column![].spacing(9);
     for c in CREDITS {
         credits = credits.push(
@@ -208,7 +246,7 @@ fn about_box(app: &App) -> El<'_> {
                             .style(pal.link_btn())
                             .on_press(Message::OpenUrl(c.url)),
                     )
-                    .width(Length::Fixed(NAME_W)),
+                    .width(Length::Fixed(name_w)),
                     mono(c.license, 11.0, pal.muted),
                 ]
                 .spacing(12)
@@ -240,7 +278,8 @@ fn about_box(app: &App) -> El<'_> {
             t(format!("· license {}", about::LICENSE), 13.0, pal.text),
         ]
         .spacing(6)
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .wrap(),
         row![
             link("Source & releases", about::REPO_URL),
             t("·", 13.0, pal.muted),
@@ -249,7 +288,8 @@ fn about_box(app: &App) -> El<'_> {
             link("Report your hardware", about::HARDWARE_REPORT_URL),
         ]
         .spacing(8)
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .wrap(),
         t(about::NVML_NOTE, 12.0, pal.muted),
         semi(
             "Built on these open-source projects — thank you",
@@ -259,7 +299,7 @@ fn about_box(app: &App) -> El<'_> {
         credits,
     ]
     .spacing(12)
-    .width(Length::Fixed(600.0));
+    .width(Length::Fixed(box_w));
     // The × stays pinned in the top-right corner while the credits scroll beneath it.
     let close = tip(
         button(t("×", 22.0, pal.muted))
@@ -271,9 +311,9 @@ fn about_box(app: &App) -> El<'_> {
     );
     // The modal bounds the height to the window, so a small window scrolls the credits.
     stack![
-        scrollable(body).height(Length::Shrink),
+        scrollable(scroll_gutter(body)).height(Length::Shrink),
         container(close)
-            .width(Length::Fixed(600.0))
+            .width(Length::Fixed(box_w))
             .align_x(iced::alignment::Horizontal::Right),
     ]
     .into()
