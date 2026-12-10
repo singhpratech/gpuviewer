@@ -44,6 +44,21 @@ pub fn compact_chart_height(body_h: f32) -> f32 {
     (body_h - 62.0).clamp(72.0, 400.0)
 }
 
+/// Whether the drawer stacks its panes (processes above events) instead of putting them
+/// side by side: whenever the processes pane's 2/3 share of what the rail leaves would be
+/// narrower than its table. A fixed 1100 px window cut-off let a 1120 px window with the
+/// rail open squeeze the Process column to nothing — "Process" drawn over "User".
+pub fn drawer_stacks(window_w: f32, rail_collapsed: bool) -> bool {
+    let rail = if rail_collapsed {
+        RAIL_W_COLLAPSED
+    } else {
+        RAIL_W
+    };
+    // The body's padding (16 each side) and the 12 px gap between the panes.
+    let procs_w = (window_w - rail - 32.0 - 12.0) * 2.0 / 3.0;
+    procs_w < crate::view::procs::TABLE_MIN_W
+}
+
 pub(super) fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
     let narrow = size.width < RAIL_AUTO_COLLAPSE_W;
     let compact = size.width < COMPACT_W || size.height < COMPACT_H;
@@ -93,7 +108,7 @@ pub(super) fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
     } else if d.replay_at.is_none() {
         main = main.push(waiting(app));
     }
-    main = main.push(drawer(app, d, size.width < 1100.0, small));
+    main = main.push(drawer(app, d, drawer_stacks(size.width, collapsed), small));
     row![
         side,
         scrollable(container(main).padding(if compact { [8, 6] } else { [14, 16] }))

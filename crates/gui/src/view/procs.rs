@@ -54,6 +54,29 @@ fn tag_of(kind: gpuviewer_core::ProcessKind, container: Option<&str>) -> String 
     t
 }
 
+/// Why "Actions…" is disabled, in the words that are TRUE for the selection: a selected
+/// simulated row is not "nothing selected" (the old tip told the user to select a running
+/// process while one was selected), and an exited one cannot be ended.
+pub fn actions_disabled_why(app: &App, rows: &[Row]) -> &'static str {
+    let selected = rows
+        .iter()
+        .any(|r| r.key.is_some() && r.key == app.sel_proc);
+    if !selected {
+        "Select a running process (click it, or ↑/↓) for its actions — also on right-click."
+    } else if app.proc_tab == ProcTab::Exited {
+        "This process already exited — there is nothing to end."
+    } else if app
+        .model
+        .devices
+        .get(app.sel)
+        .is_some_and(crate::live::Device::is_simulated)
+    {
+        "A simulated process (--mock) — there is nothing to end."
+    } else {
+        "Select a running process (click it, or ↑/↓) for its actions — also on right-click."
+    }
+}
+
 /// Build the current table (live or replay), filtered and sorted.
 pub fn table(app: &App, replay_at: Option<u64>) -> Table {
     let now = app.model.last_frame_ms.unwrap_or_else(|| app.now());
@@ -282,6 +305,11 @@ pub fn user_width(chars: usize) -> f32 {
 }
 const W_NUM: f32 = 78.0;
 const W_SPARK: f32 = 104.0;
+/// The User column at a typical 9-character name (the column fits the longest listed
+/// name, 5–16 chars). The Process column's 160 px share in [`TABLE_MIN_W`] absorbs the
+/// widest User column (16 chars, ~55 px more) and still leaves Process ~105 px.
+const W_USER_TYPICAL: f32 = 9.0 * 13.0 * 0.6 + 14.0;
+pub const TABLE_MIN_W: f32 = W_PID + W_USER_TYPICAL + 4.0 * W_NUM + W_SPARK + 160.0 + 40.0;
 
 pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
     let pal = app.pal();
@@ -336,12 +364,7 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
             .style(pal.ghost());
         match selected_live {
             Some(k) => b.on_press(Message::ProcMenu(k)).into(),
-            None => tip(
-                b,
-                "Select a running process (click it, or ↑/↓) for its actions — also on right-click."
-                    .into(),
-                pal,
-            ),
+            None => tip(b, actions_disabled_why(app, &tb.rows).into(), pal),
         }
     });
     let filter = text_input("Filter name, user, container…  (/)", &app.filter)
@@ -917,6 +940,15 @@ mod tests {
         assert_eq!(user_chars(["ab"].into_iter()), USER_CHARS_MIN);
         assert_eq!(user_chars(std::iter::empty()), USER_CHARS_MIN);
         assert!(user_width(USER_CHARS_MIN) < 60.0);
+    }
+
+    /// Merge of the drawer-stacking and fitted-User-column fixes: at the narrowest
+    /// side-by-side width ([`TABLE_MIN_W`]) the widest User column still leaves the
+    /// Process column a readable share, never a zero-width column drawn over "User".
+    #[test]
+    fn the_table_floor_leaves_process_room_with_the_widest_user() {
+        let fixed = W_PID + user_width(USER_CHARS_MAX) + 4.0 * W_NUM + W_SPARK + 40.0;
+        assert!(TABLE_MIN_W - fixed >= 100.0, "{}", TABLE_MIN_W - fixed);
     }
 
     #[test]

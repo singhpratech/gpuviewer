@@ -31,6 +31,8 @@ mod config;
 mod doctor;
 #[cfg(test)]
 mod goldens;
+#[cfg(test)]
+mod manual;
 mod proc_ledger;
 mod proc_view;
 mod setup;

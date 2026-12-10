@@ -10,7 +10,10 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::app::{now_ms, Controller, Snapshot, REFRESH};
+use crate::app::{
+    now_ms, pause_label, Controller, Snapshot, MENU_ABOUT, MENU_AUTOSTART, MENU_OPEN, MENU_QUIT,
+    REFRESH,
+};
 use crate::icon;
 
 /// Windows caps a notification-area tooltip at 128 UTF-16 units including the NUL.
@@ -42,11 +45,11 @@ impl Items {
     fn new(snap: &Snapshot) -> Self {
         Self {
             header: MenuItem::new(&snap.headline, false, None),
-            open: MenuItem::new("Open gpuviewer", true, None),
-            about: MenuItem::new("About gpuviewer", true, None),
+            open: MenuItem::new(MENU_OPEN, true, None),
+            about: MenuItem::new(MENU_ABOUT, true, None),
             pause: MenuItem::new(pause_label(snap.paused), true, None),
-            autostart: CheckMenuItem::new("Start at login", true, snap.autostart, None),
-            quit: MenuItem::new("Quit (stop recording)", true, None),
+            autostart: CheckMenuItem::new(MENU_AUTOSTART, true, snap.autostart, None),
+            quit: MenuItem::new(MENU_QUIT, true, None),
         }
     }
 
@@ -71,14 +74,6 @@ impl Items {
         self.header.set_text(&snap.headline);
         self.pause.set_text(pause_label(snap.paused));
         self.autostart.set_checked(snap.autostart);
-    }
-}
-
-fn pause_label(paused: bool) -> &'static str {
-    if paused {
-        "Resume recording"
-    } else {
-        "Pause recording"
     }
 }
 

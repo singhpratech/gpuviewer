@@ -32,6 +32,8 @@ mod broadcast;
 mod endpoint;
 mod icon;
 mod instance;
+#[cfg(test)]
+mod manual;
 #[cfg(any(windows, target_os = "macos"))]
 mod native;
 mod opts;

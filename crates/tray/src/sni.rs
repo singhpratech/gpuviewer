@@ -11,7 +11,10 @@ use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{MenuItem, ToolTip};
 
-use crate::app::{now_ms, Controller, Snapshot, REFRESH};
+use crate::app::{
+    now_ms, pause_label, Controller, Snapshot, MENU_ABOUT, MENU_AUTOSTART, MENU_OPEN, MENU_QUIT,
+    REFRESH,
+};
 use crate::icon;
 
 struct SniTray {
@@ -71,7 +74,7 @@ impl ksni::Tray for SniTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Open gpuviewer".into(),
+                label: MENU_OPEN.into(),
                 activate: Box::new(|t: &mut Self| {
                     t.ctl.open_viewer();
                     t.refresh();
@@ -80,11 +83,7 @@ impl ksni::Tray for SniTray {
             }
             .into(),
             StandardItem {
-                label: if self.snap.paused {
-                    "Resume recording".into()
-                } else {
-                    "Pause recording".into()
-                },
+                label: pause_label(self.snap.paused).into(),
                 activate: Box::new(|t: &mut Self| {
                     t.ctl.toggle_pause();
                     t.refresh();
@@ -93,7 +92,7 @@ impl ksni::Tray for SniTray {
             }
             .into(),
             CheckmarkItem {
-                label: "Start at login".into(),
+                label: MENU_AUTOSTART.into(),
                 checked: self.snap.autostart,
                 activate: Box::new(|t: &mut Self| {
                     t.ctl.toggle_autostart();
@@ -103,7 +102,7 @@ impl ksni::Tray for SniTray {
             }
             .into(),
             StandardItem {
-                label: "About gpuviewer".into(),
+                label: MENU_ABOUT.into(),
                 icon_name: "help-about".into(),
                 activate: Box::new(|t: &mut Self| {
                     t.ctl.show_about();
@@ -114,7 +113,7 @@ impl ksni::Tray for SniTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quit (stop recording)".into(),
+                label: MENU_QUIT.into(),
                 icon_name: "application-exit".into(),
                 // Never block the D-Bus thread on the child's shutdown: hand it to main.
                 activate: Box::new(|t: &mut Self| {
