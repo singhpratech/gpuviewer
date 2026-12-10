@@ -780,3 +780,26 @@ fn docs_say_nvidia_smi_is_not_required_and_point_at_the_credits() {
     assert!(readme.contains("## Credits") && readme.contains("`gpuviewer about`"));
     assert!(readme.contains("THIRD-PARTY-NOTICES.txt"));
 }
+
+/// Grading cycle 2: deep-checks.yml was schedule + workflow_dispatch only, and GitHub
+/// runs those only from the default branch — so the release checklist's "deep checks
+/// ran on the release SHA before merge" could never be met, while the launch drafts
+/// cited the jobs. It must run on pull requests, and the drafts must cite the run.
+#[test]
+fn deep_checks_run_on_pull_requests_before_the_release_merges() {
+    let w = read(".github/workflows/deep-checks.yml");
+    let on = &w[w.find("\non:").expect("on:")..w.find("\njobs:").expect("jobs:")];
+    assert!(on.contains("pull_request:"), "{on}");
+    assert!(on.contains("\"crates/**\""), "paths cover the code: {on}");
+    let checklist = read("docs/release-checklist.md");
+    assert!(checklist.contains(
+        "`deep-checks.yml` (fuzz, Miri, ASan, the 30-minute soak) is green on\n  the release PR"
+    ));
+    assert!(!checklist.contains("ran once on it by `workflow_dispatch`"));
+    for d in ["docs/launch/reddit-rust.md", "docs/launch/urlo-update.md"] {
+        assert!(
+            read(d).contains("DEEP-CHECKS RUN URL"),
+            "{d} must cite the run"
+        );
+    }
+}

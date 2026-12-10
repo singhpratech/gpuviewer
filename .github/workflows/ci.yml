@@ -249,11 +249,15 @@ jobs:
   # Launch smoke: the real desktop binaries on each OS's real window system. iced_test
   # never opens a window and the unit tests never register a tray icon; this proves both
   # start, stay up, and exit 0 through --smoke-exit-after (a clean quit: the tray stops
-  # its recorder child, stop mark included). Linux: Xvfb + xdotool/xwininfo prove the
-  # window is MAPPED, a private D-Bus session proves the StatusNotifierItem name is
-  # registered, and the recording carries its stop mark (tools/smoke-launch.sh).
-  # Windows/macOS: the runner's own desktop session; both binaries must start and exit 0
-  # on their own within the bound.
+  # its recorder child, stop mark included) — and never by exit code alone: the GUI's
+  # closing line must say "smoke OK: window opened: yes" (iced's window-open event plus a
+  # live frame; without them it exits 1), the tray's log must say "tray icon created"
+  # (under --smoke-exit-after a failed icon exits 1), and the recording must carry its
+  # stop mark. Then the DEFAULT path, no --no-tray: the window starts the tray, must
+  # switch to its stream ("live via tray"), and the tray must still be running after the
+  # window closed. Linux: Xvfb + xdotool/xwininfo prove the window is MAPPED and a
+  # private D-Bus session the StatusNotifierItem name (tools/smoke-launch.sh).
+  # Windows/macOS: the runner's own desktop session.
   launch-smoke:
     strategy:
       fail-fast: false
@@ -275,7 +279,7 @@ jobs:
           sudo apt-get install -y -qq xvfb xdotool x11-utils dbus
           tools/smoke-launch.sh target/debug
       - if: runner.os != 'Linux'
-        name: GUI and tray start and exit cleanly on the native desktop
+        name: GUI and tray prove a window, an icon and a stop mark on the native desktop
         shell: bash
         run: |
           set -euo pipefail
@@ -298,7 +302,44 @@ jobs:
             echo "::error::$1 did not exit within ${limit}s"
             return 124
           }
-          run_bounded 120 target/debug/gpuviewer-gui --mock --no-tray --smoke-exit-after 10
-          echo "gpuviewer-gui: exited 0 after --smoke-exit-after"
-          run_bounded 120 target/debug/gpuviewer-tray --mock --smoke-exit-after 8
-          echo "gpuviewer-tray: exited 0 after --smoke-exit-after"
+          logs="$RUNNER_TEMP/smoke"
+          mkdir -p "$logs"
+          db="$RUNNER_TEMP/smoke-tray.db"
+
+          run_bounded 120 target/debug/gpuviewer-gui --mock --no-tray --smoke-exit-after 10 \
+            2> "$logs/gui.log" || { cat "$logs/gui.log"; exit 1; }
+          grep "smoke OK: window opened: yes" "$logs/gui.log" \
+            || { echo "::error::gpuviewer-gui exited 0 without proving a window and a frame"; cat "$logs/gui.log"; exit 1; }
+
+          run_bounded 120 target/debug/gpuviewer-tray --mock --db "$db" --smoke-exit-after 8 \
+            2> "$logs/tray.log" || { cat "$logs/tray.log"; exit 1; }
+          grep "tray icon created" "$logs/tray.log" \
+            || { echo "::error::gpuviewer-tray exited 0 without creating its icon"; cat "$logs/tray.log"; exit 1; }
+          target/debug/gpuviewer report --json --mock --db "$db" --since 5m | grep -q '"recording_stopped"' \
+            || { echo "::error::the tray's recording has no stop mark"; exit 1; }
+          echo "tray: icon created, recording stopped cleanly with its stop mark"
+
+          # The DEFAULT path (no --no-tray): the window starts the tray detached and must
+          # end up on its stream; the tray must outlive the window.
+          run_bounded 150 target/debug/gpuviewer-gui --mock --smoke-exit-after 30 \
+            2> "$logs/gui-default.log" || { cat "$logs/gui-default.log"; exit 1; }
+          grep "smoke OK: window opened: yes; live source: live via tray" "$logs/gui-default.log" \
+            || { echo "::error::the window never switched to the tray's stream"; cat "$logs/gui-default.log"; exit 1; }
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            tasklist //FI "IMAGENAME eq gpuviewer-tray.exe" | grep -q gpuviewer-tray \
+              || { echo "::error::no gpuviewer-tray running after the window closed"; exit 1; }
+            echo "default: tray still running after the window closed — stopping it"
+            # The tray stops only from its menu on Windows (no signal to ask with).
+            taskkill //F //T //IM gpuviewer-tray.exe
+          else
+            state="${TMPDIR%/}/gpuviewer-$(id -u)"
+            tray="$(cat "$state/tray-mock.pid")"
+            kill -0 "$tray" || { echo "::error::no gpuviewer-tray running after the window closed"; exit 1; }
+            [ -S "$state/live-mock.sock" ] || { echo "::error::no tray endpoint in $state"; exit 1; }
+            echo "default: tray pid $tray still running after the window closed, endpoint present"
+            kill -TERM "$tray"
+            for _ in $(seq 100); do kill -0 "$tray" 2>/dev/null || break; sleep 0.1; done
+            target/debug/gpuviewer report --json --mock --since 5m | grep -q '"recording_stopped"' \
+              || { echo "::error::the default path's recording has no stop mark"; exit 1; }
+            echo "default: recording carries its stop mark"
+          fi

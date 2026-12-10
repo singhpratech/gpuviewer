@@ -106,7 +106,11 @@ fn main() {
             .run()
     }));
     match run {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            if app::SMOKE_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
+                std::process::exit(1);
+            }
+        }
         Ok(Err(e)) => {
             eprintln!("gpuviewer-gui: {e}");
             std::process::exit(1);
@@ -216,6 +220,22 @@ mod main_tests {
             super::window_settings().icon.is_some(),
             "the window carries the app icon"
         );
+    }
+
+    /// Grading cycle 2: the launch smoke checked only the exit code, so a run in which
+    /// no window ever opened (or no frame arrived) passed. The closing line says what
+    /// the run proved, and the run fails without both.
+    #[test]
+    fn smoke_run_passes_only_with_a_window_and_a_frame() {
+        let (line, ok) = crate::app::smoke_verdict(true, Some("live via tray"), 12);
+        assert!(ok);
+        assert_eq!(
+            line,
+            "gpuviewer-gui: smoke OK: window opened: yes; live source: live via tray; frames: 12"
+        );
+        assert!(!crate::app::smoke_verdict(false, Some("live via tray"), 12).1);
+        let (line, ok) = crate::app::smoke_verdict(true, None, 0);
+        assert!(!ok && line.contains("smoke FAILED") && line.contains("none yet"));
     }
 
     /// Grading cycle 2: the crates.io page said live data comes from a `gpuviewer

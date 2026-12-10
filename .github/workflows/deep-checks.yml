@@ -5,10 +5,29 @@ name: Deep checks
 # core + history (SQLite's C included), and a 30-minute soak of the whole stack.
 # Scheduled daily and runnable by hand; what each covers (and does not) is written down
 # in docs/architecture.md "Testing".
+#
+# Also on every pull request that touches code: GitHub only schedules and dispatches
+# workflow files that are already on the DEFAULT branch, so a schedule/dispatch-only file
+# introduced by a release PR could never run on that PR — the release checklist's
+# "deep checks green on the release SHA" gate was unmeetable before merge. A
+# `pull_request` workflow runs from the PR's own copy of this file.
 on:
   schedule:
     - cron: "41 4 * * *"
   workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "fuzz/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/soak.sh"
+      - ".github/workflows/deep-checks.yml"
+
+# A newer push to the same PR supersedes a running deep check (an hour of runners).
+concurrency:
+  group: deep-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

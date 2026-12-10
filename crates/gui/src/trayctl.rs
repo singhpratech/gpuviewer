@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-pub use gpuviewer_ipc::{default_tray_lock_path as default_lock_path, launch_log_path, pid_path};
+pub use gpuviewer_ipc::{default_tray_lock_path as default_lock_path, launch_log_path};
 
 /// The tray's exit status for "another gpuviewer-tray already holds the instance lock".
 /// Every other failure is a different code and must be reported, never read as "already
@@ -51,7 +51,7 @@ pub fn quit(lock: &Path) -> Result<(), String> {
             ));
         }
     }
-    let note_ms = std::fs::symlink_metadata(pid_path(lock))
+    let note_ms = std::fs::symlink_metadata(gpuviewer_ipc::pid_path(lock))
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -90,7 +90,7 @@ pub const CAN_QUIT: bool = cfg!(unix);
 pub fn hold(lock: &Path, pid: u32) -> std::fs::File {
     let f = gpuviewer_ipc::open_private_file(lock, gpuviewer_ipc::Access::Lock).unwrap();
     f.try_lock().unwrap();
-    std::fs::write(pid_path(lock), format!("{pid}\n")).unwrap();
+    std::fs::write(gpuviewer_ipc::pid_path(lock), format!("{pid}\n")).unwrap();
     f
 }
 

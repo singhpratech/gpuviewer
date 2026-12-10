@@ -31,6 +31,23 @@ mod loaders;
 mod shortcuts;
 pub use shortcuts::*;
 
+/// Set when a `--smoke-exit-after` run closes without having proven what it exists to
+/// prove (a window the window manager opened, and at least one live frame); `main` then
+/// exits 1 instead of 0 — an exit code alone used to pass a run that showed nothing.
+pub static SMOKE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The line a `--smoke-exit-after` run prints as it closes, and whether it passed.
+pub fn smoke_verdict(window_opened: bool, source: Option<&str>, frames: u64) -> (String, bool) {
+    let ok = window_opened && frames > 0;
+    let line = format!(
+        "gpuviewer-gui: smoke {}: window opened: {}; live source: {}; frames: {frames}",
+        if ok { "OK" } else { "FAILED" },
+        if window_opened { "yes" } else { "no" },
+        source.unwrap_or("none yet"),
+    );
+    (line, ok)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Live,
@@ -438,6 +455,9 @@ pub struct App {
     /// Where the live frames come from (the tray's stream or our own child), for the
     /// header. `None` until the feed has said.
     pub live_source: Option<crate::livesource::LiveSource>,
+    /// The window manager reported our window open (iced's open event) — what a
+    /// `--smoke-exit-after` run must prove, beside a live frame.
+    pub window_opened: bool,
     pub notes: Vec<String>,
     pub rec: RecStatus,
     pub range_cache: RangeCache,
@@ -578,6 +598,7 @@ impl App {
             autostart: None,
             child: ChildState::Detached,
             live_source: None,
+            window_opened: false,
             notes: Vec::new(),
             rec: RecStatus::Unknown,
             range_cache: RangeCache::default(),
@@ -859,6 +880,7 @@ impl App {
             }
             Message::Heartbeat => return self.periodic(),
             Message::WindowSeen(id) => {
+                self.window_opened = true;
                 let scale_then = self.ui_scale();
                 return iced::window::scale_factor(id).then(move |os| {
                     iced::window::monitor_size(id).map(move |monitor| Message::DisplayInfo {
@@ -934,6 +956,20 @@ impl App {
             .smoke_exit_after_s
             .is_some_and(|s| cli::process_age().as_secs() >= s)
         {
+            // Say what the run proved — CI greps this line (and, on the default path,
+            // "live via tray") — and fail the exit code when it proved nothing.
+            let (line, ok) = smoke_verdict(
+                self.window_opened,
+                self.live_source.as_ref().map(|s| s.label()),
+                self.model.frames,
+            );
+            {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
+            if !ok {
+                SMOKE_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             return iced::exit();
         }
         let now = self.now();

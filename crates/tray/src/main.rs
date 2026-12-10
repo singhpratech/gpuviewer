@@ -68,18 +68,33 @@ fn install_signals() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
+/// Linux: the icon is a StatusNotifierItem registered on the session bus; the smoke
+/// script proves that name exists (tools/smoke-launch.sh), so `_icon_required` changes
+/// nothing here — a tray started before the panel must keep waiting for its host.
 #[cfg(target_os = "linux")]
-fn run_frontend(ctl: Arc<app::Controller>, term: Arc<AtomicBool>) -> Result<(), String> {
+fn run_frontend(
+    ctl: Arc<app::Controller>,
+    term: Arc<AtomicBool>,
+    _icon_required: bool,
+) -> Result<(), String> {
     sni::run(ctl, term)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn run_frontend(ctl: Arc<app::Controller>, term: Arc<AtomicBool>) -> Result<(), String> {
-    native::run(ctl, term)
+fn run_frontend(
+    ctl: Arc<app::Controller>,
+    term: Arc<AtomicBool>,
+    icon_required: bool,
+) -> Result<(), String> {
+    native::run(ctl, term, icon_required)
 }
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-fn run_frontend(_ctl: Arc<app::Controller>, _term: Arc<AtomicBool>) -> Result<(), String> {
+fn run_frontend(
+    _ctl: Arc<app::Controller>,
+    _term: Arc<AtomicBool>,
+    _icon_required: bool,
+) -> Result<(), String> {
     Err("no tray backend for this OS — run `gpuviewer --json` as a service instead".into())
 }
 
@@ -165,8 +180,9 @@ fn main() -> ExitCode {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
     }
+    let icon_required = o.icon_required();
     let ctl = app::Controller::start(o);
-    match run_frontend(Arc::clone(&ctl), term) {
+    match run_frontend(Arc::clone(&ctl), term, icon_required) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // A tray that cannot show itself must not leave an unstoppable recorder

@@ -80,7 +80,10 @@ fn pause_label(paused: bool) -> &'static str {
 }
 
 /// Run until Quit (menu) or a termination signal; then stop the recorder cleanly.
-pub fn run(ctl: Arc<Controller>, term: Arc<AtomicBool>) -> Result<(), String> {
+/// `icon_required` (a `--smoke-exit-after` run, `Options::icon_required`): an icon that
+/// cannot be created stops the recorder cleanly and exits 1 — otherwise it is logged and
+/// the tray keeps recording without one.
+pub fn run(ctl: Arc<Controller>, term: Arc<AtomicBool>, icon_required: bool) -> Result<(), String> {
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
@@ -126,7 +129,20 @@ pub fn run(ctl: Arc<Controller>, term: Arc<AtomicBool>) -> Result<(), String> {
                     b = b.with_icon(i);
                 }
                 match b.build() {
-                    Ok(t) => tray = Some(t),
+                    Ok(t) => {
+                        // The launch smoke greps this line (ci.yml): proof, not an exit code.
+                        log!("gpuviewer-tray: tray icon created");
+                        tray = Some(t);
+                    }
+                    Err(e) if icon_required => {
+                        log!(
+                            "gpuviewer-tray: cannot create the tray icon ({e}) — failing this \
+                             --smoke-exit-after run"
+                        );
+                        ctl.quit();
+                        *control_flow = ControlFlow::ExitWithCode(1);
+                        return;
+                    }
                     Err(e) => {
                         log!("gpuviewer-tray: cannot create the tray icon ({e}) — still recording")
                     }
