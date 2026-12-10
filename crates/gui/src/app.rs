@@ -476,6 +476,9 @@ pub struct ReportState {
 /// (the TUI uses the same 10 minutes).
 pub const YOUNG_HISTORY_MS: u64 = 10 * 60_000;
 
+/// Recorded rows per device (the overview sparklines' backfill).
+pub type DeviceRows = Vec<(DeviceId, Vec<SampleRollup>)>;
+
 /// A report on screen older than this is rebuilt on the next heartbeat.
 pub const REPORT_MAX_AGE_MS: u64 = 60_000;
 
@@ -513,7 +516,7 @@ pub struct App {
     pub range_cache: RangeCache,
     /// The overview cards' recorded 10 s rows for their 5-minute window, per device, and
     /// when they were read (`None` = not loaded: no database). Loaded by `update`.
-    pub overview_rows: Option<(u64, Vec<(DeviceId, Vec<SampleRollup>)>)>,
+    pub overview_rows: Option<(u64, DeviceRows)>,
     pub replay: Replay,
     pub timeline: Timeline,
     pub report: ReportState,
