@@ -439,7 +439,9 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   `mod.rs` (render entry, `dashboard_layout` size policy, `hit_test` for the mouse, the
   `strip_color` no-color pass over the finished frame), `tabs` (overflow: shorten → scroll
   with ‹N/N› markers; `tab_at` hit-tests the SAME plan), `charts` (panel sets, live zoom +
-  rollup backfill, throttle strip, `GAP_BRIDGE_S`), `gauges`, `procs` (table + detail popup),
+  rollup backfill, throttle strip, `GAP_BRIDGE_S`; `charts/fit.rs`: the title owns the top
+  border — REPLAY/STALE tag whole, reasons cut at a word with '…' — and the `v:` hint
+  steps down to the columns left, its rollup note moving to the bottom border), `gauges`, `procs` (table + detail popup),
   `story`, `timeline`, `footer`, `overview` ('o' cards + `why_badge`), `info` ('i' panel),
   `help` ('?' overlay; renders `gpuviewer_ipc::tui_keys::SECTIONS`, which must list exactly
   the bound keys — pinned by a test; the GUI's parity test derives the TUI keys from it).
