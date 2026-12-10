@@ -185,7 +185,7 @@ mod tests {
         let has = |want: &str| keys.iter().any(|k| k.split([' ', '/']).any(|p| p == want));
         for want in [
             "0-9", "o", "i", "v", "[", "]", "j", "k", "S", "Space", "x", "u", "?", "c", "f", "t",
-            "r", "p", "+", "-", "e", "R", "T", "K", "Tab", "↑↓", "F2", "C", "m", "z",
+            "r", "p", "+", "-", "e", "R", "T", "K", "!", "Tab", "↑↓", "F2", "C", "m", "z",
         ] {
             assert!(has(want), "help is missing {want:?}: {keys:?}");
         }

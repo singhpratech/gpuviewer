@@ -19,47 +19,60 @@ use crate::proc_ledger::{EnergyTally, ExitedRecord, ProcRecord};
 pub enum ProcSort {
     #[default]
     Mem,
+    /// GPU buffers in SYSTEM RAM (the `gpu (RAM)` column; integrated GPUs) — never VRAM.
+    SysMem,
     Util,
     Cpu,
     /// HOST resident memory (CPU-side), the nvitop HOST-MEM column.
     HostMem,
     Enc,
     Dec,
+    /// Per-process memory-BANDWIDTH share (the `mem bw` column) — not memory used.
+    MemBw,
     Pid,
     User,
     Name,
+    /// Client type (the `type` column): compute, compute+graphics, graphics; unknown last.
+    Kind,
     Runtime,
     /// Device order (the all-GPUs list, `u`).
     Gpu,
 }
 
 impl ProcSort {
-    /// Every sort key, in `S` order.
-    pub const ALL: [ProcSort; 11] = [
+    /// Every sort key, in `S` order — one per process-table column (`setup::ProcCol::ALL`;
+    /// pinned by `every_table_column_has_a_sort_key`).
+    pub const ALL: [ProcSort; 14] = [
         ProcSort::Mem,
+        ProcSort::SysMem,
         ProcSort::Util,
         ProcSort::Cpu,
         ProcSort::HostMem,
         ProcSort::Enc,
         ProcSort::Dec,
+        ProcSort::MemBw,
         ProcSort::Pid,
         ProcSort::User,
         ProcSort::Name,
+        ProcSort::Kind,
         ProcSort::Runtime,
         ProcSort::Gpu,
     ];
 
     pub fn next(self) -> Self {
         match self {
-            ProcSort::Mem => ProcSort::Util,
+            ProcSort::Mem => ProcSort::SysMem,
+            ProcSort::SysMem => ProcSort::Util,
             ProcSort::Util => ProcSort::Cpu,
             ProcSort::Cpu => ProcSort::HostMem,
             ProcSort::HostMem => ProcSort::Enc,
             ProcSort::Enc => ProcSort::Dec,
-            ProcSort::Dec => ProcSort::Pid,
+            ProcSort::Dec => ProcSort::MemBw,
+            ProcSort::MemBw => ProcSort::Pid,
             ProcSort::Pid => ProcSort::User,
             ProcSort::User => ProcSort::Name,
-            ProcSort::Name => ProcSort::Runtime,
+            ProcSort::Name => ProcSort::Kind,
+            ProcSort::Kind => ProcSort::Runtime,
             ProcSort::Runtime => ProcSort::Gpu,
             ProcSort::Gpu => ProcSort::Mem,
         }
@@ -69,14 +82,17 @@ impl ProcSort {
     pub fn label(self, reverse: bool) -> String {
         let (name, natural_down) = match self {
             ProcSort::Mem => ("mem", true),
+            ProcSort::SysMem => ("gpu ram", true),
             ProcSort::Util => ("util", true),
             ProcSort::Cpu => ("cpu", true),
             ProcSort::HostMem => ("host", true),
             ProcSort::Enc => ("enc", true),
             ProcSort::Dec => ("dec", true),
+            ProcSort::MemBw => ("mem bw", true),
             ProcSort::Pid => ("pid", false),
             ProcSort::User => ("user", false),
             ProcSort::Name => ("name", false),
+            ProcSort::Kind => ("type", false),
             ProcSort::Runtime => ("runtime", true),
             ProcSort::Gpu => ("gpu", false),
         };
@@ -448,6 +464,16 @@ fn none_last<T: PartialOrd>(a: Option<T>, b: Option<T>, desc: bool) -> Ordering 
     }
 }
 
+/// The `type` column's order (C, C+G, G); `Unknown` has no rank, so it sorts last.
+fn kind_rank(k: ProcessKind) -> Option<u8> {
+    match k {
+        ProcessKind::Compute => Some(0),
+        ProcessKind::Both => Some(1),
+        ProcessKind::Graphics => Some(2),
+        ProcessKind::Unknown => None,
+    }
+}
+
 /// Sort by `sort`, flipped when `reverse` — an unknown (`None`) value still sorts LAST
 /// in both directions: reversing a memory sort must not float the unmeasured rows to the
 /// top as if they were the smallest.
@@ -456,11 +482,15 @@ pub fn sort_rows(rows: &mut [ProcRow], sort: ProcSort, reverse: bool) {
     rows.sort_by(|a, b| {
         let primary = match sort {
             ProcSort::Mem => none_last(a.mem, b.mem, !reverse),
+            ProcSort::SysMem => none_last(a.sysmem, b.sysmem, !reverse),
             ProcSort::Util => none_last(a.util, b.util, !reverse),
             ProcSort::Cpu => none_last(a.cpu, b.cpu, !reverse),
             ProcSort::HostMem => none_last(a.host_mem, b.host_mem, !reverse),
             ProcSort::Enc => none_last(a.enc, b.enc, !reverse),
             ProcSort::Dec => none_last(a.dec, b.dec, !reverse),
+            ProcSort::MemBw => none_last(a.mem_bw, b.mem_bw, !reverse),
+            // An unknown client type is unknown, not a fourth kind: last both ways.
+            ProcSort::Kind => none_last(kind_rank(a.kind), kind_rank(b.kind), reverse),
             ProcSort::Pid => flip(a.key.pid.cmp(&b.key.pid)),
             ProcSort::User => match (&a.user, &b.user) {
                 (Some(x), Some(y)) => flip(x.to_lowercase().cmp(&y.to_lowercase())),
@@ -888,6 +918,16 @@ mod tests {
         c.enc = Some(50.0);
         c.dec = Some(1.0);
         c.key.dev = 2;
+        // The three keys added in cycle 1 of the A checklist (type, gpu (RAM), mem bw).
+        a.kind = ProcessKind::Graphics;
+        a.sysmem = None;
+        a.mem_bw = Some(7.0);
+        b.kind = ProcessKind::Unknown;
+        b.sysmem = Some(64 << 20);
+        b.mem_bw = Some(70.0);
+        c.kind = ProcessKind::Compute;
+        c.sysmem = Some(8 << 20);
+        c.mem_bw = None;
         let mut rows = vec![a, b, c];
         let pids = |r: &[ProcRow]| r.iter().map(|r| r.key.pid).collect::<Vec<_>>();
         for (sort, fwd, rev) in [
@@ -896,6 +936,9 @@ mod tests {
             (ProcSort::Dec, vec![2, 3, 1], vec![3, 2, 1]),
             (ProcSort::User, vec![3, 1, 2], vec![1, 3, 2]),
             (ProcSort::Gpu, vec![2, 1, 3], vec![3, 1, 2]),
+            (ProcSort::SysMem, vec![2, 3, 1], vec![3, 2, 1]),
+            (ProcSort::MemBw, vec![2, 1, 3], vec![1, 2, 3]),
+            (ProcSort::Kind, vec![3, 1, 2], vec![1, 3, 2]),
         ] {
             sort_rows(&mut rows, sort, false);
             assert_eq!(pids(&rows), fwd, "{sort:?}");
@@ -909,27 +952,33 @@ mod tests {
         let mut s = ProcSort::default();
         assert_eq!(s, ProcSort::Mem);
         let mut seen = vec![s.label(false)];
-        for _ in 0..10 {
+        let mut order = vec![s];
+        for _ in 0..ProcSort::ALL.len() - 1 {
             s = s.next();
             seen.push(s.label(false));
+            order.push(s);
         }
         assert_eq!(
             seen,
             vec![
                 "mem↓",
+                "gpu ram↓",
                 "util↓",
                 "cpu↓",
                 "host↓",
                 "enc↓",
                 "dec↓",
+                "mem bw↓",
                 "pid↑",
                 "user↑",
                 "name↑",
+                "type↑",
                 "runtime↓",
                 "gpu↑"
             ]
         );
         assert_eq!(s.next(), ProcSort::Mem);
+        assert_eq!(order, ProcSort::ALL.to_vec(), "S order is ALL's order");
     }
 
     #[test]

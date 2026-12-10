@@ -133,8 +133,6 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
 
 /// `text` plus as many WHOLE `" · "`-separated hint segments as fit in `width` columns:
 /// a hint is either shown entire or not at all ("Tab → st" read as a broken key).
-/// The `K` confirm line: who, then the keys that act — the primary three, `m` for more
-/// signals, and once that is open the extra ones by key.
 /// What the timeline window really holds. A recording younger than the zoom says its
 /// span; any window whose buckets do not cover its span says "N recorded of M" — the
 /// first-to-last span alone counted the hole between two sessions as recorded. "≤" when
@@ -156,15 +154,15 @@ pub(crate) fn span_note(w: &crate::app::TimelineWindow) -> String {
     }
 }
 
+/// The confirm line: who, then the keys that act — `K`'s ending signals only, or `!`'s
+/// other signals only. The two sets never share a prompt.
 pub(super) fn signal_prompt(c: &crate::app::SignalConfirm) -> String {
-    use gpuviewer_core::proc_signal::{confirm_choices, more_choices, more_signals};
+    use gpuviewer_core::proc_signal::{confirm_choices, more_choices};
+    // `K`'s confirm offers only the signals that END a process, so it asks "end"; `!`'s
+    // prompt offers the others (SIGSTOP/SIGCONT/SIGUSR1 end nothing), so it asks "signal".
+    let verb = if c.more { "signal" } else { "end" };
     let who = match c.targets.as_slice() {
-        // "end" only while the keys on offer all end the process: once `m` opens the
-        // more-signals set (SIGSTOP/SIGCONT/SIGUSR1 end nothing) the question is "signal".
-        [one] if !c.marked => {
-            let verb = if c.more { "signal" } else { "end" };
-            format!("{verb} {} (pid {})?", one.name, one.key.pid)
-        }
+        [one] if !c.marked => format!("{verb} {} (pid {})?", one.name, one.key.pid),
         ts => {
             let names: Vec<String> = ts
                 .iter()
@@ -177,7 +175,7 @@ pub(super) fn signal_prompt(c: &crate::app::SignalConfirm) -> String {
                 String::new()
             };
             format!(
-                "signal {} marked process{}: {}{more}?",
+                "{verb} {} marked process{}: {}{more}?",
                 ts.len(),
                 if ts.len() == 1 { "" } else { "es" },
                 names.join(", ")
@@ -185,16 +183,14 @@ pub(super) fn signal_prompt(c: &crate::app::SignalConfirm) -> String {
         }
     };
     let keys = if c.more {
-        format!("{} · {}", confirm_choices(), more_choices())
-    } else if more_signals().is_empty() {
-        confirm_choices().to_string()
+        more_choices()
     } else {
-        format!("{} · m more signals", confirm_choices())
+        confirm_choices().to_string()
     };
     format!(" {who}  {keys} · any other key cancels")
 }
 
-fn with_hints(text: &str, hints: &str, width: usize) -> String {
+pub(super) fn with_hints(text: &str, hints: &str, width: usize) -> String {
     let mut out = text.to_string();
     let mut used = out.chars().count();
     for seg in hints.split(" · ").filter(|s| !s.is_empty()) {
@@ -235,9 +231,11 @@ mod tests {
     use super::{signal_prompt, with_hints};
     use crate::app::SignalConfirm;
     use crate::proc_view::{Mark, ProcKey};
+    use gpuviewer_core::proc_signal::Sig;
 
-    /// Cycle-3 grading: SIGSTOP, SIGCONT and SIGUSR1 do not END a process, so once `m`
-    /// opens the more-signals set the prompt asks "signal …?", never "end …?".
+    /// Cycle-3 grading: SIGSTOP, SIGCONT and SIGUSR1 do not END a process, so the `!`
+    /// prompt asks "signal …?", never "end …?" — and (checklist 1.3) `K`'s "end …?"
+    /// prompt offers only the ending signals, the `!` one only the others.
     #[test]
     fn more_signals_prompt_says_signal_not_end() {
         let mut c = SignalConfirm {
@@ -253,11 +251,22 @@ mod tests {
             marked: false,
             more: false,
         };
-        assert!(signal_prompt(&c).contains("end glxgears (pid 783815)?"));
+        let end = signal_prompt(&c);
+        assert!(end.contains("end glxgears (pid 783815)?"), "{end}");
+        for s in Sig::MORE {
+            assert!(!end.contains(s.name()), "{end}");
+        }
+        assert!(!end.contains("more"), "{end}");
         c.more = true;
         let p = signal_prompt(&c);
         assert!(p.contains("signal glxgears (pid 783815)?"), "{p}");
         assert!(!p.contains("end glxgears"), "{p}");
+        for s in Sig::ALL {
+            assert!(!p.contains(s.name()), "{p}");
+        }
+        c.marked = true;
+        c.more = false;
+        assert!(signal_prompt(&c).contains("end 1 marked process:"));
     }
 
     /// A hint that does not fit is dropped whole — never cut mid-word ("Tab → st").

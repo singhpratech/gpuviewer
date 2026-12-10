@@ -25,7 +25,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use std::sync::atomic::Ordering;
 
-use super::footer::render_footer;
+use super::footer::{render_footer, with_hints};
 use super::{fmt_clock, vendor_color};
 use crate::app::App;
 use crate::collector::Shared;
@@ -486,15 +486,24 @@ pub(super) fn render_overview(f: &mut Frame, app: &App, shared: &Shared) {
         render_footer(f, footer_a, app, shared);
         return;
     }
-    let mock_tag = if shared.mock { " (mock data)" } else { "" };
+    // State first, then whole key hints as they fit: at 80 columns the hints once
+    // pushed "(mock data)" off the line and cut "p pause" to "p pau".
     f.render_widget(
-        Line::from(format!(
-            " OVERVIEW  ↑↓/ws select · enter open · 0-9 jump to GPU · o/esc dashboard · \
-             p pause · q quit{mock_tag}"
-        ))
-        .style(Style::default().fg(Color::DarkGray)),
+        Line::from(overview_footer(shared.mock, usize::from(footer_a.width)))
+            .style(Style::default().fg(Color::DarkGray)),
         footer_a,
     );
+}
+
+/// The overview's footer at `width` columns: the honesty label never truncates, the key
+/// hints are whole or absent.
+fn overview_footer(mock: bool, width: usize) -> String {
+    let mock_tag = if mock { " (mock data)" } else { "" };
+    with_hints(
+        &format!(" OVERVIEW{mock_tag}"),
+        "o/esc dashboard · ↑↓/ws select · enter open · q quit · 0-9 jump to GPU · p pause",
+        width,
+    )
 }
 
 /// Height the overview needs per device at `width` — exposed for tests.
@@ -525,6 +534,38 @@ mod tests {
     use crate::collector::{test_collector, Collector, Shared};
 
     const NOW: u64 = 1_000_000_000_000;
+
+    /// Found by the 80×24 goldens (checklist 1.5): the overview's footer put its key
+    /// hints before "(mock data)", so 80 columns cut the honesty label off and left
+    /// "p pau". The label now leads and the hints are whole or absent, at any width.
+    #[test]
+    fn overview_footer_keeps_the_mock_label_and_whole_hints() {
+        for width in 0..=120usize {
+            let f = super::overview_footer(true, width);
+            assert!(f.starts_with(" OVERVIEW (mock data)"), "{width}: {f}");
+            for seg in f.split(" · ").skip(1) {
+                assert!(
+                    [
+                        "o/esc dashboard",
+                        "↑↓/ws select",
+                        "enter open",
+                        "q quit",
+                        "0-9 jump to GPU",
+                        "p pause"
+                    ]
+                    .contains(&seg),
+                    "{width}: cut hint {seg:?} in {f}"
+                );
+            }
+            if width >= 21 {
+                assert!(f.chars().count() <= width, "{width}: {f}");
+            }
+        }
+        let wide = super::overview_footer(false, 200);
+        assert!(!wide.contains("mock"), "{wide}");
+        assert!(wide.contains("p pause"), "{wide}");
+        assert!(super::overview_footer(true, 80).contains("q quit"));
+    }
 
     fn info(i: usize) -> StaticInfo {
         StaticInfo {

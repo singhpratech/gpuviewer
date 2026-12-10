@@ -714,7 +714,7 @@ fn send_without_a_start_time_checks_only_existence_and_owner() {
 
 /// The keys of one TUI key-map row, as the window app's `?` list spells them: "a/d" →
 /// a, d · "0-9" → 0, 9 · "←→" → ←, → · "PgUp/PgDn" → PgUp, PgDn. A row whose keys are
-/// qualified ("e (detail)", "K then m") is one key — it means something else than the
+/// qualified ("e (detail)", "Enter (detail)") is one key — it means something else than the
 /// bare key, so it needs its own answer. `None` for pointer rows ("click a tab",
 /// "wheel"): the parity is about the keyboard.
 fn tui_row_keys(keys: &'static str) -> Option<Vec<String>> {

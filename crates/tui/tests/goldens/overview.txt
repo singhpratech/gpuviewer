@@ -30,4 +30,4 @@
 │                                                                                                                                              │
 │                                                                                                                                              │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- OVERVIEW  ↑↓/ws select · enter open · 0-9 jump to GPU · o/esc dashboard · p pause · q quit (mock data)
+ OVERVIEW (mock data) · o/esc dashboard · ↑↓/ws select · enter open · q quit · 0-9 jump to GPU · p pause

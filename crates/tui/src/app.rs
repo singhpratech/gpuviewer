@@ -208,7 +208,9 @@ pub struct SignalConfirm {
     pub targets: Vec<crate::proc_view::Mark>,
     /// The targets are the `m` marks (the prompt counts them).
     pub marked: bool,
-    /// `m` opened "more signals" (HUP/USR1/USR2/STOP/CONT): only then do their keys act.
+    /// Opened by `!` (send a signal…), NOT `K`: it offers only the other signals
+    /// (HUP/USR1/USR2/STOP/CONT — checkpoint, pause, resume) and only their keys act.
+    /// `K`'s confirm (`false`) offers only the signals that END a process.
     pub more: bool,
 }
 
@@ -493,19 +495,17 @@ impl App {
         if self.setup.is_some() {
             return self.handle_key_setup(code);
         }
-        // The signal confirm step consumes the very next key: `i`/`y`/`K` act (`i` =
-        // SIGINT, unix only — Windows has nothing gentler than TerminateProcess), `m`
-        // opens "more signals" whose keys act only once it is open; anything else
-        // cancels.
-        if let Some(mut c) = self.signal_confirm.take() {
-            let more = gpuviewer_core::proc_signal::more_signals();
-            if code == KeyCode::Char('m') && !c.more && !more.is_empty() {
-                c.more = true;
-                self.signal_confirm = Some(c);
-                return KeyOutcome::Continue;
-            }
+        // The signal confirm step consumes the very next key. `K`'s confirm answers only
+        // to the signals that END a process (`i` SIGINT — unix only, Windows has nothing
+        // gentler than TerminateProcess — `y` SIGTERM, `K` SIGKILL); `!`'s "send a
+        // signal" prompt only to the other signals' keys. Anything else cancels.
+        if let Some(c) = self.signal_confirm.take() {
+            use gpuviewer_core::proc_signal::{more_signals, Sig};
             let sig = match code {
-                KeyCode::Char(ch) => gpuviewer_core::proc_signal::Sig::from_key(ch, c.more),
+                KeyCode::Char(ch) if c.more => {
+                    more_signals().iter().copied().find(|s| s.key() == ch)
+                }
+                KeyCode::Char(ch) => Sig::from_key(ch, false),
                 _ => None,
             };
             self.notice = Some(match sig {

@@ -28,11 +28,11 @@
 ┌ power ──────────│  0-9            jump to GPU N                                                                           │                  │
 │         313W    │                                                     Processes (live & replay)                           │                  │
 └─────────────────│                                                       ↑↓ j/k         select a process row (↑↓: focused) │                  │
-                  │                                                       S              cycle sort (11 columns, see title) │──────────────────┘
+                  │                                                       S              cycle sort (14 columns, see title) │──────────────────┘
 ┌ story — events 1│                                                       R              reverse sort (unknown stays last)  │──────────────────┐
 │19:57:14 · likely│                                                       T              process tree by parent pid (live)  │                  │
 │19:57:49 ⚠ GPU0 b│                                                       K              end YOUR selected/marked (confirm) │                  │
-│19:58:26 · ollama│                                                       K then m       more: HUP USR1 USR2 STOP CONT      │                  │
+│19:58:26 · ollama│                                                       !              signal: HUP USR1 USR2 STOP CONT    │                  │
 │19:58:32 · GPU0 s│                                                       m              mark/unmark for one K (Esc clears) │                  │
 │19:58:46 · likely│                                                       /              filter; Enter keeps, Esc clears    │                  │
 │19:59:23 ⚠ GPU0 b│                                                       Space          process detail (Esc closes)        │                  │

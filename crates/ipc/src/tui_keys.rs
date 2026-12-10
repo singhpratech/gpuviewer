@@ -82,11 +82,11 @@ pub const SECTIONS: &[Section] = &[
         title: "Processes (live & replay)",
         rows: &[
             ("↑↓ j/k", "select a process row (↑↓: focused)"),
-            ("S", "cycle sort (11 columns, see title)"),
+            ("S", "cycle sort (14 columns, see title)"),
             ("R", "reverse sort (unknown stays last)"),
             ("T", "process tree by parent pid (live)"),
             ("K", "end YOUR selected/marked (confirm)"),
-            ("K then m", "more: HUP USR1 USR2 STOP CONT"),
+            ("!", "signal: HUP USR1 USR2 STOP CONT"),
             ("m", "mark/unmark for one K (Esc clears)"),
             ("/", "filter; Enter keeps, Esc clears"),
             ("Space", "process detail (Esc closes)"),

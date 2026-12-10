@@ -440,14 +440,17 @@ fn proc_block(info: &StaticInfo, app: &App, fit: &PaneFit) -> Block<'static> {
 fn sort_col(s: ProcSort) -> Option<Col> {
     Some(match s {
         ProcSort::Mem => Col::Mem,
+        ProcSort::SysMem => Col::SysMem,
         ProcSort::Util => Col::Util,
         ProcSort::Cpu => Col::Cpu,
         ProcSort::HostMem => Col::Host,
         ProcSort::Enc => Col::Enc,
         ProcSort::Dec => Col::Dec,
+        ProcSort::MemBw => Col::MemBw,
         ProcSort::Pid => Col::Pid,
         ProcSort::User => Col::User,
         ProcSort::Name => return None,
+        ProcSort::Kind => Col::Kind,
         ProcSort::Runtime => Col::Runtime,
         ProcSort::Gpu => Col::Gpu,
     })
@@ -621,7 +624,9 @@ fn render_live_and_exited(
     if let Some(ex_a) = ex_a {
         let mut ex_block = Block::default()
             .borders(Borders::ALL)
-            .title(" left the GPU · this session ");
+            // Not sorted by `S` (that orders the live list): the section is a log, newest
+            // first, and the title says so instead of implying a sort it does not apply.
+            .title(" left the GPU · this session · newest first ");
         if rows.exited_older > 0 {
             ex_block = ex_block.title_bottom(Line::styled(
                 format!(" +{} older ", rows.exited_older),

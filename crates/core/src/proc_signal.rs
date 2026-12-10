@@ -69,8 +69,9 @@ impl Sig {
     }
 
     /// The confirm key that picks this signal, shared by the TUI prompt and the GUI
-    /// dialog: `i` / `y` / `K` for the three that end a process and — once "more
-    /// signals" is open (`m`) — `h` / `1` / `2` / `s` / `c`.
+    /// dialog: `i` / `y` / `K` for the three that end a process (the TUI's `K` confirm)
+    /// and `h` / `1` / `2` / `s` / `c` for the [`more_signals`] (the TUI's separate `!`
+    /// "send a signal" prompt, the GUI's right-click menu).
     pub fn key(self) -> char {
         match self {
             Sig::Int => 'i',
@@ -148,7 +149,8 @@ pub fn more_signals() -> &'static [Sig] {
     }
 }
 
-/// The "more signals" prompt (`m` in the TUI confirm): `h SIGHUP · 1 SIGUSR1 · …`.
+/// The "send a signal" prompt (`!` in the TUI, separate from `K`'s confirm):
+/// `h SIGHUP · 1 SIGUSR1 · …`.
 pub fn more_choices() -> String {
     more_signals()
         .iter()
@@ -777,13 +779,20 @@ mod tests {
             let pair = format!("`{}` ({}", s.key(), s.name());
             assert!(key_row.contains(&pair), "K row lacks {pair}: {key_row}");
         }
-        // The `m` "more signals" choices too (they shipped beside this test).
+        // Checklist 1.3: `K`'s confirm offers ONLY the signals that end a process; the
+        // others are their own documented action, `!`, with every key and signal.
+        let bang_row = guide
+            .lines()
+            .find(|l| l.starts_with("| `!` | send a signal"))
+            .expect("the guide's ! row");
         for s in Sig::MORE {
             assert!(
-                key_row.contains(s.name()),
-                "K row lacks {}: {key_row}",
+                !key_row.contains(s.name()),
+                "K row offers {}: {key_row}",
                 s.name()
             );
+            let pair = format!("`{}` ({}", s.key(), s.name());
+            assert!(bang_row.contains(&pair), "! row lacks {pair}: {bang_row}");
         }
         assert!(key_row.contains("--mock"), "the simulated-row refusal");
         let gui = guide

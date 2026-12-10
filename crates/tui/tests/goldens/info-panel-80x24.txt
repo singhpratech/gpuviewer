@@ -1,0 +1,25 @@
+# style-digest: 278c39592fc5a7b1
+  0  GeForce RTX 409…  │  1  Radeon RX 7900 …  │  2  Intel Arc A770 …
+┌ ▸ info — REPLAY: static facts + recorded (i c┐┌ processes · mem↓ · +3 cols hi┐
+│live readings are not recorded                ││pid     name         mem      │
+│backend       file                            ││4521    python train 19.6 GiB │
+│driver        —                               ││1203    Xorg         420 MiB  │
+│id            mock:0000:01:00.0               ││                              │
+│PCIe link     —                               ││                              │
+│power limit   —                               ││                              │
+│memory        24.0 GiB total                  ││                              │
+│mem clock     —                               ││                              │
+│sm clock      — (max —)                       ││                              │
+│enc / dec     — / —                           ││                              │
+│pstate        —                               ││                              │
+│mem busy      —                               ││                              │
+│temps         GPU — · jct — · mem —           ││                              │
+│↓ lines 1–13 of 22 · +9 more · ↑↓ scroll      ││                              │
+└──────────────────────────────────────────────┘└──────────────────────────────┘
+┌ story — events 19:54:32–20:04:32 ────────────────────────────────────────────┐
+│19:58:32 · GPU0 stopped throttling after 43s                                  │
+│19:58:46 · likely GPU0 sat idle 17s while python (pid 4521) stayed attached — │
+│19:59:23 ⚠ GPU0 began throttling (thermal) — clocks 2507→1759 MHz             │
+│19:59:32 · ollama (pid 7777) attached to GPU1, using 11.3 GiB                 │
+└──────────────────────────────────────────────────── ↑ +11 earlier · cursor ↓ ┘
+ REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub

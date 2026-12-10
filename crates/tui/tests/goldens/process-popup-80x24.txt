@@ -1,0 +1,25 @@
+# style-digest: 6ceeab9e33d9a26e
+  0  GeForce RTX 409…  │  1  Radeon RX 7900 …  │  2  Intel Arc A770 …
+┌ util 94% REPLAY ────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ · +3 cols ┐
+│100┌ python · pid 4521 · REPLAY ──────────────────────────────────────────┐   │
+│50 │GPU0 · compute · user — · container —                                 │iB │
+│   │command  python train.py --config configs/llama-7b.yaml               │B  │
+│ -5│started  — (not recorded)                                             │   │
+│thr│on GPU   first recorded 12:00:00 · seen for 8h (10s rollups)          │   │
+└ du│VRAM     at cursor 19.6 GiB · peak 22.8 GiB (observed)                │   │
+┌ vr│util     at cursor 96% · cpu at cursor 180% (100% = one core)         │   │
+│24G│host mem — (not recorded)                                             │   │
+│   │video    — (not recorded)                                             │   │
+│   │mem bw   — (not recorded)                                             │   │
+│0  │parent   — (not recorded)                                             │   │
+└───│VRAM     ▇▆▇▇▇▇▇▇▆▇▇▇▇▇▇▆▇▇▇▇▆▇▆▇▇▇▇▆▇▇▇▇▇▇▆ 0–24.0 GiB               │   │
+┌ po│util     ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇ 0–100%                   │   │
+│   │cpu      ▅▅▅▅▄▅▅▅▅▅▅▅▅▄▅▅▄▅▅▅▅▅▅▅▅▄▅▅▅▄▅▅▅▅▅ 0–400% (100% = one core) │   │
+└───│host mem — (not recorded)                                             │───┘
+┌ st│         last 8h observed                                             │───┐
+│19:│device energy while it ran: ~2501 Wh (shared with 1 other process)    │   │
+│19:│(from 10s power averages)                                             │ — │
+│19:│                                                                      │   │
+│19:└ Enter replay from first seen · Esc close ────────────────────────────┘   │
+└──────────────────────────────────────────────────── ↑ +11 earlier · cursor ↓ ┘
+ REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub
