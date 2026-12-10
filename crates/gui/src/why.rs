@@ -53,24 +53,19 @@ pub struct Why {
     pub onset_ms: Option<u64>,
 }
 
-/// The PCIe-link inference's load rule (same as `events.rs` `pcie_link_events`): ≥50%
-/// busy, unbroken, for a minute.
-/// The constants ARE the engine's (`core::session` re-exports them), so the pill can
-/// never apply a different rule than the event it summarizes.
-pub const PCIE_LOAD_PCT: f32 = session::PCIE_BUSY_UTIL_PCT;
-pub const PCIE_LOAD_MS: u64 = session::PCIE_DEGRADED_MIN_MS;
-/// VRAM-pressure rule (the engine's `vram_pressure` thresholds).
-pub const VRAM_FRAC: f64 = session::VRAM_PRESSURE_FRAC;
-pub const VRAM_SLOPE_PER_MIN: f64 = session::VRAM_MIN_SLOPE_BYTES_PER_MIN;
-
 /// [`assess_live`] with no event log (unit tests of the series-derived rules).
 #[cfg(test)]
 pub fn assess(d: &Device, cadence_ms: Option<u64>, interval_ms: u64, units: Units) -> Why {
     assess_live(d, &[], cadence_ms, interval_ms, units)
 }
 
-/// Assess one device. `events` is the session's event log; `cadence_ms` the observed
-/// frame cadence, `interval_ms` the configured one (their ratio is the idle backoff).
+/// Assess one device. `events` is the session's event log; `cadence_ms` the collector's
+/// cadence (the stream's announced one, else the observed one), `interval_ms` the
+/// configured one — judged by the shared `session::low_power_cadence`, as the TUI does.
+///
+/// The series-derived rules are the engine's own code (`session::PcieRun`,
+/// `session::VramTrend`), run over this window's series: the banner adds the onset and
+/// time-to-full, never a looser premise than the event it summarizes.
 ///
 /// The narrated inferences come from the SAME verdict the TUI's overview badge shows
 /// (`gpuviewer_core::session::why`: the engine narrated it for this device recently AND
@@ -191,8 +186,9 @@ pub fn assess_live<'e>(
     }
 
     // The shared verdict, judged at the sample's own time (never the wall clock: a
-    // replayed or frozen frame is judged as of when it was read). Low power is this
-    // view's own cadence rule below.
+    // replayed or frozen frame is judged as of when it was read). Low power is the
+    // shared `session::low_power_cadence` over the collector's cadence, as in the TUI.
+    let low_power = cadence_ms.is_some_and(|c| session::low_power_cadence(c, interval_ms));
     let shared = session::verdict(
         s,
         DeviceFacts {
@@ -202,7 +198,7 @@ pub fn assess_live<'e>(
         },
         events,
         s.ts_ms,
-        false,
+        low_power,
     )
     .map(|v| v.kind);
     if shared == Some(VerdictKind::HangSuspected) {
@@ -227,7 +223,8 @@ pub fn assess_live<'e>(
 
     if let (Some(gen), Some(max)) = (s.pcie_gen, d.info.pcie_max_gen) {
         if gen < max {
-            if let Some(since) = sustained_load_since(d, s.ts_ms) {
+            let run = session::PcieRun::over(&d.series, Some(max));
+            if let Some(since) = run.degraded_since(s.ts_ms) {
                 let width = s.pcie_width.map(|w| format!(" x{w}")).unwrap_or_default();
                 return Why {
                     kind: WhyKind::PcieBelowMax,
@@ -251,36 +248,31 @@ pub fn assess_live<'e>(
     }
 
     if let (Some(used), Some(total)) = (s.mem_used_bytes, d.mem_total) {
-        let frac = used as f64 / total.max(1) as f64;
-        if frac >= VRAM_FRAC {
-            if let Some(slope) = d
-                .vram_slope_per_min(180_000)
-                .filter(|&v| v >= VRAM_SLOPE_PER_MIN)
-            {
-                let eta_min = (total.saturating_sub(used)) as f64 / slope;
-                return Why {
-                    kind: WhyKind::VramPressure,
-                    level: Level::Warning,
-                    basis: Basis::Likely,
-                    headline: format!(
-                        "VRAM {:.0}% and climbing; likely full in about {}",
-                        frac * 100.0,
-                        fmt::dur((eta_min * 60_000.0) as u64)
-                    ),
-                    short: format!(
-                        "VRAM {:.0}% and climbing · likely full in ~{}",
-                        frac * 100.0,
-                        fmt::dur((eta_min * 60_000.0) as u64)
-                    ),
-                    detail: format!(
-                        "+{}/min over the last 3 minutes, extrapolated linearly — an \
-                         allocation pattern change would move this estimate.",
-                        units.bytes(slope as u64)
-                    ),
-                    chip: "LIKELY · linear extrapolation".into(),
-                    onset_ms: None,
-                };
-            }
+        if let Some(p) = d.vram_trend().pressure(used, total) {
+            let (frac, slope, eta_min) = (p.frac, p.slope_bytes_per_min, p.eta_min);
+            return Why {
+                kind: WhyKind::VramPressure,
+                level: Level::Warning,
+                basis: Basis::Likely,
+                headline: format!(
+                    "VRAM {:.0}% and climbing; likely full in about {}",
+                    frac * 100.0,
+                    fmt::dur((eta_min * 60_000.0) as u64)
+                ),
+                short: format!(
+                    "VRAM {:.0}% and climbing · likely full in ~{}",
+                    frac * 100.0,
+                    fmt::dur((eta_min * 60_000.0) as u64)
+                ),
+                detail: format!(
+                    "+{}/min over the last {}, extrapolated linearly — an \
+                     allocation pattern change would move this estimate.",
+                    units.bytes(slope as u64),
+                    fmt::dur((p.span_min * 60_000.0) as u64)
+                ),
+                chip: "LIKELY · linear extrapolation".into(),
+                onset_ms: None,
+            };
         }
     }
 
@@ -335,22 +327,19 @@ pub fn assess_live<'e>(
         _ => {}
     }
 
-    let idle = s.util_pct.is_some_and(|u| u < 5.0);
-    if let Some(c) = cadence_ms {
-        if idle && c * 2 >= interval_ms * 3 {
-            return Why {
-                kind: WhyKind::IdleBackoff,
-                level: Level::Info,
-                basis: Basis::Fact,
-                headline: format!("Idle — sampling every {} to save power", fmt::dur(c)),
-                short: format!("Idle · sampling every {}", fmt::dur(c)),
-                detail: "Every GPU has been idle for a minute, so the collector stretched its \
-                         cadence (polling keeps GPUs awake). Any activity snaps it back."
-                    .into(),
-                chip: "FACT · observed cadence".into(),
-                onset_ms: None,
-            };
-        }
+    if let (Some(VerdictKind::IdleBackoff), Some(c)) = (shared, cadence_ms) {
+        return Why {
+            kind: WhyKind::IdleBackoff,
+            level: Level::Info,
+            basis: Basis::Fact,
+            headline: format!("Idle — sampling every {} to save power", fmt::dur(c)),
+            short: format!("Idle · sampling every {}", fmt::dur(c)),
+            detail: "Every GPU has been idle for a minute, so the collector stretched its \
+                     cadence (polling keeps GPUs awake). Any activity snaps it back."
+                .into(),
+            chip: "FACT · observed cadence".into(),
+            onset_ms: None,
+        };
     }
 
     if s.throttle.is_none() {
@@ -387,19 +376,6 @@ fn capitalize(s: &str) -> String {
         Some(f) => f.to_uppercase().chain(c).collect(),
         None => String::new(),
     }
-}
-
-/// When the device has been ≥[`PCIE_LOAD_PCT`] busy without a break for at least
-/// [`PCIE_LOAD_MS`] up to `now`, the start of that run; else `None`.
-fn sustained_load_since(d: &Device, now: u64) -> Option<u64> {
-    let mut start = None;
-    for s in d.series.iter().rev() {
-        match s.util_pct {
-            Some(u) if u >= PCIE_LOAD_PCT => start = Some(s.ts_ms),
-            _ => break,
-        }
-    }
-    start.filter(|&t| now.saturating_sub(t) >= PCIE_LOAD_MS)
 }
 
 /// The short card badge for a verdict (`None` = nothing worth a badge). A throttle
@@ -524,6 +500,114 @@ mod tests {
             assess(&mk(62, 3.0).devices[0], Some(1000), 1000, Units::default()).kind,
             WhyKind::Clear
         );
+    }
+
+    /// Grading cycle 4 (A-checklist 13.1): the GUI re-derived the PCIe, VRAM and idle
+    /// rules from near-copies that had drifted from the engine (a 20 s VRAM span against
+    /// the engine's 60 s, no sharp-drop reset, a PCIe run that ignored the link
+    /// generation, a different cadence threshold). One series now goes through the event
+    /// engine and the TUI's verdict (`session::verdict` over the engine's narration, the
+    /// overview badge's path) and through the GUI's assessor with NO events — so the
+    /// GUI's own series rules are what answers — and both must name the same cause.
+    #[test]
+    fn one_series_gets_the_same_verdict_in_both_uis() {
+        use gpuviewer_core::events::EventEngine;
+        let total: u64 = 16 << 30;
+        let gib90 = (total as f64 * 0.90) as u64;
+        // (label, series, max PCIe gen, cadence, expected shared kind)
+        let pcie = |secs: u64, gen_at: Option<u64>| -> Vec<gpuviewer_core::DynamicSample> {
+            (0..=secs)
+                .map(|i| {
+                    let mut s = sample(i * 1000, 80.0, Some(false), 2000);
+                    s.pcie_gen = Some(if gen_at == Some(i) { 4 } else { 3 });
+                    s.pcie_width = Some(8);
+                    s
+                })
+                .collect()
+        };
+        let vram = |secs: u64, per_min: u64| -> Vec<gpuviewer_core::DynamicSample> {
+            (0..=secs)
+                .map(|i| {
+                    let mut s = sample(i * 1000, 80.0, Some(false), 2000);
+                    s.mem_used_bytes = Some(gib90 + i * per_min / 60);
+                    s
+                })
+                .collect()
+        };
+        let mut sawtooth = vram(70, 20 << 20);
+        sawtooth[50].mem_used_bytes = Some(gib90 - total / 10);
+        let cases: Vec<(
+            &str,
+            Vec<gpuviewer_core::DynamicSample>,
+            u64,
+            Option<VerdictKind>,
+        )> = vec![
+            (
+                "pcie held 61 s",
+                pcie(61, None),
+                1000,
+                Some(VerdictKind::PcieBelowMax),
+            ),
+            ("pcie held 59 s", pcie(59, None), 1000, None),
+            ("pcie broken by a Gen4 tick", pcie(61, Some(30)), 1000, None),
+            ("vram 20 MiB/min for 30 s", vram(30, 20 << 20), 1000, None),
+            (
+                "vram 20 MiB/min for 61 s",
+                vram(61, 20 << 20),
+                1000,
+                Some(VerdictKind::VramPressure),
+            ),
+            ("vram after a sharp drop", sawtooth, 1000, None),
+            (
+                "idle at 5 s cadence",
+                vec![sample(0, 1.0, Some(false), 210)],
+                5000,
+                Some(VerdictKind::IdleBackoff),
+            ),
+            (
+                "jittery 1 s cadence",
+                vec![sample(0, 1.0, Some(false), 210)],
+                1003,
+                None,
+            ),
+        ];
+        for (label, series, cadence, want) in cases {
+            // The engine (what the TUI narrates), then the TUI's badge verdict.
+            let id = gpuviewer_core::DeviceId("gpu0".into());
+            let mut engine = EventEngine::new();
+            engine.register_pcie_max(id.clone(), Some(4), Some(16));
+            let mut events = Vec::new();
+            for s in &series {
+                events.extend(engine.observe(&id, s, Some(&[]), Some(total), None));
+            }
+            let last = series.last().unwrap();
+            let tui = session::verdict(
+                last,
+                DeviceFacts {
+                    id: &id,
+                    pcie_max_gen: Some(4),
+                    mem_total_bytes: Some(total),
+                },
+                &events,
+                last.ts_ms,
+                session::low_power_cadence(cadence, 1000),
+            )
+            .map(|v| v.kind);
+            assert_eq!(tui, want, "{label}: the TUI's verdict");
+            // The GUI over the same series, without the engine's events.
+            let mut m = model_with(series.clone());
+            m.devices[0].mem_total = Some(total);
+            m.devices[0].info.pcie_max_gen = Some(4);
+            let gui = assess(&m.devices[0], Some(cadence), 1000, Units::default()).kind;
+            let gui = match gui {
+                WhyKind::PcieBelowMax => Some(VerdictKind::PcieBelowMax),
+                WhyKind::VramPressure => Some(VerdictKind::VramPressure),
+                WhyKind::IdleBackoff => Some(VerdictKind::IdleBackoff),
+                WhyKind::Clear | WhyKind::Unobservable => None,
+                other => panic!("{label}: unexpected {other:?}"),
+            };
+            assert_eq!(gui, want, "{label}: the GUI's banner");
+        }
     }
 
     #[test]

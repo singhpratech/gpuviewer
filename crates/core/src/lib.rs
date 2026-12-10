@@ -61,6 +61,8 @@ pub mod readings;
 pub mod redact;
 pub mod session;
 pub mod text;
+/// The NDJSON v1 stream decoded into the model types (the desktop GUI's reader).
+pub mod wire;
 // Deliberately no target_os fence (unlike the design §9 sketch): the module's
 // counter-instance grammar and aggregation math are pure and their unit tests must run
 // on every OS (design §10 — CI has no GPUs); everything that touches a Windows API is

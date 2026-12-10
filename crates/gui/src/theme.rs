@@ -12,14 +12,8 @@ const fn hex(rgb: u32) -> Color {
     )
 }
 
-/// User preference (Settings → Theme). `Auto` follows the OS color scheme.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ThemePref {
-    #[default]
-    Auto,
-    Dark,
-    Light,
-}
+/// User preference (Settings → Theme); defined with the settings model.
+pub use gpuviewer_ipc::gui_settings::ThemePref;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pal {

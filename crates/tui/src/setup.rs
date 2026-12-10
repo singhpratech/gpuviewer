@@ -10,7 +10,7 @@
 //! is noise), and the screen says so beside each such column. The process name is the
 //! row's identity: it can be moved, never hidden. At least one chart panel stays on.
 
-use crate::app::ChartPanel;
+use crate::prefs::ChartPanel;
 
 /// A process-table column the user can show, hide and move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

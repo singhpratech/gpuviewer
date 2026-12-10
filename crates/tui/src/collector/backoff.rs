@@ -120,9 +120,12 @@ pub(super) const BLIP_BUDGET: u32 = 3;
 /// Consecutive all-idle ticks before the cadence stretches.
 pub const BACKOFF_AFTER_IDLE_TICKS: u32 = 60;
 
-/// Idle cadence is this multiple of the configured interval, capped at [`BACKOFF_CAP`].
-pub(super) const BACKOFF_MULTIPLIER: u32 = 5;
-pub(super) const BACKOFF_CAP: Duration = Duration::from_secs(10);
+/// Idle cadence is this multiple of the configured interval, capped at [`BACKOFF_CAP`]
+/// (`gpuviewer_core::session`: the GUI's "idle, low-power cadence" banner judges the
+/// announced cadence against the same numbers).
+pub(super) const BACKOFF_MULTIPLIER: u32 = gpuviewer_core::session::BACKOFF_MULTIPLIER as u32;
+pub(super) const BACKOFF_CAP: Duration =
+    Duration::from_millis(gpuviewer_core::session::BACKOFF_CAP_MS);
 
 /// The effective sleep for the next loop iteration given how many consecutive all-idle ticks
 /// have elapsed. A non-idle tick resets `idle_streak` to 0 ([`Backoff::observe`]'s job, which
@@ -134,9 +137,16 @@ pub(super) const BACKOFF_CAP: Duration = Duration::from_secs(10);
 /// fast 1 Hz cadence is pure harm: it prevents the deep sleep states it is trying to observe.
 /// Stretching to 5× (≤10s) once a GPU has sat idle a full minute lets it sleep while still
 /// catching a wake-up within one stretched tick.
+///
+/// Never FASTER than the configured interval: past the cap (`--interval 20000`) the
+/// "stretch" used to be `min(5×, 10 s)` = 10 s, so an idle machine was polled twice as
+/// often as asked (`session::backoff_cadence_ms` is the same rule, in ms).
 pub fn effective_interval(interval: Duration, idle_streak: u32) -> Duration {
     if idle_streak >= BACKOFF_AFTER_IDLE_TICKS {
-        (interval * BACKOFF_MULTIPLIER).min(BACKOFF_CAP)
+        interval
+            .saturating_mul(BACKOFF_MULTIPLIER)
+            .min(BACKOFF_CAP)
+            .max(interval)
     } else {
         interval
     }

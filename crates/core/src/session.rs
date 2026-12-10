@@ -18,10 +18,15 @@ use std::collections::BTreeSet;
 use crate::model::{DynamicSample, ThrottleReasons};
 
 pub mod ledger;
+pub mod premise;
 pub mod why;
 pub use ledger::{
     same_identity, DevKey, ExitedRecord, Ledger, LivenessProbe, ProcKey, ProcRecord, SentSignal,
     EXITED_DETAIL_KEEP_MS, SERIES_FULL_PROCS, SIGNALS_KEPT,
+};
+pub use premise::{
+    backoff_cadence_ms, low_power_cadence, PcieRun, PcieStep, VramPressure, VramTrend,
+    BACKOFF_CAP_MS, BACKOFF_MULTIPLIER,
 };
 pub use why::{verdict, DeviceFacts, Verdict, VerdictKind, WHY_EVENT_WINDOW_MS};
 

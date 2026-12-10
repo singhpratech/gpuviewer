@@ -12,7 +12,8 @@
 # fuzz/artifacts/<target>/ and fails the run; reproduce with
 #   cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<crash-file>
 # then add a regression test in the crate that owns the parser (the in-tree `mod fuzz`
-# suites or the crate's tests/) before fixing it.
+# suites or the crate's tests/) before fixing it, and commit the input under
+# fuzz/regressions/<target>/ — every run replays those (a harness bug's input too).
 set -euo pipefail
 
 secs="${1:-20}"
@@ -54,7 +55,11 @@ for t in "${targets[@]}"; do
   mkdir -p "corpus/$t" "artifacts/$t"
   b="$(budget "$t")"
   echo "=== $t (${b}s)"
-  if ! cargo +nightly fuzz run -O "$t" "corpus/$t" -- \
+  # Committed regression inputs (fuzz/regressions/<target>/: every past crash) are
+  # replayed first on every run; new units still land in corpus/<target>/ only.
+  dirs=("corpus/$t")
+  [ -d "regressions/$t" ] && dirs+=("regressions/$t")
+  if ! cargo +nightly fuzz run -O "$t" "${dirs[@]}" -- \
       -max_total_time="$b" -max_len="$(max_len "$t")" -rss_limit_mb=4096 \
       -timeout=10 -print_final_stats=1 >"$log" 2>&1; then
     failed+=("$t")
@@ -73,6 +78,16 @@ for t in "${targets[@]}"; do
   if compgen -G "artifacts/$t/*" >/dev/null; then
     failed+=("$t")
   fi
+done
+
+# Scratch dirs the targets made (`gpv-fuzz-<pid>` in the temp dir, `gpv-fuzz-rows-<pid>`
+# on /dev/shm): each target reaps dead ones at start, which leaves the LAST run's
+# behind — reap them here too, so a finished run leaves nothing in RAM-backed tmpfs.
+for d in /dev/shm/gpv-fuzz-rows-* "${TMPDIR:-/tmp}"/gpv-fuzz-*; do
+  [ -d "$d" ] || continue
+  pid="${d##*-}"
+  case "$pid" in '' | *[!0-9]*) continue ;; esac
+  [ -d "/proc/$pid" ] || rm -rf -- "$d"
 done
 
 if [ ${#failed[@]} -gt 0 ]; then

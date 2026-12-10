@@ -20,37 +20,13 @@ pub(super) fn vram_pressure_events(
         return;
     }
 
-    // A sharp drop (process exit, allocator reset) invalidates the trend: an endpoint
-    // slope over a window straddling the old peak would understate the *current* climb
-    // rate — wrong in the dangerous direction. Restart the window instead.
-    if let Some(&(_, last_used)) = st.vram_window.back() {
-        if last_used.saturating_sub(used) > total / 20 {
-            st.vram_window.clear();
-        }
-    }
-
-    st.vram_window.push_back((sample.ts_ms, used));
-    while let Some(&(t0, _)) = st.vram_window.front() {
-        if sample.ts_ms.saturating_sub(t0) > VRAM_WINDOW_MS {
-            st.vram_window.pop_front();
-        } else {
-            break;
-        }
-    }
-
-    let frac = used as f64 / total as f64;
-    if frac < VRAM_PRESSURE_FRAC {
+    // The trend window (sharp-drop restart, 180 s trim) and the pressure premise are
+    // `session::VramTrend` — the same code the GUI's banner runs over its series.
+    st.vram.observe(sample.ts_ms, used, total);
+    let Some(p) = st.vram.pressure(used, total) else {
         return;
-    }
-    let (&(t0, b0), &(t1, b1)) = match (st.vram_window.front(), st.vram_window.back()) {
-        (Some(a), Some(b)) if t_span(a, b) >= VRAM_MIN_SPAN_MS => (a, b),
-        _ => return,
     };
-    let span_min = (t1 - t0) as f64 / 60_000.0;
-    let slope_per_min = (b1 as f64 - b0 as f64) / span_min;
-    if slope_per_min < VRAM_MIN_SLOPE_BYTES_PER_MIN {
-        return;
-    }
+    let (frac, slope_per_min, span_min) = (p.frac, p.slope_bytes_per_min, p.span_min);
     if let Some(last) = st.last_pressure_evt {
         if sample.ts_ms.saturating_sub(last) < VRAM_COOLDOWN_MS {
             return;
@@ -58,8 +34,7 @@ pub(super) fn vram_pressure_events(
     }
     st.last_pressure_evt = Some(sample.ts_ms);
 
-    let headroom = total.saturating_sub(used) as f64;
-    let eta_min = headroom / slope_per_min;
+    let eta_min = p.eta_min;
     // Only name a "largest holder" when at least one process has a *known* size —
     // with mem_bytes all-None (WSL2, unprivileged fdinfo) max_by_key would crown an
     // arbitrary process on zero evidence.

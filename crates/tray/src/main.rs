@@ -37,13 +37,18 @@ mod manual;
 #[cfg(any(windows, target_os = "macos"))]
 mod native;
 mod opts;
+#[cfg(test)]
+mod scale_frame;
 #[cfg(target_os = "linux")]
 mod sni;
-mod status;
 mod supervisor;
 mod terminal;
 
 use std::process::ExitCode;
+
+/// The child's NDJSON folded into the tray status (a library module so the cargo-fuzz
+/// `ndjson_frame` target calls the same code).
+use gpuviewer_ipc::status;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -146,11 +151,7 @@ fn main() -> ExitCode {
                 }
             }
             let on = autostart::is_enabled();
-            print_stdout(if on {
-                "autostart: on"
-            } else {
-                "autostart: off"
-            });
+            print_stdout(gpuviewer_ipc::autostart_answer(on));
             return ExitCode::SUCCESS;
         }
         Ok(opts::Parsed::Help) => {

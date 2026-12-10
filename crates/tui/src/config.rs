@@ -25,7 +25,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::app::{ChartPanel, ChartStyle, StoryFilter};
+use crate::prefs::{ChartPanel, ChartStyle, StoryFilter};
 use crate::setup::{parse_columns, parse_panels, ProcCol};
 
 pub use gpuviewer_ipc::config::{config_dir_from, CONFIG_FILE};

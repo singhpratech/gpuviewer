@@ -74,15 +74,9 @@ pub struct Hub {
     state: Mutex<State>,
 }
 
-/// What a line from the child is, as far as forwarding cares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Frame,
-    /// Any other NDJSON v1 line (events, future types — forwarded unchanged).
-    Other,
-    /// Not an NDJSON v1 line (junk, a partial write): never forwarded.
-    NotV1,
-}
+/// What a line from the child is, as far as forwarding cares (defined beside the fold
+/// that classifies it, in `gpuviewer_ipc::status`).
+pub use gpuviewer_ipc::status::Kind;
 
 /// The handshake each subscriber reads first. Additive under the v1 rules: a new
 /// `"type"` that generic consumers must ignore. `db` is the explicit `--db` the

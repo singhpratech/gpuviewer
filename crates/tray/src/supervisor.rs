@@ -849,7 +849,7 @@ while :; do sleep 0.05; done
         let _serial = serial();
         let dir = scratch("sup-scale");
         std::fs::create_dir_all(&dir).unwrap();
-        let big = crate::status::tests::documented_scale_frame(16, 5_000, 2);
+        let big = crate::scale_frame::documented_scale_frame(16, 5_000, 2);
         let path = dir.join("frame.ndjson");
         std::fs::write(&path, format!("{big}\n")).unwrap();
         let bin = fake_gpuviewer(

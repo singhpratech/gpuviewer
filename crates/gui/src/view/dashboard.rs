@@ -167,7 +167,9 @@ pub fn live(app: &App) -> Dash {
     let pal = app.pal();
     let units = app.settings.units;
     let m = &app.model;
-    let cadence = m.cadence_ms();
+    // The collector's own announced sleep when the stream carries it (exact), else the
+    // observed frame cadence (an older binary).
+    let cadence = m.announced_cadence_ms.or_else(|| m.cadence_ms());
     let interval = app.interval_ms();
     let cards: Vec<Card> = m
         .devices

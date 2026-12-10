@@ -351,6 +351,19 @@ fn every_redaction_pattern_is_documented_in_the_guide() {
             missing.push(format!("secret segment {seg}"));
         }
     }
+    for opt in SECRET_OPTIONS {
+        if !named(opt) {
+            missing.push(format!("secret option {opt}"));
+        }
+    }
+    for (shape, what) in [
+        ("location=rtmp://", "a stream URL as a name=value value"),
+        ("|[f=flv]rtmp://", "the tee muxer's outputs"),
+    ] {
+        if !guide.contains(shape) {
+            missing.push(what.into());
+        }
+    }
     for scheme in STREAM_SCHEMES.iter().chain(STREAM_KEY_PARAMS) {
         if !named(scheme) {
             missing.push(format!("stream scheme/param {scheme}"));
@@ -410,6 +423,60 @@ fn streaming_keys_are_redacted() {
         (
             "wget https://example.com/models/llama.bin",
             "wget https://example.com/models/llama.bin",
+        ),
+        // Grading cycle 1 (0.3 A-checklist 14.1): a stream URL that is the VALUE of a
+        // `name=value` word was never parsed as a URL — GStreamer's sinks, `--output=`.
+        (
+            "gst-launch-1.0 videotestsrc ! x264enc ! flvmux ! rtmpsink location=rtmp://a.rtmp.youtube.com/live2/LEAKKEY1",
+            "gst-launch-1.0 videotestsrc ! x264enc ! flvmux ! rtmpsink location=rtmp://a.rtmp.youtube.com/live2/***",
+        ),
+        (
+            "gst-launch-1.0 flvmux ! rtmp2sink location=rtmps://ingest.example/app/LEAKKEY2",
+            "gst-launch-1.0 flvmux ! rtmp2sink location=rtmps://ingest.example/app/***",
+        ),
+        (
+            "gst-launch-1.0 mpegtsmux ! srtsink uri=srt://h:9000?streamid=LEAKKEY3&latency=200",
+            "gst-launch-1.0 mpegtsmux ! srtsink uri=srt://h:9000?streamid=***&latency=200",
+        ),
+        (
+            "obs-cli --output=rtmp://h/live/LEAKKEY4",
+            "obs-cli --output=rtmp://h/live/***",
+        ),
+        // ffmpeg's tee muxer, the standard multistream form: EVERY output's key goes.
+        (
+            "ffmpeg -f tee rtmp://h/live/LEAKKEY5|rtmp://h2/app/LEAKKEY6",
+            "ffmpeg -f tee rtmp://h/live/***|rtmp://h2/app/***",
+        ),
+        (
+            "ffmpeg -f tee [f=flv]rtmp://host/live/LEAKKEY7|[f=flv:onfail=ignore]rtmp://h2/app/LEAKKEY8",
+            "ffmpeg -f tee [f=flv]rtmp://host/live/***|[f=flv:onfail=ignore]rtmp://h2/app/***",
+        ),
+        (
+            "ffmpeg -f tee [f=mpegts]srt://h:9000?streamid=LEAKKEY9|[f=flv]rtmps://h2/app/LEAKKEYA",
+            "ffmpeg -f tee [f=mpegts]srt://h:9000?streamid=***|[f=flv]rtmps://h2/app/***",
+        ),
+        // ffmpeg's RTMP options that carry the key outside the URL.
+        (
+            "ffmpeg -f flv -rtmp_playpath LEAKKEYB rtmp://h/live",
+            "ffmpeg -f flv -rtmp_playpath *** rtmp://h/live",
+        ),
+        (
+            "ffmpeg -f flv -rtmp_conn S:LEAKKEYC rtmp://h/live",
+            "ffmpeg -f flv -rtmp_conn *** rtmp://h/live",
+        ),
+        (
+            "ffmpeg -f mpegts -streamid LEAKKEYD srt://h:9000",
+            "ffmpeg -f mpegts -streamid *** srt://h:9000",
+        ),
+        // A `|` that is not a tee separator stays inside its URL, query rules intact.
+        (
+            "curl https://h/x?a=1|b&token=LEAKTOKEN",
+            "curl https://h/x?a=1|b&token=***",
+        ),
+        // Readability: a `name=value` URL with no key in it is left as written.
+        (
+            "gst-launch-1.0 rtmpsrc location=rtmp://localhost/live ! fakesink",
+            "gst-launch-1.0 rtmpsrc location=rtmp://localhost/live ! fakesink",
         ),
     ] {
         let got = parse_cmdline(raw.replace(' ', "\0").as_bytes()).unwrap();

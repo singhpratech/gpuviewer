@@ -54,6 +54,25 @@ jobs:
       # All tests run against the mock backend — no GPU needed (the GPU-less runners
       # exercise the absence-is-normal paths for free).
       - run: cargo test --workspace
+        env:
+          # GUI golden hashes are per OS + arch; on CI a pair with none FAILS unless it
+          # is listed here (crates/gui/src/goldens.rs). These two still await their first
+          # recording — the step below prints them; commit them and empty this list.
+          GPV_GUI_GOLDENS_PENDING: windows-x86_64,macos-aarch64
+
+      # Records this leg's GUI golden hashes (tiny-skia, the same TZ=UTC child) and
+      # prints them, so a pending platform's files can be committed from the log:
+      # `crates/gui/tests/goldens/<screen>-<os>-<arch>-tiny-skia.sha256` = the hex shown.
+      - if: runner.os != 'Linux'
+        name: Record GUI golden hashes (pending platforms)
+        shell: bash
+        run: |
+          set -euo pipefail
+          UPDATE_GOLDENS=1 cargo test -p gpuviewer-gui --bin gpuviewer-gui -- --exact goldens::gui_goldens_match
+          for f in crates/gui/tests/goldens/*-tiny-skia.sha256; do
+            case "$f" in *-linux-*) continue ;; esac
+            echo "$(basename "$f") $(cat "$f")"
+          done
 
       # The scale harness (16 GPUs × 5,000 processes, recording on): every collection tick
       # must fit the 1 s interval and RSS must stay flat past the 10-minute windows. Its
@@ -124,6 +143,17 @@ jobs:
       # Windows 274, macOS 275 = Linux 290 minus 15 Linux-only tests: pidfd signalling,
       # sysfs capture, XDG paths, the Wayland/X11 probe, /proc CPU) — lowered to the real
       # counts for that recorded reason. Windows core lib raised to its real 205.
+      # Cycle-4 engineering (13.4 parsers into libraries — tests MOVED, not dropped):
+      # the tray's 20 NDJSON status tests went to gpuviewer-ipc with `status` (tray
+      # 84/68/84 → 64/48/64); the GUI's 4 settings-file tests to ipc `gui_settings` and
+      # its 5 wire tests to core `wire`, its autostart parse test to ipc (−1), plus the
+      # lane-pill, one-verdict-in-both-UIs, golden-pending and live-hostile tests (+4)
+      # (194/180/192 → 188/174/186); the TUI's config/setup/timespec/doctor_parse tests
+      # (24 on Linux, 23 elsewhere: one config test is Linux-only) to the new
+      # `gpuviewer-tui --lib` row, +1 backoff test in the bin (290/274/275 → 267/252/253).
+      # Raised: core +8 (wire 5, session::premise 3), history +2 (retention knob), ipc
+      # +26 (status 20, gui_settings 4, autostart answer, note names). All moved tests
+      # are ungated, so each OS moves by the same count (enumerated on Linux).
       - name: Test-count floors (every target, every OS)
         shell: bash
         run: |
@@ -149,22 +179,23 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 303   205  181  -p gpuviewer-core --lib
+          floor 311   213  189  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
-          floor  63    60   63  -p gpuviewer-history --lib
+          floor  65    62   65  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
-          floor 290   274  275  -p gpuviewer-tui --bin gpuviewer
+          floor  24    23   23  -p gpuviewer-tui --lib
+          floor 267   252  253  -p gpuviewer-tui --bin gpuviewer
           floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
           floor  28    23   25  -p gpuviewer-tui --test launch_artifacts
           floor  33    22   32  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
           floor   3     3    3  -p gpuviewer-tui --test code_quality
-          floor  21    15   21  -p gpuviewer-ipc
-          floor  84    68   84  -p gpuviewer-tray
-          floor 194   180  192  -p gpuviewer-gui --bin gpuviewer-gui
+          floor  47    41   47  -p gpuviewer-ipc
+          floor  64    48   64  -p gpuviewer-tray
+          floor 188   174  186  -p gpuviewer-gui --bin gpuviewer-gui
           floor   3     -    -  -p gpuviewer-gui --test no_display
 
       # The Homebrew tap's bump script (staged in packaging/homebrew-tap until the owner
@@ -265,10 +296,12 @@ jobs:
       - run: cargo check --workspace --all-targets --locked
 
   # Coverage-guided fuzzing gates every pull request and push to main, not only the
-  # nightly run: every cargo-fuzz
-  # target (fuzz/fuzz_targets, 17) for 4 s each from the generated seed corpora — about a
-  # minute of libFuzzer, enough to catch a parser that now panics on its own seeds or on
-  # the first mutations. The long run (20 s/target) stays in deep-checks.yml.
+  # nightly run: every cargo-fuzz target (fuzz/fuzz_targets, 20) from the generated seed
+  # corpora plus the committed crash regressions (fuzz/regressions/<target>/) — 4 s each,
+  # and the three deep targets (gpvr, gpvr_rows, proc_meta) 8× that (32 s), each of which
+  # must ALSO report new coverage or the run fails. 17 × 4 s + 3 × 32 s ≈ 2.7 min of
+  # libFuzzer: enough to catch a parser that now panics on its own seeds or on the first
+  # mutations. The long run (20 s/target, deep 160 s) stays in deep-checks.yml.
   fuzz-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -293,16 +326,14 @@ jobs:
       - run: fuzz/run-all.sh 4
 
   # Miri on every pull request and push to main over the pure parsers (the same selection deep-checks ran nightly,
-  # plus redaction, the PCIe cadence rule, terminal sanitizing, and the parsers that live
-  # in the tray/TUI binaries: NDJSON status folding, config.toml and the time specs).
+  # plus redaction, the PCIe cadence rule, terminal sanitizing, the NDJSON decoder, the
+  # tray's status folding and the GUI settings file (both in gpuviewer-ipc), config.toml,
+  # the time specs and the doctor's OS-version readers (the gpuviewer_tui library)).
   # FFI-backed tests cannot run under Miri — see docs/architecture.md "Deep checks".
-  # NOT the GUI's wire decoder or settings file: the gpuviewer-gui test binary cannot
-  # start under Miri at all — tiny-xlib (in iced's winit graph) runs a `ctor` at load
-  # that dlopen()s libX11, which Miri does not support (checked 2026-12-10:
-  # `cargo +nightly miri test -p gpuviewer-gui --bin gpuviewer-gui -- wire::` aborts with
-  # "can't call foreign function `dlopen`" before any test runs). Those two parsers are
-  # covered by their fixed-seed fuzz tests and the `ndjson_frame`/`gui_settings`
-  # cargo-fuzz targets instead.
+  # The gpuviewer-gui test binary itself cannot start under Miri (tiny-xlib, in iced's
+  # winit graph, runs a `ctor` at load that dlopen()s libX11 — "can't call foreign
+  # function `dlopen`", checked 2026-12-10), which is why its parsers moved to libraries:
+  # the wire decoder is `gpuviewer_core::wire`, the settings file `gpuviewer_ipc::gui_settings`.
   miri:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -320,13 +351,11 @@ jobs:
           cargo +nightly miri test -p gpuviewer-core --lib --no-default-features --features wddm --
           proc_meta::tests host::tests kmsg::tests amd::tests intel::tests apple::tests wddm::
           absence:: model:: redact::tests::real_world redact::tests::setproctitle
-          redact::tests::argv0 options:: text::tests::escapes
-      - name: Miri — ipc handshake
-        run: "cargo +nightly miri test -p gpuviewer-ipc --lib -- hello"
-      - name: Miri — tray NDJSON folding
-        run: "cargo +nightly miri test -p gpuviewer-tray --bin gpuviewer-tray -- status::"
-      - name: Miri — TUI config.toml and time specs
-        run: "cargo +nightly miri test -p gpuviewer-tui --bin gpuviewer -- config::tests timespec::"
+          redact::tests::argv0 options:: text::tests::escapes wire::
+      - name: Miri — ipc handshake, tray NDJSON folding, GUI settings
+        run: "cargo +nightly miri test -p gpuviewer-ipc --lib -- hello status:: gui_settings::"
+      - name: Miri — TUI config.toml, time specs, doctor OS-version readers
+        run: "cargo +nightly miri test -p gpuviewer-tui --lib -- config::tests timespec:: doctor_parse::"
 
   # ThreadSanitizer over the two concurrent pieces: the history writer thread
   # (BackgroundRecorder: bounded queue, shedding, sync/drop grace) and the tray's

@@ -119,7 +119,11 @@ pub(crate) fn live_badge(shared: &Shared, i: usize, now_ms: u64) -> Option<WhyBa
         // Frozen data explains nothing about the present.
         return None;
     }
-    let low_power = shared.effective_interval_ms.load(Ordering::Relaxed) > shared.interval_ms;
+    // The shared rule (`session::low_power_cadence`) the GUI's banner applies too.
+    let low_power = gpuviewer_core::session::low_power_cadence(
+        shared.effective_interval_ms.load(Ordering::Relaxed),
+        shared.interval_ms,
+    );
     why_badge(
         shared.latest.get(i).and_then(Option::as_ref),
         info,

@@ -168,8 +168,10 @@ there is missing here):
 
 - **Secret-named flags and variables.** The value of a flag or `KEY=value` whose name
   contains token/secret/pass/pwd/key/auth/credential/private/bearer/cookie/session/
-  signature/cert/jwt, or has a `sig`/`pw`/`pat`/`sas`/`otp`/`pin` segment
-  (`--hf-token=…`, `--password …`, `GITHUB_PAT=…`), including `Name: value` header words.
+  signature/cert/jwt, or has a `sig`/`pw`/`pat`/`sas`/`otp`/`pin`/`playpath`/`streamid`
+  segment (`--hf-token=…`, `--password …`, `GITHUB_PAT=…`, ffmpeg's `-rtmp_playpath …`
+  and `-streamid …`), or is ffmpeg's `rtmp_conn` (`-rtmp_conn S:…`), including
+  `Name: value` header words.
 - **Secret-named positional words.** The word after `token`, `secret`, `password`,
   `apikey`, `key` and similar names (`aws configure set aws_secret_access_key X`,
   `gh secret set TOKEN X`).
@@ -182,7 +184,11 @@ there is missing here):
   `rtmp`, `rtmps`, `rtmpe`, `rtmpt`, `rtmpte` and `rtmpts` URLs
   (`ffmpeg … -f flv rtmp://a.rtmp.youtube.com/live2/***`; an application name alone,
   `rtmp://host/live`, stays), the `streamid` (and any secret-named) query value of `srt`
-  and `rist` URLs, and bare Twitch keys (`live_` + channel id + key → `live_***`).
+  and `rist` URLs, and bare Twitch keys (`live_` + channel id + key → `live_***`). A URL
+  is found wherever it sits in a word: as the value of a `name=value` word (GStreamer's
+  `rtmpsink location=rtmp://…/***`, `srtsink uri=srt://…?streamid=***`,
+  `--output=rtmp://…/***`), and in every output of ffmpeg's tee muxer
+  (`rtmp://a/live/***|[f=flv]rtmp://b/app/***`).
 - **Tool password flags.** `-p` of `mysql`, `mysqldump`, `mysqladmin`, `mysqlimport`,
   `mysqlshow`, `mariadb`, `mariadb-dump` and `sshpass` (attached too: `-pHUNTER2`);
   `-a` of `redis-cli`/`valkey-cli`; `-U user%pw` of `smbclient`; `curl -u`/`-U`/`--user`/

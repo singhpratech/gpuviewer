@@ -31,7 +31,8 @@ mod theme;
 mod trayctl;
 mod view;
 mod why;
-mod wire;
+/// The NDJSON v1 decoder (in core, so the cargo-fuzz `ndjson_frame` target runs it).
+use gpuviewer_core::wire;
 
 #[cfg(test)]
 mod glyphs;

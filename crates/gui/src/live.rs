@@ -78,20 +78,18 @@ impl Device {
         self.series.iter().filter(move |s| s.ts_ms >= from_ms)
     }
 
-    /// VRAM growth over the last `window_ms`, bytes per minute (`None` without two
-    /// readings far enough apart).
-    pub fn vram_slope_per_min(&self, window_ms: u64) -> Option<f64> {
-        let last = self.series.back()?;
-        let (t1, m1) = (last.ts_ms, last.mem_used_bytes?);
-        let first = self
-            .series
-            .iter()
-            .find(|s| s.ts_ms.saturating_add(window_ms) >= t1 && s.mem_used_bytes.is_some())?;
-        let (t0, m0) = (first.ts_ms, first.mem_used_bytes?);
-        if t1.saturating_sub(t0) < 20_000 {
-            return None;
-        }
-        Some((m1 as f64 - m0 as f64) / ((t1 - t0) as f64 / 60_000.0))
+    /// The VRAM trend over this device's series: `gpuviewer_core::session::VramTrend`,
+    /// the event engine's own window (180 s, restarted by a sharp drop), so the banner's
+    /// "climbing" and the engine's `vram_pressure` can never disagree about the slope.
+    pub fn vram_trend(&self) -> gpuviewer_core::session::VramTrend {
+        // An unknown total never restarts the window on a drop (no 5% to measure).
+        gpuviewer_core::session::VramTrend::over(&self.series, self.mem_total.unwrap_or(u64::MAX))
+    }
+
+    /// VRAM growth across [`Self::vram_trend`], bytes per minute (`None` until it spans
+    /// the engine's minimum of a minute).
+    pub fn vram_slope_per_min(&self) -> Option<f64> {
+        self.vram_trend().slope_per_min().map(|(slope, _)| slope)
     }
 
     fn fold_sample(&mut self, s: DynamicSample) {
@@ -468,8 +466,8 @@ pub(crate) mod tests {
             e.fold_frame(frame(t, Some(s), None));
         }
         assert_eq!(e.stale_for(u64::MAX, 1000), None);
-        let _ = e.devices[0].vram_slope_per_min(60_000);
-        let _ = e.devices[0].vram_slope_per_min(u64::MAX);
+        let _ = e.devices[0].vram_slope_per_min();
+        let _ = e.devices[0].vram_slope_per_min();
     }
 
     #[test]
@@ -524,7 +522,83 @@ pub(crate) mod tests {
             s.mem_used_bytes = Some((1 << 30) + i * 1024 * 1024);
             m.fold_frame(frame(i * 1000, Some(s), None));
         }
-        let slope = m.devices[0].vram_slope_per_min(60_000).unwrap();
+        let slope = m.devices[0].vram_slope_per_min().unwrap();
         assert!((slope - 60.0 * 1024.0 * 1024.0).abs() < 1.0, "{slope}");
+    }
+
+    /// Break-it: mutated/garbage stdout lines through the decoder (`gpuviewer_core::wire`,
+    /// whose own tests check the router) and INTO the live model — stamps at the u64
+    /// edges, wrong types, truncation. Never panics.
+    #[test]
+    fn hostile_lines_never_panic_the_live_model() {
+        use crate::wire::{parse_line, Line};
+        let base = concat!(
+            r#"{"v":1,"type":"frame","ts_ms":1780000000000,"devices":[{"id":"0000:01:00.0","#,
+            r#""name":"GPU","mem_total_bytes":25769803776,"sample":{"ts_ms":1780000000000,"#,
+            r#""util_pct":97.2,"mem_used_bytes":21354232313,"power_mw":400176,"temp_c":74.1,"#,
+            r#""throttle":{"thermal":true,"power_cap":false,"hw_slowdown":false,"#,
+            r#""sync_boost":false,"other":false},"pcie_gen":4,"pcie_width":16},"#,
+            r#""processes":[{"pid":4521,"name":"python","kind":"compute","mem_bytes":null,"#,
+            r#""util_pct":96.0,"start_ms":1779999000000}],"info":{"vendor":"nvidia"}},"#,
+            r#"{"id":"b","name":"n","sample":null,"processes":null}],"#,
+            r#""host":{"ts_ms":1,"cpu_pct":null,"mem_used_bytes":5,"mem_total_bytes":10}}"#
+        );
+        let tokens = [
+            "null",
+            "-1",
+            "0",
+            "18446744073709551615",
+            "1e400",
+            "\"日本🙂\"",
+            "{}",
+            "[]",
+            "\"",
+            ",",
+            "}",
+        ];
+        let mut x: u64 = 0x91E;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut m = LiveModel::default();
+        let mut decoded = 0;
+        for _ in 0..20_000 {
+            let mut t: Vec<char> = base.chars().collect();
+            for _ in 0..=(next() % 4) {
+                let at = (next() as usize) % t.len().max(1);
+                match next() % 4 {
+                    0 if !t.is_empty() => {
+                        t.remove(at);
+                    }
+                    1 => t.truncate(at),
+                    _ => {
+                        for (k, c) in tokens[(next() as usize) % tokens.len()].chars().enumerate() {
+                            t.insert(at.min(t.len()) + k, c);
+                        }
+                    }
+                }
+            }
+            match parse_line(&t.into_iter().collect::<String>()) {
+                Line::Frame(f) => {
+                    decoded += 1;
+                    m.fold_frame(*f)
+                }
+                Line::Event(e) => m.fold_event(*e),
+                Line::Ignored => {}
+            }
+            let now = next();
+            let _ = m.stale_for(now, 1000);
+            let _ = m.cadence_ms();
+            for d in &m.devices {
+                let _ = d.vram_slope_per_min();
+            }
+        }
+        assert!(
+            decoded > 100,
+            "the mutations must still reach the model ({decoded})"
+        );
     }
 }

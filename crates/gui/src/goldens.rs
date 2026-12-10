@@ -23,6 +23,12 @@
 //! hashes yet (or a machine whose local zone is not UTC on an OS that ignores TZ) skips
 //! with a note rather than passing silently; record one on that platform with
 //! UPDATE_GOLDENS=1. Committed today: linux-x86_64.
+//!
+//! On CI the skip is not available: with `CI=true` and tiny-skia pinned, a platform with
+//! no hashes FAILS (`unrecorded_verdict`) unless it is named in
+//! `GPV_GUI_GOLDENS_PENDING` (comma-separated `<os>-<arch>`), which ci.yml sets — in
+//! plain sight — for the pairs whose hashes still await a first CI recording (its
+//! "Record GUI golden hashes" step prints them for committing).
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +36,28 @@ use crate::app::{Message, Screen};
 use crate::snapshots::{app_on, render};
 
 const CHILD_ENV: &str = "GPV_GUI_GOLDEN_CHILD";
+/// Platforms CI may still run with no recorded hashes (see the module docs).
+const PENDING_ENV: &str = "GPV_GUI_GOLDENS_PENDING";
+
+/// What a run that compared NOTHING means: a note off CI, a failure on CI where the
+/// renderer is pinned — unless this platform is explicitly listed as pending. A
+/// zero-comparison golden run used to pass green on every non-Linux CI leg.
+fn unrecorded_verdict(
+    ci: bool,
+    pinned: bool,
+    arch: &str,
+    pending: Option<&str>,
+) -> Result<&'static str, String> {
+    let listed = pending.is_some_and(|p| p.split(',').any(|a| a.trim() == arch));
+    match (ci && pinned, listed) {
+        (false, _) => Ok("skipped (not CI with tiny-skia pinned)"),
+        (true, true) => Ok("skipped: listed in GPV_GUI_GOLDENS_PENDING"),
+        (true, false) => Err(format!(
+            "no GUI golden hashes for {arch} on CI with tiny-skia pinned — record them \
+             (UPDATE_GOLDENS=1) or list {arch} in {PENDING_ENV}"
+        )),
+    }
+}
 
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens")
@@ -119,7 +147,15 @@ fn gui_goldens_child() {
              one — record them with UPDATE_GOLDENS=1"
         ));
     } else if checked == 0 && !update {
-        eprintln!("GUI goldens: no hashes recorded for {arch} yet — all {total} skipped");
+        let ci = std::env::var("CI").is_ok_and(|v| v == "true");
+        let pinned = std::env::var("ICED_TEST_BACKEND").is_ok_and(|v| v == "tiny-skia");
+        let pending = std::env::var(PENDING_ENV).ok();
+        match unrecorded_verdict(ci, pinned, &arch, pending.as_deref()) {
+            Ok(why) => {
+                eprintln!("GUI goldens: no hashes recorded for {arch} yet — all {total} {why}")
+            }
+            Err(e) => failures.push(e),
+        }
     }
     assert!(
         failures.is_empty(),
@@ -149,6 +185,24 @@ fn a_mismatch_render_path_is_the_one_iced_test_writes() {
     let stem = stem.to_string_lossy().into_owned();
     let written = format!("{}-tiny-skia.png", stem.trim_end_matches(".png"));
     assert_eq!(png.to_string_lossy(), written);
+}
+
+#[test]
+fn an_unrecorded_platform_fails_on_ci_unless_listed_pending() {
+    assert!(unrecorded_verdict(false, true, "windows-x86_64", None).is_ok());
+    assert!(unrecorded_verdict(true, false, "windows-x86_64", None).is_ok());
+    let err = unrecorded_verdict(true, true, "windows-x86_64", None).unwrap_err();
+    assert!(err.contains("windows-x86_64"), "{err}");
+    assert!(unrecorded_verdict(true, true, "windows-x86_64", Some("macos-aarch64")).is_err());
+    assert!(unrecorded_verdict(
+        true,
+        true,
+        "windows-x86_64",
+        Some("macos-aarch64, windows-x86_64")
+    )
+    .is_ok());
+    // A prefix is not a match.
+    assert!(unrecorded_verdict(true, true, "windows-x86", Some("windows-x86_64")).is_err());
 }
 
 #[test]
