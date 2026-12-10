@@ -1,4 +1,4 @@
-//! One desktop window per user and data flavor. The first `gpuviewer-gui` holds an
+//! One desktop window per user, data flavor and database. The first `gpuviewer-gui` holds an
 //! exclusive lock in the private state directory; a second launch (another menu click,
 //! the tray's "Open gpuviewer") leaves a raise request beside it and exits 0, and the
 //! running window — which polls for the request — brings itself to the front.
@@ -22,6 +22,24 @@ pub fn lock_path(state_dir: &Path, mock: bool) -> PathBuf {
 /// [`lock_path`] in this user's [`state_dir`].
 pub fn default_lock_path(mock: bool) -> PathBuf {
     lock_path(&state_dir(), mock)
+}
+
+/// The instance lock of a window on a database OTHER than its flavor's default (`db`
+/// = `None` is the default database: [`lock_path`]). A window on the demo database and
+/// one on the mock database are different windows: a raise must never answer a launch
+/// for one database with a window showing another.
+pub fn lock_path_for_db(state_dir: &Path, mock: bool, db: Option<&Path>) -> PathBuf {
+    let Some(db) = db else {
+        return lock_path(state_dir, mock);
+    };
+    // FNV-1a over the path's bytes: a stable, short name (not a security boundary —
+    // the directory is private).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in db.as_os_str().as_encoded_bytes() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let base = if mock { "gui-mock" } else { "gui" };
+    state_dir.join(format!("{base}-{h:016x}.lock"))
 }
 
 /// The raise request beside a lock.
@@ -120,6 +138,33 @@ mod tests {
         assert_eq!(take_raise(&lock), Some(Raise { about: true }));
         drop(held);
         assert!(matches!(claim(&lock).unwrap(), Claim::First(_)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// One window per database: the default database keeps the flavor's lock, any other
+    /// gets its own (stable per path), so a launch on the mock database is never answered
+    /// by a window showing the demo database.
+    #[test]
+    fn each_database_has_its_own_window() {
+        let dir = scratch("perdb");
+        let demo = Path::new("/data/gpuviewer/history-demo.db");
+        assert_eq!(lock_path_for_db(&dir, true, None), lock_path(&dir, true));
+        let a = lock_path_for_db(&dir, true, Some(demo));
+        assert_ne!(a, lock_path(&dir, true));
+        assert_eq!(a, lock_path_for_db(&dir, true, Some(demo)), "stable");
+        assert_ne!(a, lock_path_for_db(&dir, false, Some(demo)), "flavor too");
+        assert_ne!(
+            a,
+            lock_path_for_db(&dir, true, Some(Path::new("/data/other.db")))
+        );
+        let _held = match claim(&a).unwrap() {
+            Claim::First(f) => f,
+            Claim::Running => panic!("free"),
+        };
+        assert!(
+            matches!(claim(&lock_path(&dir, true)).unwrap(), Claim::First(_)),
+            "the default database's window is not the demo one"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

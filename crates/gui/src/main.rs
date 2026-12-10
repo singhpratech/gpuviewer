@@ -81,14 +81,19 @@ fn main() {
     // with its own collector child. Checked before the display: a launch from an
     // environment without one (a login item, a stripped shell) can still raise it.
     let mut opts = opts;
-    let _instance = match single_window(opts.mock, opts.about) {
+    let other_db = opts.non_default_db();
+    let _instance = match single_window(opts.mock, other_db.as_deref(), opts.about) {
         Single::First(file, lock) => {
             opts.instance_lock = Some(lock);
             Some(file)
         }
         Single::Raised => {
             let what = if opts.about { " and show About" } else { "" };
-            println!("gpuviewer-gui is already open: asked it to come to the front{what}.");
+            let on = match (other_db.clone(), opts.db_path()) {
+                (Some(p), _) | (None, Some(p)) => format!(" on {}", p.display()),
+                _ => String::new(),
+            };
+            println!("gpuviewer-gui is already open{on}: asked it to come to the front{what}.");
             return;
         }
         Single::Unchecked(e) => {
@@ -167,9 +172,9 @@ enum Single {
     Unchecked(std::io::Error),
 }
 
-fn single_window(mock: bool, about: bool) -> Single {
-    use gpuviewer_ipc::gui_instance::{claim, default_lock_path, request_raise, Claim};
-    let lock = default_lock_path(mock);
+fn single_window(mock: bool, db: Option<&std::path::Path>, about: bool) -> Single {
+    use gpuviewer_ipc::gui_instance::{claim, lock_path_for_db, request_raise, Claim};
+    let lock = lock_path_for_db(&gpuviewer_ipc::state_dir(), mock, db);
     match claim(&lock) {
         Ok(Claim::First(f)) => Single::First(f, lock),
         Ok(Claim::Running) => match request_raise(&lock, about) {

@@ -453,3 +453,38 @@ fn the_energy_tile_is_one_line_with_the_story_on_hover() {
         .expect("the energy tile");
     assert!(sub.1.height < 20.0, "{sub:?} wraps");
 }
+
+/// Cycle-3 grading: with a demo-database window open, `gpuviewer-gui --mock` (the mock
+/// database) only raised that window. The single-window lock is per flavor AND database:
+/// only a launch on the SAME database raises the open window.
+#[test]
+fn the_single_window_lock_is_per_database() {
+    use crate::cli::Options;
+    use gpuviewer_ipc::gui_instance::{lock_path, lock_path_for_db};
+    let state = std::path::Path::new("/run/user/1000/gpuviewer");
+    let default = Options {
+        mock: true,
+        ..Default::default()
+    };
+    assert_eq!(default.non_default_db(), None);
+    // `--db` naming the flavor's own default is the same window as no `--db`.
+    let same = Options {
+        mock: true,
+        db: crate::history::default_path(true),
+        ..Default::default()
+    };
+    assert_eq!(same.non_default_db(), None);
+    let demo = Options {
+        mock: true,
+        db: Some(std::env::temp_dir().join("gpv-g3-history-demo.db")),
+        ..Default::default()
+    };
+    let other = demo.non_default_db().expect("a non-default database");
+    assert!(other.is_absolute());
+    let demo_lock = lock_path_for_db(state, true, Some(&other));
+    assert_ne!(demo_lock, lock_path(state, true));
+    assert_eq!(
+        lock_path_for_db(state, true, default.non_default_db().as_deref()),
+        lock_path(state, true)
+    );
+}
