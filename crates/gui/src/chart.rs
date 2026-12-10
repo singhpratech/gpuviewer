@@ -47,6 +47,9 @@ pub const MAX_SPAN_MS: u64 = 30 * 86_400_000;
 const MONO_11_ADVANCE: f32 = 7.0;
 /// A click this close (px, horizontally) to an event marker hits it.
 pub const MARKER_HIT_PX: f32 = 6.0;
+
+/// Height of the event lane under the plot, where the dots are drawn.
+pub const MARKER_LANE_PX: f32 = 16.0;
 /// The least gap between two time labels.
 const LABEL_GAP: f32 = 8.0;
 /// Half the height of a 10 px axis label: the top label (centred on the plot's top
@@ -687,7 +690,11 @@ impl<Message> TimeChart<Message> {
         } else {
             2.0
         };
-        let lane = if self.markers.is_empty() { 0.0 } else { 16.0 };
+        let lane = if self.markers.is_empty() {
+            0.0
+        } else {
+            MARKER_LANE_PX
+        };
         let axis = if self.axis { 16.0 } else { 0.0 };
         let top = 4.0;
         Map {
@@ -723,6 +730,17 @@ impl<Message> TimeChart<Message> {
         out.into_iter()
             .map(|(a, b, m)| ((a + b) / 2.0, m))
             .collect()
+    }
+
+    /// The event marker drawn under the point `(x, y)`: [`Self::marker_at`] for `x`, but
+    /// only when `y` is in the event lane the dots are drawn in (below the plot). A
+    /// click in the plot itself is a click on the chart — it engages it (a plain wheel
+    /// then zooms) and never rewinds: with x alone, every click within 6 px of ANY
+    /// event's time, at any height, jumped the live chart into Replay.
+    pub fn marker_hit(&self, x: f32, y: f32, map: &Map) -> Option<&Marker> {
+        let base = map.plot.y + map.plot.height;
+        let in_lane = (base - 2.0..=base + MARKER_LANE_PX + 2.0).contains(&y);
+        in_lane.then(|| self.marker_at(x, map)).flatten()
     }
 
     /// The event marker within [`MARKER_HIT_PX`] of `x` (the nearest), inside the window.
