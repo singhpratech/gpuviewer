@@ -428,6 +428,115 @@ pub fn cause_text(backend: &str, metric: &str, code: &str) -> Option<&'static st
     })
 }
 
+/// The short form that says "this device has no such reading" — used only where that
+/// is the actual cause (an iGPU's missing hwmon/PCIe, Apple's absent fan), never as a
+/// catch-all.
+pub const SHORT_NOT_ON_DEVICE: &str = "n/a on this device";
+
+/// A few words for a chart legend, saying the SAME cause as [`why_absent_in`] (the 'i'
+/// panel's full text): the observed cause on `s` when the backend recorded one this
+/// tick, else the structural one. `None` where no short form can be honest — the
+/// structural reason names several possible causes (Intel util: privilege, client
+/// churn, or an old kernel) — and the caller must then say something neutral that
+/// points at the full reason. `s` is the latest LIVE sample; pass `None` when the
+/// absence is about another time (replay), where today's cause may not hold.
+pub fn short_why_absent(
+    backend: &str,
+    metric: &str,
+    s: Option<&DynamicSample>,
+) -> Option<&'static str> {
+    let observed = s
+        .zip(field_of(metric))
+        .and_then(|(s, f)| s.absence_cause(f))
+        // The same gate as `why_absent_in`: a code with no long text here falls back.
+        .filter(|code| cause_text(backend, metric, code).is_some());
+    match observed {
+        Some(code) => short_cause(code),
+        None => short_structural(backend, metric),
+    }
+}
+
+/// A short form for every [`cause`] code this build emits (pinned by a test).
+fn short_cause(code: &str) -> Option<&'static str> {
+    use cause::*;
+    Some(match code {
+        GT_ASLEEP => "GT asleep (RC6)",
+        NEEDS_PRIVILEGE => "needs root (fdinfo)",
+        NO_CLIENTS => "no GPU clients",
+        CLIENT_CHURN => "client churn",
+        NO_ENGINE_COUNTERS => "no engine counters",
+        KERNEL_TOO_OLD => "kernel too old",
+        FIRST_SAMPLE => "first sample",
+        // An integrated GPU really has no hwmon, VRAM or slot link of its own.
+        INTEGRATED => SHORT_NOT_ON_DEVICE,
+        TIER_B_SILENT => "Tier B silent",
+        TIER_C_OFF => "Tier C off",
+        TIER_C_NO_READING => "no Tier C reading",
+        KEY_ABSENT => "not published",
+        NOT_SUPPORTED => "not supported",
+        QUERY_FAILED => "query failed",
+        DRIVER_TOO_OLD => "driver too old",
+        MIG_ENABLED => "MIG on",
+        OPT_IN => "opt-in",
+        PERFDATA_UNAVAILABLE => "no perfdata",
+        PERFDATA_ZERO => "unreported",
+        COMBINED_IN_MEDIA => "in media",
+        NO_FAN => "no fan",
+        NO_UTIL_SAMPLE => "no util sample",
+        PROC_UNREADABLE => "unreadable",
+        ENERGY_AS_POWER => "shown as power",
+        UNIT_UNDOCUMENTED => "unit undocumented",
+        _ => return None,
+    })
+}
+
+/// The structural reason in a few words — only where [`why_absent`] names ONE cause.
+fn short_structural(backend: &str, metric: &str) -> Option<&'static str> {
+    let hw = HWMON_METRICS.contains(&metric);
+    Some(match backend {
+        // Without an observed cause NVML said NOT_SUPPORTED (`nvidia::error_cause`
+        // records every other failure).
+        "nvidia" => match metric {
+            "junction temp" | "mem temp" => "core temp only",
+            "voltage" => "no NVML query",
+            _ => "not supported",
+        },
+        "amd" => match metric {
+            "encoder" | "decoder" => "in media",
+            "pstate" => "not mapped",
+            _ if hw => "no hwmon channel",
+            _ => "not exposed",
+        },
+        "intel" => match metric {
+            "fan" => "rpm only",
+            "encoder" | "decoder" => "behind PMU wall",
+            "mem clock" | "mem busy" => "no unprivileged source",
+            "sm clock" => "no freq file",
+            "pcie gen" | "pcie width" => "switch port only",
+            // Several possible causes (privilege, churn, kernel; iGPU vs old kernel):
+            // the 'i' panel lists them all, the legend must not pick one.
+            "util" | "engines" | "vram used" => return None,
+            _ if hw || metric == "energy counter" => return None,
+            _ => "not exposed",
+        },
+        "wddm" => match metric {
+            "temp" | "fan rpm" | "mem clock" => "not in perfdata",
+            "power" => "not in watts",
+            _ => "not exposed",
+        },
+        "apple" => match metric {
+            "fan" | "fan rpm" | "ecc" | "pcie gen" | "pcie width" => SHORT_NOT_ON_DEVICE,
+            "mem clock" => "unified memory",
+            "util" => "no Tier B/C reading",
+            "vram used" | "engines" => "no Tier B reading",
+            "power" | "sm clock" => "no Tier C reading",
+            _ => "no public source",
+        },
+        "mock" => "not simulated",
+        _ => return None,
+    })
+}
+
 /// Why `metric` is absent on `backend`, from the source's structure alone (no runtime
 /// observation). Unknown pairs get the honest generic reason. Never names a single cause
 /// where several are possible.

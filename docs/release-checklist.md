@@ -258,7 +258,8 @@ Tip: smoke tests on real GPUs record to the default `history.db`. Use
   with 1 other process)"; `Enter` in the popup lands replay at its first sighting.
 - [ ] **Overview / info / charts on ≥2 GPUs** — Pass: `o` cards match each tab; `0`-`9`
   select by tab chip; `i` shows the PCIe link as "GenX xN of GenY xM"; `v` cycles all four
-  panel sets with "n/a on this device" for unread sensors; `[` to 1h backfills from
+  panel sets, each unread sensor's legend naming the `i` panel's cause ("n/a on this
+  device" only where the device has none); `[` to 1h backfills from
   "10s rollups" once the session is older than the 30-minute ring.
 - [ ] **Terminal ergonomics** — Pass: mouse tab-click and wheel work in a real terminal
   (kitty/gnome-terminal/Windows Terminal/iTerm2); a second SIGTERM releases mouse capture;

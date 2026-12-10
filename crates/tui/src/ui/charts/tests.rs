@@ -101,6 +101,7 @@ fn ctx_over<'a>(rows: &'a [Row], at: Option<&'a Row>, info: &'a StaticInfo) -> P
         },
         hint: Line::from(""),
         live: true,
+        latest: None,
         util_engine: None,
         mem_headline: "—".into(),
     }
@@ -285,7 +286,8 @@ fn wide_zoom_reads_the_older_part_from_the_rollups() {
 }
 
 /// A metric the device never reported is NOT drawn — no flat zero line — and the
-/// legend says "n/a on this device"; missing sensors are grouped, not repeated.
+/// legend says why (for the mock: the simulation does not model it, the 'i' panel's
+/// reason); missing sensors are grouped, not repeated.
 #[test]
 fn all_none_series_is_not_drawn_and_the_legend_says_na() {
     let info = mock_info();
@@ -300,12 +302,12 @@ fn all_none_series_is_not_drawn_and_the_legend_says_na() {
     let ctx = ctx_over(&rows, rows.last(), &info);
 
     let screen = render_one(&fan_pane(&ctx), &ctx, 70, 12);
-    assert!(screen.contains("fan n/a on this device"), "{screen}");
+    assert!(screen.contains("fan not simulated"), "{screen}");
     assert!(!has_braille(&screen), "nothing may be plotted:\n{screen}");
 
     let screen = render_one(&temp_pane(&ctx), &ctx, 120, 12);
     assert!(
-        screen.contains("junction, mem n/a on this device"),
+        screen.contains("junction, mem not simulated"),
         "absent sensors grouped under one reason:\n{screen}"
     );
     // mock_info() plays the NVIDIA board: NVML's reading is the core die sensor.
@@ -336,7 +338,7 @@ fn all_none_series_is_not_drawn_and_the_legend_says_na() {
     assert!(pane.y_labels.is_empty(), "an empty chart invents no scale");
     let screen = render_one(&pane, &ctx, 90, 12);
     assert!(screen.contains("sm, mem no data"), "{screen}");
-    assert!(!screen.contains("n/a on this device"), "{screen}");
+    assert!(!screen.contains("not simulated"), "{screen}");
 }
 
 #[test]
@@ -350,7 +352,7 @@ fn availability_tells_device_gaps_from_tier_gaps() {
     assert_eq!(availability(&[], none, false), Avail::NoData);
     assert_eq!(
         availability(std::slice::from_ref(&live), none, false),
-        Avail::NotOnDevice
+        Avail::Unreported
     );
     assert_eq!(
         availability(std::slice::from_ref(&rolled), none, false),
@@ -358,12 +360,12 @@ fn availability_tells_device_gaps_from_tier_gaps() {
     );
     assert_eq!(
         availability(std::slice::from_ref(&rolled), none, true),
-        Avail::NotOnDevice,
+        Avail::Unreported,
         "a metric the rollups DO carry, absent from them, is the device's gap"
     );
     assert_eq!(
         availability(&[rolled, live], none, false),
-        Avail::NotOnDevice,
+        Avail::Unreported,
         "a live row lacking it is evidence about the device"
     );
 }
@@ -668,4 +670,162 @@ fn absence_summary_threshold_and_top_reason() {
         absence_summary("nvidia", &half).is_some(),
         absent * 2 >= gpuviewer_core::absence::applicable_count("nvidia")
     );
+}
+
+/// An Intel iGPU's latest sample as the backend records it on an unprivileged run with
+/// the GT asleep (the checklist 3.2 machine): util/engines behind the fdinfo privilege
+/// wall, the clock absent because the GT is in RC6, hwmon readings absent because an
+/// iGPU has none of its own.
+fn igpu_sample(ts_ms: u64) -> DynamicSample {
+    use gpuviewer_core::absence::cause;
+    let mut s = DynamicSample {
+        ts_ms,
+        rc6_pct: Some(100.0),
+        ..Default::default()
+    };
+    s.note_absent("util_pct", cause::NEEDS_PRIVILEGE);
+    s.note_absent("engines", cause::NEEDS_PRIVILEGE);
+    s.note_absent("sm_clock_mhz", cause::GT_ASLEEP);
+    for f in [
+        "power_mw",
+        "power_limit_mw",
+        "temp_c",
+        "fan_pct",
+        "temp_junction_c",
+        "temp_mem_c",
+    ] {
+        s.note_absent(f, cause::INTEGRATED);
+    }
+    s
+}
+
+/// Checklist 3.2/5.4 (regression): on an Intel iGPU, util, engines, the sm clock and
+/// enc/dec are absent because of privilege or a sleeping GT — the device HAS them — so
+/// the live legend names that cause, the same one the 'i' panel gives, and never "n/a
+/// on this device". Only the iGPU's missing hwmon readings are "n/a on this device".
+#[test]
+fn live_legend_names_the_observed_absence_cause_not_a_device_gap() {
+    let collector = test_collector(None);
+    let shared = Arc::clone(&collector.shared);
+    {
+        let mut sh = shared.lock().unwrap();
+        let info = &mut sh.infos[0];
+        info.backend = "intel".into();
+        info.vendor = gpuviewer_core::Vendor::Intel;
+        info.power_limit_mw = None;
+        info.max_sm_clock_mhz = Some(1500);
+    }
+    let mut app = App::new(collector);
+    fill_ring(&shared, 30, |_, ts| igpu_sample(ts));
+    let draw_wide = |app: &App| {
+        let mut terminal = Terminal::new(TestBackend::new(320, 50)).unwrap();
+        let sh = shared.lock().unwrap();
+        terminal.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
+        terminal.backend().to_string()
+    };
+
+    // util·vram
+    let screen = draw_wide(&app);
+    assert!(screen.contains("util — needs root (fdinfo)"), "{screen}");
+    // power·temp: the iGPU really has no hwmon of its own.
+    app.handle_key(KeyCode::Char('v'));
+    let screen = draw_wide(&app);
+    assert!(
+        screen.contains("draw, limit n/a on this device"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("package, junction, mem n/a on this device"),
+        "{screen}"
+    );
+    // clocks·fan
+    app.handle_key(KeyCode::Char('v'));
+    let screen = draw_wide(&app);
+    assert!(screen.contains("sm GT asleep (RC6)"), "{screen}");
+    assert!(screen.contains("mem no unprivileged source"), "{screen}");
+    assert!(screen.contains("fan n/a on this device"), "{screen}");
+    // media·mem + per-engine
+    app.handle_key(KeyCode::Char('v'));
+    let screen = draw_wide(&app);
+    assert!(screen.contains("enc, dec behind PMU wall"), "{screen}");
+    assert!(
+        screen.contains("engine list needs root (fdinfo)"),
+        "{screen}"
+    );
+
+    // None of the readings the device HAS may be called absent from it, on any set.
+    for _ in 0..4 {
+        app.handle_key(KeyCode::Char('v'));
+        let screen = draw_wide(&app);
+        for wrong in [
+            "util — n/a",
+            "sm n/a",
+            "sm, mem n/a",
+            "enc, dec n/a",
+            "enc, dec, mem-bw n/a",
+            "engine list n/a",
+        ] {
+            assert!(!screen.contains(wrong), "{wrong:?}:\n{screen}");
+        }
+    }
+}
+
+/// Per cause, the legend follows what the backend observed THIS tick; with no observed
+/// cause and a structural reason that names several (Intel util: privilege, client
+/// churn, or an old kernel), it points at the 'i' panel instead of picking one. Replay
+/// never borrows today's cause for the past.
+#[test]
+fn legend_reason_per_observed_cause() {
+    use gpuviewer_core::absence::cause;
+    let info = StaticInfo {
+        backend: "intel".into(),
+        vendor: gpuviewer_core::Vendor::Intel,
+        ..mock_info()
+    };
+    let rows: Vec<Row> = (0..10)
+        .map(|i| Row {
+            x: -10.0 + i as f64,
+            ..Row::default()
+        })
+        .collect();
+    let util_title = |latest: Option<&DynamicSample>, live: bool| {
+        let ctx = PanelCtx {
+            latest,
+            live,
+            ..ctx_over(&rows, rows.last(), &info)
+        };
+        util_pane(&ctx).title_override.unwrap()
+    };
+    for (code, want) in [
+        (cause::NEEDS_PRIVILEGE, "needs root (fdinfo)"),
+        (cause::CLIENT_CHURN, "client churn"),
+        (cause::NO_CLIENTS, "no GPU clients"),
+        (cause::KERNEL_TOO_OLD, "kernel too old"),
+        (cause::NO_ENGINE_COUNTERS, "no engine counters"),
+    ] {
+        let mut s = DynamicSample::default();
+        s.note_absent("util_pct", code);
+        let t = util_title(Some(&s), true);
+        assert!(t.contains(&format!("util — {want}")), "{code}: {t}");
+    }
+    // A cause recorded for ANOTHER field says nothing about util.
+    let mut asleep = DynamicSample::default();
+    asleep.note_absent("sm_clock_mhz", cause::GT_ASLEEP);
+    let t = util_title(Some(&asleep), true);
+    assert!(t.contains("util — unavailable (i: why)"), "{t}");
+    assert!(!t.contains("n/a on this device"), "{t}");
+    // Replay: the recording holds no value; today's cause is not borrowed.
+    let mut unpriv = DynamicSample::default();
+    unpriv.note_absent("util_pct", cause::NEEDS_PRIVILEGE);
+    let t = util_title(Some(&unpriv), false);
+    assert!(t.contains("util — not recorded"), "{t}");
+
+    // The GT-asleep clock, per series in a grouped legend.
+    let ctx = PanelCtx {
+        latest: Some(&asleep),
+        ..ctx_over(&rows, rows.last(), &info)
+    };
+    let screen = render_one(&clock_pane(&ctx), &ctx, 140, 10);
+    assert!(screen.contains("sm GT asleep (RC6)"), "{screen}");
+    assert!(screen.contains("mem no unprivileged source"), "{screen}");
 }

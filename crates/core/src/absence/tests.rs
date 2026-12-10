@@ -248,3 +248,167 @@ fn inapplicable_metrics_are_not_listed_as_absent() {
     let amd: Vec<&str> = absent_with_reasons("amd", &s).iter().map(|x| x.0).collect();
     assert!(amd.contains(&"gtt used") && amd.contains(&"ecc corrected"));
 }
+
+/// Checklist 3.2/5.4: the chart legend's few words name the SAME cause as the 'i'
+/// panel, per observed cause — a privilege wall or a sleeping GT is never "n/a on this
+/// device" (the device has those readings).
+#[test]
+fn short_forms_follow_the_observed_cause() {
+    let cases = [
+        (
+            "intel",
+            "sm clock",
+            "sm_clock_mhz",
+            cause::GT_ASLEEP,
+            "GT asleep (RC6)",
+        ),
+        (
+            "intel",
+            "util",
+            "util_pct",
+            cause::NEEDS_PRIVILEGE,
+            "needs root (fdinfo)",
+        ),
+        (
+            "intel",
+            "engines",
+            "engines",
+            cause::NEEDS_PRIVILEGE,
+            "needs root (fdinfo)",
+        ),
+        (
+            "intel",
+            "util",
+            "util_pct",
+            cause::CLIENT_CHURN,
+            "client churn",
+        ),
+        (
+            "intel",
+            "util",
+            "util_pct",
+            cause::NO_CLIENTS,
+            "no GPU clients",
+        ),
+        (
+            "intel",
+            "util",
+            "util_pct",
+            cause::KERNEL_TOO_OLD,
+            "kernel too old",
+        ),
+        (
+            "intel",
+            "temp",
+            "temp_c",
+            cause::INTEGRATED,
+            SHORT_NOT_ON_DEVICE,
+        ),
+        (
+            "intel",
+            "power",
+            "power_mw",
+            cause::FIRST_SAMPLE,
+            "first sample",
+        ),
+        ("nvidia", "util", "util_pct", cause::MIG_ENABLED, "MIG on"),
+        ("nvidia", "fan", "fan_pct", cause::NO_FAN, "no fan"),
+        (
+            "nvidia",
+            "sm clock",
+            "sm_clock_mhz",
+            cause::QUERY_FAILED,
+            "query failed",
+        ),
+        (
+            "amd",
+            "encoder",
+            "encoder_pct",
+            cause::COMBINED_IN_MEDIA,
+            "in media",
+        ),
+        (
+            "apple",
+            "power",
+            "power_mw",
+            cause::TIER_C_OFF,
+            "Tier C off",
+        ),
+        ("wddm", "temp", "temp_c", cause::PERFDATA_ZERO, "unreported"),
+    ];
+    for (backend, metric, field, code, want) in cases {
+        let s = with_cause(field, code);
+        assert_eq!(
+            short_why_absent(backend, metric, Some(&s)),
+            Some(want),
+            "{backend}/{metric}/{code}"
+        );
+        // The short form names the cause the long text names.
+        assert_eq!(
+            why_absent_in(backend, metric, &s),
+            cause_text(backend, metric, code).unwrap()
+        );
+    }
+    // Without the observed cause the structural reason decides: the PMU wall for Intel
+    // video, and NO single cause for Intel util (privilege, churn, or kernel).
+    assert_eq!(
+        short_why_absent("intel", "encoder", None),
+        Some("behind PMU wall")
+    );
+    assert_eq!(short_why_absent("intel", "util", None), None);
+    assert_eq!(short_why_absent("intel", "engines", None), None);
+    // iGPU vs a dGPU on an old kernel is unknown without the observed cause.
+    assert_eq!(short_why_absent("intel", "temp", None), None);
+    // A cause on one field never leaks onto another; an unknown code falls back.
+    let asleep = with_cause("sm_clock_mhz", cause::GT_ASLEEP);
+    assert_eq!(short_why_absent("intel", "util", Some(&asleep)), None);
+    let future = with_cause("encoder_pct", "some_future_code");
+    assert_eq!(
+        short_why_absent("intel", "encoder", Some(&future)),
+        Some("behind PMU wall")
+    );
+    // A code whose long text does not exist for this backend falls back too (the
+    // same gate as `why_absent_in`): NVIDIA never records NEEDS_PRIVILEGE.
+    let odd = with_cause("util_pct", cause::NEEDS_PRIVILEGE);
+    assert_eq!(
+        why_absent_in("nvidia", "util", &odd),
+        why_absent("nvidia", "util")
+    );
+    assert_eq!(
+        short_why_absent("nvidia", "util", Some(&odd)),
+        Some("not supported")
+    );
+}
+
+/// Every emitted code has a short form, every short form fits a legend, and "n/a on
+/// this device" is said structurally only where the device really has no such reading.
+#[test]
+fn short_forms_are_short_and_never_a_catch_all() {
+    for code in cause::ALL {
+        let s = short_cause(code).unwrap_or_else(|| panic!("{code} has no short form"));
+        assert!(s.chars().count() <= 24, "{code}: {s}");
+    }
+    let mut on_device = Vec::new();
+    for b in ["nvidia", "amd", "intel", "wddm", "apple", "mock", "other"] {
+        for m in METRICS {
+            if let Some(s) = short_why_absent(b, m, None) {
+                assert!(s.chars().count() <= 24, "{b}/{m}: {s}");
+                if s == SHORT_NOT_ON_DEVICE {
+                    on_device.push(format!("{b}/{m}"));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        on_device,
+        [
+            "apple/fan",
+            "apple/pcie gen",
+            "apple/pcie width",
+            "apple/ecc",
+            "apple/fan rpm"
+        ],
+        "the structural device-fact list"
+    );
+    assert_eq!(short_why_absent("other", "temp", None), None);
+}

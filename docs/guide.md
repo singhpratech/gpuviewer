@@ -66,7 +66,8 @@ The timeline zooms from 1h to 7d (`+`/`-`). Each column is the recorded peak, an
 that was not recorded stays blank, never painted as zero. The footer says exactly how much
 of the window is real, summing the recorded buckets so a gap between sessions never counts:
 "12h (8h recorded)" for a young recording, "6h (2h10m recorded of 6h)" for one with holes
-(a "≤" marks a stretch only the 1m tier still holds). When a column is finer than half a
+(a "≤" marks a stretch only the 1m tier still holds), "6h (nothing recorded in this 6h)"
+for an empty window. When a column is finer than half a
 minute (a young recording) the strips read the 10 s buckets, and whenever a column is finer
 than the buckets behind it the caption says so ("1 col ≈ <1s · 10s buckets").
 
@@ -145,7 +146,10 @@ and its history behind it.
   zoom the live window from 1m to 1h, backfilled from the 10s rollups once it reaches
   past the in-memory ring (and labeled as such). A throttle strip under the chart marks
   throttled time in red, readable-and-quiet time as a dim dot, and unobservable time as
-  blank.
+  blank. A series the source did not report is not drawn, and its legend names the same
+  cause as the `i` panel in a few words ("GT asleep (RC6)", "needs root (fdinfo)";
+  "n/a on this device" only where the device has no such reading, "unavailable (i: why)"
+  where several causes are possible); in replay it reads "live only" or "not recorded".
 - **Quality of life.** `?` shows every key; the mouse selects tabs, story and process
   rows, scrolls both lists and moves the timeline cursor; a story feed longer than its pane
   counts what it hides on its bottom border ("↑ +3 newer · ↓ +12 older", in replay
