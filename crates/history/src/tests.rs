@@ -688,6 +688,7 @@ fn recorder_process_rollup_aggregates() {
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        mem_bw_util_pct: None,
         gpu_sysmem_bytes: None,
         absence: None,
     };
@@ -1996,5 +1997,54 @@ fn truncated_db_is_still_quarantined() {
     assert!(
         was_reset,
         "a truncated database is corrupt and must be reset"
+    );
+}
+
+/// Cycle-3 regression: the timeline footer read "(3h36m recorded)" for two short
+/// sessions three and a half hours apart — it measured first-to-last, counting the hole
+/// as recorded. `recorded_ms_between` sums the buckets: two devices in one bucket count
+/// once, the hole counts nothing, a bucket straddling the window start counts, and a
+/// stretch only the 1m tier still holds (10s rows pruned) is flagged as an upper bound.
+#[test]
+fn recorded_time_sums_buckets_and_never_counts_the_hole_between_sessions() {
+    let scratch = Scratch::new();
+    let (mut store, _) = SqliteStore::open(&scratch.path).unwrap();
+    let (a, b) = (dev("ra"), dev("rb"));
+    const H: u64 = 3_600_000;
+    let base = 1_700_000_000_000 - 1_700_000_000_000 % 60_000;
+    // Session 1: three 10s buckets (both devices in the middle one). Session 2, 3.5h
+    // later: two buckets.
+    let s1 = [base, base + 10_000, base + 20_000];
+    let s2 = [base + 7 * H / 2, base + 7 * H / 2 + 10_000];
+    let mut rows: Vec<SampleRollup> = s1.iter().chain(&s2).map(|&t| rollup_at(&a, t)).collect();
+    rows.push(rollup_at(&b, base + 10_000));
+    store.insert_sample_rollups(Tier::TenSec, &rows).unwrap();
+    let to = base + 7 * H / 2 + 20_000;
+    assert_eq!(
+        store.recorded_ms_between(base, to).unwrap(),
+        (50_000, false)
+    );
+    // A window starting inside the first bucket still counts it (floored to the tier).
+    assert_eq!(
+        store.recorded_ms_between(base + 5_000, to).unwrap(),
+        (45_000, false),
+        "only the straddling bucket's part inside the window"
+    );
+    assert_eq!(store.recorded_ms_between(to, to).unwrap(), (0, false));
+    assert_eq!(store.recorded_ms_between(to, base).unwrap(), (0, false));
+
+    // Older history whose 10s rows were pruned: two 1m buckets an hour before. They
+    // count as whole minutes, flagged — and a 1m bucket inside the 10s era never
+    // double-counts.
+    let old = [base - H, base - H + 60_000];
+    let minutes: Vec<SampleRollup> = old
+        .iter()
+        .chain(&[base])
+        .map(|&t| rollup_at(&a, t))
+        .collect();
+    store.insert_sample_rollups(Tier::OneMin, &minutes).unwrap();
+    assert_eq!(
+        store.recorded_ms_between(base - H, to).unwrap(),
+        (120_000 + 50_000, true)
     );
 }

@@ -346,7 +346,11 @@ fn gpu_name(root: &Path, dev_path: &Path) -> String {
         }
     }
     match device {
-        Some(id) => format!("AMD GPU [1002:{id}]"),
+        // No libdrm name: the system's pci.ids names the chip, the id kept beside it.
+        Some(id) => match crate::pci_ids::device_name(root, "1002", &id) {
+            Some(name) => format!("AMD {name} [1002:{id}]"),
+            None => format!("AMD GPU [1002:{id}]"),
+        },
         None => "AMD GPU".into(),
     }
 }
@@ -589,6 +593,7 @@ impl GpuBackend for AmdBackend {
         let hwmon = d.hwmon.as_deref();
         let metrics_blob = fs::read(p.join("gpu_metrics")).ok();
         let media_pct = metrics_blob.as_deref().and_then(decode_gpu_metrics_media);
+        let energy_acc = metrics_blob.as_deref().and_then(decode_gpu_metrics_energy);
         let (ras_ue, ras_ce) = read_trim(&p.join("ras/umc_err_count"))
             .as_deref()
             .map_or((None, None), parse_ras_err_count);
@@ -638,7 +643,9 @@ impl GpuBackend for AmdBackend {
             // parts only; consumer cards have no ras/ tree → None, never 0.
             ecc_uncorrected: ras_ue,
             mem_bw_util_pct: mem_busy_pct(p),
-            // amdgpu hwmon has no cumulative energy counter (only power1_average/input).
+            // amdgpu hwmon has no cumulative energy counter (only power1_average/input);
+            // gpu_metrics' energy_accumulator has an undocumented, per-ASIC unit and is
+            // not converted (see `EnergyAccumulator`) — the cause below says which.
             energy_mj: None,
             // amdgpu's DPM level index is not a P-state in NVML's P0..P15 sense — not
             // mapped onto that scale.
@@ -672,8 +679,27 @@ impl GpuBackend for AmdBackend {
             encoder_fps: None,
             encoder_latency_us: None,
             clocks_event: None,
+            // The indep throttle word's bits are bucketed, not named, today.
+            throttle_detail: None,
+            // NVIDIA-only readings / an Intel one.
+            mem_reserved_bytes: None,
+            temp_margin_c: None,
+            pcie_replay_count: None,
+            fbc_sessions: None,
+            fbc_fps: None,
+            fbc_latency_us: None,
+            requested_clock_mhz: None,
             absence: None,
         };
+        match energy_acc {
+            Some(EnergyAccumulator::Unconverted) => {
+                sample.note_absent("energy_mj", cause::UNIT_UNDOCUMENTED);
+            }
+            Some(EnergyAccumulator::Unset | EnergyAccumulator::NoField) => {
+                sample.note_absent("energy_mj", cause::KEY_ABSENT);
+            }
+            None => {}
+        }
         if media_pct.is_some() {
             sample.note_absent("encoder_pct", cause::COMBINED_IN_MEDIA);
             sample.note_absent("decoder_pct", cause::COMBINED_IN_MEDIA);
@@ -768,6 +794,7 @@ impl GpuBackend for AmdBackend {
                 host_mem_bytes: None,
                 enc_pct: None,
                 dec_pct: None,
+                mem_bw_util_pct: None,
                 gpu_sysmem_bytes: None,
                 absence: None,
             });

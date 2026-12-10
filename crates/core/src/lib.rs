@@ -45,6 +45,9 @@ pub mod model;
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 pub mod nvidia;
 pub mod options;
+// Device names from the system's pci.ids, for Linux GPUs whose driver gives none.
+#[cfg(target_os = "linux")]
+pub mod pci_ids;
 #[cfg(target_os = "linux")]
 pub mod proc_meta;
 // Ending a user-chosen process behind identity/ownership guards (TUI `K`, GUI actions).

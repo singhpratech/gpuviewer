@@ -178,11 +178,8 @@ fn backend_maps_new_metrics_through_a_partial_nvml() {
         "missing nvmlDeviceGetUtilizationRates → None for util AND memory busy"
     );
     assert_eq!(s.util_pct, None);
-    // NVML has no public junction/voltage/per-engine source at all.
-    assert_eq!(
-        (s.temp_junction_c, s.voltage_mv, s.engines.is_none()),
-        (None, None, true)
-    );
+    // NVML has no public junction/voltage source at all.
+    assert_eq!((s.temp_junction_c, s.voltage_mv), (None, None));
     // The pre-existing metrics degrade the same way.
     assert_eq!((s.temp_c, s.fan_pct, s.mem_used_bytes), (None, None, None));
     assert_eq!(s.throttle, None, "unobservable, never asserted quiet");
@@ -255,4 +252,93 @@ fn missing_library_is_an_error_not_a_panic() {
     let missing = std::ffi::OsStr::new("/nonexistent/libgpv-no-such-nvml.so.1");
     let r = Nvml::builder().lib_path(missing).init();
     assert!(r.is_err(), "a missing library must be Err, got Ok");
+}
+
+/// Cycle-3 grading: the NVML readings that need no root but were never collected. The
+/// default stub answers JPEG (17%), the thermal margin (21 °C, only with the right struct
+/// version) and the PCIe replay counter (5); OFA returns NOT_SUPPORTED (so it is simply
+/// not listed); FBC statistics and memory_info_v2 are MISSING symbols — an older driver,
+/// named as such, never a 0.
+#[test]
+fn cycle3_readings_pass_through_and_missing_symbols_name_the_driver() {
+    use gpuviewer_core::absence::{cause, why_absent_in};
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::{EngineUtil, GpuBackend};
+
+    let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(
+        s.engines,
+        Some(vec![EngineUtil {
+            name: "JPEG".into(),
+            pct: 17.0
+        }]),
+        "JPEG read; OFA NOT_SUPPORTED is not listed as 0%"
+    );
+    assert_eq!(
+        s.temp_margin_c,
+        Some(21.0),
+        "struct version accepted by the stub"
+    );
+    assert_eq!(s.pcie_replay_count, Some(5));
+    assert_eq!(
+        (s.fbc_sessions, s.fbc_fps, s.fbc_latency_us),
+        (None, None, None)
+    );
+    assert_eq!(s.absence_cause("fbc_sessions"), Some(cause::DRIVER_TOO_OLD));
+    assert_eq!(s.mem_reserved_bytes, None);
+    assert_eq!(
+        s.absence_cause("mem_reserved_bytes"),
+        Some(cause::DRIVER_TOO_OLD)
+    );
+    assert!(why_absent_in("nvidia", "frame capture", &s).contains("older driver"));
+}
+
+/// Cycle-3 regression (false reason): "engines" was explained as "NVML has no per-engine
+/// busy breakdown beyond util/enc/dec" — but NVML has JPEG and OFA calls. Now the reason
+/// is keyed on what the driver returned: both NOT_SUPPORTED (this geforce stub) says
+/// exactly that. The same variant flips the rest: margin NOT_SUPPORTED, replay counter
+/// MISSING, and FBC, memory_info_v2 and per-process memory-controller share answering.
+#[test]
+fn cycle3_engines_reason_follows_the_nvml_return_code() {
+    use gpuviewer_core::absence::{cause, why_absent_in};
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::GpuBackend;
+
+    let mut b = NvidiaBackend::init_from_lib_path(geforce_stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.engines, None);
+    assert_eq!(s.absence_cause("engines"), Some(cause::NOT_SUPPORTED));
+    let why = why_absent_in("nvidia", "engines", &s);
+    assert!(
+        why.contains("NOT_SUPPORTED for the JPEG and OFA engines"),
+        "{why}"
+    );
+    assert!(!why.contains("no per-engine"), "{why}");
+
+    assert_eq!(s.temp_margin_c, None);
+    // NOT_SUPPORTED is the structural reason (no observed code is noted for it).
+    assert_eq!(s.absence_cause("temp_margin_c"), None);
+    assert!(why_absent_in("nvidia", "thermal margin", &s).contains("NOT_SUPPORTED"));
+    assert_eq!(s.pcie_replay_count, None);
+    assert_eq!(
+        s.absence_cause("pcie_replay_count"),
+        Some(cause::DRIVER_TOO_OLD)
+    );
+    assert_eq!(
+        (s.fbc_sessions, s.fbc_fps, s.fbc_latency_us),
+        (Some(1), Some(30), Some(1_500))
+    );
+    assert_eq!(s.mem_reserved_bytes, Some(433 << 20));
+    assert_eq!(s.mem_used_bytes, Some(1 << 30), "used is not reserved");
+
+    let procs = b.refresh_processes(&dev).unwrap();
+    let p = procs
+        .iter()
+        .find(|p| p.pid == 4_000_042)
+        .expect("the stub's compute process");
+    assert_eq!(p.util_pct, Some(55.0));
+    assert_eq!(p.mem_bw_util_pct, Some(23.0), "memUtil, not smUtil");
 }

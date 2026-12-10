@@ -615,6 +615,12 @@ fn rich_sample(ts: u64) -> DynamicSample {
         bar1_total_bytes: Some(16 << 30),
         graphics_clock_mhz: Some(1815),
         video_clock_mhz: Some(1785),
+        // The cycle-3 NVML readings a current driver answers (stub-tested; JPEG/OFA,
+        // FBC averages and the per-engine list stay absent, as on a GeForce).
+        mem_reserved_bytes: Some(433 << 20),
+        temp_margin_c: Some(30.0),
+        pcie_replay_count: Some(0),
+        fbc_sessions: Some(0),
         ..util_sample(ts)
     }
 }
@@ -635,7 +641,7 @@ fn a_mostly_dashed_pane_says_why_inline() {
         "{screen}"
     );
     assert!(
-        screen.contains("21/23 readings unavailable (i: every reason)"),
+        screen.contains("22/24 readings unavailable (i: every reason)"),
         "{screen}"
     );
 
@@ -648,8 +654,8 @@ fn a_mostly_dashed_pane_says_why_inline() {
 #[test]
 fn absence_summary_threshold_and_top_reason() {
     let s = util_sample(0);
-    let line = absence_summary("intel", &s).expect("21 of 23 absent");
-    assert!(line.starts_with(" 21/23 readings unavailable"), "{line}");
+    let line = absence_summary("intel", &s).expect("22 of 24 absent");
+    assert!(line.starts_with(" 22/24 readings unavailable"), "{line}");
     assert!(line.contains("hwmon"), "{line}");
     assert_eq!(absence_summary("nvidia", &rich_sample(0)), None);
     // Exactly half absent is "mostly": the banner shows.

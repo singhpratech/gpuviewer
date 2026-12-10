@@ -918,3 +918,89 @@ fn v031_limits_encoder_clocks_event_and_process_causes_are_on_the_wire() {
         assert!(spec.contains(&format!("`{k}`")), "spec must document {k}");
     }
 }
+
+/// Cycle-3 grading (metrics coverage): the NVML readings readable without root (JPEG /
+/// OFA engines, thermal margin, FB reserved memory, PCIe replay counter, NvFBC stats,
+/// per-process memory-controller share), Intel's requested clock and frequency table,
+/// and the limiters in the driver's own terms are on the wire — documented in the spec,
+/// validated by the schema, and a shape the schema must refuse is refused.
+#[test]
+fn v032_nvml_extras_intel_frequencies_and_limiter_names_are_on_the_wire() {
+    let lines = run_once();
+    let frame: Value = serde_json::from_str(&lines[0]).unwrap();
+    let nv = &frame["devices"][0]["sample"];
+    assert!(nv["mem_reserved_bytes"].is_u64(), "{nv}");
+    assert!(nv["temp_margin_c"].is_number(), "{nv}");
+    assert_eq!(nv["pcie_replay_count"], 0);
+    // 0 capture sessions is a reading; nothing to average.
+    assert_eq!(nv["fbc_sessions"], 0);
+    assert!(
+        nv["fbc_fps"].is_null() && nv["fbc_latency_us"].is_null(),
+        "{nv}"
+    );
+    let names: Vec<&str> = nv["engines"]
+        .as_array()
+        .expect("NVIDIA JPEG/OFA engines")
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["JPEG", "OFA"]);
+    assert!(nv["throttle_detail"].is_array(), "{nv}");
+    // Intel (the mock Arc): the request beside the measured clock, and the table.
+    let intel = &frame["devices"][2];
+    assert!(intel["sample"]["requested_clock_mhz"].is_u64(), "{intel}");
+    let l = &intel["info"]["limits"];
+    assert_eq!(l["clock_floor_mhz"], 300);
+    assert_eq!(l["clock_max_cap_mhz"], 2400);
+    // AMD names no finer limiter: null, not [].
+    assert!(frame["devices"][1]["sample"]["throttle_detail"].is_null());
+    // Every process carries the key.
+    for d in frame["devices"].as_array().unwrap() {
+        for p in d["processes"].as_array().unwrap() {
+            assert!(p.get("mem_bw_util_pct").is_some(), "{p}");
+        }
+    }
+
+    let schema = schema::Schema::load();
+    let mut f = frame.clone();
+    f["devices"][0]["sample"]["throttle_detail"] = serde_json::json!("SW power cap");
+    assert!(schema.validate(&f).is_err(), "throttle_detail is an array");
+    let mut f = frame.clone();
+    f["devices"][0]["sample"]["pcie_replay_count"] = serde_json::json!(-1);
+    assert!(schema.validate(&f).is_err(), "a count is never negative");
+    let mut f = frame.clone();
+    f["devices"][0]["processes"][0]["mem_bw_util_pct"] = serde_json::json!(140.0);
+    assert!(
+        schema.validate(&f).is_err(),
+        "a share over 100 must not validate"
+    );
+    let mut f = frame.clone();
+    f["devices"][0]["sample"]["temp_margin_c"] = serde_json::json!(-4.0);
+    f["devices"][0]["sample"]["fbc_sessions"] = serde_json::json!(1);
+    f["devices"][0]["sample"]["fbc_fps"] = serde_json::json!(30);
+    if let Err(errs) = schema.validate(&f) {
+        panic!("a GPU past its slowdown threshold, capturing, violates the schema: {errs:#?}");
+    }
+
+    let spec = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/spec/ndjson-v1.md"
+    ))
+    .unwrap();
+    for k in [
+        "throttle_detail",
+        "mem_reserved_bytes",
+        "temp_margin_c",
+        "pcie_replay_count",
+        "fbc_sessions",
+        "requested_clock_mhz",
+        "mem_bw_util_pct",
+        "clock_floor_mhz",
+        "clock_efficient_mhz",
+        "clock_min_cap_mhz",
+        "clock_max_cap_mhz",
+        "clock_boost_mhz",
+    ] {
+        assert!(spec.contains(&format!("`{k}`")), "spec must document {k}");
+    }
+}

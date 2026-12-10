@@ -299,7 +299,273 @@ pub extern "C" fn nvmlDeviceGetMigMode(
     NVML_ERROR_NOT_SUPPORTED
 }
 
+// ---- cycle-3 readings: JPEG/OFA engines, thermal margin, PCIe replays, FB reserved
+// memory, NvFBC statistics, and the per-process memory-controller share. The default
+// stub answers some and returns NOT_SUPPORTED for others; the `geforce` variant flips
+// them, and exports what the default leaves MISSING (FBC, memory_info_v2, processes). ----
+
+const NVML_ERROR_INSUFFICIENT_SIZE: c_uint = 7;
+const NVML_ERROR_ARGUMENT_VERSION_MISMATCH: c_uint = 25;
+
+/// Shared shape of nvmlDeviceGetJpgUtilization / nvmlDeviceGetOfaUtilization.
+///
+/// # Safety
+/// `util` and `period` must be valid pointers or null.
+unsafe fn engine_util(pct: Option<c_uint>, util: *mut c_uint, period: *mut c_uint) -> c_uint {
+    let Some(pct) = pct else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if util.is_null() || period.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe {
+        *util = pct;
+        *period = 166_667;
+    }
+    NVML_SUCCESS
+}
+
+/// Default: JPEG 17% (a reading). geforce: NOT_SUPPORTED.
+///
+/// # Safety
+/// `util` and `period` must be valid pointers or null.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetJpgUtilization(
+    _device: *mut c_void,
+    util: *mut c_uint,
+    period: *mut c_uint,
+) -> c_uint {
+    let pct = if cfg!(geforce) { None } else { Some(17) };
+    unsafe { engine_util(pct, util, period) }
+}
+
+/// NOT_SUPPORTED in both variants (OFA is a data-center / Ampere+ engine).
+///
+/// # Safety
+/// `util` and `period` must be valid pointers or null.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetOfaUtilization(
+    _device: *mut c_void,
+    util: *mut c_uint,
+    period: *mut c_uint,
+) -> c_uint {
+    unsafe { engine_util(None, util, period) }
+}
+
+#[repr(C)]
+pub struct MarginTemperatureV1 {
+    pub version: c_uint,
+    pub margin: i32,
+}
+
+/// Default: 21 °C to slowdown, ONLY when the caller passes NVML_STRUCT_VERSION(…, 1) —
+/// a wrong version is NVML's ARGUMENT_VERSION_MISMATCH. geforce: NOT_SUPPORTED.
+///
+/// # Safety
+/// `m` must be a valid pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetMarginTemperature(
+    _device: *mut c_void,
+    m: *mut MarginTemperatureV1,
+) -> c_uint {
+    if cfg!(geforce) {
+        return NVML_ERROR_NOT_SUPPORTED;
+    }
+    if m.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let want = (core::mem::size_of::<MarginTemperatureV1>() as c_uint) | (1 << 24);
+    unsafe {
+        if (*m).version != want {
+            return NVML_ERROR_ARGUMENT_VERSION_MISMATCH;
+        }
+        (*m).margin = 21;
+    }
+    NVML_SUCCESS
+}
+
+/// Default only (the geforce variant leaves it MISSING): 5 replays since load.
+///
+/// # Safety
+/// `value` must be a valid pointer or null.
+#[cfg(not(geforce))]
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetPcieReplayCounter(
+    _device: *mut c_void,
+    value: *mut c_uint,
+) -> c_uint {
+    if value.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe { *value = 5 };
+    NVML_SUCCESS
+}
+
+#[repr(C)]
+pub struct FbcStats {
+    pub sessions: c_uint,
+    pub fps: c_uint,
+    pub latency_us: c_uint,
+}
+
+/// geforce only: one capture session at 30 fps / 1500 µs.
+///
+/// # Safety
+/// `stats` must be a valid pointer or null.
+#[cfg(geforce)]
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetFBCStats(_device: *mut c_void, stats: *mut FbcStats) -> c_uint {
+    if stats.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe {
+        *stats = FbcStats {
+            sessions: 1,
+            fps: 30,
+            latency_us: 1_500,
+        };
+    }
+    NVML_SUCCESS
+}
+
+/// `nvmlMemory_v2_t`.
+#[repr(C)]
+pub struct MemoryV2 {
+    pub version: c_uint,
+    pub total: u64,
+    pub reserved: u64,
+    pub free: u64,
+    pub used: u64,
+}
+
+/// geforce only: 16 GiB with 433 MiB reserved by the driver and 1 GiB used.
+///
+/// # Safety
+/// `mem` must be a valid pointer or null.
+#[cfg(geforce)]
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetMemoryInfo_v2(_device: *mut c_void, mem: *mut MemoryV2) -> c_uint {
+    if mem.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let (total, reserved, used) = (16u64 << 30, 433u64 << 20, 1u64 << 30);
+    unsafe {
+        (*mem).total = total;
+        (*mem).reserved = reserved;
+        (*mem).used = used;
+        (*mem).free = total - reserved - used;
+    }
+    NVML_SUCCESS
+}
+
+/// `nvmlProcessInfo_t` (the _v3 list entry).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProcessInfo {
+    pub pid: c_uint,
+    pub used_gpu_memory: u64,
+    pub gpu_instance_id: c_uint,
+    pub compute_instance_id: c_uint,
+}
+
+/// The one compute process the geforce variant reports.
+pub const STUB_PID: c_uint = 4_000_042;
+
+/// geforce only: one compute process, `STUB_PID`, holding 1 GiB.
+///
+/// # Safety
+/// `count` must be a valid pointer or null; `infos` null or room for `*count` entries.
+#[cfg(geforce)]
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetComputeRunningProcesses_v3(
+    _device: *mut c_void,
+    count: *mut c_uint,
+    infos: *mut ProcessInfo,
+) -> c_uint {
+    if count.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe {
+        if infos.is_null() || *count < 1 {
+            *count = 1;
+            return NVML_ERROR_INSUFFICIENT_SIZE;
+        }
+        *infos = ProcessInfo {
+            pid: STUB_PID,
+            used_gpu_memory: 1 << 30,
+            gpu_instance_id: u32::MAX,
+            compute_instance_id: u32::MAX,
+        };
+        *count = 1;
+    }
+    NVML_SUCCESS
+}
+
+/// geforce only: no graphics clients.
+///
+/// # Safety
+/// `count` must be a valid pointer or null.
+#[cfg(geforce)]
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetGraphicsRunningProcesses_v3(
+    _device: *mut c_void,
+    count: *mut c_uint,
+    _infos: *mut ProcessInfo,
+) -> c_uint {
+    if count.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe { *count = 0 };
+    NVML_SUCCESS
+}
+
+/// `nvmlProcessUtilizationSample_t`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProcessUtilizationSample {
+    pub pid: c_uint,
+    pub timestamp: u64,
+    pub sm_util: c_uint,
+    pub mem_util: c_uint,
+    pub enc_util: c_uint,
+    pub dec_util: c_uint,
+}
+
+/// geforce only: one sample for `STUB_PID` — SM 55%, memory controller 23%, enc/dec 0.
+///
+/// # Safety
+/// `count` must be a valid pointer or null; `samples` null or room for `*count`.
+#[cfg(geforce)]
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetProcessUtilization(
+    _device: *mut c_void,
+    samples: *mut ProcessUtilizationSample,
+    count: *mut c_uint,
+    _last_seen: u64,
+) -> c_uint {
+    if count.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    unsafe {
+        if samples.is_null() || *count < 1 {
+            *count = 1;
+            return NVML_ERROR_INSUFFICIENT_SIZE;
+        }
+        *samples = ProcessUtilizationSample {
+            pid: STUB_PID,
+            timestamp: 1_000,
+            sm_util: 55,
+            mem_util: 23,
+            enc_util: 0,
+            dec_util: 0,
+        };
+        *count = 1;
+    }
+    NVML_SUCCESS
+}
+
 // Deliberately NOT exported (do not add without updating the loader test's
-// FailedToLoadSymbol assertions): nvmlDeviceGetTemperature, nvmlDeviceGetMemoryInfo_v2,
+// FailedToLoadSymbol assertions): nvmlDeviceGetTemperature, nvmlDeviceGetMemoryInfo_v2
+// (default variant — geforce exports it),
 // nvmlDeviceGetUtilizationRates, nvmlDeviceGetFanSpeedRPM, nvmlDeviceGetPciInfo_v3,
 // nvmlDeviceGetPcieThroughput, nvmlDeviceGetNvLinkState, and everything else.

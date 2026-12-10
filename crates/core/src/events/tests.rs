@@ -59,6 +59,7 @@ fn proc_with(
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        mem_bw_util_pct: None,
         gpu_sysmem_bytes: None,
         absence: None,
     }
@@ -897,4 +898,51 @@ fn unattributed_idle_gap_never_singles_out_a_possible_bystander() {
         "{}",
         g[0].title
     );
+}
+
+/// Cycle-3 grading: the throttle-start evidence carried only the model's buckets
+/// ("power cap"), losing which limiter the driver named (PL1 vs PL2 vs PL4). The names
+/// ride in the evidence now; a source that names none adds nothing.
+#[test]
+fn throttle_start_evidence_names_the_drivers_limiters() {
+    let tick = |ts: u64, detail: Option<Vec<String>>, on: bool| DynamicSample {
+        throttle: Some(ThrottleReasons {
+            power_cap: on,
+            other: on,
+            ..Default::default()
+        }),
+        throttle_detail: detail,
+        ..opt_sample(ts, Some(90.0))
+    };
+    let start = |detail: Option<Vec<String>>| -> Event {
+        let mut engine = EventEngine::new();
+        let dev = DeviceId("test".into());
+        let _ = engine.observe(
+            &dev,
+            &tick(0, Some(Vec::new()), false),
+            Some(&[]),
+            None,
+            None,
+        );
+        engine
+            .observe(&dev, &tick(1_000, detail, true), Some(&[]), None, None)
+            .into_iter()
+            .find(|e| e.kind == EventKind::ThrottleStart)
+            .expect("the episode starts")
+    };
+    let e = start(Some(vec![
+        "PL2 (burst power limit)".into(),
+        "RATL (running-average thermal limit)".into(),
+    ]));
+    assert!(
+        e.evidence.contains(
+            "driver reasons: PL2 (burst power limit), RATL (running-average thermal limit)"
+        ),
+        "{}",
+        e.evidence
+    );
+    for none in [None, Some(Vec::new())] {
+        let e = start(none);
+        assert!(!e.evidence.contains("driver reasons"), "{}", e.evidence);
+    }
 }

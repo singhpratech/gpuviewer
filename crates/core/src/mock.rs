@@ -345,7 +345,14 @@ impl GpuBackend for MockBackend {
                 source_caveat: None,
                 pcie_max_gen: None,
                 pcie_max_width: None,
-                limits: Default::default(),
+                limits: crate::model::DeviceLimits {
+                    clock_floor_mhz: Some(300),
+                    clock_efficient_mhz: Some(600),
+                    clock_min_cap_mhz: Some(300),
+                    clock_max_cap_mhz: Some(2_400),
+                    clock_boost_mhz: Some(2_400),
+                    ..Default::default()
+                },
             })
         } else {
             Err(BackendError::DeviceNotFound(dev.clone()))
@@ -489,8 +496,18 @@ impl TrainSim {
             temp_mem_c: Some((self.temp_c + 4.0 + util * 0.04) as f32),
             // Core voltage follows the V/F curve: ~1.05 V at boost, ~0.7 V parked.
             voltage_mv: Some((650.0 + clock * 0.16) as u32),
-            // NVML exposes no per-engine split.
-            engines: None,
+            // NVML's per-engine readings beyond enc/dec: the JPEG and optical-flow engines,
+            // which a training run leaves idle.
+            engines: Some(vec![
+                EngineUtil {
+                    name: "JPEG".into(),
+                    pct: 0.0,
+                },
+                EngineUtil {
+                    name: "OFA".into(),
+                    pct: 0.0,
+                },
+            ]),
             ecc_corrected: None,
             retired_pages: None,
             retired_pages_pending: None,
@@ -524,6 +541,23 @@ impl TrainSim {
                 hw_thermal_pct: Some(0.0),
                 hw_power_brake_pct: Some(0.0),
             }),
+            throttle_detail: Some(if self.throttling {
+                vec!["SW thermal slowdown".into()]
+            } else {
+                Vec::new()
+            }),
+            // The driver's own carve-out on a 24 GiB board (the dev RTX 4090 Laptop
+            // reserves 433 MiB of 16 GiB).
+            mem_reserved_bytes: Some(433 * 1024 * 1024),
+            // Distance to the 84 °C slowdown knee — negative while past it.
+            temp_margin_c: Some((84.0 - self.temp_c) as f32),
+            // A healthy link: no replays.
+            pcie_replay_count: Some(0),
+            // No desktop capture on a training box: zero sessions, nothing to average.
+            fbc_sessions: Some(0),
+            fbc_fps: None,
+            fbc_latency_us: None,
+            requested_clock_mhz: None,
             absence: (!pcie).then(|| {
                 [
                     ("pcie_tx_kb_s", crate::absence::cause::OPT_IN),
@@ -558,6 +592,7 @@ impl TrainSim {
                 host_mem_bytes: Some(14 * GIB + 200 * 1024 * 1024),
                 enc_pct: Some(0.0),
                 dec_pct: Some(0.0),
+                mem_bw_util_pct: Some(if idle { 0.0 } else { 47.0 }),
                 gpu_sysmem_bytes: None,
                 absence: None,
             },
@@ -576,6 +611,7 @@ impl TrainSim {
                 host_mem_bytes: Some(180 * 1024 * 1024),
                 enc_pct: Some(0.0),
                 dec_pct: Some(0.0),
+                mem_bw_util_pct: Some(1.0),
                 gpu_sysmem_bytes: None,
                 absence: None,
             },
@@ -630,7 +666,8 @@ impl DesktopSim {
             ecc_uncorrected: None,
             // amdgpu mem_busy_percent: inference streams weights, so memory runs busy.
             mem_bw_util_pct: Some((self.util_level * 0.35) as f32),
-            // amdgpu hwmon has no energy counter and no NVML-style P-states.
+            // No gpu_metrics behind the mock (the real backend's only energy source,
+            // left unconverted there) and no NVML-style P-states.
             energy_mj: None,
             pstate: None,
             // Zero-RPM idle: the fans genuinely stop — a measured 0, not a missing value.
@@ -661,6 +698,15 @@ impl DesktopSim {
             encoder_fps: None,
             encoder_latency_us: None,
             clocks_event: None,
+            // amdgpu names no finer limiter than the decoded buckets (as the real backend).
+            throttle_detail: None,
+            mem_reserved_bytes: None,
+            temp_margin_c: None,
+            pcie_replay_count: None,
+            fbc_sessions: None,
+            fbc_fps: None,
+            fbc_latency_us: None,
+            requested_clock_mhz: None,
             // Like the real backend: VCN is one combined figure, never split.
             absence: Some(
                 [
@@ -690,6 +736,7 @@ impl DesktopSim {
             host_mem_bytes: Some(420 * 1024 * 1024),
             enc_pct: None,
             dec_pct: None,
+            mem_bw_util_pct: None,
             gpu_sysmem_bytes: None,
             absence: None,
         }];
@@ -711,6 +758,7 @@ impl DesktopSim {
                 host_mem_bytes: Some(2 * GIB + 100 * 1024 * 1024),
                 enc_pct: None,
                 dec_pct: None,
+                mem_bw_util_pct: None,
                 gpu_sysmem_bytes: None,
                 absence: None,
             });
@@ -836,6 +884,15 @@ impl IntelSim {
             encoder_fps: None,
             encoder_latency_us: None,
             clocks_event: None,
+            throttle_detail: Some(Vec::new()),
+            mem_reserved_bytes: None,
+            temp_margin_c: None,
+            pcie_replay_count: None,
+            fbc_sessions: None,
+            fbc_fps: None,
+            fbc_latency_us: None,
+            // The driver requests what the GT then runs at while it has work.
+            requested_clock_mhz: Some(if peak > 10.0 { 2_250 } else { 300 }),
             absence: None,
         }
     }
@@ -859,6 +916,7 @@ impl IntelSim {
             host_mem_bytes: Some(GIB + 800 * 1024 * 1024),
             enc_pct: None,
             dec_pct: None,
+            mem_bw_util_pct: None,
             gpu_sysmem_bytes: None,
             absence: None,
         }];
@@ -880,6 +938,7 @@ impl IntelSim {
                 host_mem_bytes: Some(240 * 1024 * 1024),
                 enc_pct: None,
                 dec_pct: None,
+                mem_bw_util_pct: None,
                 gpu_sysmem_bytes: None,
                 absence: None,
             });
@@ -994,7 +1053,8 @@ mod tests {
             assert!((0.0..=100.0).contains(&s.mem_bw_util_pct.unwrap()));
             assert!((600..1_200).contains(&s.voltage_mv.unwrap()));
             assert!(s.fan_rpm.unwrap() > 0);
-            assert_eq!(s.engines, None, "NVML has no per-engine split");
+            let names: Vec<String> = s.engines.unwrap().into_iter().map(|e| e.name).collect();
+            assert_eq!(names, ["JPEG", "OFA"], "NVML's per-engine readings");
         }
         assert!(saw_p0 && saw_p8, "both load and idle P-states occur");
     }

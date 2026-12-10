@@ -177,6 +177,7 @@ reason — all of it is calls into OS interfaces, none is a performance trick:
 | `core/src/apple/{cf,ioreport,iokit}.rs` | CoreFoundation, IOKit and the private `libIOReport` (via `dlopen2`): raw CF pointers, Get/Create-rule ownership, one `Send` impl for the IOReport sampler |
 | `core/src/wddm.rs`, `core/src/wddm/{pdh,adapters}.rs` | Windows PDH counters, DXGI adapter enumeration, D3DKMT queries, `OpenProcess`/`QueryFullProcessImageNameW` |
 | `core/src/nvidia.rs` | one call: `nvmlDeviceGetRemappedRows` through its raw symbol (nvml-wrapper exposes no safe wrapper) |
+| `core/src/nvidia/extras.rs` | two calls through raw symbols nvml-wrapper wraps nowhere: `nvmlDeviceGetMarginTemperature` (a versioned out-struct) and `nvmlDeviceGetJpgUtilization`/`nvmlDeviceGetOfaUtilization` (two out-ints); a symbol the loaded driver lacks reads as `driver_too_old`, never a failure |
 | `core/src/proc_signal.rs` | `pidfd_open`/`pidfd_send_signal`/`kill`, `getpid`/`geteuid`, macOS `proc_pidinfo` for the start-time identity check (the TUI `K` / GUI end-process path) |
 | `core/src/proc_meta.rs` | `sysconf(_SC_PAGESIZE)`, `sysconf(_SC_CLK_TCK)` |
 | `core/src/proc_env.rs` | `geteuid`: a process's environment is read only when its owner is the caller (the `e` environment view) |

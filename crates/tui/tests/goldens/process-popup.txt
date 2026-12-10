@@ -1,4 +1,4 @@
-# style-digest: 8b982866b2bbddeb
+# style-digest: f95b97ae9f702278
   0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
 ┌ util 94% REPLAY ─────────────────────────────────────────────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ ─────────────────────────────────┐
 │100│ ⠒⠒⠒⠒⠒⠲⠤⡄ ⢰⠒⠋⠙⠒⠒⠒⠒⠒⠦⢤  ⡖⠒⠒⠒⠒⠒⠒⠒⠲⢤  ⢰⠒⠒⠒⠒⠒⠒⠒⠲⠤⡄                                     ││pid     name                   mem       util  cpu   │
@@ -15,15 +15,15 @@
 │   │            │util     at cursor 96% · cpu at cursor 180% (100% = one core)                                               │                │
 │   │            │host mem — (not recorded)                                                                                   │                │
 │   │            │video    — (not recorded)                                                                                   │                │
-│   │            │parent   — (not recorded)                                                                                   │                │
-│0  │            │VRAM     ▇▇▆▇▇▇▆▇▇▇▆▇▇▆▇▇▇▆▇▇▆▆▇▇▆▇▇▇▆▇▇▆▇▇▇▆▇▇▇▆▇▇▆▇▇▇▆▇▇▆▆▇▇▆▇▇▇▆▇▇▆▆▇▇▆▇▇▇▆▇▇▆▆ 0–24.0 GiB               │                │
-└────────────────│util     ▇▇▇▇▇▆▇▇▇▇▆▇▇▇▇▇▇▇▇▇▇▇▆▇▇▇▇▇▇▆▇▆▇▇▇▇▆▇▇▇▇▆▇▇▇▇▇▆▇▇▇▇▇▇▇▇▇▆▇▇▇▇▇▇▆▇▇▆▇▇▆▇▆ 0–100%                   │                │
-┌ power ─────────│cpu      ▄▄▅▅▄▅▅▅▄▅▅▄▅▅▅▅▅▅▅▅▄▅▅▅▅▄▅▄▅▅▄▅▅▄▅▄▅▅▄▅▄▅▄▄▅▅▄▅▅▅▅▅▅▄▅▅▄▅▅▅▅▄▅▅▅▅▄▅▅▅▅▅▅ 0–400% (100% = one core) │                │
-│            313W│host mem — (not recorded)                                                                                   │                │
-└────────────────│         last 8h observed                                                                                   │────────────────┘
-┌ story — events │device energy while it ran: ~2501 Wh (shared with 1 other process) (from 10s power averages)                │────────────────┐
-│19:57:14 · likel└ Enter replay from first seen · Esc close ──────────────────────────────────────────────────────────────────┘                │
-│19:57:49 ⚠ GPU0 began throttling (thermal) — clocks 2438→1830 MHz                                                                             │
+│   │            │mem busy — (not recorded)                                                                                   │                │
+│0  │            │parent   — (not recorded)                                                                                   │                │
+└────────────────│VRAM     ▇▇▆▇▇▇▆▇▇▇▆▇▇▆▇▇▇▆▇▇▆▆▇▇▆▇▇▇▆▇▇▆▇▇▇▆▇▇▇▆▇▇▆▇▇▇▆▇▇▆▆▇▇▆▇▇▇▆▇▇▆▆▇▇▆▇▇▇▆▇▇▆▆ 0–24.0 GiB               │                │
+┌ power ─────────│util     ▇▇▇▇▇▆▇▇▇▇▆▇▇▇▇▇▇▇▇▇▇▇▆▇▇▇▇▇▇▆▇▆▇▇▇▇▆▇▇▇▇▆▇▇▇▇▇▆▇▇▇▇▇▇▇▇▇▆▇▇▇▇▇▇▆▇▇▆▇▇▆▇▆ 0–100%                   │                │
+│            313W│cpu      ▄▄▅▅▄▅▅▅▄▅▅▄▅▅▅▅▅▅▅▅▄▅▅▅▅▄▅▄▅▅▄▅▅▄▅▄▅▅▄▅▄▅▄▄▅▅▄▅▅▅▅▅▅▄▅▅▄▅▅▅▅▄▅▅▅▅▄▅▅▅▅▅▅ 0–400% (100% = one core) │                │
+└────────────────│host mem — (not recorded)                                                                                   │────────────────┘
+┌ story — events │         last 8h observed                                                                                   │────────────────┐
+│19:57:14 · likel│device energy while it ran: ~2501 Wh (shared with 1 other process) (from 10s power averages)                │                │
+│19:57:49 ⚠ GPU0 └ Enter replay from first seen · Esc close ──────────────────────────────────────────────────────────────────┘                │
 │19:58:26 · ollama (pid 7777) left GPU1, freeing 11.3 GiB                                                                                      │
 │19:58:32 · GPU0 stopped throttling after 43s                                                                                                  │
 │19:58:46 · likely GPU0 sat idle 17s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall                         │

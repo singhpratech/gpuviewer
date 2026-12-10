@@ -68,10 +68,16 @@ pub mod cause {
     pub const NO_UTIL_SAMPLE: &str = "no_util_sample";
     /// The process's `/proc` entry (or fdinfo) is unreadable to this user.
     pub const PROC_UNREADABLE: &str = "proc_unreadable";
+    /// Intel: an hwmon energy counter exists, and is read as POWER on its one channel's
+    /// scope — not re-labeled as whole-device energy.
+    pub const ENERGY_AS_POWER: &str = "energy_as_power";
+    /// AMD: `gpu_metrics` carries an energy accumulator whose unit is undocumented and
+    /// differs by ASIC — present, but not converted rather than guessed.
+    pub const UNIT_UNDOCUMENTED: &str = "unit_undocumented";
 
     /// Every code this build emits — the NDJSON spec must list each one (pinned by the
     /// contract suite).
-    pub const ALL: [&str; 23] = [
+    pub const ALL: [&str; 25] = [
         GT_ASLEEP,
         NEEDS_PRIVILEGE,
         NO_CLIENTS,
@@ -95,11 +101,13 @@ pub mod cause {
         NO_FAN,
         NO_UTIL_SAMPLE,
         PROC_UNREADABLE,
+        ENERGY_AS_POWER,
+        UNIT_UNDOCUMENTED,
     ];
 }
 
 /// `(display name, sample field)` for every per-tick device metric, display order.
-pub const TABLE: [(&str, &str); 38] = [
+pub const TABLE: [(&str, &str); 43] = [
     ("util", "util_pct"),
     ("vram used", "mem_used_bytes"),
     ("power", "power_mw"),
@@ -138,6 +146,11 @@ pub const TABLE: [(&str, &str); 38] = [
     ("pcie rx", "pcie_rx_kb_s"),
     ("encoder sessions", "encoder_sessions"),
     ("clocks-event time", "clocks_event"),
+    ("fb reserved", "mem_reserved_bytes"),
+    ("thermal margin", "temp_margin_c"),
+    ("pcie replays", "pcie_replay_count"),
+    ("frame capture", "fbc_sessions"),
+    ("requested clock", "requested_clock_mhz"),
 ];
 
 const fn col<const N: usize>(t: [(&'static str, &'static str); N], i: usize) -> [&'static str; N] {
@@ -151,9 +164,9 @@ const fn col<const N: usize>(t: [(&'static str, &'static str); N], i: usize) -> 
 }
 
 /// The metric names [`metric_presence`] reports, in order.
-pub const METRICS: [&str; 38] = col(TABLE, 0);
+pub const METRICS: [&str; 43] = col(TABLE, 0);
 /// The sample field each of [`METRICS`] reads (same order).
-pub const FIELDS: [&str; 38] = col(TABLE, 1);
+pub const FIELDS: [&str; 43] = col(TABLE, 1);
 
 /// The sample field a display metric reads (`"sm clock"` → `"sm_clock_mhz"`).
 pub fn field_of(metric: &str) -> Option<&'static str> {
@@ -162,7 +175,7 @@ pub fn field_of(metric: &str) -> Option<&'static str> {
 
 /// Every per-tick device metric, by its display name, with whether `s` carries it.
 /// Declaration order is display order.
-pub fn metric_presence(s: &DynamicSample) -> [(&'static str, bool); 38] {
+pub fn metric_presence(s: &DynamicSample) -> [(&'static str, bool); 43] {
     let present = [
         s.util_pct.is_some(),
         s.mem_used_bytes.is_some(),
@@ -202,8 +215,13 @@ pub fn metric_presence(s: &DynamicSample) -> [(&'static str, bool); 38] {
         s.pcie_rx_kb_s.is_some(),
         s.encoder_sessions.is_some(),
         s.clocks_event.is_some_and(|c| !c.is_empty()),
+        s.mem_reserved_bytes.is_some(),
+        s.temp_margin_c.is_some(),
+        s.pcie_replay_count.is_some(),
+        s.fbc_sessions.is_some(),
+        s.requested_clock_mhz.is_some(),
     ];
-    let mut out = [("", false); 38];
+    let mut out = [("", false); 43];
     for (i, o) in out.iter_mut().enumerate() {
         *o = (METRICS[i], present[i]);
     }
@@ -215,7 +233,11 @@ pub fn metric_presence(s: &DynamicSample) -> [(&'static str, bool); 38] {
 /// "no BAR1 on an Intel iGPU" is noise, not information. The mock simulates all three
 /// vendors under one backend name, so every metric applies to it.
 pub fn applies(backend: &str, metric: &str) -> bool {
-    const NVIDIA_ONLY: [&str; 11] = [
+    const NVIDIA_ONLY: [&str; 15] = [
+        "fb reserved",
+        "thermal margin",
+        "pcie replays",
+        "frame capture",
         "encoder sessions",
         "clocks-event time",
         "retired pages",
@@ -236,7 +258,7 @@ pub fn applies(backend: &str, metric: &str) -> bool {
     }
     match metric {
         "gtt used" | "media" => backend == "amd",
-        "rc6" => backend == "intel",
+        "rc6" | "requested clock" => backend == "intel",
         "ecc corrected" => matches!(backend, "nvidia" | "amd"),
         // Only WDDM headlines an engine.
         "util engine" => false,
@@ -330,9 +352,9 @@ pub fn cause_text(backend: &str, metric: &str, code: &str) -> Option<&'static st
         }
         (_, KERNEL_TOO_OLD) => "this kernel is older than the interface needs",
         (_, FIRST_SAMPLE) => "an interval reading — the first sample has no interval yet",
-        ("intel", INTEGRATED) if hw => {
-            "integrated GPU: no hwmon of its own (its temperature and power are the CPU \
-             package's)"
+        ("intel", INTEGRATED) if hw || metric == "energy counter" => {
+            "integrated GPU: no hwmon of its own (its temperature, power and energy are \
+             the CPU package's)"
         }
         (_, INTEGRATED) => match metric {
             "vram used" => "integrated GPU: no VRAM — it shares system RAM",
@@ -347,7 +369,27 @@ pub fn cause_text(backend: &str, metric: &str, code: &str) -> Option<&'static st
             "IOReport (Tier C) gave no reading this tick (interval readings need two \
              samples)"
         }
+        ("amd", KEY_ABSENT) if metric == "energy counter" => {
+            "no energy counter: amdgpu hwmon has none, and this card's gpu_metrics revision \
+             carries no energy accumulator (or its firmware leaves it unset)"
+        }
+        ("intel", KEY_ABSENT) if metric == "energy counter" => {
+            "this card's hwmon has no energy<N>_input counter on this kernel"
+        }
         (_, KEY_ABSENT) => "the source answered, but this GPU/OS does not publish this reading",
+        (_, ENERGY_AS_POWER) => {
+            "the hwmon energy counter covers one channel's scope (card, or xe's GPU \
+             package) — it is shown as power, not re-labeled as whole-device energy"
+        }
+        (_, UNIT_UNDOCUMENTED) => {
+            "gpu_metrics carries an energy accumulator, but its unit is undocumented and \
+             differs by ASIC — not converted rather than guessed"
+        }
+        ("nvidia", NOT_SUPPORTED) if metric == "engines" => {
+            "NVML returned NOT_SUPPORTED for the JPEG and OFA engines on this board or \
+             driver (graphics/compute is the util duty-cycle; encoder and decoder are \
+             their own readings)"
+        }
         ("nvidia", NOT_SUPPORTED) => "NVML returned NOT_SUPPORTED for this board or driver",
         (_, NOT_SUPPORTED) => "the driver reports this reading as not supported",
         ("nvidia", QUERY_FAILED) => {
@@ -399,7 +441,24 @@ pub fn why_absent(backend: &str, metric: &str) -> &'static str {
             "util" | "mem busy" | "encoder" | "decoder" => {
                 "NVML returned NOT_SUPPORTED (normal with MIG enabled, and on some boards)"
             }
-            "engines" => "NVML has no per-engine busy breakdown beyond util/enc/dec",
+            "engines" => {
+                "no JPEG/OFA engine reading: NVML NOT_SUPPORTED on this board, or a driver \
+                 without the calls (graphics/compute is the util duty-cycle; encoder and \
+                 decoder are their own readings)"
+            }
+            "fb reserved" => {
+                "NVML's memory query (nvmlDeviceGetMemoryInfo_v2, R510+) did not answer on \
+                 this driver"
+            }
+            "thermal margin" => {
+                "NVML returned NOT_SUPPORTED for the thermal margin \
+                 (nvmlDeviceGetMarginTemperature) on this board or driver"
+            }
+            "pcie replays" => "NVML returned NOT_SUPPORTED for the PCIe replay counter",
+            "frame capture" => {
+                "NVML returned NOT_SUPPORTED for frame-buffer-capture (NvFBC) statistics on \
+                 this board or driver"
+            }
             "ecc" | "ecc corrected" => {
                 "ECC is off or not present on this board (consumer GeForce has none)"
             }
@@ -433,7 +492,10 @@ pub fn why_absent(backend: &str, metric: &str) -> &'static str {
             _ => "NVML returned NOT_SUPPORTED for this board or driver",
         },
         "amd" => match metric {
-            "energy counter" => "amdgpu hwmon has no cumulative energy counter",
+            "energy counter" => {
+                "no energy counter: amdgpu hwmon has none, and no decodable gpu_metrics node \
+                 is readable here"
+            }
             "pstate" => "amdgpu's DPM level is not a P-state on NVML's scale — not mapped",
             _ if hw => "no amdgpu hwmon channel for it on this card/kernel",
             "util" => "gpu_busy_percent is not exposed (APU or older kernel)",
@@ -482,9 +544,14 @@ pub fn why_absent(backend: &str, metric: &str) -> &'static str {
             "sm clock" => {
                 "no actual-frequency file (gt_act_freq_mhz / freq0/act_freq) on this kernel"
             }
+            // No cause observed means no hwmon at all on a discrete card: the same
+            // kernel gate as its temperatures (an iGPU and a present hwmon record theirs).
             "energy counter" => {
-                "the hwmon energy counter is turned into power on one channel's scope, not \
-                 re-labeled as device energy"
+                "no Intel hwmon here: discrete cards need kernel 6.12+ (i915) / 6.15+ (xe)"
+            }
+            "requested clock" => {
+                "no requested-frequency file (gt_cur_freq_mhz / freq0/cur_freq), or no \
+                 actual-frequency file to show it beside"
             }
             "rc6" => "no RC6/idle residency file (rc6_residency_ms / gtidle) on this kernel",
             "ecc" | "pstate" => "i915/xe expose no such counter",
@@ -536,7 +603,7 @@ pub fn why_absent(backend: &str, metric: &str) -> &'static str {
 /// field is the [`StaticInfo`]/[`crate::model::DeviceLimits`] member, and the key of
 /// `DeviceLimits::absence`. "power limit range" reads `power_limit_min_mw` (min and max
 /// ride together).
-pub const STATIC_TABLE: [(&str, &str); 16] = [
+pub const STATIC_TABLE: [(&str, &str); 21] = [
     ("slowdown at", "temp_slowdown_c"),
     ("target temp", "temp_target_c"),
     ("max operating temp", "temp_max_op_c"),
@@ -553,10 +620,15 @@ pub const STATIC_TABLE: [(&str, &str); 16] = [
     ("max video clock", "max_video_clock_mhz"),
     ("persistence mode", "persistence_mode"),
     ("compute mode", "compute_mode"),
+    ("clock floor", "clock_floor_mhz"),
+    ("efficient clock", "clock_efficient_mhz"),
+    ("min clock cap", "clock_min_cap_mhz"),
+    ("max clock cap", "clock_max_cap_mhz"),
+    ("boost clock", "clock_boost_mhz"),
 ];
 
 /// Every static threshold/limit by display name, with whether `i` carries it.
-pub fn static_presence(i: &StaticInfo) -> [(&'static str, bool); 16] {
+pub fn static_presence(i: &StaticInfo) -> [(&'static str, bool); 21] {
     let l = &i.limits;
     let present = [
         i.temp_slowdown_c.is_some(),
@@ -575,8 +647,13 @@ pub fn static_presence(i: &StaticInfo) -> [(&'static str, bool); 16] {
         l.max_video_clock_mhz.is_some(),
         l.persistence_mode.is_some(),
         l.compute_mode.is_some(),
+        l.clock_floor_mhz.is_some(),
+        l.clock_efficient_mhz.is_some(),
+        l.clock_min_cap_mhz.is_some(),
+        l.clock_max_cap_mhz.is_some(),
+        l.clock_boost_mhz.is_some(),
     ];
-    let mut out = [("", false); 16];
+    let mut out = [("", false); 21];
     for (k, o) in out.iter_mut().enumerate() {
         *o = (STATIC_TABLE[k].0, present[k]);
     }
@@ -609,11 +686,19 @@ pub fn static_applies(backend: &str, metric: &str) -> bool {
         "power limit range",
         "max mem clock",
     ];
+    const INTEL: [&str; 5] = [
+        "clock floor",
+        "efficient clock",
+        "min clock cap",
+        "max clock cap",
+        "boost clock",
+    ];
     match backend {
         "mock" => true,
         _ if metric == "slowdown at" => true,
         "nvidia" => NVIDIA.contains(&metric),
         "amd" => AMD.contains(&metric),
+        "intel" => INTEL.contains(&metric),
         _ => false,
     }
 }
@@ -673,6 +758,13 @@ pub fn why_static_absent(backend: &str, metric: &str) -> &'static str {
         }
         ("amd", "max mem clock") => "pp_dpm_mclk is not exposed on this card",
         ("amd", _) => "no hwmon temp*_crit / temp*_emergency file for this channel on this card",
+        ("intel", "boost clock") => {
+            "no boost-frequency file: i915 has gt_boost_freq_mhz, xe has none"
+        }
+        ("intel", "clock floor") => "no gt_RPn_freq_mhz / freq0/rpn_freq on this kernel",
+        ("intel", "efficient clock") => "no gt_RP1_freq_mhz / freq0/rpe_freq on this kernel",
+        ("intel", "min clock cap") => "no gt_min_freq_mhz / freq0/min_freq on this kernel",
+        ("intel", "max clock cap") => "no gt_max_freq_mhz / freq0/max_freq on this kernel",
         ("intel", _) => "i915/xe expose no thermal slowdown threshold",
         ("wddm", _) => {
             "Windows' cross-vendor GPU surfaces (PDH/D3DKMT) expose no temperature threshold"
@@ -687,7 +779,7 @@ pub fn why_static_absent(backend: &str, metric: &str) -> &'static str {
 
 /// `(display name, ProcessSample field)` for the per-process columns a backend may leave
 /// `None`. The field is the key of `ProcessSample::absence`.
-pub const PROC_COLUMNS: [(&str, &str); 10] = [
+pub const PROC_COLUMNS: [(&str, &str); 11] = [
     ("vram", "mem_bytes"),
     ("util", "util_pct"),
     ("cpu", "cpu_pct"),
@@ -698,6 +790,7 @@ pub const PROC_COLUMNS: [(&str, &str); 10] = [
     ("cmdline", "cmdline"),
     ("host mem", "host_mem_bytes"),
     ("gpu mem (system RAM)", "gpu_sysmem_bytes"),
+    ("mem busy", "mem_bw_util_pct"),
 ];
 
 /// Whether `p` carries the per-process column `field`.
@@ -713,6 +806,7 @@ pub fn proc_present(p: &ProcessSample, field: &str) -> bool {
         "cmdline" => p.cmdline.is_some(),
         "host_mem_bytes" => p.host_mem_bytes.is_some(),
         "gpu_sysmem_bytes" => p.gpu_sysmem_bytes.is_some(),
+        "mem_bw_util_pct" => p.mem_bw_util_pct.is_some(),
         _ => false,
     }
 }
@@ -722,7 +816,9 @@ pub fn proc_present(p: &ProcessSample, field: &str) -> bool {
 /// fdinfo only).
 pub fn proc_applies(backend: &str, field: &str) -> bool {
     match field {
-        "enc_pct" | "dec_pct" => matches!(backend, "nvidia" | "mock") && !cfg!(windows),
+        "enc_pct" | "dec_pct" | "mem_bw_util_pct" => {
+            matches!(backend, "nvidia" | "mock") && !cfg!(windows)
+        }
         "gpu_sysmem_bytes" => matches!(backend, "intel" | "mock"),
         _ => backend != "apple",
     }
@@ -766,10 +862,10 @@ pub fn why_proc_absent(backend: &str, field: &str, p: &ProcessSample) -> &'stati
             "NVML reports this process's memory as unavailable (normal under WDDM and WSL2, \
              and for MIG instances)"
         }
-        ("nvidia", "util_pct" | "enc_pct" | "dec_pct") if cfg!(windows) => {
+        ("nvidia", "util_pct" | "enc_pct" | "dec_pct" | "mem_bw_util_pct") if cfg!(windows) => {
             "no Windows GPU-engine (PDH) counter for this pid on this GPU"
         }
-        ("nvidia", "util_pct" | "enc_pct" | "dec_pct") => {
+        ("nvidia", "util_pct" | "enc_pct" | "dec_pct" | "mem_bw_util_pct") => {
             "NVML gave no utilization sample for this process (it ran no GPU work since \
              the last tick, or the call is unsupported here)"
         }
@@ -864,255 +960,4 @@ pub fn proc_absences(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn metric_names_match_the_presence_list() {
-        let s = DynamicSample::default();
-        let names: Vec<&str> = metric_presence(&s).iter().map(|(m, _)| *m).collect();
-        assert_eq!(names, METRICS);
-        assert_eq!(field_of("sm clock"), Some("sm_clock_mhz"));
-        assert_eq!(field_of("nope"), None);
-    }
-
-    /// Every FIELDS entry names a real sample field: a typo would make an observed cause
-    /// unreachable. Checked against the serialized sample's keys.
-    #[test]
-    fn every_field_is_a_real_sample_key() {
-        // Core has no serde_json; the Debug form lists every field name.
-        let dbg = format!("{:?}", DynamicSample::default());
-        for f in FIELDS {
-            assert!(
-                dbg.contains(&format!("{f}: ")),
-                "{f} is not a DynamicSample field"
-            );
-        }
-    }
-
-    /// Flipping each field on flips exactly its own presence entry.
-    #[test]
-    fn presence_tracks_each_field() {
-        let s = DynamicSample {
-            rc6_pct: Some(99.0),
-            gtt_used_bytes: Some(1),
-            mig: Some(Default::default()),
-            ..Default::default()
-        };
-        let p = metric_presence(&s);
-        let on: Vec<&str> = p.iter().filter(|(_, ok)| *ok).map(|(m, _)| *m).collect();
-        assert_eq!(on, ["gtt used", "rc6", "mig"]);
-    }
-
-    /// Every metric on every backend has a reason, and the specific ones are not the
-    /// generic fallback (a typo in a metric name would silently fall through).
-    #[test]
-    fn every_absence_has_a_reason_and_specific_arms_hit() {
-        for b in ["nvidia", "amd", "intel", "wddm", "apple", "mock", "other"] {
-            for m in METRICS {
-                assert!(!why_absent(b, m).is_empty(), "{b}/{m}");
-            }
-        }
-        assert!(why_absent("intel", "temp").contains("hwmon"));
-        assert!(why_absent("intel", "vram used").contains("no VRAM"));
-        assert!(why_absent("amd", "encoder").contains("VCN"));
-        assert!(why_absent("nvidia", "fan").contains("fan"));
-        assert_eq!(why_absent("other", "temp"), "not reported by this source");
-    }
-
-    /// The structural texts must never assert a cause that a running backend can
-    /// contradict (regrade rows 5/11): no "is off until verified" for Apple (Tiers B/C
-    /// are live), no "by design" for WDDM (ADAPTERPERFDATA is read), no bare "needs
-    /// 5.19+" for Intel util on any kernel, no "not exposed" for a GT that may be asleep.
-    #[test]
-    fn structural_texts_name_no_false_cause() {
-        for m in METRICS {
-            let a = why_absent("apple", m);
-            assert!(!a.contains("off until"), "apple/{m}: {a}");
-            let w = why_absent("wddm", m);
-            assert!(!w.contains("by design"), "wddm/{m}: {w}");
-        }
-        let util = why_absent("intel", "util");
-        assert!(
-            util.contains("CAP_SYS_PTRACE") && util.contains("two samples"),
-            "{util}"
-        );
-        assert!(!why_absent("intel", "sm clock").contains("not exposed by"));
-    }
-
-    fn with_cause(field: &str, code: &str) -> DynamicSample {
-        let mut s = DynamicSample::default();
-        s.note_absent(field, code);
-        s
-    }
-
-    /// Each observed cause produces the text for THAT cause — the regression for the
-    /// regrade's false-cause findings.
-    #[test]
-    fn observed_causes_override_the_structural_reason() {
-        let asleep = with_cause("sm_clock_mhz", cause::GT_ASLEEP);
-        assert_eq!(
-            why_absent_in("intel", "sm clock", &asleep),
-            "GT asleep (RC6) — no clock while idle"
-        );
-        let unpriv = with_cause("util_pct", cause::NEEDS_PRIVILEGE);
-        let t = why_absent_in("intel", "util", &unpriv);
-        assert!(
-            t.contains("only your own clients") && !t.contains("5.19"),
-            "{t}"
-        );
-        let none = with_cause("engines", cause::NO_CLIENTS);
-        assert!(why_absent_in("intel", "engines", &none).contains("no GPU clients"));
-        let old = with_cause("util_pct", cause::KERNEL_TOO_OLD);
-        assert!(why_absent_in("intel", "util", &old).contains("this kernel is older"));
-        let b = with_cause("mem_used_bytes", cause::TIER_B_SILENT);
-        assert!(why_absent_in("apple", "vram used", &b).contains("Tier B"));
-        let c = with_cause("power_mw", cause::TIER_C_OFF);
-        assert!(why_absent_in("apple", "power", &c).contains("unavailable on this Mac"));
-        let mig = with_cause("util_pct", cause::MIG_ENABLED);
-        assert!(why_absent_in("nvidia", "util", &mig).contains("MIG mode is on"));
-        let opt = with_cause("pcie_tx_kb_s", cause::OPT_IN);
-        assert!(why_absent_in("nvidia", "pcie throughput", &opt).contains("--pcie-throughput"));
-        let igpu = with_cause("temp_c", cause::INTEGRATED);
-        assert!(why_absent_in("intel", "temp", &igpu).starts_with("integrated GPU"));
-        // An unknown code (newer collector, older viewer) falls back, never invents.
-        let future = with_cause("temp_c", "some_future_code");
-        assert_eq!(
-            why_absent_in("intel", "temp", &future),
-            why_absent("intel", "temp")
-        );
-        // A cause recorded for one field never leaks onto another.
-        assert_eq!(
-            why_absent_in("intel", "util", &asleep),
-            why_absent("intel", "util")
-        );
-    }
-
-    #[test]
-    fn grouping_folds_metrics_sharing_a_reason() {
-        let s = DynamicSample {
-            util_pct: Some(1.0),
-            ..Default::default()
-        };
-        let g = absent_grouped("intel", &s);
-        let hw = g.iter().find(|(r, _)| r.contains("hwmon")).unwrap();
-        assert!(hw.1.contains(&"temp") && hw.1.contains(&"power"));
-        assert!(
-            !g.iter().any(|(_, ms)| ms.contains(&"util")),
-            "present is not absent"
-        );
-        assert!(!g.iter().any(|(_, ms)| ms.contains(&"util engine")));
-    }
-
-    /// Cycle-2 grading: limits NVML exposes without root (power-limit range, target /
-    /// shutdown temperatures, max clocks, persistence/compute mode) had no row and no
-    /// absence entry. Each now has a presence slot and a reason on the vendors it
-    /// applies to — and AMD's "slowdown at" names the critical threshold shown instead.
-    #[test]
-    fn every_static_fact_has_a_slot_and_a_reason() {
-        let info = StaticInfo {
-            id: crate::DeviceId("x".into()),
-            vendor: crate::Vendor::Amd,
-            name: "x".into(),
-            backend: "amd".into(),
-            mem_total_bytes: None,
-            power_limit_mw: None,
-            max_sm_clock_mhz: None,
-            temp_slowdown_c: None,
-            driver_version: None,
-            process_hint: None,
-            source_caveat: None,
-            pcie_max_gen: None,
-            pcie_max_width: None,
-            limits: crate::DeviceLimits {
-                temp_crit_c: Some(100.0),
-                ..Default::default()
-            },
-        };
-        let names: Vec<&str> = static_presence(&info).iter().map(|(m, _)| *m).collect();
-        let table: Vec<&str> = STATIC_TABLE.iter().map(|(m, _)| *m).collect();
-        assert_eq!(names, table);
-        let amd = static_absent_with_reasons("amd", &info);
-        let slow = &amd.iter().find(|(m, _)| *m == "slowdown at").unwrap().1;
-        assert!(
-            slow.contains("no slowdown knee") && slow.contains("critical 100 °C"),
-            "{slow}"
-        );
-        assert!(
-            !amd.iter().any(|(m, _)| *m == "critical at"),
-            "present is not absent"
-        );
-        assert!(
-            !amd.iter().any(|(m, _)| *m == "persistence mode"),
-            "NVIDIA-only"
-        );
-        let nv = static_absent_with_reasons("nvidia", &info);
-        for m in [
-            "target temp",
-            "shutdown at",
-            "power limit range",
-            "compute mode",
-        ] {
-            assert!(nv.iter().any(|(x, w)| *x == m && !w.is_empty()), "{m}");
-        }
-        assert!(!nv.iter().any(|(m, _)| *m == "critical at"), "amdgpu-only");
-        // An observed cause wins over the structural text.
-        let mut i2 = info.clone();
-        i2.backend = "nvidia".into();
-        i2.limits.note_absent("temp_target_c", cause::QUERY_FAILED);
-        assert!(why_static_absent_in("nvidia", "target temp", &i2.limits).contains("failed"));
-    }
-
-    /// Cycle-2 grading: a per-process "—" never said why. Every applicable column now
-    /// has a reason, the observed cause first (NVML's "no sample since the watermark").
-    #[test]
-    fn per_process_dashes_carry_a_reason() {
-        let mut p = ProcessSample {
-            pid: 7,
-            ..Default::default()
-        };
-        p.note_absent("util_pct", cause::NO_UTIL_SAMPLE);
-        assert!(why_proc_absent("nvidia", "util_pct", &p).contains("no NVML utilization sample"));
-        let rows = proc_absences("nvidia", crate::Vendor::Nvidia, std::slice::from_ref(&p));
-        assert!(rows
-            .iter()
-            .any(|(c, n, t, w)| *c == "util" && *n == 1 && *t == 1 && !w.is_empty()));
-        assert!(
-            !rows.iter().any(|(c, ..)| *c == "gpu mem (system RAM)"),
-            "Intel-only"
-        );
-        let intel = proc_absences(
-            "intel",
-            crate::Vendor::Intel,
-            std::slice::from_ref(&ProcessSample::default()),
-        );
-        let vram = intel.iter().find(|(c, ..)| *c == "vram").unwrap();
-        assert!(vram.3[0].contains("system RAM"), "{:?}", vram.3);
-        for b in ["nvidia", "amd", "intel", "wddm", "mock", "other"] {
-            for (_, f) in PROC_COLUMNS {
-                assert!(!why_proc_absent(b, f, &ProcessSample::default()).is_empty());
-            }
-        }
-    }
-
-    /// Vendor-specific readings are not listed as absent on other vendors.
-    #[test]
-    fn inapplicable_metrics_are_not_listed_as_absent() {
-        let s = DynamicSample::default();
-        let intel: Vec<&str> = absent_with_reasons("intel", &s)
-            .iter()
-            .map(|x| x.0)
-            .collect();
-        assert!(intel.contains(&"rc6"));
-        assert!(!intel.contains(&"bar1 used") && !intel.contains(&"gtt used"));
-        let nv: Vec<&str> = absent_with_reasons("nvidia", &s)
-            .iter()
-            .map(|x| x.0)
-            .collect();
-        assert!(nv.contains(&"bar1 used") && nv.contains(&"pcie throughput"));
-        assert!(!nv.contains(&"pcie rx"), "rx rides with the throughput row");
-        assert!(!nv.contains(&"rc6") && !nv.contains(&"media"));
-        let amd: Vec<&str> = absent_with_reasons("amd", &s).iter().map(|x| x.0).collect();
-        assert!(amd.contains(&"gtt used") && amd.contains(&"ecc corrected"));
-    }
-}
+mod tests;

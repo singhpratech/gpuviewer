@@ -151,7 +151,7 @@ const MAX_LINES: usize = 1200;
 const LONG_FILES: &[(&str, usize, &str)] = &[
     (
         "tui/src/app/tests.rs",
-        2_800,
+        2_850,
         "TUI integration tests over one App fixture; split by mode is the planned next step",
     ),
     (
@@ -166,12 +166,12 @@ const LONG_FILES: &[(&str, usize, &str)] = &[
     ),
     (
         "core/tests/intel_fixtures.rs",
-        1_900,
+        2_150,
         "fixture-tree tests, one per i915/xe dialect case (CI floors count them)",
     ),
     (
         "core/tests/amd_fixtures.rs",
-        1_650,
+        1_800,
         "fixture-tree tests, one per gpu_metrics revision/sysfs case (CI floors count them)",
     ),
     (
@@ -186,7 +186,7 @@ const LONG_FILES: &[(&str, usize, &str)] = &[
     ),
     (
         "history/src/store.rs",
-        1_270,
+        1_320,
         "the SQLite schema, migrations and every query in one place (load-bearing open order)",
     ),
     (

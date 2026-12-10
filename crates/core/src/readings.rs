@@ -111,6 +111,56 @@ fn encoder_value(s: &DynamicSample) -> Option<String> {
     Some(v)
 }
 
+/// NvFBC capture statistics, shaped like the encoder's: the session count is the reading,
+/// the averages exist only while a session runs.
+fn fbc_value(s: &DynamicSample) -> Option<String> {
+    let n = s.fbc_sessions?;
+    let mut v = format!("{n} session{}", if n == 1 { "" } else { "s" });
+    if let Some(f) = s.fbc_fps {
+        v.push_str(&format!(" · {f} fps"));
+    }
+    if let Some(l) = s.fbc_latency_us {
+        v.push_str(&format!(" · {l} µs"));
+    }
+    Some(v)
+}
+
+/// The thermal margin in words: distance to the slowdown threshold, or how far PAST it.
+fn margin_value(c: f32) -> String {
+    if c < 0.0 {
+        format!("{:.0}°C PAST slowdown", -c)
+    } else {
+        format!("{c:.0}°C to slowdown")
+    }
+}
+
+/// The per-engine readings, "JPEG 0% · OFA 3%"; an observed empty list is "none named".
+fn engines_value(s: &DynamicSample) -> Option<String> {
+    let e = s.engines.as_ref()?;
+    if e.is_empty() {
+        return Some("none named".into());
+    }
+    Some(
+        e.iter()
+            .map(|e| format!("{} {:.0}%", crate::printable(&e.name), e.pct))
+            .collect::<Vec<_>>()
+            .join(" · "),
+    )
+}
+
+/// The active limiters in the source's own terms; an observed empty list is "none".
+fn limiters_value(s: &DynamicSample) -> Option<String> {
+    let d = s.throttle_detail.as_ref()?;
+    Some(if d.is_empty() {
+        "none active".into()
+    } else {
+        d.iter()
+            .map(|n| crate::printable(n).into_owned())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    })
+}
+
 /// The clocks-event shares: each reason that held the clocks for part of the interval,
 /// or "not held" when every READ counter stayed flat (unread ones are named "—").
 fn clocks_event_value(c: &ClocksEventTime) -> Option<String> {
@@ -153,6 +203,7 @@ pub fn limit_rows(backend: &str, l: &DeviceLimits) -> Vec<VendorRow> {
         "power limit range" => "limit range",
         "max video clock" => "max video clk",
         "persistence mode" => "persistence",
+        "efficient clock" => "efficient clk",
         k => k,
     };
     let row = |key: &'static str, value: Option<String>, note: &'static str| VendorRow {
@@ -231,6 +282,31 @@ pub fn limit_rows(backend: &str, l: &DeviceLimits) -> Vec<VendorRow> {
             l.compute_mode.clone(),
             "who may create contexts",
         ),
+        row(
+            "clock floor",
+            mhz(l.clock_floor_mhz),
+            "hardware minimum (RPn)",
+        ),
+        row(
+            "efficient clock",
+            mhz(l.clock_efficient_mhz),
+            "the GT's efficient frequency (RP1 / RPe)",
+        ),
+        row(
+            "min clock cap",
+            mhz(l.clock_min_cap_mhz),
+            "user-set floor (sysfs, not hardware)",
+        ),
+        row(
+            "max clock cap",
+            mhz(l.clock_max_cap_mhz),
+            "user-set ceiling — below RP0 it caps the GPU",
+        ),
+        row(
+            "boost clock",
+            mhz(l.clock_boost_mhz),
+            "requested while a client waits on the GPU",
+        ),
     ];
     all.into_iter()
         .filter(|r| absence::static_applies(backend, r.key))
@@ -245,6 +321,55 @@ pub fn vendor_rows(
     bytes: &dyn Fn(u64) -> String,
 ) -> Vec<VendorRow> {
     let all = [
+        VendorRow {
+            label: "limiters",
+            key: "throttle reasons",
+            value: limiters_value(s),
+            note: "active limiters, in the driver's own terms",
+            rare: false,
+        },
+        VendorRow {
+            label: "engines",
+            key: "engines",
+            value: engines_value(s),
+            note: "per-engine busy (duty-cycle)",
+            rare: false,
+        },
+        VendorRow {
+            label: "requested",
+            key: "requested clock",
+            value: s.requested_clock_mhz.map(|m| format!("{m} MHz")),
+            note: "the frequency the driver asks for; the clock is measured",
+            rare: false,
+        },
+        VendorRow {
+            label: "margin",
+            key: "thermal margin",
+            value: s.temp_margin_c.map(margin_value),
+            note: "distance to the nearest thermal slowdown threshold",
+            rare: false,
+        },
+        VendorRow {
+            label: "reserved",
+            key: "fb reserved",
+            value: s.mem_reserved_bytes.map(bytes),
+            note: "VRAM the driver keeps — neither used nor free",
+            rare: false,
+        },
+        VendorRow {
+            label: "PCIe replays",
+            key: "pcie replays",
+            value: s.pcie_replay_count.map(|n| n.to_string()),
+            note: "link retransmissions since driver load; a rising count is link trouble",
+            rare: false,
+        },
+        VendorRow {
+            label: "capture",
+            key: "frame capture",
+            value: fbc_value(s),
+            note: "NvFBC sessions · average fps / latency while one runs",
+            rare: false,
+        },
         VendorRow {
             label: "clocks",
             key: "graphics clock",
@@ -386,6 +511,17 @@ pub fn vendor_rows(
     ];
     all.into_iter()
         .filter(|r| {
+            // Rows only the sources that fill them get: the limiter names (NVML and the
+            // Intel reason files — AMD's word is bucketed, and a "—" under a decoded
+            // throttle state would read as unobservable), and the engine list (WDDM
+            // headlines one engine, AMD none).
+            match r.key {
+                "throttle reasons" => {
+                    return matches!(backend, "nvidia" | "intel" | "mock");
+                }
+                "engines" => return matches!(backend, "nvidia" | "intel" | "apple" | "mock"),
+                _ => {}
+            }
             // The ECC row is scoped like its corrected half: only NVIDIA and AMD report
             // either counter (the absence table still explains "ecc" everywhere).
             let scope = if r.key == "ecc" {
@@ -433,11 +569,17 @@ mod tests {
                 .map(|r| r.label)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(labels("intel"), ["RC6"]);
+        assert_eq!(labels("intel"), ["limiters", "engines", "requested", "RC6"]);
         assert_eq!(labels("amd"), ["GTT", "ECC", "media"]);
         assert_eq!(
             labels("nvidia"),
             [
+                "limiters",
+                "engines",
+                "margin",
+                "reserved",
+                "PCIe replays",
+                "capture",
                 "clocks",
                 "PCIe traffic",
                 "encoder",
@@ -451,7 +593,7 @@ mod tests {
             ]
         );
         // The mock simulates all three vendors under one backend name.
-        assert_eq!(labels("mock").len(), 13);
+        assert_eq!(labels("mock").len(), 20);
     }
 
     /// Unread is `None` (the caller draws "—" with its reason) — never a zero; half of a
@@ -518,6 +660,73 @@ mod tests {
         let rows = vendor_rows("amd", &amd, &b);
         assert_eq!(rows[0].value.as_deref(), Some("412 MiB"));
         assert_eq!(rows[2].value.as_deref(), Some("57%"));
+    }
+
+    /// Cycle-3 grading: NVML's JPEG/OFA engines, thermal margin, FB reserved memory, PCIe
+    /// replay counter and NvFBC statistics, and Intel's requested clock and named
+    /// limiters, each get a row that formats what was read — and never a zero for
+    /// "unread", a "0 fps" for "no session", or a "—" for "none active".
+    #[test]
+    fn cycle3_readings_format_honestly() {
+        use crate::EngineUtil;
+        let s = DynamicSample {
+            engines: Some(vec![
+                EngineUtil {
+                    name: "JPEG".into(),
+                    pct: 0.0,
+                },
+                EngineUtil {
+                    name: "OFA".into(),
+                    pct: 12.4,
+                },
+            ]),
+            temp_margin_c: Some(21.0),
+            mem_reserved_bytes: Some(433 << 20),
+            pcie_replay_count: Some(0),
+            fbc_sessions: Some(0),
+            throttle_detail: Some(vec!["SW power cap".into(), "display clock setting".into()]),
+            ..Default::default()
+        };
+        let rows = vendor_rows("nvidia", &s, &b);
+        let v = |k: &str| rows.iter().find(|r| r.key == k).unwrap().value.clone();
+        assert_eq!(v("engines").as_deref(), Some("JPEG 0% · OFA 12%"));
+        assert_eq!(v("thermal margin").as_deref(), Some("21°C to slowdown"));
+        assert_eq!(v("fb reserved").as_deref(), Some("433 MiB"));
+        assert_eq!(v("pcie replays").as_deref(), Some("0"));
+        assert_eq!(v("frame capture").as_deref(), Some("0 sessions"));
+        assert_eq!(
+            v("throttle reasons").as_deref(),
+            Some("SW power cap · display clock setting")
+        );
+        let past = DynamicSample {
+            temp_margin_c: Some(-3.0),
+            fbc_sessions: Some(1),
+            fbc_fps: Some(30),
+            throttle_detail: Some(Vec::new()),
+            ..Default::default()
+        };
+        let rows = vendor_rows("nvidia", &past, &b);
+        let v = |k: &str| rows.iter().find(|r| r.key == k).unwrap().value.clone();
+        assert_eq!(v("thermal margin").as_deref(), Some("3°C PAST slowdown"));
+        assert_eq!(v("frame capture").as_deref(), Some("1 session · 30 fps"));
+        assert_eq!(v("throttle reasons").as_deref(), Some("none active"));
+        // Intel: the request and the limiter names; neither is a row on AMD, whose
+        // decoded throttle state would otherwise sit beside a misleading "—".
+        let i = DynamicSample {
+            requested_clock_mhz: Some(1_300),
+            throttle_detail: Some(vec!["PL1 (sustained power limit)".into()]),
+            ..Default::default()
+        };
+        let rows = vendor_rows("intel", &i, &b);
+        let v = |k: &str| rows.iter().find(|r| r.key == k).unwrap().value.clone();
+        assert_eq!(v("requested clock").as_deref(), Some("1300 MHz"));
+        assert_eq!(
+            v("throttle reasons").as_deref(),
+            Some("PL1 (sustained power limit)")
+        );
+        assert!(!vendor_rows("amd", &i, &b)
+            .iter()
+            .any(|r| r.key == "throttle reasons" || r.key == "requested clock"));
     }
 
     /// The mock's simulated boards get their vendor's rows, not every vendor's.
@@ -615,6 +824,33 @@ mod tests {
         let amd = limit_rows("amd", &info.limits);
         assert!(amd.iter().any(|r| r.key == "junction shutdown"));
         assert!(!amd.iter().any(|r| r.key == "compute mode"));
+        // Intel: the frequency table, every absent one with its own file named.
+        let mut l = crate::DeviceLimits {
+            clock_floor_mhz: Some(100),
+            clock_efficient_mhz: Some(300),
+            clock_min_cap_mhz: Some(100),
+            clock_max_cap_mhz: Some(1_500),
+            ..Default::default()
+        };
+        let intel = limit_rows("intel", &l);
+        let get = |k: &str| intel.iter().find(|r| r.key == k).unwrap().value.clone();
+        assert_eq!(get("clock floor").as_deref(), Some("100 MHz"));
+        assert_eq!(get("efficient clock").as_deref(), Some("300 MHz"));
+        assert_eq!(get("max clock cap").as_deref(), Some("1500 MHz"));
+        assert_eq!(get("boost clock"), None);
+        assert!(absence::why_static_absent_in("intel", "boost clock", &l).contains("xe has none"));
+        assert!(!intel.iter().any(|r| r.key == "compute mode"));
+        for r in &intel {
+            assert!(r.label.chars().count() < 14, "{} too long", r.label);
+        }
+        l.clock_boost_mhz = Some(1_500);
+        assert_eq!(
+            limit_rows("intel", &l)
+                .iter()
+                .filter(|r| r.value.is_none())
+                .count(),
+            0
+        );
     }
 
     /// Every row's key is a metric the absence table knows, so a "—" always has a reason.

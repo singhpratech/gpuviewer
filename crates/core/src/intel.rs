@@ -48,6 +48,7 @@ use crate::model::{
 };
 
 mod fdinfo;
+mod freq;
 use fdinfo::*;
 
 /// Which in-tree Intel KMS driver owns a device, from the uevent's DRIVER= field.
@@ -85,8 +86,9 @@ fn uevent_field(dev_path: &Path, key: &str) -> Option<String> {
 }
 
 /// Tiny well-known-id table for the discrete Arc parts a dGPU fixture/user is likely to
-/// hit; anything else falls back to the honest PCI-id form rather than a guessed name
-/// (there is no shipped equivalent of libdrm's `amdgpu.ids` for Intel).
+/// hit; anything else is named from the system's `pci.ids` ([`crate::pci_ids`]) with the
+/// PCI id kept beside it, else falls back to the bare PCI-id form rather than a guessed
+/// name (there is no shipped equivalent of libdrm's `amdgpu.ids` for Intel).
 fn known_gpu_name(device: &str) -> Option<&'static str> {
     Some(match device {
         "56a0" => "Intel Arc A770",
@@ -100,11 +102,14 @@ fn known_gpu_name(device: &str) -> Option<&'static str> {
     })
 }
 
-fn gpu_name(dev_path: &Path) -> String {
+fn gpu_name(root: &Path, dev_path: &Path) -> String {
     match read_hex_id(&dev_path.join("device")) {
-        Some(id) => known_gpu_name(&id)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("Intel GPU [8086:{id}]")),
+        Some(id) => known_gpu_name(&id).map(str::to_string).unwrap_or_else(|| {
+            match crate::pci_ids::device_name(root, "8086", &id) {
+                Some(name) => format!("Intel {name} [8086:{id}]"),
+                None => format!("Intel GPU [8086:{id}]"),
+            }
+        }),
         None => "Intel GPU".into(),
     }
 }
@@ -441,7 +446,11 @@ impl IntelDevice {
     /// `None`, never an asserted "not throttling". An explicit `0` IS an observation
     /// (`Some(default)`: the hardware says no limit is active), REGARDLESS of what the
     /// (possibly stale-latched) reason files say.
-    fn throttle(&self) -> Option<ThrottleReasons> {
+    ///
+    /// The second half is the reasons in the driver's own terms (`PL1`, `RATL`, …) — the
+    /// buckets fold PL1/PL2/PL4 into `power_cap` and RATL/VR into `other`, and a user who
+    /// sees "other" deserves the readable, specific cause.
+    fn throttle(&self) -> Option<(ThrottleReasons, Vec<String>)> {
         // Filenames differ per dialect; the meaning of each does not.
         let (dir, status, pl1, pl2, pl4, thermal, prochot, ratl, vr_thermalert, vr_tdc) =
             match self.dialect {
@@ -478,7 +487,7 @@ impl IntelDevice {
         let status_raw = fs::read_to_string(dir.join(status)).ok()?;
         match status_raw.trim() {
             "1" => {}
-            "0" => return Some(ThrottleReasons::default()),
+            "0" => return Some((ThrottleReasons::default(), Vec::new())),
             _ => return None,
         }
 
@@ -490,20 +499,37 @@ impl IntelDevice {
             power_cap: r(pl1) || r(pl2) || r(pl4),
             hw_slowdown: r(prochot),
             // RATL (run-average thermal limit) and the VR alerts have no closer model
-            // bucket than "other"; they ARE real limits, just not ones the UI names.
+            // bucket than "other" — `detail` below names them.
             other: r(ratl) || r(vr_thermalert) || r(vr_tdc),
             sync_boost: false, // an NVIDIA-only concept; no Intel sysfs source.
         };
+        let detail: Vec<String> = [
+            (pl1, "PL1 (sustained power limit)"),
+            (pl2, "PL2 (burst power limit)"),
+            (pl4, "PL4 (peak current limit)"),
+            (thermal, "thermal"),
+            (prochot, "PROCHOT"),
+            (ratl, "RATL (running-average thermal limit)"),
+            (vr_thermalert, "VR thermal alert"),
+            (vr_tdc, "VR TDC (voltage-regulator current limit)"),
+        ]
+        .into_iter()
+        .filter(|(f, _)| r(f))
+        .map(|(_, n)| n.to_string())
+        .collect();
         // status says we're throttling but no reason file we recognize is set (a reason
         // bit this build doesn't map, or files the kernel didn't expose): assert the
         // honest minimum — throttling, cause unknown — rather than swallow the signal.
         if reasons.any() {
-            Some(reasons)
+            Some((reasons, detail))
         } else {
-            Some(ThrottleReasons {
-                other: true,
-                ..ThrottleReasons::default()
-            })
+            Some((
+                ThrottleReasons {
+                    other: true,
+                    ..ThrottleReasons::default()
+                },
+                vec!["unspecified (status set, no reason file set)".into()],
+            ))
         }
     }
 }
@@ -711,7 +737,7 @@ impl GpuBackend for IntelBackend {
         Ok(StaticInfo {
             id: dev.clone(),
             vendor: Vendor::Intel,
-            name: gpu_name(&d.dev_path),
+            name: gpu_name(&self.root, &d.dev_path),
             backend: "intel".into(),
             // Dedicated VRAM only. i915 dGPUs expose it as card-level lmem_total_bytes;
             // an iGPU has no such file and shares system RAM, which must NOT be reported
@@ -744,7 +770,9 @@ impl GpuBackend for IntelBackend {
             // not the slot link — comparing against them would be a lie. Honest absence.
             pcie_max_gen: None,
             pcie_max_width: None,
-            limits: Default::default(),
+            // The GT's frequency table (RPn/RP1, the user caps, boost): readable without
+            // privilege, each absent one with its cause.
+            limits: d.freq_limits(),
         })
     }
 
@@ -760,7 +788,11 @@ impl GpuBackend for IntelBackend {
         let temp_c = d.hwmon.as_deref().and_then(|h| temp_c(h, d.dialect));
         let energy_uj = d.energy_uj();
         // Decode throttle reasons before any &mut self borrow below releases `d`.
-        let throttle = d.throttle();
+        let (throttle, throttle_detail) = d.throttle().unzip();
+        // The requested frequency, only while the GT is awake (see `requested_freq`).
+        let requested_clock_mhz = d.requested_freq(act_freq);
+        // What the energy counter is, observed: which absence cause it gets below.
+        let energy_file = d.energy_uj().is_some();
 
         // One wall timestamp for the whole frame (per CLAUDE.md).
         let ts = now_ms();
@@ -850,7 +882,7 @@ impl GpuBackend for IntelBackend {
             mem_bw_util_pct: None,
             // The hwmon energy counter is µJ on ONE scope (card, or xe pkg — see
             // `resolve_power_channel`); it is exposed as power, not re-labeled as
-            // whole-device energy.
+            // whole-device energy. Its absence cause is noted below from what exists.
             energy_mj: None,
             pstate: None,
             fan_rpm,
@@ -878,6 +910,15 @@ impl GpuBackend for IntelBackend {
             encoder_fps: None,
             encoder_latency_us: None,
             clocks_event: None,
+            throttle_detail,
+            // NVIDIA-only readings.
+            mem_reserved_bytes: None,
+            temp_margin_c: None,
+            pcie_replay_count: None,
+            fbc_sessions: None,
+            fbc_fps: None,
+            fbc_latency_us: None,
+            requested_clock_mhz,
             absence: None,
         };
         // Observed causes (absence.rs): what THIS tick saw, so the UI never names a
@@ -885,6 +926,15 @@ impl GpuBackend for IntelBackend {
         // old kernel".
         if act_freq == ActFreq::Asleep {
             sample.note_absent("sm_clock_mhz", cause::GT_ASLEEP);
+            sample.note_absent("requested_clock_mhz", cause::GT_ASLEEP);
+        }
+        // The energy counter's cause, from what this device has: a counter that IS
+        // read (as power), or an hwmon without one. No hwmon at all is named below
+        // (integrated) or left to the structural reason (a dGPU on an older kernel).
+        if energy_file {
+            sample.note_absent("energy_mj", cause::ENERGY_AS_POWER);
+        } else if hwmon.is_some() {
+            sample.note_absent("energy_mj", cause::KEY_ABSENT);
         }
         if let Some(why) = engines_cause {
             sample.note_absent("util_pct", why);
@@ -909,6 +959,7 @@ impl GpuBackend for IntelBackend {
                     "temp_junction_c",
                     "temp_mem_c",
                     "voltage_mv",
+                    "energy_mj",
                 ] {
                     sample.note_absent(f, cause::INTEGRATED);
                 }
@@ -979,6 +1030,7 @@ impl GpuBackend for IntelBackend {
                 host_mem_bytes: None,
                 enc_pct: None,
                 dec_pct: None,
+                mem_bw_util_pct: None,
                 gpu_sysmem_bytes: agg.sysmem_bytes(),
                 absence: None,
             };
