@@ -21,7 +21,7 @@ pub(super) struct PanelCtx<'a> {
     /// " STALE" / " REPLAY" / "".
     pub(super) tag: &'a str,
     pub(super) x: XAxis<'a>,
-    pub(super) hint: Line<'static>,
+    pub(super) hint: PanelHint,
     pub(super) live: bool,
     /// The latest live sample (its observed absence causes); `None` in replay.
     pub(super) latest: Option<&'a DynamicSample>,
@@ -56,10 +56,11 @@ pub(super) struct Pane {
     pub(super) notes: Vec<String>,
     pub(super) y_bounds: [f64; 2],
     pub(super) y_labels: Vec<String>,
-    pub(super) bottom: Option<Line<'static>>,
+    /// The bottom-border caveat, longest first: the longest that fits is drawn.
+    pub(super) bottom: Vec<Line<'static>>,
     /// The throttle strip under the plot (util and power panes).
     pub(super) strip: bool,
-    /// The full title, overriding the generated "name + legend" one.
+    /// The full title (without the tag), overriding the generated "name + legend" one.
     pub(super) title_override: Option<String>,
 }
 
@@ -187,13 +188,13 @@ pub(super) fn util_pane(ctx: &PanelCtx) -> Pane {
     let (y_bounds, y_labels) = pct_axis();
     Pane {
         name: "util",
-        title_override: Some(format!(" util {headline}{engine}{why}{} ", ctx.tag)),
+        title_override: Some(format!(" util {headline}{engine}{why} ")),
         series: vec![s],
         hlines: Vec::new(),
         notes: Vec::new(),
         y_bounds,
         y_labels,
-        bottom: Some(duty_cycle_caveat()),
+        bottom: duty_cycle_caveat(),
         strip: true,
     }
 }
@@ -225,7 +226,7 @@ pub(super) fn power_pane(ctx: &PanelCtx) -> Pane {
         notes: Vec::new(),
         y_bounds,
         y_labels,
-        bottom: None,
+        bottom: Vec::new(),
         strip: true,
         title_override: None,
     }
@@ -269,7 +270,7 @@ pub(super) fn temp_pane(ctx: &PanelCtx) -> Pane {
         notes,
         y_bounds,
         y_labels,
-        bottom: None,
+        bottom: Vec::new(),
         strip: false,
         title_override: None,
     }
@@ -298,7 +299,7 @@ pub(super) fn clock_pane(ctx: &PanelCtx) -> Pane {
         notes: Vec::new(),
         y_bounds,
         y_labels,
-        bottom: None,
+        bottom: Vec::new(),
         strip: false,
         title_override: None,
     }
@@ -314,7 +315,7 @@ pub(super) fn fan_pane(ctx: &PanelCtx) -> Pane {
         notes: Vec::new(),
         y_bounds,
         y_labels,
-        bottom: None,
+        bottom: Vec::new(),
         strip: false,
         title_override: None,
     }
@@ -334,10 +335,12 @@ pub(super) fn media_pane(ctx: &PanelCtx) -> Pane {
         notes: Vec::new(),
         y_bounds,
         y_labels,
-        bottom: Some(Line::styled(
+        bottom: [
             " busy % = time with work, not saturation ",
-            Style::default().fg(Color::DarkGray).italic(),
-        )),
+            " busy %, not saturation ",
+        ]
+        .map(|t| Line::styled(t, Style::default().fg(Color::DarkGray).italic()))
+        .to_vec(),
         strip: false,
         title_override: None,
     }
@@ -410,7 +413,7 @@ pub(super) fn engine_pane(ctx: &PanelCtx) -> Pane {
         notes,
         y_bounds,
         y_labels,
-        bottom: None,
+        bottom: Vec::new(),
         strip: false,
         title_override: None,
     }
@@ -418,10 +421,11 @@ pub(super) fn engine_pane(ctx: &PanelCtx) -> Pane {
 
 /// " name ■a 1W ■b 2W ━rule x  c, d no fan  e live only TAG " — drawn series
 /// first with their headline reading, then rules, then the explained-away series grouped
-/// by reason so "n/a" never repeats across a row of missing sensors.
-pub(super) fn pane_title(pane: &Pane, tag: &str) -> Line<'static> {
+/// by reason so "n/a" never repeats across a row of missing sensors. Fitted to `width`
+/// columns by [`fit_title`]: the tag stays whole, the reasons give way first.
+pub(super) fn pane_title(pane: &Pane, tag: &str, width: usize) -> Line<'static> {
     if let Some(t) = &pane.title_override {
-        return Line::from(t.clone());
+        return fit_title(vec![Span::raw(t.clone())], tag, width);
     }
     let dim = Style::default().fg(Color::DarkGray);
     let mut spans = vec![Span::raw(format!(" {} ", pane.name))];
@@ -463,24 +467,36 @@ pub(super) fn pane_title(pane: &Pane, tag: &str) -> Line<'static> {
     for n in &pane.notes {
         spans.push(Span::styled(format!("{n} "), dim));
     }
-    if !tag.is_empty() {
-        spans.push(Span::raw(format!("{} ", tag.trim_start())));
-    }
-    Line::from(spans)
+    fit_title(spans, tag, width)
 }
 
 /// Draw one chart of a set. The `top` chart carries the set's hint (name, `v` position,
 /// window) and, in replay, the x-axis labels — the lower chart shares its axis.
+///
+/// The title has priority on the top border: the hint gets only the columns it leaves
+/// (one border cell between them) and degrades to fit — see [`PanelHint::fit`]; a window
+/// note it cannot keep moves to the bottom border beside the caveat.
 pub(super) fn render_pane(f: &mut Frame, area: Rect, pane: &Pane, ctx: &PanelCtx, top: bool) {
     let x_labels: &[&str] = if top { ctx.x.labels } else { &[] };
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .title(pane_title(pane, ctx.tag));
+    let inner_w = usize::from(area.width.saturating_sub(2));
+    let title = pane_title(pane, ctx.tag, inner_w);
+    let title_w = title.width();
+    let mut block = Block::default().borders(Borders::ALL).title(title);
+    let mut moved_note = None;
     if top {
-        block = block.title(ctx.hint.clone().right_aligned());
+        let (hint, moved) = ctx.hint.fit(inner_w.saturating_sub(title_w + 1));
+        if let Some(h) = hint {
+            block =
+                block.title(Line::styled(h, Style::default().fg(Color::DarkGray)).right_aligned());
+        }
+        moved_note = moved;
     }
-    if let Some(b) = &pane.bottom {
-        block = block.title_bottom(b.clone());
+    let (caveat, note) = fit_bottom(&pane.bottom, moved_note.as_deref(), inner_w);
+    if let Some(b) = caveat {
+        block = block.title_bottom(b);
+    }
+    if let Some(n) = note {
+        block = block.title_bottom(n);
     }
     let inner = block.inner(area);
     f.render_widget(block, area);

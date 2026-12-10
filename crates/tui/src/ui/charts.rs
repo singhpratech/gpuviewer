@@ -25,7 +25,9 @@ use super::{fmt_span, GIB};
 use crate::app::{App, ChartPanel, ChartStyle, ReplayWindow, CHART_ZOOMS};
 use crate::collector::Shared;
 
+mod fit;
 mod panes;
+use fit::*;
 use panes::*;
 
 /// Seconds either side of the cursor shown in replay charts (matches the queried window).
@@ -93,7 +95,11 @@ pub(super) fn render_charts(
             trail_s: LIVE_SAMPLE_W_S,
             style: app.chart_style,
         },
-        hint: panel_hint(app, &format!("+/-:{zoom}{}", window.note)),
+        hint: PanelHint {
+            note: window.note.clone(),
+            note_short: window.note_short.clone(),
+            ..panel_hint(app, &format!("+/-:{zoom}"))
+        },
         live: true,
         latest,
         // When the source's utilization is an engine headline (WDDM busiest engine),
@@ -271,14 +277,16 @@ fn chart_layout(area: Rect) -> [Rect; 3] {
 }
 
 /// The right-aligned top-chart hint: which set is showing, its place in the `v` cycle,
-/// and the window (live: the `+`/`-` zoom rung and any ring/rollup note).
-fn panel_hint(app: &App, window: &str) -> Line<'static> {
+/// and the window (live: the `+`/`-` zoom rung; the caller adds any ring/rollup note).
+fn panel_hint(app: &App, window: &str) -> PanelHint {
     // The place in the cycle `v` actually walks — the panels the setup screen left on.
     let (i, n) = app.layout.panel_ordinal(app.chart_panel);
-    Line::styled(
-        format!(" v:{} {i}/{n} · {window} ", app.chart_panel.label()),
-        Style::default().fg(Color::DarkGray),
-    )
+    PanelHint {
+        set: app.chart_panel.label().to_string(),
+        ord: format!("{i}/{n}"),
+        window: window.to_string(),
+        ..PanelHint::default()
+    }
 }
 
 // ---- normalized rows ----------------------------------------------------------------
@@ -497,11 +505,13 @@ fn availability(rows: &[Row], present: impl Fn(&Row) -> bool, in_rollups: bool) 
 // ---- the live window ----------------------------------------------------------------
 
 /// The live chart window: rows (rollup backfill first, then the ring), the left x bound
-/// (`-window`, or the ring's reach when clamped), and the title note explaining either.
+/// (`-window`, or the ring's reach when clamped), and the title note explaining either
+/// (in full, and in a few words for a narrow chart — see [`PanelHint`]).
 struct LiveWindow {
     rows: Vec<Row>,
     x_lo: f64,
     note: String,
+    note_short: String,
 }
 
 /// A span for the title: whole minutes from a minute up (a ring reaching back 29m59s
@@ -547,23 +557,31 @@ fn live_window(app: &App, shared: &Shared, info: &StaticInfo, now_ms: f64) -> Li
     }
 
     let mut x_lo = -window_s;
-    let mut note = String::new();
     let reach = reach_ms.map(fmt_reach).unwrap_or_default();
-    match (backfill.is_some(), backfilled) {
+    let (note, note_short) = match (backfill.is_some(), backfilled) {
         // No store behind the window: clamp to what the ring holds, and say so — the
         // missing part was never held, so it must not render as a recording gap.
         (false, _) if window_exceeds_ring => {
             x_lo = -(reach_ms.unwrap_or(0) as f64 / 1000.0);
-            note = format!(" (ring holds {reach})");
+            (format!(" (ring holds {reach})"), format!("ring {reach}"))
         }
-        (true, true) if reach.is_empty() => note = " · 10s rollups".into(),
-        (true, true) => note = format!(" · before -{reach}: 10s rollups"),
-        (true, false) if window_exceeds_ring => {
-            note = format!(" (ring holds {reach}; nothing older recorded)")
-        }
-        _ => {}
+        (true, true) if reach.is_empty() => (" · 10s rollups".into(), "+10s rollups".into()),
+        (true, true) => (
+            format!(" · before -{reach}: 10s rollups"),
+            "+10s rollups".into(),
+        ),
+        (true, false) if window_exceeds_ring => (
+            format!(" (ring holds {reach}; nothing older recorded)"),
+            format!("ring {reach} only"),
+        ),
+        _ => (String::new(), String::new()),
+    };
+    LiveWindow {
+        rows,
+        x_lo,
+        note,
+        note_short,
     }
-    LiveWindow { rows, x_lo, note }
 }
 
 // ---- panels -------------------------------------------------------------------------
@@ -821,11 +839,14 @@ struct VramChartCtx<'a> {
 /// can be nowhere near compute- or bandwidth-bound. The number is honest; presenting it
 /// bare as "util" is what misleads, so the qualifier renders with the chart rather than
 /// living only in the README.
-fn duty_cycle_caveat() -> Line<'static> {
-    Line::styled(
+/// Longest first; a narrow chart keeps the short form rather than a cut "not sat".
+fn duty_cycle_caveat() -> Vec<Line<'static>> {
+    [
         " duty-cycle: time ≥1 kernel resident, not saturation ",
-        Style::default().fg(Color::DarkGray).italic(),
-    )
+        " duty-cycle, not saturation ",
+    ]
+    .map(|t| Line::styled(t, Style::default().fg(Color::DarkGray).italic()))
+    .to_vec()
 }
 
 /// The VRAM chart, shared by live (raw ring samples) and replay (bucket averages): only
@@ -846,9 +867,13 @@ fn render_vram_chart(
     let ds = style_datasets(&segs, ctx.style, Color::Magenta);
     let y_max = if total_gib > 0.0 { total_gib } else { 1.0 };
     let y_max_label = format!("{y_max:.0}G");
-    let mut block = Block::default().borders(Borders::ALL).title(format!(
-        " vram {} / {total_label}{} ",
-        ctx.headline, ctx.title_tag
+    let mut block = Block::default().borders(Borders::ALL).title(fit_title(
+        vec![Span::raw(format!(
+            " vram {} / {total_label} ",
+            ctx.headline
+        ))],
+        ctx.title_tag,
+        usize::from(area.width.saturating_sub(2)),
     ));
     // The §5.4 mandatory honesty label, rendered exactly where the qualified number is:
     // on Apple the "total" is a unified-memory working-set budget, on WDDM the headline

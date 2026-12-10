@@ -1,6 +1,6 @@
-# style-digest: 288d0b26ce24c1a0
+# style-digest: 9ff3ca6d98302cd4
   0  GeForce RTX… THERMAL THROTTLE  │  1  Radeon RX 7…  │  2  Intel Arc A…
-┌ clocks ■sm 1789MHz v:clocks·fan 3/4 · +/-:5m ┐┌ ▸ processes · mem↓ · +9 cols ┐
+┌ clocks ■sm 1789MHz ■mem 10500MHz ━sm max…────┐┌ ▸ processes · mem↓ · +9 cols ┐
 │10500│⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉││pid     name         mem      │
 │     │                                        ││4521    python train 21.9 GiB │
 │     │                                        ││1203    Xorg         420 MiB  │

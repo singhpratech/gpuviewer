@@ -6,7 +6,7 @@
 │   └────────│  ←→ a/d [ ]     switch GPU                         │   420 MiB  │
 │ -5m        │  0-9            jump to GPU N (the tab chip)       │            │
 │thr █████··█│  Tab ⇧Tab       focus processes ⇄ story ⇄ info (▸) │            │
-└ duty-cycle:│  ↑↓             move in the focused pane           │            │
+└ duty-cycle,│  ↑↓             move in the focused pane           │            │
 ┌ vram 20.3 G│  o              multi-GPU overview                 │            │
 │24G│⢀⣀⣀⣀⣀⣀⣀⣀│  i              device info panel (↑↓ scrolls it)  │            │
 │   │        │  p              pause / resume collection          │            │

@@ -173,7 +173,7 @@ the rest (`use super::*;`, items `pub(super)`, re-exported by `pub use <concern>
 its unit tests live in `foo/tests.rs` (`#[cfg(test)] mod tests;`). So: tui
 `collector/{narrate,sink,backoff,lifecycle,tests,scale}.rs`, `app/{run,term,replay,procs,
 tests}.rs`, `main.rs` + `cli.rs`/`ndjson.rs`/`report.rs`/`subcommands.rs`,
-`ui/charts/panes.rs`; history `store/{open,migrate,rows,lock,tests}.rs`; core
+`ui/charts/{panes,fit}.rs`; history `store/{open,migrate,rows,lock,tests}.rs`; core
 `amd/{gpu_metrics,board,fdinfo}.rs`, `intel/fdinfo.rs`, `apple/{parse,metal,cf,iokit,
 ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
 `app/{keys,shortcuts,feed,update,loaders}.rs`, `view/dashboard/{render,readings,tracks}.rs`,

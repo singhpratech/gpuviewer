@@ -1,6 +1,6 @@
-# style-digest: 561848b123f9aa5e
+# style-digest: 7537badf1f2675ae
   0  GeForce RTX… THERMAL THROTTLE  │  1  Radeon RX 7…  │  2  Intel Arc A…
-┌ media·mem ■enc 0% ■de v:engines 4/4 · +/-:5m ┐┌ ▸ processes · mem↓ · +9 cols ┐
+┌ media·mem ■enc 0% ■dec 0% ■mem-bw 51% ───────┐┌ ▸ processes · mem↓ · +9 cols ┐
 │100│                                          ││pid     name         mem      │
 │   │                                          ││4521    python train 21.9 GiB │
 │50 │⠴⠶⠶⠶⠶⠶⠶⠶⡆ ⡶⠶⠦⠶⠶⠶⠦⠶⠦⠶⢴ ⢰⠶⠶⠦⠶⠶⠶⠶⠦⠶⠶⡆ ⡶⠶⠶⠶⠶⠶⠶││1203    Xorg         420 MiB  │

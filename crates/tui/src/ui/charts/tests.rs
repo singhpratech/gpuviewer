@@ -99,7 +99,7 @@ fn ctx_over<'a>(rows: &'a [Row], at: Option<&'a Row>, info: &'a StaticInfo) -> P
             trail_s: LIVE_SAMPLE_W_S,
             style: ChartStyle::Braille,
         },
-        hint: Line::from(""),
+        hint: PanelHint::default(),
         live: true,
         latest: None,
         util_engine: None,
@@ -828,4 +828,199 @@ fn legend_reason_per_observed_cause() {
     let screen = render_one(&clock_pane(&ctx), &ctx, 140, 10);
     assert!(screen.contains("sm GT asleep (RC6)"), "{screen}");
     assert!(screen.contains("mem no unprivileged source"), "{screen}");
+}
+
+/// The live hint at its longest: a window that backfilled from the rollups.
+fn rollup_hint() -> PanelHint {
+    PanelHint {
+        set: "util·vram".into(),
+        ord: "1/4".into(),
+        window: "+/-:5m".into(),
+        note: " · before -4s: 10s rollups".into(),
+        note_short: "+10s rollups".into(),
+    }
+}
+
+/// The top border row of a rendered pane.
+fn top_row(screen: &str) -> String {
+    screen
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string()
+}
+
+/// Checklist 1.5: at 80 columns the chart box is ~47 wide, and the right-aligned hint
+/// (" v:util·vram 1/4 · +/-:5m · before -4s: 10s rollups ", 52 cols) was drawn straight
+/// over the title — "┌l·vram 1/4 · +/-:5m · before -4s: 10s rollups ┐", the util
+/// reading gone. At every width the title now comes first, whole, and the hint takes
+/// only what is left, degrading step by step; the rollup note moves to the bottom
+/// border rather than vanish.
+#[test]
+fn narrow_chart_keeps_the_reading_and_the_hint_gives_way() {
+    let info = mock_info();
+    let rows: Vec<Row> = (0..60)
+        .map(|i| Row {
+            x: -60.0 + i as f64,
+            util: Some(97.0),
+            ..Row::default()
+        })
+        .collect();
+    let ctx = PanelCtx {
+        hint: rollup_hint(),
+        ..ctx_over(&rows, rows.last(), &info)
+    };
+    let pane = util_pane(&ctx);
+    for w in 14..=160u16 {
+        let screen = render_one(&pane, &ctx, w, 8);
+        let top = top_row(&screen);
+        assert!(
+            top.starts_with("┌ util 97% "),
+            "the reading is overwritten at width {w}:\n{screen}"
+        );
+        // Whatever of the hint is drawn is one of its whole variants, never a cut one.
+        if let Some(i) = top.find(" v:") {
+            let hint = top[i..].trim_end_matches('┐');
+            assert!(
+                [
+                    " v:util·vram 1/4 · +/-:5m · before -4s: 10s rollups ",
+                    " v:util·vram 1/4 · +/-:5m · +10s rollups ",
+                    " v:util·vram 1/4 · +/-:5m ",
+                    " v:util·vram 1/4 ",
+                    " v:1/4 ",
+                ]
+                .contains(&hint),
+                "a cut hint {hint:?} at width {w}"
+            );
+            // From 45 columns the short caveat and the note share the bottom border
+            // (28 + 1 + 14 inside the corners); below that the caveat outranks it.
+            if !hint.contains("rollups") && w >= 45 {
+                assert!(
+                    screen.contains(" +10s rollups "),
+                    "the rollup note moved to the bottom at width {w}:\n{screen}"
+                );
+            }
+        }
+    }
+    // The 80-column terminal's chart box: the reading, the set, the zoom AND where the
+    // older part came from all on screen.
+    let screen = render_one(&pane, &ctx, 47, 8);
+    let top = top_row(&screen);
+    assert!(top.contains("util 97%") && top.contains("v:util·vram 1/4 · +/-:5m"));
+    assert!(screen.contains("+10s rollups"), "{screen}");
+    assert!(
+        screen.contains("duty-cycle, not saturation"),
+        "the caveat is whole, in its short form:\n{screen}"
+    );
+    // Wide: everything in full.
+    let screen = render_one(&pane, &ctx, 120, 8);
+    assert!(screen.contains(" v:util·vram 1/4 · +/-:5m · before -4s: 10s rollups "));
+    assert!(screen.contains("duty-cycle: time ≥1 kernel resident, not saturation"));
+}
+
+/// The REPLAY / STALE tag says what the numbers ARE, so it survives every width a
+/// title fits in — a long absence reason gives way instead ("RE" was all that was
+/// left of it at 80 columns on a real Intel iGPU).
+#[test]
+fn narrow_chart_keeps_the_tag_whole_and_cuts_reasons_at_a_word() {
+    let info = StaticInfo {
+        backend: "intel".into(),
+        vendor: gpuviewer_core::Vendor::Intel,
+        ..mock_info()
+    };
+    let rows: Vec<Row> = (0..10)
+        .map(|i| Row {
+            x: -10.0 + i as f64,
+            ..Row::default()
+        })
+        .collect();
+    let mut s = DynamicSample::default();
+    s.note_absent("util_pct", gpuviewer_core::absence::cause::NEEDS_PRIVILEGE);
+    for tag in [" REPLAY", " STALE"] {
+        let ctx = PanelCtx {
+            hint: rollup_hint(),
+            tag,
+            latest: Some(&s),
+            ..ctx_over(&rows, rows.last(), &info)
+        };
+        let pane = util_pane(&ctx);
+        let full = format!("┌ util — needs root (fdinfo) {} ", tag.trim());
+        for w in 12..=120u16 {
+            let screen = render_one(&pane, &ctx, w, 8);
+            let top = top_row(&screen);
+            assert!(
+                top.contains(&format!(" {} ", tag.trim())),
+                "{tag} lost at width {w}:\n{screen}"
+            );
+            assert!(
+                top.starts_with(&full) || top.contains("… "),
+                "a cut title is marked at width {w}:\n{screen}"
+            );
+        }
+    }
+    // Word boundaries only: a reading is never cut mid-number.
+    let t = fit_title(
+        vec![Span::raw(" util 97% needs root (fdinfo) ")],
+        " REPLAY",
+        20,
+    );
+    assert_eq!(t.to_string(), " util 97%… REPLAY ");
+    let t = fit_title(vec![Span::raw(" util 97% ")], "", 7);
+    assert_eq!(t.to_string(), " util…");
+    // A colour marker whose series name was cut goes with it.
+    let t = fit_title(
+        vec![
+            Span::raw(" power "),
+            Span::raw("■"),
+            Span::raw("draw 329W "),
+            Span::raw("■"),
+            Span::raw("limit 450W "),
+        ],
+        "",
+        24,
+    );
+    assert_eq!(t.to_string(), " power ■draw 329W…");
+}
+
+/// The hint's ladder, longest first, and the note it hands to the bottom border.
+#[test]
+fn panel_hint_degrades_step_by_step() {
+    let h = rollup_hint();
+    let full = " v:util·vram 1/4 · +/-:5m · before -4s: 10s rollups ";
+    assert_eq!(h.fit(200), (Some(full.into()), None));
+    assert_eq!(
+        h.fit(full.chars().count() - 1),
+        (
+            Some(" v:util·vram 1/4 · +/-:5m · +10s rollups ".into()),
+            None
+        )
+    );
+    assert_eq!(
+        h.fit(30),
+        (
+            Some(" v:util·vram 1/4 · +/-:5m ".into()),
+            Some("+10s rollups".into())
+        )
+    );
+    assert_eq!(
+        h.fit(20),
+        (
+            Some(" v:util·vram 1/4 ".into()),
+            Some("+10s rollups".into())
+        )
+    );
+    assert_eq!(
+        h.fit(8),
+        (Some(" v:1/4 ".into()), Some("+10s rollups".into()))
+    );
+    assert_eq!(h.fit(3), (None, Some("+10s rollups".into())));
+    // Replay: no note, nothing to move.
+    let r = PanelHint {
+        note: String::new(),
+        note_short: String::new(),
+        window: "±5m".into(),
+        ..rollup_hint()
+    };
+    assert_eq!(r.fit(3), (None, None));
 }

@@ -1,4 +1,4 @@
-# style-digest: 4e351a85f86de6d9
+# style-digest: 75707d9cd087fdd3
   0  GeForce RTX 409…  │  1  Radeon RX 7900 …  │  2  Intel Arc A770 …
 ┌ util 94% REPLAY ────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ · +3 cols ┐
 │100│⠈⠉⠉⠙⡆⢸⠉⠉⠉⠙⡆⣸⠉⠉⠉⠉⢳ ⡏⠉⠉⠉⢳                   ││pid     name         mem      │
@@ -6,7 +6,7 @@
 │   └──────────────────────────────────────────││1203    Xorg         420 MiB  │
 │ -5m                  cursor               +5m││                              │
 │thr █████··█████·█████··████                  ││                              │
-└ duty-cycle: time ≥1 kernel resident, not satu┘│                              │
+└ duty-cycle, not saturation ──────────────────┘│                              │
 ┌ vram 20.3 GiB / 24.0 GiB REPLAY ─────────────┐│                              │
 │24G│⢀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⡤⠤⠤⠤⠤⠤⠤                  ││                              │
 │   │                                          ││                              │
