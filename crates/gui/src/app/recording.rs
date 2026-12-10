@@ -99,6 +99,22 @@ impl App {
         };
     }
 
+    /// With the tray not recording for this window (`--no-tray` / the setting Off): the
+    /// OTHER gpuviewer that holds this database's recording lock and is writing it, while
+    /// this window's own collector — which lost the lock — records nothing. `None` when
+    /// our child records, or when no other holder is writing fresh rows.
+    pub fn foreign_recorder(&self) -> Option<&str> {
+        if self.tray_owns_recording() || self.model.child_recording == ChildRecording::Recording {
+            return None;
+        }
+        match &self.rec {
+            RecStatus::Recording {
+                holder: Some(h), ..
+            } => Some(h),
+            _ => None,
+        }
+    }
+
     /// Why the tray's recorder counts as recording although no fresh row has landed:
     /// the window that follows its start, before the first 10 s bucket closes. `None`
     /// when nothing says a recorder just started.

@@ -177,7 +177,17 @@ history rings; it reached 546 MiB by minute 11 and stayed flat after (548 MiB at
 A 16 × 5,000 frame with full (240-char) command lines is one **42 MB** NDJSON line.
 Until grading cycle 3 the tray dropped every child line over 1 MiB — any frame past
 about 4,000 processes — so at this scale the tray went stale and a tray-fed GUI never
-painted. Now (`cargo test --release -p gpuviewer-tray -- --nocapture documented_scale`
+painted, and until checklist cycle 3 a 64 MiB cap still dropped every frame whose
+command lines were not ASCII: command lines were capped in chars, so a CJK one or a
+non-UTF-8 path (U+FFFD, 3 bytes a char) made the frame **82 MB** (`cargo test --release
+-p gpuviewer-tray multibyte -- --nocapture`). Command lines and process names are now
+capped in bytes too (720), user names and container labels at 64 bytes, and the line
+cap (`gpuviewer_ipc::NDJSON_MAX_LINE_BYTES`, 256 MiB) is sized from the LARGEST frame
+that allows: every string at its byte cap in the characters that serialize longest,
+every column at its longest or absent with its longest cause — **199 MB** (198,999,614
+bytes, `cargo test -p gpuviewer-tui --bin gpuviewer largest_documented -- --nocapture`,
+which fails unless the cap holds it with 25% to spare). That worst case is a bound, not
+a workload. Now (`cargo test --release -p gpuviewer-tray -- --nocapture documented_scale`
 and `cargo test --release -p gpuviewer-gui --bin gpuviewer-gui scale_ -- --nocapture`,
 `crates/gui/src/scale.rs`: 120 frames through `wire::parse_line` + `LiveModel::fold_frame`,
 a tenth of the processes churning every 10 frames), measured 2026-12-10 at load average
@@ -185,7 +195,7 @@ a tenth of the processes churning every 10 frames), measured 2026-12-10 at load 
 
 | consumer (release) | per 42 MB frame | memory |
 |---|---|---|
-| tray: status fold (`status::parse_line` skips the process arrays) | 20.8 ms | the line itself; viewer queues capped at 192 MiB each |
+| tray: status fold (`status::parse_line` skips the process arrays) | 20.8 ms | the line itself; viewer queues capped at 512 MiB each (lines shared, not copied) |
 | GUI: decode | p50 67–105 ms, p99 102–135 ms (two runs) | |
 | GUI: fold (shared session ledger, per-process sparkline series kept) | p50 62 ms, p99 143 ms; first frame 292 ms decode + fold | RSS 391 MiB after 120 frames |
 
@@ -322,8 +332,11 @@ tier's deletes (its 7.5 h window was never reached).
 
 The difference between this table and the real one is the cost of the real driver calls
 and the fdinfo walk above — the collector's own logic is the mock row. CI runs this
-harness for 30 minutes daily (`.github/workflows/deep-checks.yml`) and fails on a dead
-process or RSS growth past 25%.
+harness as a 75-minute mock soak (`tools/soak.sh 75 --mock`,
+`.github/workflows/deep-checks.yml`), daily and on every pull request that touches code,
+and fails on a dead process or on RSS growth over 25% from minute 62 to the end
+(`GPV_SOAK_GROWTH_FROM=62`: after the TUI's 30-minute ring and the GUI's 60-minute live
+window have filled, which is growth by design).
 
 ## The GUI by window size
 

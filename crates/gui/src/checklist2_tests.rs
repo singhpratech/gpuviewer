@@ -67,6 +67,18 @@ impl DamagePresenter {
     /// Present `app` once. Returns `(partial, full)`: the persistent buffer after the
     /// damage-only redraw, and the same frame drawn whole into a fresh buffer.
     fn present(&mut self, app: &App) -> (Vec<u8>, Vec<u8>) {
+        self.present_with(app, iced::mouse::Cursor::Unavailable, &[])
+    }
+
+    /// [`Self::present`] after delivering `events` (pointer moves) to the widget tree
+    /// with the pointer at `cursor` — what a hover-only redraw does in the window: widget
+    /// state changes (the chart's crosshair), the app does not.
+    fn present_with(
+        &mut self,
+        app: &App,
+        cursor: iced::mouse::Cursor,
+        events: &[iced::Event],
+    ) -> (Vec<u8>, Vec<u8>) {
         let theme = app.pal().iced_theme();
         let base = iced::theme::Base::base(&theme);
         let logical = self.logical();
@@ -78,13 +90,23 @@ impl DamagePresenter {
             std::mem::take(&mut self.cache),
             renderer,
         );
+        if !events.is_empty() {
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                events,
+                cursor,
+                renderer,
+                &mut iced_test::runtime::core::clipboard::Null,
+                &mut messages,
+            );
+        }
         ui.draw(
             renderer,
             &theme,
             &iced_tiny_skia::core::renderer::Style {
                 text_color: base.text_color,
             },
-            iced::mouse::Cursor::Unavailable,
+            cursor,
         );
         self.cache = ui.into_cache();
         let iced::Renderer::Secondary(ts) = renderer else {
@@ -608,6 +630,148 @@ fn the_rail_note_follows_the_tray_launch_outcome() {
         holder: Some(gpuviewer_history::store::TRAY_RECORDER.into()),
     };
     assert!(view::dashboard::recording_note(&app).contains("keeps recording in the tray"));
+}
+
+/// Checklist cycle 3: with `--no-tray` and ANOTHER gpuviewer holding this database's
+/// recording lock, the rail said "Recording runs in this window's collector (no tray): it
+/// stops when the window closes" — false twice: our child lost the lock and records
+/// nothing, and closing the window stops nothing. The header pill (lock-holder note +
+/// fresh rows) was right. The rail and Settings now name the holder.
+#[test]
+fn the_no_tray_rail_note_names_a_foreign_lock_holder() {
+    use crate::app::RecStatus;
+    use crate::live::ChildRecording;
+    let f = fixture();
+    // A private copy: the holder note is written beside the db.
+    let db = crate::history::tests::scratch("no-tray-holder");
+    std::fs::copy(&f.db, &db).unwrap();
+    let note_path = {
+        let mut p = db.clone().into_os_string();
+        p.push(".lock.holder");
+        std::path::PathBuf::from(p)
+    };
+    std::fs::write(&note_path, "gpuviewer\npid 4242\n").unwrap();
+    let opts = crate::cli::Options {
+        mock: true,
+        no_tray: true,
+        db: Some(db.clone()),
+        ..Default::default()
+    };
+    let mut app = App::with(opts, crate::settings::Settings::default());
+    app.child = ChildState::Detached;
+    app.fixed_now = Some(f.t_end + 400);
+    app.open_db();
+    app.refresh_rec_status();
+    assert!(!app.tray_owns_recording());
+    assert_eq!(app.model.child_recording, ChildRecording::Unknown);
+    assert!(
+        matches!(&app.rec, RecStatus::Recording { holder: Some(h), .. } if h == "gpuviewer"),
+        "the pill's evidence: {:?}",
+        app.rec
+    );
+    let note = view::dashboard::recording_note(&app);
+    assert!(
+        note.starts_with("gpuviewer is recording this database"),
+        "{note}"
+    );
+    assert!(
+        note.contains("records nothing") && note.contains("does not stop"),
+        "{note}"
+    );
+    assert!(!note.contains("stops when the window closes"), "{note}");
+    let mut sim = simulator(SNAP_SIZE, view::view(&app));
+    assert!(has_text(&mut sim, &note), "on the rail");
+    drop(sim);
+    let (settings_text, _) = view::settings::tray_note(&app);
+    assert!(
+        settings_text.contains("gpuviewer holds this database's recording lock")
+            && !settings_text.contains("recording stops when the window closes"),
+        "{settings_text}"
+    );
+    // Our own collector announced its recording: it is the recorder, and closing the
+    // window does stop it.
+    app.model.child_recording = ChildRecording::Recording;
+    app.refresh_rec_status();
+    assert!(view::dashboard::recording_note(&app).contains("stops when the window closes"));
+    // Nothing announced and no holder writing: no recording is claimed.
+    app.model.child_recording = ChildRecording::Unknown;
+    std::fs::remove_file(&note_path).unwrap();
+    app.refresh_rec_status();
+    let note = view::dashboard::recording_note(&app);
+    assert!(
+        !note.contains("Recording runs") && !note.contains("is recording"),
+        "{note}"
+    );
+    app.model.child_recording = ChildRecording::Stopped;
+    assert!(view::dashboard::recording_note(&app).starts_with("Not recording"));
+    let _ = std::fs::remove_file(&db);
+}
+
+/// Checklist cycle 3 (seen on Xvfb, where tiny-skia is chosen automatically): the hover
+/// crosshair was a stroked `Path::line`, and iced_tiny_skia's damage takes a primitive's
+/// PATH bounds without the stroke width — a vertical line is a zero-width rectangle, so
+/// a hover-only partial redraw never painted the crosshair, and once the pointer left,
+/// never cleared it (a stale line through the plot until the next live frame forced a
+/// whole redraw). Hover in, move, and leave, on Live (×1, ×2) and Replay: every partial
+/// redraw must equal a whole redraw of the same frame.
+#[test]
+fn the_hover_crosshair_survives_partial_redraws() {
+    use iced::mouse::{Cursor, Event as Mouse};
+    use iced::Point;
+    for (screen, scale) in [
+        (Screen::Live, 1.0f32),
+        (Screen::Live, 2.0),
+        (Screen::Replay, 1.0),
+    ] {
+        let mut app = crate::snapshots::app_on(screen, false);
+        app.win_w = 1100.0;
+        let mut p =
+            DamagePresenter::new((1100.0 * scale) as u32, (720.0 * scale) as u32, scale, true);
+        let (first, full) = p.present(&app);
+        assert_eq!(
+            differing(&first, &full),
+            0,
+            "the first frame is drawn whole"
+        );
+        let moved = |x: f32, y: f32| {
+            let at = Point::new(x, y);
+            (
+                Cursor::Available(at),
+                vec![iced::Event::Mouse(Mouse::CursorMoved { position: at })],
+            )
+        };
+        let steps = [
+            ("hover in", moved(560.0, 420.0)),
+            ("hover moved", moved(760.0, 460.0)),
+            ("pointer left the chart", moved(2.0, 2.0)),
+            (
+                "pointer left the window",
+                (
+                    Cursor::Unavailable,
+                    vec![iced::Event::Mouse(Mouse::CursorLeft)],
+                ),
+            ),
+        ];
+        let mut hovered = 0;
+        for (i, (what, (cursor, events))) in steps.into_iter().enumerate() {
+            let (partial, full) = p.present_with(&app, cursor, &events);
+            if i == 0 {
+                hovered = differing(&full, &first);
+            }
+            let wrong = differing(&partial, &full);
+            assert_eq!(
+                wrong, 0,
+                "{screen:?} ×{scale}, {what}: the window differed from a whole redraw in \
+                 {wrong} pixels"
+            );
+        }
+        assert!(
+            hovered > 200,
+            "{screen:?}: the pointer was over the chart (the hover drew {hovered} pixels)"
+        );
+        let (back, _) = p.present(&app);
+        assert_eq!(differing(&back, &first), 0, "{screen:?}: no hover residue");
+    }
 }
 
 // ------------------------------------------------------------------------------------

@@ -9,6 +9,21 @@
 /// `--json` consumer and the history db carry for a process with a 100 KB argv.
 pub const CMDLINE_MAX_CHARS: usize = 240;
 
+/// Longest command line (and redacted process name) kept, in UTF-8 BYTES — the second
+/// half of the bound. A char cap alone let a line of 4-byte chars carry 960 bytes, so
+/// the largest NDJSON frame depended on the script a command line is written in and the
+/// tray's line cap (`gpuviewer_ipc::NDJSON_MAX_LINE_BYTES`) could not be sized from it.
+/// Three bytes per char: every BMP script (CJK, and the U+FFFD that invalid UTF-8
+/// decodes to) keeps its full [`CMDLINE_MAX_CHARS`]; only astral chars (emoji) cut
+/// earlier.
+pub const CMDLINE_MAX_BYTES: usize = 3 * CMDLINE_MAX_CHARS;
+
+/// Longest user name / container label kept, in UTF-8 bytes (an ellipsis marks a cut).
+/// Real ones are far shorter (useradd allows 32; `docker:<12 hex>`); the cap exists so a
+/// hand-edited `/etc/passwd` or a `NAME_MAX` LXC directory name cannot grow every
+/// process row of every frame without bound.
+pub const LABEL_MAX_BYTES: usize = 64;
+
 /// Argument-name fragments whose VALUE is redacted ("--hf-token=…", "--password …",
 /// "AWS_SECRET_ACCESS_KEY=…", "--key …", "--cookie …"). Deliberately broad: redacting a
 /// harmless `--keyframe-interval` costs a little readability, while leaking a token into
@@ -39,9 +54,12 @@ const SECRET_NAMES: &[&str] = &[
 
 /// Whole option names (after the leading dashes) whose value is a stream key although no
 /// segment says so: ffmpeg's RTMP `-rtmp_conn S:<key>` (the connect-object string some
-/// ingest servers take the key in). `-rtmp_playpath` and `-streamid` are caught by
-/// their [`SECRET_NAMES`] segments.
-const SECRET_OPTIONS: &[&str] = &["rtmp_conn"];
+/// ingest servers take the key in), and the same objects written librtmp-style inside
+/// the URL argument (`rtmp://host/app/x conn=S:<key>`, and librtmp's Justin.tv
+/// `jtv=<token>`). WHOLE names only, so `--max-conn 8` and `conn_timeout=5` stay
+/// readable. `-rtmp_playpath` and `-streamid` are caught by their [`SECRET_NAMES`]
+/// segments.
+const SECRET_OPTIONS: &[&str] = &["rtmp_conn", "conn", "jtv"];
 
 /// HTTP auth schemes: the word AFTER one of these is a credential (`Bearer eyJ…`,
 /// `-H "Authorization: Basic dXNlcjpwYXNz"`, `Token abc`). The IANA-registered schemes
@@ -370,6 +388,16 @@ fn auth_header_tail(word: &str) -> Option<&str> {
     }
     let lower = word.to_ascii_lowercase();
     let at = lower.rfind(NAME)?;
+    // Only a HEADER name counts: the word starts with it (`Authorization:`,
+    // `Proxy-Authorization:`), or it follows a quote or a `header=` separator
+    // (`--header=Authorization=…`, a setproctitle `"Authorization:`), or curl's glued
+    // `-HAuthorization:`. A FLAG that merely ends in the name (`--authorization=none`,
+    // `--use-authorization=true`) is not a header: its value goes by the secret-name rule
+    // and the next, unrelated argument (an input file) must stay readable.
+    let before = lower[..at].strip_suffix("proxy-").unwrap_or(&lower[..at]);
+    if !(before.is_empty() || before == "-h" || before.ends_with(['=', '"', '\''])) {
+        return None;
+    }
     let rest = &word[at + NAME.len()..];
     let tail = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))?;
     (!tail.contains([':', '='])).then_some(tail)
@@ -754,15 +782,23 @@ fn words_of(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// Words joined with single spaces, capped at [`CMDLINE_MAX_CHARS`] with an ellipsis.
+/// Words joined with single spaces, capped at [`CMDLINE_MAX_CHARS`] and
+/// [`CMDLINE_MAX_BYTES`] with an ellipsis.
 fn join_capped(args: &[String]) -> String {
-    let joined = args.join(" ");
-    if joined.chars().count() > CMDLINE_MAX_CHARS {
-        let cut: String = joined.chars().take(CMDLINE_MAX_CHARS).collect();
-        format!("{cut}…")
-    } else {
-        joined
+    cap_text(&args.join(" "), CMDLINE_MAX_CHARS, CMDLINE_MAX_BYTES)
+}
+
+/// `s` cut to at most `max_chars` chars AND `max_bytes` UTF-8 bytes on a char boundary,
+/// with `…` appended when anything was cut (a cut is never presented as the whole).
+pub fn cap_text(s: &str, max_chars: usize, max_bytes: usize) -> String {
+    let mut end = 0;
+    for (n, (i, c)) in s.char_indices().enumerate() {
+        if n == max_chars || i + c.len_utf8() > max_bytes {
+            return format!("{}…", &s[..end]);
+        }
+        end = i + c.len_utf8();
     }
+    s.to_string()
 }
 
 /// Turn a raw NUL-separated `/proc/<pid>/cmdline` into a display string: argv0 reduced

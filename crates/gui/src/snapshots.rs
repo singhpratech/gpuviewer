@@ -632,6 +632,11 @@ fn the_drawer_collapses_to_a_summary() {
 fn settings_tell_the_truth_about_a_running_tray() {
     let mut app = app_on(Screen::Settings, false);
     app.settings.keep_tray = false;
+    // This window's own collector is the recorder here (it announced its recording):
+    // the fixture's tray holder note would otherwise name gpuviewer-tray as the one
+    // writing the database (`App::foreign_recorder`), which Settings now says instead.
+    app.model.child_recording = crate::live::ChildRecording::Recording;
+    app.refresh_rec_status();
     let lock = scratch("tray-running").with_file_name("gpuviewer-tray.lock");
     app.tray_lock = Some(lock.clone());
     app.probe_tray();
