@@ -52,7 +52,7 @@ pub fn events(app: &App, replay_at: Option<u64>) -> Vec<Event> {
                 if !recorded.is_empty() {
                     v.extend(recorded);
                     // Newest first; a stable sort keeps the session's own order on ties.
-                    v.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms));
+                    v.sort_by_key(|e| std::cmp::Reverse(e.ts_ms));
                 }
             }
             v
