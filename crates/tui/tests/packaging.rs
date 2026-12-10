@@ -1667,3 +1667,29 @@ fn shipped_launcher_text_carries_the_tagline_not_the_old_pitch() {
         }
     }
 }
+
+/// Checklist cycle 2 (A-checklist 6.2): docs/performance.md promises measured numbers
+/// only, "except what is labeled extrapolated". It carried an unlabeled 16-GPU PCIe
+/// projection and a before/after recorder CPU figure no run on the page produced. Every
+/// paragraph that projects (`≈`, "would be", "at N GPUs") must say "extrapolated", and
+/// the unsourced figure must not come back.
+#[test]
+fn performance_doc_labels_every_projection() {
+    let doc = read("docs/performance.md");
+    for para in doc.split("\n\n") {
+        let lower = para.to_ascii_lowercase();
+        let projects =
+            para.contains('≈') || lower.contains(" would be ") || lower.contains("at 16 gpus");
+        if projects {
+            assert!(
+                lower.contains("extrapolated"),
+                "an unlabeled projection in docs/performance.md:\n{para}"
+            );
+        }
+    }
+    assert!(
+        !doc.contains("4.6% to 1.9%"),
+        "a CPU figure no command on the page measured"
+    );
+    assert!(doc.contains("labeled\n**extrapolated**") || doc.contains("labeled **extrapolated**"));
+}

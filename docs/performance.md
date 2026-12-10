@@ -2,8 +2,9 @@
 
 A monitor that eats the machine it watches is lying about that machine. This page holds
 measured numbers only — each with the command that produced it, so you can run the same
-thing on your hardware and compare. Nothing here is a projection, except the one row
-labeled **extrapolated** in [Disk](#disk), which says what it was extrapolated from.
+thing on your hardware and compare. Nothing here is a projection except what is labeled
+**extrapolated**, and each such figure says what it was extrapolated from: the real-recording
+row in [Disk](#disk) and the 16-GPU figure in [PCIe throughput](#pcie-throughput---pcie-throughput).
 
 **The machine** (all real-hardware rows below): a laptop with an NVIDIA GeForce RTX 4090
 Laptop GPU (proprietary driver, NVML) and an Intel iGPU (i915), 20 logical CPUs, 31 GiB
@@ -76,8 +77,9 @@ only `/dev/...` fds have their fdinfo read. Measured on the same machine:
 | before (every fd's fdinfo) | 34.47 ms | 93 ms |
 | after (device-node fds only) | 12.88 ms | 16.69 ms |
 
-and the recorder's whole-process CPU in the soak below dropped from 4.6% to 1.9% of a
-core. A regression test pins the skip for both vendors
+The recorder's whole-process CPU after the change is in the soak table below (3.32% of a
+core for the warm-up minute, 0.38% steady). No run on this page measured its CPU BEFORE the
+change, so no before/after CPU figure is claimed. A regression test pins the skip for both vendors
 (`fdinfo_walk_skips_fds_that_are_not_device_nodes`, `fdinfo_walk_skips_fds_whose_link_is_not_a_device_node`).
 
 ## PCIe throughput (`--pcie-throughput`)
@@ -92,8 +94,8 @@ each, 2026-12-09:
 | pcie_throughput on | 45.06 ms | 48.05 ms | 49.77 ms | 55.76 ms |
 
 So the two NVML throughput reads cost about **42 ms per NVIDIA GPU per tick** (each one
-counts bytes over a ~20 ms window inside the driver), serially. At 16 GPUs that would be
-~700 ms of a 1 s tick. gpuviewer therefore warns on stderr when the cost passes a quarter of
+counts bytes over a ~20 ms window inside the driver), serially. **Extrapolated, not
+measured** (this laptop has one NVIDIA GPU): 42 ms × 16 GPUs ≈ 670 ms of a 1 s tick. gpuviewer therefore warns on stderr when the cost passes a quarter of
 the interval, and past half it raises the cadence to twice the cost, rounded up to 100 ms
 (16 GPUs at 1 s → 1.5 s), saying so (`options::pcie_throughput_cadence`, unit-tested; the
 constant it uses is 45 ms per GPU).
