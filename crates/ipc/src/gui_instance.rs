@@ -89,11 +89,13 @@ mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "gpv-ipc-gui-{tag}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        ));
+        // A plain number: SystemTime's Debug text carries `{ : }`, which Windows path
+        // names refuse (ERROR_DIRECTORY, os error 267).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let d =
+            std::env::temp_dir().join(format!("gpv-ipc-gui-{tag}-{}-{nanos}", std::process::id()));
         crate::prepare_private_dir(&d).unwrap();
         d
     }
