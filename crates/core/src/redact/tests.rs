@@ -611,6 +611,61 @@ fn authorization_headers_lose_the_credential_whatever_the_scheme() {
             "prog --authorization: none input.txt",
             "prog --authorization: *** input.txt",
         ),
+        (
+            "prog --use_authorization=true model.bin",
+            "prog --use_authorization=*** model.bin",
+        ),
+        // Checklist cycle 4 (regression from the cycle-3 flag guard, which accepted only an
+        // empty, `-h`, `=` or quote prefix): every OTHER prefixed header name lost only its
+        // scheme and leaked the credential. Only a flag prefix is refused now.
+        (
+            "curl -H X-Authorization: Custom LEAKB1 https://h/KEEPB1",
+            "curl -H X-Authorization: *** *** https://h/KEEPB1",
+        ),
+        (
+            "curl -sHAuthorization: Custom LEAKB2 https://h/KEEPB2",
+            "curl -sHAuthorization: *** *** https://h/KEEPB2",
+        ),
+        (
+            "env HTTP_AUTHORIZATION=Custom LEAKB3 KEEPB3",
+            "env HTTP_AUTHORIZATION=*** *** KEEPB3",
+        ),
+        (
+            "prog --headers=Accept:json;Authorization:Custom LEAKB4 KEEPB4",
+            "prog --headers=Accept:json;Authorization:Custom *** KEEPB4",
+        ),
+        (
+            "prog --headers=Accept:json,Authorization:Custom LEAKB5 KEEPB5",
+            "prog --headers=Accept:json,Authorization:Custom *** KEEPB5",
+        ),
+        (
+            "prog {Authorization:Custom LEAKB6} KEEPB6",
+            "prog {Authorization:*** *** KEEPB6",
+        ),
+        (
+            "prog [Authorization:Custom LEAKB7] KEEPB7",
+            "prog [Authorization:*** *** KEEPB7",
+        ),
+        (
+            "prog (Authorization:Custom LEAKB8) KEEPB8",
+            "prog (Authorization:*** *** KEEPB8",
+        ),
+        (
+            "prog x-authorization=Custom LEAKB9 KEEPB9",
+            "prog x-authorization=*** *** KEEPB9",
+        ),
+        (
+            "prog --set=hdr.Authorization:Custom LEAKBA KEEPBA",
+            "prog --set=hdr.Authorization:Custom *** KEEPBA",
+        ),
+        (
+            "prog header.Authorization=Custom LEAKBB KEEPBB",
+            "prog header.Authorization=*** *** KEEPBB",
+        ),
+        (
+            "curl -H Proxy-Authorization:SharedKey LEAKBC https://h/KEEPBC",
+            "curl -H Proxy-Authorization:*** *** https://h/KEEPBC",
+        ),
     ] {
         let got = parse_cmdline(raw.replace(' ', "\0").as_bytes()).unwrap();
         assert_eq!(got, want, "{raw:?}");
