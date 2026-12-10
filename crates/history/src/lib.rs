@@ -13,6 +13,9 @@
 // No FFI of its own: unsafe is forbidden outside tests (which set env vars).
 #![cfg_attr(not(test), forbid(unsafe_code))]
 #![deny(clippy::undocumented_unsafe_blocks)]
+// Edition 2021 lets an `unsafe fn` body skip `unsafe {}` blocks; every unsafe operation
+// must sit in its own block with a SAFETY comment (docs/architecture.md "Unsafe").
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use std::collections::{HashMap, VecDeque};
 

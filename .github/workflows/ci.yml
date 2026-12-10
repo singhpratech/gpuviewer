@@ -156,6 +156,36 @@ jobs:
           sudo chown "$(id -u):$(id -g)" /mnt/gpv-full
           GPV_ENOSPC_DIR=/mnt/gpv-full cargo test -p gpuviewer-history --test real_enospc -- --ignored
 
+      # The same real full disk on macOS (a 16 MiB HFS+ RAM disk) and Windows (a 16 MiB
+      # fixed NTFS VHD via diskpart): SQLITE_FULL must degrade → recover on every OS.
+      - if: runner.os == 'macOS'
+        name: Full-disk recording (real ENOSPC on a RAM disk)
+        run: |
+          set -euo pipefail
+          dev="$(hdiutil attach -nomount ram://32768 | awk '{print $1}')"
+          diskutil erasevolume HFS+ gpvfull "$dev"
+          GPV_ENOSPC_DIR=/Volumes/gpvfull cargo test -p gpuviewer-history --test real_enospc -- --ignored
+          hdiutil detach "$dev" || true
+      - if: runner.os == 'Windows'
+        name: Full-disk recording (real ENOSPC on a VHD)
+        shell: pwsh
+        run: |
+          $vhd = Join-Path $env:RUNNER_TEMP 'gpvfull.vhdx'
+          $script = Join-Path $env:RUNNER_TEMP 'gpvfull.diskpart'
+          @(
+            "create vdisk file=`"$vhd`" maximum=16 type=fixed",
+            "select vdisk file=`"$vhd`"",
+            "attach vdisk",
+            "create partition primary",
+            "format fs=ntfs quick label=gpvfull",
+            "assign letter=R"
+          ) | Set-Content -Encoding ascii $script
+          diskpart /s $script
+          if ($LASTEXITCODE -ne 0) { throw "diskpart failed ($LASTEXITCODE)" }
+          $env:GPV_ENOSPC_DIR = 'R:\'
+          cargo test -p gpuviewer-history --test real_enospc -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # Lying-green guard (research 07 §P1-13): the fixture-driven suites only prove
       # anything if cargo actually enumerates their tests — an accidental cfg gate or a
       # silently-missing fixture tree can shrink a suite toward zero and still exit

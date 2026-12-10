@@ -212,14 +212,20 @@ impl Sampler {
 
     /// Extract raw energy/residency data from a delta sample and hand it to the pure
     /// maths ([`parse::tier_c_reading`]).
+    ///
+    /// # Safety
+    /// `delta` is a live IOReport sample-delta dictionary.
     unsafe fn read_delta(&self, delta: CFDictionaryRef, dt_ms: u64) -> TierCReading {
         let api = &self.api;
         let mut energy: Option<Vec<EnergyReading>> = Some(Vec::new());
         let mut gpuph: Option<Vec<Vec<(String, i64)>>> = Some(Vec::new());
-        for (desc, item) in channel_items(api, delta) {
+        // SAFETY: `delta` is a live dictionary (caller contract).
+        for (desc, item) in unsafe { channel_items(api, delta) } {
             if parse::is_gpu_energy_channel(&desc) {
                 // A die whose value cannot be read poisons the sum (all-or-nothing).
-                let v = api.simple_get_integer_value(item, 0);
+                // SAFETY: `item` is a live channel dict borrowed from `delta`; index 0 is
+                // the simple-format value slot (macmon's call).
+                let v = unsafe { api.simple_get_integer_value(item, 0) };
                 match (energy.as_mut(), v) {
                     (Some(e), Some(d)) => e.push(EnergyReading {
                         unit: desc.unit,
@@ -228,7 +234,8 @@ impl Sampler {
                     _ => energy = None,
                 }
             } else if parse::is_gpu_perf_states_channel(&desc) {
-                match (gpuph.as_mut(), residencies(api, item)) {
+                // SAFETY: `item` is a live channel dict borrowed from `delta`.
+                match (gpuph.as_mut(), unsafe { residencies(api, item) }) {
                     (Some(g), Some(r)) => g.push(r),
                     _ => gpuph = None,
                 }
@@ -245,15 +252,22 @@ impl Sampler {
 
 /// One channel's state residencies; `None` when a state symbol is missing or the
 /// count is implausible.
+///
+/// # Safety
+/// `item` is a live IOReport state-format channel dictionary.
 unsafe fn residencies(api: &Api, item: CFDictionaryRef) -> Option<Vec<(String, i64)>> {
-    let n = api.state_get_count(item)?;
+    // SAFETY: `item` is a live channel dict (caller contract); the call only reads it.
+    let n = unsafe { api.state_get_count(item) }?;
     if !(0..=MAX_STATES).contains(&n) {
         return None;
     }
     (0..n)
         .map(|i| {
-            let name = cf::string(api.state_get_name_for_index(item, i)?);
-            Some((name, api.state_get_residency(item, i)?))
+            // SAFETY: `item` is live and `0 <= i < n` = its own state count; the name is
+            // returned under the Get rule (borrowed), which `cf::string` expects.
+            let name = unsafe { cf::string(api.state_get_name_for_index(item, i)?) };
+            // SAFETY: as above — a live channel and an in-range state index.
+            Some((name, unsafe { api.state_get_residency(item, i) }?))
         })
         .collect()
 }
@@ -261,18 +275,32 @@ unsafe fn residencies(api: &Api, item: CFDictionaryRef) -> Option<Vec<(String, i
 /// The `IOReportChannels` entries of a channels/sample dict, each with its
 /// descriptor. Unit is read only when the symbol exists (empty otherwise, which the
 /// energy-unit decoder refuses — no power rather than a guessed unit).
+///
+/// # Safety
+/// `dict` is NULL or a live CF object; the returned channel pointers are borrowed from
+/// it and valid only while it is.
 unsafe fn channel_items(api: &Api, dict: CFDictionaryRef) -> Vec<(ChannelDesc, CFDictionaryRef)> {
-    cf::array_items(cf::dict_get(dict, "IOReportChannels"))
+    // SAFETY: `dict` is NULL or live (caller contract); both helpers type-check first.
+    let items = unsafe { cf::array_items(cf::dict_get(dict, "IOReportChannels")) };
+    items
         .into_iter()
-        .filter(|p| cf::is_type(*p, CFDictionaryGetTypeID()))
+        // SAFETY: each `p` is a live element borrowed from `dict`'s channel array.
+        .filter(|p| unsafe { cf::is_type(*p, CFDictionaryGetTypeID()) })
         .map(|p| {
             let item = p as CFDictionaryRef;
-            let get = |f: Option<CFStringRef>| f.map(|s| cf::string(s)).unwrap_or_default();
-            let desc = ChannelDesc {
-                group: get(api.channel_get_group(item)),
-                subgroup: get(api.channel_get_sub_group(item)),
-                channel: get(api.channel_get_channel_name(item)),
-                unit: get(api.channel_get_unit_label(item)).trim().to_string(),
+            // SAFETY: the getters return Get-rule strings (or NULL) that `cf::string`
+            // type-checks before reading.
+            let get =
+                |f: Option<CFStringRef>| f.map(|s| unsafe { cf::string(s) }).unwrap_or_default();
+            // SAFETY: `item` is a live channel dictionary (checked above); each of the
+            // four getters only reads it.
+            let desc = unsafe {
+                ChannelDesc {
+                    group: get(api.channel_get_group(item)),
+                    subgroup: get(api.channel_get_sub_group(item)),
+                    channel: get(api.channel_get_channel_name(item)),
+                    unit: get(api.channel_get_unit_label(item)).trim().to_string(),
+                }
             };
             (desc, item)
         })
@@ -284,6 +312,9 @@ unsafe fn channel_items(api: &Api, dict: CFDictionaryRef) -> Vec<(ChannelDesc, C
 /// the GPU channel is then picked by name) and `GPU Stats`/`GPU Performance States`.
 /// Fallback when `IOReportCopyChannelsInGroup` is absent: every channel (correct,
 /// just costlier per sample).
+///
+/// # Safety
+/// `api` was loaded from the real libIOReport (the prototypes match macmon's).
 unsafe fn desired_channels(api: &Api) -> Option<CFMutableDictionaryRef> {
     let mut got: Vec<CFDictionaryRef> = Vec::new();
     // Keep a group only if it really holds channels: a group the machine lacks (the
@@ -291,12 +322,17 @@ unsafe fn desired_channels(api: &Api) -> Option<CFMutableDictionaryRef> {
     // dict without an `IOReportChannels` array — and merging such a dict is
     // behavior no prior art exercises. Anything else is released here.
     let mut keep = |d: CFDictionaryRef| {
-        if cf::is_type(d.cast(), CFDictionaryGetTypeID())
-            && !cf::array_items(cf::dict_get(d, "IOReportChannels")).is_empty()
-        {
+        // SAFETY: `d` is NULL or an owned (Copy rule) CF object just returned by
+        // IOReport; the helpers type-check before reading.
+        let has_channels = unsafe {
+            cf::is_type(d.cast(), CFDictionaryGetTypeID())
+                && !cf::array_items(cf::dict_get(d, "IOReportChannels")).is_empty()
+        };
+        if has_channels {
             got.push(d);
         } else if !d.is_null() {
-            CFRelease(d.cast());
+            // SAFETY: owned (Copy rule) and not kept: released exactly once.
+            unsafe { CFRelease(d.cast()) };
         }
     };
     if api.has_copy_channels_in_group() {
@@ -309,26 +345,34 @@ unsafe fn desired_channels(api: &Api) -> Option<CFMutableDictionaryRef> {
             let sg_ref = sg
                 .as_ref()
                 .map_or(std::ptr::null(), |s| s.as_concrete_TypeRef());
-            keep(
-                api.copy_channels_in_group(g.as_concrete_TypeRef(), sg_ref, 0, 0, 0)
-                    .unwrap_or(std::ptr::null()),
-            );
+            // SAFETY: `g`/`sg_ref` are live CFStrings (or NULL for "every subgroup") for
+            // the call; the result is owned (Copy rule) and handed to `keep`.
+            let d = unsafe { api.copy_channels_in_group(g.as_concrete_TypeRef(), sg_ref, 0, 0, 0) };
+            keep(d.unwrap_or(std::ptr::null()));
         }
-    } else if let Some(d) = api.copy_all_channels(0, 0) {
-        keep(d);
+    } else {
+        // SAFETY: plain value arguments; the result is owned (Copy rule).
+        let all = unsafe { api.copy_all_channels(0, 0) };
+        if let Some(d) = all {
+            keep(d);
+        }
     }
     let (&first, rest) = got.split_first()?;
     if api.has_merge_channels() {
         for &r in rest {
-            api.merge_channels(first, r, std::ptr::null());
+            // SAFETY: `first` and `r` are live owned channel dicts; merge copies `r`'s
+            // channels into `first` (the nil third argument is macmon's call).
+            unsafe { api.merge_channels(first, r, std::ptr::null()) };
         }
     }
     // Without IOReportMergeChannels only the first non-empty group is subscribed
     // (normally Energy Model → power); GPUPH then reads as absent → util falls to
     // Tier B, clock None.
-    let m = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, first);
+    // SAFETY: `first` is a live dictionary; the copy is owned by the caller.
+    let m = unsafe { CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, first) };
     for d in got {
-        CFRelease(d.cast());
+        // SAFETY: every kept dict is owned (Copy rule) and released exactly once here.
+        unsafe { CFRelease(d.cast()) };
     }
     (!m.is_null()).then_some(m)
 }

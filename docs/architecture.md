@@ -162,6 +162,26 @@ shown in the footer).
   and a conformance test that runs the built binary), `--once` (plain-text snapshot),
   `config`, the `--on-event` command sink, adaptive idle backoff.
 
+## Unsafe
+
+Every crate root denies `clippy::undocumented_unsafe_blocks` and `unsafe_op_in_unsafe_fn`:
+each unsafe operation sits in its own `unsafe {}` block with a `// SAFETY:` comment, and
+each `unsafe fn` states its caller contract under `# Safety`. `gpuviewer-gui` and
+`gpuviewer-history` forbid `unsafe` outright (history outside tests). The inventory, by
+reason — all of it is calls into OS interfaces, none is a performance trick:
+
+| where | what the unsafe is for |
+|---|---|
+| `core/src/apple/{cf,ioreport,iokit}.rs` | CoreFoundation, IOKit and the private `libIOReport` (via `dlopen2`): raw CF pointers, Get/Create-rule ownership, one `Send` impl for the IOReport sampler |
+| `core/src/wddm.rs`, `wddm/{pdh,adapters}.rs` | Windows PDH counters, DXGI adapter enumeration, D3DKMT queries, `OpenProcess`/`QueryFullProcessImageNameW` |
+| `core/src/nvidia.rs` | one call: `nvmlDeviceGetRemappedRows` through its raw symbol (nvml-wrapper exposes no safe wrapper) |
+| `core/src/proc_signal.rs` | `pidfd_open`/`pidfd_send_signal`/`kill`, `getpid`/`geteuid`, macOS `proc_pidinfo` for the start-time identity check (the TUI `K` / GUI end-process path) |
+| `core/src/proc_meta.rs` | `sysconf(_SC_PAGESIZE)`, `sysconf(_SC_CLK_TCK)` |
+| `ipc/src/{unix,win}.rs` | `geteuid`, the socket peer-uid query, Windows SID/ACL and pipe-owner checks |
+| `tray/src/{endpoint,autostart,supervisor}.rs` | the Windows named pipe (owner+DACL, overlapped writes), the HKCU Run key, sending SIGTERM to the child |
+| `tui/src/{signals.rs,app/run.rs}` | signal-hook handler registration (SIGTERM/SIGINT/SIGHUP/SIGXFSZ), writing the terminal-restore sequence to fd 1 from the second-signal exit, `poll(2)` on stdin, `isatty` |
+| tests only | `core/tests/nvml_stub/stub.rs` (the C-ABI NVML stub), `history/src/tests.rs` (env vars), `tui/tests/launch_artifacts.rs` (a pty pair and `setrlimit` for the hang-up and `ulimit -f` tests) |
+
 ## How it is tested
 
 CI has no GPUs, by design, so the whole suite runs on any machine:
