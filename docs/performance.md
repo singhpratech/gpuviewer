@@ -217,8 +217,28 @@ unprivileged user can reach is an xrdp desktop with a 1146×719 screen. Its wind
 clamps every requested size to the screen, so both 1440×900 and 3840×2160 ran at 1146×636
 there; the row is the real-session cost at that size. The 1440×900 and 4K rows come from
 Xvfb with a 4K screen, which takes the requested size as is. There, a 4K window cost
-about twice the CPU of a 1440×900 one and 56 MiB more memory; the breakdown of where
-that goes has not been profiled. A 1440×900 or 4K run on a real monitor is still owed.
+about twice the CPU of a 1440×900 one and 56 MiB more memory. A 1440×900 or 4K run on a
+real monitor is still owed.
+
+**Where a frame's CPU goes (2026-12-10).** On this date the box's NVIDIA GPU was in an
+error state (`nvidia-smi`: "Unable to determine the device handle … Unknown Error"), and
+neither X session here offers DRI3, so wgpu fell back to the llvmpipe software renderer
+everywhere and **no hardware-rendered number could be taken**. The 4K real-session number
+is therefore still owed. What could be measured is the split per thread (`/proc/<pid>/task/*/stat`, 60 s
+after a 20 s warm-up, `--mock` at 2880×1880 on Xvfb 3840×2160, load average 32–35 from other jobs, two
+runs each):
+
+| build | gpuviewer-gui main thread (view, layout, tessellation, submit) | whole process (incl. llvmpipe rasterizer) |
+|---|---|---|
+| before the cycle-3 GUI changes | 0.63–0.67% | 42.9–46.7% |
+| after (bigger hero, layered tooltip, decimated long-run charts) | 0.67–0.70% | 54.6–54.9% |
+
+The gpuviewer work on the main thread is under 1% of a core at 1 Hz and did not change
+measurably. Everything above it is the software renderer. iced's wgpu backend does a
+full-window 4× MSAA clear, resolve and blit for every layer that holds meshes,
+whatever the layer's size. The bigger hero chart adds rasterizer work only. On a GPU that
+work runs on the GPU, not the CPU. The idle numbers in the table above (NVIDIA rendering) are the ones
+to compare against until the 4K run is redone on working hardware.
 
 ## Run it yourself
 
