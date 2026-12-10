@@ -1134,6 +1134,81 @@ fn homebrew_tap_pins_its_actions_and_bumps_on_release_dispatch() {
     assert!(read(".github/workflows/ci.yml").contains("working-directory: packaging/homebrew-tap"));
 }
 
+/// Checklist cycle 2, row 10.4: tap-dispatch.yml promised the formula would move "within
+/// minutes" and, without the secret, "at its next daily run" — but the live tap's
+/// bump.yml had no `repository_dispatch` trigger (only staged here) and its schedule had
+/// never fired: its only bump run was a manual dispatch. The workflow and the staging
+/// README now say the dispatch is half the path, and every no-listener/no-secret message
+/// names the manual dispatch the release checklist actually performs.
+#[test]
+fn tap_dispatch_promises_only_what_the_live_tap_does() {
+    let manual = "gh workflow run bump.yml -R singhpratech/homebrew-tap";
+    let fire = read(".github/workflows/tap-dispatch.yml");
+    for stale in [
+        "within minutes instead",
+        "bumps at its next daily run",
+        "still bumps the formula",
+    ] {
+        assert!(
+            !fire.contains(stale),
+            "tap-dispatch.yml still says {stale:?}"
+        );
+    }
+    assert!(
+        fire.contains("STAGED in\n# packaging/homebrew-tap/"),
+        "the header must say the listener is only staged"
+    );
+    let warning = fire
+        .lines()
+        .find(|l| l.contains("::warning::HOMEBREW_TAP_DISPATCH_TOKEN"))
+        .expect("the no-secret warning");
+    assert!(warning.contains(manual), "{warning}");
+    let notice = fire
+        .lines()
+        .find(|l| l.contains("::notice::"))
+        .expect("a notice after a successful dispatch");
+    assert!(
+        notice.contains(manual) && notice.contains("packaging/homebrew-tap"),
+        "{notice}"
+    );
+    let staged = read("packaging/homebrew-tap/README.md");
+    assert!(!staged.contains("the tap bumps at its daily run"));
+    assert!(staged.contains(manual.split(" -R").next().unwrap()));
+    // The release checklist performs the manual dispatch these messages point at.
+    assert!(read("docs/release-checklist.md").contains("dispatch the tap's `bump.yml` by hand"));
+}
+
+/// Checklist cycle 2: the 0.3.0 release notes (CHANGELOG.md's section is the GitHub
+/// release's "What's new") said `K` → `m` offers SIGHUP/SIGUSR1/SIGUSR2/SIGSTOP/SIGCONT
+/// after checklist cycle 1 had moved those to their own `!` prompt. The section for the
+/// current version names `!` for them, never `K` → `m`, and the TUI really binds `!` to
+/// the other-signals confirm and `K` to the ending one.
+#[test]
+fn changelog_names_the_signal_keys_the_tui_binds() {
+    let log = read("CHANGELOG.md");
+    let head = format!("## {}", env!("CARGO_PKG_VERSION"));
+    let start = log
+        .find(&head)
+        .expect("a CHANGELOG section for this version");
+    let rest = &log[start + head.len()..];
+    let section = &rest[..rest.find("\n## ").unwrap_or(rest.len())];
+    for stale in ["`K` → `m`", "K → m", "`K`→`m`"] {
+        assert!(!section.contains(stale), "CHANGELOG still says {stale:?}");
+    }
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("`!` sends SIGHUP/SIGUSR1/SIGUSR2/SIGSTOP/SIGCONT"),
+        "the 0.3 notes must name `!` for the other signals"
+    );
+    let procs = read("crates/tui/src/app/procs.rs");
+    assert!(procs.contains(
+        "KeyCode::Char('!') if self.mode == Mode::Live => self.open_signal_confirm(true)"
+    ));
+    assert!(procs.contains(
+        "KeyCode::Char('K') if self.mode == Mode::Live => self.open_signal_confirm(false)"
+    ));
+}
+
 /// Every test in this file that spawns a process holds [`exec_serial`] (see there): a
 /// new forking test outside the lock would reopen the ETXTBSY race.
 #[cfg(unix)]

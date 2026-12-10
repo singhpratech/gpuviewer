@@ -32,5 +32,11 @@ git commit -am "pin actions, bump on release dispatch, test the bump path" && gi
 
 Do not copy `Formula/gpuviewer.rb` back over a newer tap formula. Then add the
 repository secret `HOMEBREW_TAP_DISPATCH_TOKEN` here (fine-grained token, repository
-`singhpratech/homebrew-tap` only, Contents: read and write). Without it,
-`tap-dispatch.yml` warns and the tap bumps at its daily run.
+`singhpratech/homebrew-tap` only, Contents: read and write). Without it (or before the
+workflows above are copied), `tap-dispatch.yml` cannot reach a listener: the formula moves
+only when `bump.yml` is dispatched by hand (`gh workflow run bump.yml -R
+singhpratech/homebrew-tap`, the release checklist's Homebrew step) or when its daily
+schedule fires, which GitHub may delay or skip.
+
+The automatic path is live once a release's bump shows up in the tap's Actions as a
+`repository_dispatch` run without anyone dispatching it by hand.
