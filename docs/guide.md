@@ -190,8 +190,9 @@ there is missing here):
 - **Auth headers and URLs.** The word after an auth scheme (`Bearer`, `Basic`, `Token`,
   `Digest`, `ApiKey`, `OAuth`, `Splunk`, `SSWS`, `Negotiate`, `NTLM`, `HOBA`, `Mutual`,
   `vapid`, `DPoP`, `GNAP`, `PrivateToken`); after an `Authorization:` /
-  `Proxy-Authorization:` / `Authorization=` header name (the word itself, curl's glued
-  `-HAuthorization:`, or after `header=`; a flag such as `--authorization=none` is not a
+  `Proxy-Authorization:` / `Authorization=` header name (whatever precedes it in the
+  word — `X-Authorization:`, `HTTP_AUTHORIZATION=`, `header=`, `;`, `{`, curl's glued
+  `-HAuthorization:` — except an option flag's own name: `--authorization=none` is not a
   header, so only its value goes), a scheme NOT in that list is
   redacted together with the word after it (`Authorization: *** ***` — a scheme and a
   credential look alike), URL userinfo (`https://user:pw@host`), secret query parameters,

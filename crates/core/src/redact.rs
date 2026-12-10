@@ -388,19 +388,40 @@ fn auth_header_tail(word: &str) -> Option<&str> {
     }
     let lower = word.to_ascii_lowercase();
     let at = lower.rfind(NAME)?;
-    // Only a HEADER name counts: the word starts with it (`Authorization:`,
-    // `Proxy-Authorization:`), or it follows a quote or a `header=` separator
-    // (`--header=Authorization=…`, a setproctitle `"Authorization:`), or curl's glued
-    // `-HAuthorization:`. A FLAG that merely ends in the name (`--authorization=none`,
+    // Only an option FLAG that ends in the name (`--authorization=none`,
     // `--use-authorization=true`) is not a header: its value goes by the secret-name rule
-    // and the next, unrelated argument (an input file) must stay readable.
+    // and the next, unrelated argument (an input file) must stay readable. Anything else
+    // in front of the name still makes it a header name — `X-Authorization:`,
+    // `HTTP_AUTHORIZATION=`, `--header=Authorization=…`, `Accept:json;Authorization:…`,
+    // `{Authorization:…`, a setproctitle `"Authorization:`, curl's glued
+    // `-HAuthorization:` / `-sHAuthorization:`. The guard is deliberately that narrow: a
+    // prefix it fails to recognize costs one over-redacted word, a missed header costs
+    // the credential.
     let before = lower[..at].strip_suffix("proxy-").unwrap_or(&lower[..at]);
-    if !(before.is_empty() || before == "-h" || before.ends_with(['=', '"', '\''])) {
+    if is_option_flag_prefix(before) {
         return None;
     }
     let rest = &word[at + NAME.len()..];
     let tail = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))?;
     (!tail.contains([':', '='])).then_some(tail)
+}
+
+/// `before` (lowercased: the text ahead of an `authorization` name in one word) is an
+/// option flag's own name — `--`, `--use-`, `-x_` — so the word is a flag such as
+/// `--authorization=none`, not a header. A single-dash run of letters ending in `h` is
+/// curl's clustered short options with `-H` last (`-h`, `-sh`, `-svh`): the header name
+/// follows it glued, so that one IS a header.
+fn is_option_flag_prefix(before: &str) -> bool {
+    let Some(name) = before.strip_prefix('-') else {
+        return false;
+    };
+    let short_cluster_ending_in_h = !name.starts_with('-')
+        && name.ends_with('h')
+        && name.chars().all(|c| c.is_ascii_alphabetic());
+    !short_cluster_ending_in_h
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 /// A word that could be an auth SCHEME (`GoogleLogin`, `AWS4-HMAC-SHA256`): a short

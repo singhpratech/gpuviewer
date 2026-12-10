@@ -25,15 +25,24 @@ fn json_len(v: &impl Serialize) -> usize {
 /// (The one name not produced by `redact_process_name` — the Windows WDDM exe basename,
 /// at most `MAX_PATH` = 260 UTF-16 units, so ≤ 780 bytes, no `"` — is shorter still.)
 fn worst_process() -> ProcessSample {
-    use gpuviewer_core::proc_meta::{parse_cgroup, parse_passwd};
-    use gpuviewer_core::redact::{parse_cmdline, redact_process_name};
+    use gpuviewer_core::redact::{cap_text, parse_cmdline, redact_process_name, LABEL_MAX_BYTES};
     // 80 quotes + astral chars: 720 bytes raw (the byte cap) and 240 chars (the char
     // cap) at once — the mix that maximizes the JSON length (800 bytes + the ellipsis).
     let worst_text = format!("{}{}", "\"".repeat(80), "\u{1F680}".repeat(400));
-    let user = parse_passwd(&format!("{}:x:7:7::/:/bin/sh\n", "\"".repeat(300)))
-        .remove(&7)
-        .unwrap();
-    let container = parse_cgroup(&format!("0::/lxc.payload.{}\n", "\"".repeat(300))).unwrap();
+    // User and container labels are captured only on Linux (`proc_meta`, a linux-only
+    // module) and cut there with `cap_text(.., LABEL_MAX_BYTES)`; the same cut builds the
+    // worst-case strings on every OS, and on Linux the real capture must agree with it.
+    let quotes = "\"".repeat(300);
+    let user = cap_text(&quotes, usize::MAX, LABEL_MAX_BYTES);
+    let container = cap_text(&format!("lxc:{quotes}"), usize::MAX, LABEL_MAX_BYTES);
+    #[cfg(target_os = "linux")]
+    {
+        use gpuviewer_core::proc_meta::{parse_cgroup, parse_passwd};
+        let real_user = parse_passwd(&format!("{quotes}:x:7:7::/:/bin/sh\n")).remove(&7);
+        assert_eq!(real_user.as_deref(), Some(user.as_str()));
+        let real_container = parse_cgroup(&format!("0::/lxc.payload.{quotes}\n"));
+        assert_eq!(real_container.as_deref(), Some(container.as_str()));
+    }
     let mut p = ProcessSample {
         pid: u32::MAX,
         name: redact_process_name(&worst_text),
