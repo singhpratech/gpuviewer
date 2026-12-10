@@ -179,7 +179,8 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   `text.rs` (`printable`/`printable_text`: every human text sink — report, doctor,
   `--once` — strips C0/C1 controls and bidi overrides from recorded strings, since a
   `.gpvr` is untrusted), event
-  derivation (`events.rs`), mock simulation (`mock.rs`), host CPU/RAM (`host.rs` —
+  derivation (`events.rs` = the engine and per-device state; one file per detector in
+  `events/` — throttle, process, hang, idle, spillover, vram, device), mock simulation (`mock.rs`), host CPU/RAM (`host.rs` —
   `HostSampler` takes a root dir; Linux `/proc/stat` CPU% (None on the first sample) and
   MemTotal−MemAvailable; other OSes None — note a `--mock` session still reads the REAL
   host), shared Linux `/proc` metadata
@@ -190,14 +191,22 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   filtered by `absence::applies`; ONE source for the TUI info panel and the GUI details
   row; `scope_backend` maps a mock device to the vendor it plays), `session.rs` (session logic BOTH
   frontends share, no UI deps: the per-process "device energy while it ran" primitives —
-  `PowerPoint`, `interval_energy`, `EnergyTally`, the ledger caps — and `throttle_badge`
-  plus the event-engine thresholds the why badges re-check; the TUI `proc_ledger.rs` and
-  GUI `ledger.rs` keep only their own bookkeeping on top. In core, not a new crate: both
+  `PowerPoint`, `interval_energy`, `EnergyTally`, the ledger caps, the generic
+  `Ledger<K>` both UIs' process ledgers are, `throttle_badge`, and `session::why::verdict`
+  — ONE ranked "why" (throttle, hang suspected, CPU-bound, …) the TUI badge and the GUI
+  banner both wrap; the TUI `proc_ledger.rs` and GUI `ledger.rs` keep only their own
+  bookkeeping on top. In core, not a new crate: both
   frontends already depend on core for the types it is written over, and it adds no dep), the NVIDIA Xid kernel-log reader (`kmsg.rs` — pure `parse_xid` on every OS,
   a non-blocking `/dev/kmsg` `XidWatcher` on Linux that starts at the buffer END; needs
   CAP_SYSLOG under `dmesg_restrict=1`, otherwise off and reported by `doctor`), and
-  the vendor backends: `nvidia.rs` (NVML, Linux+Windows), `amd.rs`/`intel.rs` (Linux
-  sysfs/fdinfo), `wddm.rs` (Windows cross-vendor DXGI/PDH/D3DKMT), `apple.rs` (macOS: Tier A
+  the vendor backends: `nvidia.rs` (NVML, Linux+Windows; `nvidia/extras.rs` = the raw-symbol
+  calls nvml-wrapper lacks — thermal margin, JPEG/OFA util; `nvidia/hints.rs` the
+  interface hints), `amd.rs`/`intel.rs` (Linux sysfs/fdinfo; `intel/freq.rs` the RPn/RP1/
+  min/max/boost table for i915 and xe; boards libdrm/the Arc table do not name are named
+  from the system `pci.ids` through `pci_ids.rs` (root-dir, vendor-scoped, the
+  `[vvvv:dddd]` id always kept beside the name; `doctor --capture` copies the matching
+  lines)), `os_capture.rs` (`doctor --capture` on macOS/Windows: IOReport/PerformanceStatistics
+  and raw PDH items in the fixture formats the tests parse), `wddm.rs` (Windows cross-vendor DXGI/PDH/D3DKMT), `apple.rs` (macOS: Tier A
   public Metal, Tier B IOKit `PerformanceStatistics`, Tier C IOReport via `dlopen2` — B/C
   live but labeled hardware-unverified). serde is the only unconditional dep (`libc` is linux-only, for
   `kmsg.rs`); features `nvidia`/`wddm`/`apple`
@@ -320,8 +329,10 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   `docs/packaging/gpuviewer.desktop` (pinned by a test). Release builds on Windows are
   `windows_subsystem = "windows"`; children spawn with `CREATE_NO_WINDOW`. The iced stack
   needs no build-time system packages (X11/Wayland/xkbcommon are dlopen'd).
-  ONE window per user and flavor (`gpuviewer_ipc::gui_instance`: `gui[-mock].lock` in the
-  state dir, claimed BEFORE the display check): a second launch — a menu click, the
+  ONE window per user, flavor AND database (`gpuviewer_ipc::gui_instance`: `gui[-mock].lock`
+  in the state dir for the default database, `lock_path_for_db` a stable per-path lock for
+  any other `--db`; claimed BEFORE the display check; "already open" names the database it
+  answered for): a second launch — a menu click, the
   tray's "Open gpuviewer", which always just spawns the GUI — writes `gui*.raise`, prints
   "already open" and exits 0; the window polls for it (`procs::RAISE_POLL`, 500 ms) and
   un-minimizes + `gain_focus` + `request_user_attention` (Wayland compositors may refuse
@@ -333,7 +344,17 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   `device_rail`; auto-collapses below 900 px), ONE hero chart whose legend chips are the
   readings and the series toggles (each series on its own scale; a second distinct scale
   gets the right axis), a sparkline strip that promotes a metric to the sole series, and a
-  "Processes & events" drawer (persisted as `drawer`). No display = a clear error, exit 1
+  "Processes & events" drawer (persisted as `drawer`). The hero gets ≥42% of the window
+  height (capped so the drawer stays reachable); the static-fact chips sit behind a
+  "Details · N more readings" toggle, closed by default. A plain wheel scrolls the PAGE;
+  Ctrl+wheel (⌘ on macOS) or a wheel after clicking the chart zooms (a hint appears when a
+  plain wheel lands on a chart). The hover/tooltip is a second canvas on its own layer
+  (axis text never shows through) and a resize clears it. Charts with more samples than
+  pixels draw a per-column mean over a min–max band; nearby event dots fold into counted
+  pills. The recording pill reads "Recording · starting" for up to 90 s
+  (`REC_STARTING_GRACE_MS`) after the tray's `recording_started` or a fresh holder note
+  (`gpuviewer_history::lock_holder_since`), before its first bucket lands. Every string
+  from the stream or a recording is cleaned at the load boundary. No display = a clear error, exit 1
   (env precheck + catching iced's `expect("Create event loop")` panic only). The tray
   exits **3** for "already running" (`instance::ALREADY_RUNNING_EXIT`, mirrored and
   pinned in `trayctl.rs`); any other tray exit is a visible failure quoting the tray's
@@ -462,8 +483,15 @@ chart zoom (the range presets are buttons, no key), `t`/`r`/`o`, Ctrl+1-4 screen
 settings (Cmd on macOS), Esc, `?`; Shift+←→ pans the chart (and the timeline) a quarter
 window; TUI-parity keys `/ S R x u Space a d f e i p q` (`i` GPU facts dialog, `e` the
 event in full, `p` freezes the live chart — the caption says "held at"); the `?` list
-names the TUI-only keys (`T`, `m`, `c`/`v`) with a reason. Tests send modifiers as
-`Modifiers::COMMAND`.
+names the TUI-only keys (`T`, `m`, `K then m`, `c`/`v`, `F2`/`C`, `z`, Ctrl-C) with a reason
+— the parity test derives the TUI's keys from `gpuviewer_ipc::tui_keys` (the table the
+TUI's `?` renders), so a new TUI key fails it until bound or named. Characters match on
+iced's `modified_key` (`shortcuts::typed_key`: Shift+/ is `?`, Shift+s is `S`) unless the
+command modifier is held; a header `?` button opens the list. Timeline: a keyboard cursor
+(←→/`a``d` one step, PgUp/PgDn/`A``D` ten, Home/End/`g``G` the edges, Enter replays there);
+Replay: PgUp/PgDn/`A``D` 5 min, Home/End/`g``G` oldest/newest, `r` back to live; process
+record: Enter = "Rewind to", `e` = its environment (`core::proc_env`, same rules as the
+TUI). Tests send modifiers as `Modifiers::COMMAND`.
 
 ## Roadmap sequencing (do not reorder casually)
 
@@ -677,6 +705,10 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   `tests/nvml_stub/stub.rs` with bare `rustc` at test time and asserts `lib_path` init plus
   both degradation modes (`NOT_SUPPORTED` return and missing symbol → `None`, never failure),
   and (via `NvidiaBackend::init_from_lib_path`) runs the real `refresh_dynamic` against it.
+  A second build (`--cfg geforce`) flips the cycle-3 readings (JPEG/OFA, thermal margin,
+  PCIe replays, FBC, memory_info_v2 reserved) and is the variant that exports a process
+  list + utilization sample (four distinct values, so a slot mix-up in the per-process
+  SM/memory-bandwidth/enc/dec read fails).
 - Apple IOReport parsing runs cross-OS against `crates/core/tests/fixtures/ioreport/` in the
   `channel|...` line format shared with `examples/macos_probe.rs` (the manual `macos-probe` CI
   job; probe output commits verbatim as fixtures); Tier B parsing against the
@@ -699,9 +731,13 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   tiny shims (tui `timespec.rs` exists as its own chrono-only module for this).
   `fuzz/seed-corpora.sh [gpuviewer]` then `fuzz/run-all.sh [secs]` (nightly + cargo-fuzz);
   a crash fails the run with its input in `fuzz/artifacts/<t>/`.
-- Goldens: `crates/tui/src/goldens.rs` (cell text + FNV style digest, `tests/goldens/*.txt`)
-  and `crates/gui/src/goldens.rs` (tiny-skia hashes keyed `<screen>-<os>-<arch>`; a missing
-  key skips with a note). Both re-exec the test binary as a child with `TZ=UTC` (chrono
+- Goldens: `crates/tui/src/goldens.rs` (cell text + FNV style digest, `tests/goldens/*.txt`
+  — live, overview, replay, timeline, process popup, info panel, …; every renderer clock
+  read goes through `App::now()` and a render 1.1 s later must be identical) and
+  `crates/gui/src/goldens.rs` (tiny-skia hashes keyed `<screen>-<os>-<arch>` for dashboard
+  (dark/light), overview, process record, replay, timeline, settings, report; once a
+  platform has ANY hash, a screen without one fails — all or nothing per platform; only
+  linux-x86_64 is recorded so far). Both re-exec the test binary as a child with `TZ=UTC` (chrono
   Local) — the GUI also with `FONTCONFIG_FILE` → an empty font dir on Linux so system fonts
   cannot leak in. `UPDATE_GOLDENS=1` re-records; review the diff like code.
 - Per push (ci.yml): `fuzz-smoke` (every target 4 s), `miri` (the parser subset below plus
@@ -722,6 +758,13 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   by `crates/history/tests/db_growth.rs` (`#[ignore]`, `--release -- --ignored`) and quoted in
   `docs/guide.md` (~180 B per process row; decision: no compact process encoding at
   typical counts — interning name/container/cmdline is the documented next step).
+- Source guards (`crates/tui/tests/code_quality.rs`): every file with `unsafe` must have a
+  row in `docs/architecture.md`'s "Unsafe" inventory (and no row may name a file without
+  any); no source file past 1,200 lines without an entry + reason in `LONG_FILES` (a file
+  over its entry, or back under 1,200 while listed, fails — split rather than raise); no
+  networking API (`std::net`, HTTP client crates) anywhere. `tools/trace-no-inet.sh`
+  (launch-smoke, Linux) `strace -f`s the collector, doctor, the GUI + child and the tray +
+  child and fails on any AF_INET/INET6/PACKET syscall, with a `/dev/tcp` control run.
 - Real-hardware smoke tests are a manual pre-release checklist (`docs/release-checklist.md`),
   not CI.
 

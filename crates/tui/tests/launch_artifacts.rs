@@ -337,6 +337,25 @@ fn json_stream_ends_cleanly_when_the_consumer_hangs_up() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Run the command `make` builds until it is not a lock loser. The store a test opened
+/// and dropped held `<db>.lock`; a sibling test forking at that instant shares the lock's
+/// open file description in its child until that child's exec closes it (CLOEXEC acts at
+/// exec, not fork), so on a loaded machine the run can briefly find the lock "held" and
+/// go live-only (exit 0) — seen once in a full workspace run at load ~50. Bounded: a lock
+/// still held after ~5 s is returned as-is and the caller's assertions report it.
+fn run_past_inherited_lock(make: impl Fn() -> Command) -> std::process::Output {
+    let mut tries = 0;
+    loop {
+        let out = make().output().expect("failed to spawn gpuviewer");
+        let lost = String::from_utf8_lossy(&out.stderr).contains("is already recording to");
+        tries += 1;
+        if !lost || tries >= 50 {
+            return out;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// The mock/--db contamination guard at the CLI: pointing a --mock session at a database
 /// stamped `real` must be a clean startup refusal — exit nonzero, one actionable line on
 /// stderr naming the file — not a panic, and never a write. The --json path shares the
@@ -349,16 +368,17 @@ fn recording_refuses_cross_mode_db() {
     // Mock data into a real-stamped db: refused.
     let real_db = dir.join("real-history.db");
     drop(SqliteStore::open_recording(&real_db, DataSource::Real).unwrap());
-    let out = bin_hermetic(&dir)
-        .args([
+    let out = run_past_inherited_lock(|| {
+        let mut c = bin_hermetic(&dir);
+        c.args([
             "--json",
             "--once",
             "--mock",
             "--db",
             real_db.to_str().unwrap(),
-        ])
-        .output()
-        .expect("failed to spawn gpuviewer");
+        ]);
+        c
+    });
     assert!(
         !out.status.success(),
         "recording mock data into a real db must exit nonzero"
@@ -386,10 +406,11 @@ fn recording_refuses_cross_mode_db() {
     // The reverse: a real session pointed at a mock-stamped db is refused the same way.
     let mock_db = dir.join("mock-history.db");
     drop(SqliteStore::open_recording(&mock_db, DataSource::Mock).unwrap());
-    let out = bin_hermetic(&dir)
-        .args(["--json", "--once", "--db", mock_db.to_str().unwrap()])
-        .output()
-        .expect("failed to spawn gpuviewer");
+    let out = run_past_inherited_lock(|| {
+        let mut c = bin_hermetic(&dir);
+        c.args(["--json", "--once", "--db", mock_db.to_str().unwrap()]);
+        c
+    });
     assert!(
         !out.status.success(),
         "recording real data into a mock db must exit nonzero"

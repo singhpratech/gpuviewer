@@ -18,9 +18,9 @@
 <rect x="578.8" y="241.8" width="8.4" height="2.25" fill="#39c5cf"/>
 <text x="24.4" y="59.5" fill="#c9d1d9" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">HOST</text>
 <text x="74.8" y="59.5" fill="#6e7681" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">cpu</text>
-<text x="108.4" y="59.5" fill="#c9d1d9" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">19%</text>
+<text x="108.4" y="59.5" fill="#c9d1d9" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">92%</text>
 <text x="158.8" y="59.5" fill="#6e7681" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">ram</text>
-<text x="192.4" y="59.5" fill="#c9d1d9" textLength="159.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">18.6 GiB / 31.0 GiB</text>
+<text x="192.4" y="59.5" fill="#c9d1d9" textLength="159.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">26.3 GiB / 31.0 GiB</text>
 <text x="16.0" y="77.5" fill="#c9d1d9" textLength="1209.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌ OVERVIEW — live · 3 GPUs ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐</text>
 <text x="16.0" y="95.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="24.4" y="95.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">▶</text>
