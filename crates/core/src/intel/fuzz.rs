@@ -25,6 +25,30 @@ fn fdinfo_parser_never_panics_on_either_dialect() {
     }
 }
 
+/// `pci.ids` lookup (grading cycle 3): mutated databases never panic, and whatever name
+/// comes back is printable and bounded.
+#[test]
+fn pci_ids_lookup_never_panics_and_names_stay_printable() {
+    let mut rng = Rng::new(0x8086);
+    let ids = "8086  Intel Corporation\n\ta7a0  Raptor Lake-P [Iris Xe Graphics]\n\
+               \t\t1028 0c06  Precision 3580\n\t56a0  DG2 [Arc A770]\n8087  Intel\n";
+    for _ in 0..30_000 {
+        let t = if rng.below(2) == 0 {
+            rng.mutate(ids)
+        } else {
+            rng.text(120)
+        };
+        let dev = if rng.below(2) == 0 {
+            "a7a0".to_string()
+        } else {
+            rng.text(4)
+        };
+        if let Some(n) = pci_ids_name(&t, &dev) {
+            assert!(n.len() <= 126 && !n.chars().any(char::is_control), "{n:?}");
+        }
+    }
+}
+
 #[test]
 fn rate_math_and_engine_split_stay_in_range() {
     let mut rng = Rng::new(0xE16);

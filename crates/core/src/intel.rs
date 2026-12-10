@@ -84,9 +84,66 @@ fn uevent_field(dev_path: &Path, key: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// The system PCI id database (hwdata / pciutils), searched in this order under the
+/// backend root. Debian/Ubuntu ship `misc/` (hwdata symlinks it), Fedora/Arch `hwdata/`.
+pub(crate) const PCI_IDS_PATHS: [&str; 3] = [
+    "usr/share/hwdata/pci.ids",
+    "usr/share/misc/pci.ids",
+    "usr/share/pci.ids",
+];
+
+/// The Intel (vendor 8086) device name for `device` in a `pci.ids` text — the same
+/// database `lspci` names devices from: `"a7a0"` → `"Intel Raptor Lake-P [Iris Xe
+/// Graphics]"`. Only the vendor block's DEVICE lines (one tab) are read — never the
+/// subsystem lines (two tabs) or another vendor's block. A name with control characters
+/// or of absurd length is refused (it is printed into terminals and reports): `None`
+/// then, and the caller keeps the PCI-id form.
+pub(crate) fn pci_ids_name(ids: &str, device: &str) -> Option<String> {
+    let mut in_intel = false;
+    for line in ids.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with('\t') {
+            if in_intel {
+                return None; // left Intel's block without a match
+            }
+            in_intel = line.starts_with("8086 ");
+            continue;
+        }
+        if !in_intel || line.starts_with("\t\t") {
+            continue;
+        }
+        let Some((id, name)) = line[1..].split_once(' ') else {
+            continue;
+        };
+        if !id.eq_ignore_ascii_case(device) {
+            continue;
+        }
+        let name = name.trim();
+        let ok = !name.is_empty() && name.len() <= 120 && name.chars().all(|c| !c.is_control());
+        return ok.then(|| {
+            if name.starts_with("Intel") {
+                name.to_string()
+            } else {
+                format!("Intel {name}")
+            }
+        });
+    }
+    None
+}
+
+/// [`pci_ids_name`] over the first readable database under `root`.
+fn system_pci_name(root: &Path, device: &str) -> Option<String> {
+    PCI_IDS_PATHS
+        .iter()
+        .find_map(|p| fs::read_to_string(root.join(p)).ok())
+        .and_then(|ids| pci_ids_name(&ids, device))
+}
+
 /// Tiny well-known-id table for the discrete Arc parts a dGPU fixture/user is likely to
-/// hit; anything else falls back to the honest PCI-id form rather than a guessed name
-/// (there is no shipped equivalent of libdrm's `amdgpu.ids` for Intel).
+/// hit, ahead of the system `pci.ids` (whose Arc entries read "DG2 [Arc A770]"); an id in
+/// neither falls back to the honest PCI-id form rather than a guessed name.
 fn known_gpu_name(device: &str) -> Option<&'static str> {
     Some(match device {
         "56a0" => "Intel Arc A770",
@@ -100,10 +157,11 @@ fn known_gpu_name(device: &str) -> Option<&'static str> {
     })
 }
 
-fn gpu_name(dev_path: &Path) -> String {
+fn gpu_name(root: &Path, dev_path: &Path) -> String {
     match read_hex_id(&dev_path.join("device")) {
         Some(id) => known_gpu_name(&id)
             .map(str::to_string)
+            .or_else(|| system_pci_name(root, &id))
             .unwrap_or_else(|| format!("Intel GPU [8086:{id}]")),
         None => "Intel GPU".into(),
     }
@@ -711,7 +769,7 @@ impl GpuBackend for IntelBackend {
         Ok(StaticInfo {
             id: dev.clone(),
             vendor: Vendor::Intel,
-            name: gpu_name(&d.dev_path),
+            name: gpu_name(&self.root, &d.dev_path),
             backend: "intel".into(),
             // Dedicated VRAM only. i915 dGPUs expose it as card-level lmem_total_bytes;
             // an iGPU has no such file and shares system RAM, which must NOT be reported

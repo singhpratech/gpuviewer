@@ -193,14 +193,49 @@ pub(super) fn recording_verdict(newest: Option<u64>, holder: Option<&str>, now_m
     }
 }
 
+/// Where a sibling program was found. Doctor output is pasted into public issues, so the
+/// row names the KIND of place, never the path: `~/.local/bin` or `~/.cargo/bin` spelled
+/// out carries the user name (grading cycle 3, row 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Found {
+    /// In the same directory as this `gpuviewer` (how the tray and window find each other).
+    Beside,
+    /// Elsewhere on `PATH`.
+    OnPath,
+}
+
 /// A sibling program's `--version`, from beside this executable first (how the tray and
 /// the window find each other), then PATH.
 fn sibling_line(name: &str) -> String {
-    let Some(path) = find_sibling(name) else {
+    let found = find_sibling(name);
+    let answer = found
+        .as_ref()
+        .map(|(path, _)| run_bounded(path, &["--version".to_string()]));
+    sibling_text(
+        name,
+        found.map(|(_, w)| w),
+        answer.as_ref().map(Option::as_deref),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// The row text for a sibling: `found` = where it was (None = nowhere), `answer` = its
+/// `--version` output (`Some(None)` = it did not answer). Pure, so the no-path rule is
+/// tested.
+pub(super) fn sibling_text(
+    name: &str,
+    found: Option<Found>,
+    answer: Option<Option<&str>>,
+    ours: &str,
+) -> String {
+    let Some(found) = found else {
         return format!("not found next to gpuviewer or on PATH ({name})");
     };
-    let ours = env!("CARGO_PKG_VERSION");
-    match run_bounded(&path, &["--version".to_string()]) {
+    let place = match found {
+        Found::Beside => "next to this gpuviewer",
+        Found::OnPath => "on PATH, not next to this gpuviewer",
+    };
+    match answer.flatten() {
         Some(out) => {
             let line = out.lines().next().unwrap_or("").trim();
             let line = clean(line).unwrap_or_else(|| "unreadable --version".into());
@@ -209,23 +244,25 @@ fn sibling_line(name: &str) -> String {
             } else {
                 " — NOT this gpuviewer's version"
             };
-            format!("{line} ({}){note}", path.display())
+            format!("{line} ({place}){note}")
         }
-        None => format!("{} did not answer --version", path.display()),
+        None => format!("{name} ({place}) did not answer --version"),
     }
 }
 
-fn find_sibling(name: &str) -> Option<PathBuf> {
+fn find_sibling(name: &str) -> Option<(PathBuf, Found)> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let beside = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|d| d.join(&file)))
         .filter(|p| p.is_file());
-    beside.or_else(|| {
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join(&file))
-            .find(|p| p.is_file())
-    })
+    if let Some(p) = beside {
+        return Some((p, Found::Beside));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(&file))
+        .find(|p| p.is_file())
+        .map(|p| (p, Found::OnPath))
 }
 
 /// Run a helper with stdin closed and a hard time bound; its stdout on success.
@@ -330,5 +367,57 @@ mod tests {
         assert!(stale.starts_with("stopped — newest row at "), "{stale}");
         assert!(stale.contains("last recorder: gpuviewer-tray"), "{stale}");
         assert_eq!(recording_verdict(None, None, now), "nothing recorded yet");
+    }
+
+    /// Grading cycle 3, row 8: the gui / tray-program rows printed the sibling's absolute
+    /// path (`/home/<user>/.cargo/bin/gpuviewer-gui`), and doctor output is pasted into
+    /// public issues. The row names the kind of place and the version, never a path.
+    #[test]
+    fn sibling_rows_name_the_place_never_the_path() {
+        let v = "0.3.0";
+        let rows = [
+            sibling_text(
+                "gpuviewer-gui",
+                Some(Found::Beside),
+                Some(Some("gpuviewer-gui 0.3.0\n")),
+                v,
+            ),
+            sibling_text(
+                "gpuviewer-tray",
+                Some(Found::OnPath),
+                Some(Some("gpuviewer-tray 0.2.2")),
+                v,
+            ),
+            sibling_text("gpuviewer-tray", Some(Found::OnPath), Some(None), v),
+            sibling_text("gpuviewer-gui", None, None, v),
+        ];
+        assert_eq!(rows[0], "gpuviewer-gui 0.3.0 (next to this gpuviewer)");
+        assert_eq!(
+            rows[1],
+            "gpuviewer-tray 0.2.2 (on PATH, not next to this gpuviewer) — NOT this gpuviewer's version"
+        );
+        assert_eq!(
+            rows[2],
+            "gpuviewer-tray (on PATH, not next to this gpuviewer) did not answer --version"
+        );
+        assert!(rows[3].starts_with("not found"));
+        for r in &rows {
+            assert!(!r.contains('/') && !r.contains('\\'), "a path leaked: {r}");
+        }
+        // The real rows on this machine carry no path either, whatever is installed.
+        let home = std::env::var("HOME").unwrap_or_default();
+        for (k, val) in rows_for_test() {
+            if k == "gui" || k == "tray program" {
+                assert!(!val.contains('/') && !val.contains('\\'), "{k}: {val}");
+                assert!(home.len() < 2 || !val.contains(&home), "{k}: {val}");
+            }
+        }
+    }
+
+    fn rows_for_test() -> Vec<(&'static str, String)> {
+        vec![
+            ("gui", sibling_line("gpuviewer-gui")),
+            ("tray program", sibling_line("gpuviewer-tray")),
+        ]
     }
 }

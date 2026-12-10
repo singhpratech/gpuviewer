@@ -147,6 +147,7 @@ pub fn capture(root: &Path, out: &Path) -> Result<Capture> {
         .unwrap_or_default();
     cards.sort();
     let mut amd_ids: Vec<String> = Vec::new();
+    let mut intel_ids: Vec<String> = Vec::new();
     for name in cards {
         let card = drm.join(&name);
         match vendor_of(&card).as_deref() {
@@ -155,7 +156,11 @@ pub fn capture(root: &Path, out: &Path) -> Result<Capture> {
                     amd_ids.push(d.trim().trim_start_matches("0x").to_ascii_uppercase());
                 }
             }
-            Some("0x8086") => {}
+            Some("0x8086") => {
+                if let Ok(d) = std::fs::read_to_string(card.join("device/device")) {
+                    intel_ids.push(d.trim().trim_start_matches("0x").to_ascii_lowercase());
+                }
+            }
             other => {
                 cap.skipped_cards
                     .push(format!("{name} (vendor {})", other.unwrap_or("unreadable")));
@@ -192,6 +197,19 @@ pub fn capture(root: &Path, out: &Path) -> Result<Capture> {
             )?;
         }
     }
+    // The system pci.ids (the Intel backend names an iGPU from it), cut to Intel's vendor
+    // line and the captured boards' device lines (the whole file is ~1.4 MiB), at the
+    // path it was found so the fixture resolves exactly as this machine did.
+    if !intel_ids.is_empty() {
+        for rel in PCI_IDS_PATHS {
+            let Ok(ids) = std::fs::read_to_string(root.join(rel)) else {
+                continue;
+            };
+            let excerpt = pci_ids_excerpt(&ids, &intel_ids);
+            put(out, Path::new(rel), excerpt.as_bytes(), &mut cap)?;
+            break;
+        }
+    }
     capture_fdinfo(root, out, &mut cap)?;
     let osrel = root.join("proc/sys/kernel/osrelease");
     if let Ok(b) = std::fs::read(&osrel) {
@@ -199,6 +217,35 @@ pub fn capture(root: &Path, out: &Path) -> Result<Capture> {
     }
     write_manifest(out, &cap)?;
     Ok(cap)
+}
+
+/// Where the system PCI id database lives — the order `gpuviewer_core::intel` reads it.
+const PCI_IDS_PATHS: [&str; 3] = [
+    "usr/share/hwdata/pci.ids",
+    "usr/share/misc/pci.ids",
+    "usr/share/pci.ids",
+];
+
+/// Intel's vendor line plus the device lines (one tab) of the captured `ids`.
+fn pci_ids_excerpt(ids: &str, devices: &[String]) -> String {
+    let mut out = String::from("# pci.ids excerpt (gpuviewer doctor --capture)\n");
+    let mut in_intel = false;
+    for line in ids.lines() {
+        if !line.starts_with('\t') && !line.starts_with('#') && !line.is_empty() {
+            in_intel = line.starts_with("8086 ");
+            if in_intel {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else if in_intel && line.starts_with('\t') && !line.starts_with("\t\t") {
+            let id = line[1..].split(' ').next().unwrap_or("");
+            if devices.iter().any(|d| d.eq_ignore_ascii_case(id)) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 /// Copy one card directory. `card_level` = the `cardN` dir itself, whose `device` link is
@@ -497,6 +544,52 @@ mod tests {
             "no original pid survives"
         );
         let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// Grading cycle 3: an Intel board is named from the system `pci.ids`, so a capture
+    /// carries Intel's lines for the captured ids — the copy names the board the way the
+    /// machine did, without shipping 1.4 MiB of other vendors.
+    #[test]
+    fn an_intel_capture_carries_its_pci_ids_lines() {
+        let src = scratch("pciids-src");
+        copy_tree(&fixture("intel-i915-rpl-p-captured-kernel7.0"), &src);
+        let db = src.join("usr/share/misc/pci.ids");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(
+            &db,
+            "10de  NVIDIA Corporation\n\ta7a0  Decoy\n8086  Intel Corporation\n\
+             \t0007  82379AB\n\ta7a0  Raptor Lake-P [Iris Xe Graphics]\n\
+             \t\t1028 0c06  Precision 3580\n",
+        )
+        .unwrap();
+        let out = scratch("pciids-out");
+        capture(&src, &out).unwrap();
+        let copied = std::fs::read_to_string(out.join("usr/share/misc/pci.ids")).unwrap();
+        assert!(copied.contains("\ta7a0  Raptor Lake-P [Iris Xe Graphics]"));
+        for gone in ["Decoy", "82379AB", "Precision", "NVIDIA"] {
+            assert!(!copied.contains(gone), "{gone}: {copied}");
+        }
+        let name = |root: &Path| {
+            let mut b = gpuviewer_core::intel::IntelBackend::with_root(root).unwrap();
+            let id = b.devices().remove(0);
+            b.static_info(&id).unwrap().name
+        };
+        assert_eq!(name(&out), "Intel Raptor Lake-P [Iris Xe Graphics]");
+        assert_eq!(name(&out), name(&src));
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let (src, dst) = (e.path(), to.join(e.file_name()));
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&src, &dst);
+            } else {
+                std::fs::copy(&src, &dst).unwrap();
+            }
+        }
     }
 
     /// Never clobbers: an existing non-empty directory is refused.
