@@ -604,9 +604,27 @@ fn the_rail_note_follows_the_tray_launch_outcome() {
         let mut app = crate::snapshots::app_on(Screen::Live, false);
         app.tray_lock = Some(lock.clone());
         let failed = matches!(launch, TrayLaunch::NotFound | TrayLaunch::Failed(_));
+        // A launch that started (or found) a tray means one holds its instance lock —
+        // the probe right after the launch reads it.
+        let held = (!failed).then(|| crate::trayctl::hold(&lock, 4242));
         let _ = app.update(Message::TrayLaunched(launch.clone()));
         let note = view::dashboard::recording_note(&app);
         assert!(note.contains(want), "{launch:?}: {note}");
+        if let Some(held) = held {
+            // Checklist cycle 4: that tray has since exited (its lock is free) — its
+            // rows still look fresh, but it records nothing: no claim.
+            drop(held);
+            let mut gone = crate::snapshots::app_on(Screen::Live, false);
+            gone.tray_lock = Some(lock.clone());
+            let _ = gone.update(Message::TrayLaunched(launch.clone()));
+            let note = view::dashboard::recording_note(&gone);
+            assert!(!note.contains(want), "{launch:?}, tray gone: {note}");
+            assert!(
+                matches!(gone.rec, crate::app::RecStatus::Off(_)),
+                "{launch:?}, tray gone: {:?}",
+                gone.rec
+            );
+        }
         let mut sim = simulator(SNAP_SIZE, view::view(&app));
         assert!(has_text(&mut sim, want), "{launch:?}: on screen");
         if failed {
