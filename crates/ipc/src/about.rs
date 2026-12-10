@@ -54,6 +54,12 @@ pub const CREDITS: &[Credit] = &[
         "https://github.com/iced-rs/iced",
     ),
     c(
+        "wgpu",
+        "the desktop window's GPU drawing (and spotting a software-only adapter)",
+        "MIT OR Apache-2.0",
+        "https://github.com/gfx-rs/wgpu",
+    ),
+    c(
         "ratatui",
         "the terminal interface",
         "MIT",
