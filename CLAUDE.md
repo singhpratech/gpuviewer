@@ -830,7 +830,9 @@ running after the window closed, then quitting cleanly on its own via the GUI's 
 `--smoke-tray-exit-after` with one more stop mark — Windows included; RELEASE builds, since
 the Windows GUI/tray are GUI-subsystem only there; on Linux `tools/smoke-launch.sh` also
 proves the window is mapped under Xvfb and the tray's SNI name is on a private D-Bus
-session, elsewhere `tools/smoke-launch-native.sh`; release.yml runs both over the
+session, and dumps the REAL window (xwd) with the About box and the shortcut list open on
+tiny-skia — iced_tiny_skia 0.14.1 blends drop shadows unclipped, so the GUI turns them off
+there (`theme::SHADOWS`), else partial redraws bury a dialog in black; elsewhere `tools/smoke-launch-native.sh`; release.yml runs both over the
 unpacked assets, plus the AppImage's GUI and `--tray` routes).
 `deep-checks.yml` runs daily, by hand AND on pull requests touching code (schedule/dispatch
 alone never run before a file reaches `main`). `release.yml` also takes `workflow_dispatch` with a `version` input: a DRY

@@ -3,6 +3,36 @@
 
 use iced::widget::{button, container, text_input};
 use iced::{border, Background, Border, Color, Shadow, Theme};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether dialogs, tooltips and notes draw their drop shadow. Off when the window
+/// draws with tiny-skia ([`crate::renderer::draws_with_tiny_skia`]): iced_tiny_skia
+/// 0.14.1 blends a quad's shadow with NO clip mask (`engine.rs` `draw_quad`:
+/// `draw_pixmap(.., None)`), once per damaged region per frame. A window repaints only
+/// what changed, so every live tick re-blended the 35%-black shadow over pixels it did
+/// not repaint — the whole box plus its 16 px blur — and within seconds an open About
+/// box or shortcut list sat under black blocks (checklist 7.2/7.4). iced_test draws
+/// each frame whole, once, which is why no snapshot saw it; `tools/smoke-launch.sh`
+/// checks the real window. wgpu clips correctly and keeps the shadow.
+static SHADOWS: AtomicBool = AtomicBool::new(true);
+
+/// Turn the drop shadow on or off for this process (`main`, before the window opens).
+pub fn set_shadows(on: bool) {
+    SHADOWS.store(on, Ordering::Relaxed);
+}
+
+/// The drop shadow under a floating box, or none at all when shadows are off.
+pub fn float_shadow(on: bool) -> Shadow {
+    if on {
+        Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+            offset: iced::Vector::new(0.0, 6.0),
+            blur_radius: 16.0,
+        }
+    } else {
+        Shadow::default()
+    }
+}
 
 const fn hex(rgb: u32) -> Color {
     Color::from_rgb8(
@@ -265,6 +295,7 @@ impl Pal {
 
     pub fn tooltip(&self) -> impl Fn(&Theme) -> container::Style {
         let p = *self;
+        let shadow = float_shadow(SHADOWS.load(Ordering::Relaxed));
         move |_| container::Style {
             background: Some(Background::Color(if p.dark {
                 hex(0x1c2128)
@@ -277,11 +308,7 @@ impl Pal {
                 width: 1.0,
                 radius: 8.0.into(),
             },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-                offset: iced::Vector::new(0.0, 6.0),
-                blur_radius: 16.0,
-            },
+            shadow,
             ..Default::default()
         }
     }
@@ -462,5 +489,29 @@ mod tests {
         assert_eq!(p.util, Color::from_rgb8(0x58, 0xa6, 0xff));
         assert_eq!(p.vram, Color::from_rgb8(0xf0, 0x88, 0x3e));
         assert!(!Pal::LIGHT.dark && Pal::for_dark(true).dark);
+    }
+
+    /// Checklist 7.2/7.4: with shadows off a floating box carries no shadow at all —
+    /// iced_tiny_skia skips its unclipped shadow pass only when the colour's alpha is 0 —
+    /// and the default (wgpu, and the iced_test snapshots and goldens) keeps it.
+    #[test]
+    fn shadows_off_means_no_shadow_pass() {
+        let off = float_shadow(false);
+        assert_eq!(
+            off.color.a, 0.0,
+            "iced_tiny_skia draws any shadow with alpha > 0"
+        );
+        assert_eq!(off.blur_radius, 0.0);
+        let on = float_shadow(true);
+        assert!(on.color.a > 0.0 && on.blur_radius > 0.0);
+        assert!(
+            SHADOWS.load(Ordering::Relaxed),
+            "shadows are on unless main turns them off"
+        );
+        let tip = Pal::DARK.tooltip()(&Theme::Dark);
+        assert_eq!(
+            tip.shadow, on,
+            "the floating-box style draws the switch's shadow"
+        );
     }
 }

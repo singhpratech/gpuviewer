@@ -82,6 +82,24 @@ pub fn choose() -> Option<&'static str> {
     Some(pick)
 }
 
+/// Whether the window will draw with tiny-skia, given `ICED_BACKEND` as [`choose`] left
+/// it. iced (`iced_renderer` 0.14 `fallback.rs`) walks the comma list in order: a
+/// `tiny-skia`/`tiny_skia` entry is tiny-skia, a `wgpu` entry is wgpu, anything else is
+/// skipped; no entry at all means wgpu. The one case this cannot know is wgpu failing
+/// to start although a hardware adapter was listed (iced then falls back to tiny-skia
+/// on its own) — that reads as wgpu here.
+pub fn draws_with_tiny_skia(iced_backend: Option<&str>) -> bool {
+    iced_backend
+        .unwrap_or_default()
+        .split(',')
+        .find_map(|c| match c {
+            "tiny-skia" | "tiny_skia" => Some(true),
+            "wgpu" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +147,20 @@ mod tests {
                 prev = Some(c);
             }
         }
+    }
+
+    /// Checklist 7.2/7.4: the shadow switch must follow the renderer the window really
+    /// gets — the one [`choose`] sets on a software-only machine and an explicit choice.
+    #[test]
+    fn the_tiny_skia_window_is_recognised() {
+        assert!(draws_with_tiny_skia(pick(&[DeviceType::Cpu])));
+        assert!(draws_with_tiny_skia(Some("tiny_skia")));
+        assert!(draws_with_tiny_skia(Some("bogus,,tiny-skia,wgpu")));
+        assert!(!draws_with_tiny_skia(None));
+        assert!(!draws_with_tiny_skia(Some("")));
+        assert!(!draws_with_tiny_skia(Some("wgpu")));
+        assert!(!draws_with_tiny_skia(Some("wgpu,tiny-skia")));
+        assert!(!draws_with_tiny_skia(pick(&[DeviceType::DiscreteGpu])));
     }
 
     #[test]
