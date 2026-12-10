@@ -1814,3 +1814,67 @@ fn performance_doc_labels_every_projection() {
     );
     assert!(doc.contains("labeled\n**extrapolated**") || doc.contains("labeled **extrapolated**"));
 }
+
+/// Checklist cycle 3 (A-checklist 11.1): the site said idle backoff means "polling does
+/// not keep the GPU awake", the r/linux draft "monitoring doesn't keep them awake", and
+/// docs/honesty.md, `--help` and the GUI's idle banner said the same or "to save power".
+/// Only the cadence is measured; the wake state never was (and the project's own research
+/// found polling keeping Optimus dGPUs awake). While docs/performance.md still says
+/// "GPU sleep (not measured)", no shipped surface may claim a sleep/power effect — publish
+/// the measurement there first, then retitle that section and this test with it.
+#[test]
+fn no_page_claims_the_idle_backoff_lets_the_gpu_sleep() {
+    let perf = read("docs/performance.md");
+    assert!(
+        perf.contains("\n## GPU sleep (not measured)\n"),
+        "performance.md must state the wake-state effect is unmeasured (or publish it)"
+    );
+    let mut surfaces: Vec<String> = [
+        "README.md",
+        "CHANGELOG.md",
+        "docs/index.html",
+        "docs/guide.md",
+        "docs/honesty.md",
+        "docs/architecture.md",
+        "docs/packaging/installing.md",
+        "crates/gui/README.md",
+        "crates/tray/README.md",
+        "crates/tui/src/cli.rs",
+        "crates/tui/src/ui/footer.rs",
+        "crates/gui/src/why.rs",
+    ]
+    .map(String::from)
+    .to_vec();
+    for e in std::fs::read_dir(repo().join("docs/launch")).unwrap() {
+        let name = e.unwrap().file_name().into_string().unwrap();
+        surfaces.push(format!("docs/launch/{name}"));
+    }
+    let claims = [
+        "keep them awake",
+        "keep the gpu awake",
+        "keep gpus awake",
+        "keeps gpus awake",
+        "keeps the gpu awake",
+        "keep it awake",
+        "lets it sleep",
+        "let it sleep",
+        "lets the gpu sleep",
+        "save power",
+        "saves power",
+        "saving power",
+    ];
+    for f in &surfaces {
+        // Collapse wrapping (Markdown/HTML line breaks, Rust `\n\` continuations) so a
+        // claim split across lines is still one phrase.
+        let flat = read(f)
+            .to_ascii_lowercase()
+            .replace("\\n", " ")
+            .replace('\\', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for c in claims {
+            assert!(!flat.contains(c), "{f} claims an unmeasured effect: {c:?}");
+        }
+    }
+}

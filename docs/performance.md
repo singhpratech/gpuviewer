@@ -136,6 +136,23 @@ remaining 240 s, peak RSS 24.9 MiB; 59 frames at 1 s, then every frame at 5 s fr
 60. The GPU read 0% throughout that run, so it shows the steady state, not the blip path
 itself — the scripted tests do that.
 
+## GPU sleep (not measured)
+
+The backoff is measured as a cadence: the captures above show frames 5 s apart once
+every device has idled for 60 ticks. That is **fewer reads**, nothing more. Whether it lets
+a hybrid laptop's dGPU reach runtime suspend (RTD3) is **not measured**, so no page claims
+that monitoring "doesn't keep the GPU awake". The NVML handle stays open for the whole
+session (`NvidiaBackend` holds it), the project's own research lists polling keeping the
+dGPU awake as a known risk on Optimus laptops (bottom #1291; [research/06](research/06-production-platform-deepdive.md)),
+and gpuviewer has no runtime-PM handling. It cannot be measured on the machine above:
+`nvidia-persistenced` runs there, and the dGPU's
+`/sys/bus/pci/devices/0000:01:00.0/power/runtime_status` reads `error` (checked
+2026-12-10). The method, for a laptop with RTD3 and no persistence daemon: read
+`power/runtime_status` and `power/runtime_suspended_time` for the dGPU, idle 10 minutes
+without gpuviewer, then 10 minutes with `gpuviewer --json > /dev/null` running past its
+first minute, and compare the suspended time each window gained. Until such a run lands
+here, the claim stays unmade.
+
 ## At scale (simulated)
 
 `cargo test --release -p gpuviewer-tui --bin gpuviewer scale_ -- --nocapture`

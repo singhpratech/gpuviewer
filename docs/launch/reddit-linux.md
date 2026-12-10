@@ -24,8 +24,8 @@ On Linux:
   dialects for Intel. No ROCm library is linked.
 - Per-process GPU use from fdinfo. Without root it can only see your own processes, and it
   says "your processes only" instead of pretending the list is complete.
-- No daemon and no root. Idle GPUs are polled less often, so monitoring doesn't keep them
-  awake.
+- No daemon and no root. After a minute idle, GPUs are read 5× less often (every 5 s at the
+  default interval) to cut the wakeups polling causes.
 - Packages: .deb, .rpm, AppImage, tar.gz, plus Homebrew and cargo. The tray uses
   StatusNotifierItem (KDE, Cinnamon, or GNOME with the AppIndicator extension), with no GTK
   dependency.

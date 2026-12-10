@@ -134,10 +134,11 @@ pub(super) const BACKOFF_CAP: Duration =
 /// back to the configured interval instantly. Pure for unit testing.
 ///
 /// WHY this exists (CLAUDE.md / bottom #1291): polling has side effects — NVIDIA temp polling
-/// keeps GPUs awake and AMD GRBM register reads break GFXOFF. On a genuinely idle GPU the
-/// fast 1 Hz cadence is pure harm: it prevents the deep sleep states it is trying to observe.
-/// Stretching to 5× (≤10s) once a GPU has sat idle a full minute lets it sleep while still
-/// catching a wake-up within one stretched tick.
+/// has kept GPUs awake and AMD GRBM register reads break GFXOFF. On a genuinely idle GPU the
+/// fast 1 Hz cadence buys nothing, so once a GPU has sat idle a full minute the reads are
+/// stretched to 5× (≤10s) — fewer wakeups — while still catching a wake-up within one
+/// stretched tick. What is measured is the cadence; whether a dGPU then reaches runtime
+/// suspend is NOT (docs/performance.md "GPU sleep (not measured)"), so no surface claims it.
 ///
 /// Never FASTER than the configured interval: past the cap (`--interval 20000`) the
 /// "stretch" used to be `min(5×, 10 s)` = 10 s, so an idle machine was polled twice as

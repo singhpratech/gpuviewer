@@ -34,9 +34,10 @@ and covered by tests — they are not aspirations.
   renamed aside (never deleted). A file that is read-only, busy, on a full disk, or written
   by a newer gpuviewer is left byte-for-byte untouched, and gpuviewer says why.
 - **Polling must not perturb what it measures.** Idle GPUs are polled on a stretched cadence
-  (up to 5× the interval, capped at 10 s) so monitoring doesn't keep them awake or break
-  GFXOFF; the effective cadence is shown in the footer rather than hidden; `--no-backoff`
-  opts out.
+  (up to 5× the interval, capped at 10 s) to cut the wakeups polling causes; the effective
+  cadence is shown in the footer rather than hidden; `--no-backoff` opts out. Fewer reads is
+  what is measured — whether that lets a laptop's dGPU actually power down is not, and is
+  not claimed ([performance](performance.md#gpu-sleep-not-measured)).
 - **Self-impact is measured, not assumed.** On the dev machine (RTX 4090 Laptop + Intel
   iGPU, two backends polled at a 1 s interval), 60 s of headless recording cost
   1.6 CPU-seconds — about 2.7% of one core — at about 25 MiB RSS. The full TUI measured
