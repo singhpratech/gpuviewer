@@ -417,8 +417,18 @@ mod tests {
         let tmp = base.join("tmp");
         std::fs::create_dir_all(&tmp).unwrap();
         let uid = euid();
-        let home = home_state_dir_for(Some(base.join("data").into()), None).unwrap();
-        assert_eq!(home, base.join("data/gpuviewer/run"));
+        // macOS ignores XDG by design and resolves under HOME; Linux takes XDG_DATA_HOME.
+        let home = home_state_dir_for(
+            Some(base.join("data").into()),
+            Some(base.join("home").into()),
+        )
+        .unwrap();
+        let expected = if cfg!(target_os = "macos") {
+            base.join("home/Library/Application Support/gpuviewer/run")
+        } else {
+            base.join("data/gpuviewer/run")
+        };
+        assert_eq!(home, expected);
         let fallback = tmp.join(format!("gpuviewer-{uid}"));
         let resolve = || resolve_state_dir(None, &tmp, uid, Some(home.clone()));
         // Absent: the temp fallback (created on first use).
