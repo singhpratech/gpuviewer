@@ -318,7 +318,7 @@ pub(super) fn rail<'a>(app: &'a App, d: &Dash, collapsed: bool, narrow: bool) ->
                 .padding([8, 4])
                 .width(Length::Fill)
                 .style(pal.card(selected, c.lost))
-                .on_press(Message::SelectDevice(c.idx)),
+                .on_press(Message::OpenDevice { idx: c.idx, narrow }),
                 hint,
                 pal,
             ));

@@ -21,13 +21,30 @@ impl App {
                     self.refresh_range(true);
                 }
             }
+            Message::OpenDevice { idx, narrow } => {
+                if narrow {
+                    self.rail_narrow_open = true;
+                } else if self.settings.rail_collapsed {
+                    self.settings.rail_collapsed = false;
+                    self.save_settings();
+                }
+                return self.update(Message::SelectDevice(idx));
+            }
             Message::Range(r) => {
                 self.range = r;
                 self.live_zoom = None;
                 self.refresh_range(true);
             }
             Message::ToggleSeries(m) => self.shown.toggle(m),
-            Message::Promote(m) => self.shown = Shown::only(m),
+            // Promoting the reading that is already the sole series brings every
+            // series back (the way out of a promote without unticking chips one by one).
+            Message::Promote(m) => {
+                self.shown = if self.shown.sole() == Some(m) {
+                    Shown::all()
+                } else {
+                    Shown::only(m)
+                }
+            }
             Message::ToggleRail { narrow } => {
                 if narrow {
                     self.rail_narrow_open = !self.rail_narrow_open;

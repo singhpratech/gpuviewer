@@ -517,6 +517,10 @@ fn legend_chips_toggle_and_sparklines_promote() {
     // Promote wins: the main chart now plots temperature only.
     assert_eq!(app.shown.sole(), Some(Metric::Temp));
     render(&app, &["Temp", "slowdown"]);
+    // Promoting it again brings every series back.
+    let _ = app.update(Message::Promote(Metric::Temp));
+    assert_eq!(app.shown, crate::app::Shown::all());
+    let _ = app.update(Message::Promote(Metric::Temp));
     let _ = app.update(Message::ToggleSeries(Metric::Temp));
     render(&app, &["Util"]);
 }
@@ -551,6 +555,41 @@ fn the_device_rail_collapses() {
         has_text(&mut sim, &name),
         "opened by hand on a narrow window"
     );
+}
+
+/// Clicking a card in the collapsed rail selects that GPU AND expands the rail — both
+/// for the saved setting (wide window) and the narrow-window auto-collapse — and the
+/// collapsed card really is wired to that message.
+#[test]
+fn a_collapsed_rail_card_opens_the_rail_on_its_device() {
+    let mut app = app_on(Screen::Live, false);
+    let name = crate::fmt::ellipsize(&app.model.devices[1].name, 24);
+    let _ = app.update(Message::ToggleRail { narrow: false });
+    assert!(app.settings.rail_collapsed);
+    let mut sim = simulator(SIZE, view::view(&app));
+    assert!(!has_text(&mut sim, &name), "collapsed: no names");
+    drop(sim);
+    let _ = app.update(Message::OpenDevice {
+        idx: 1,
+        narrow: false,
+    });
+    assert!(
+        !app.settings.rail_collapsed,
+        "the rail is expanded (and saved)"
+    );
+    assert_eq!(app.sel, 1, "and the clicked GPU is selected");
+    let mut sim = simulator(SIZE, view::view(&app));
+    assert!(has_text(&mut sim, &name), "full cards again");
+    drop(sim);
+    // Narrow window: opens for this session, the saved setting is untouched.
+    let _ = app.update(Message::OpenDevice {
+        idx: 0,
+        narrow: true,
+    });
+    assert!(app.rail_narrow_open && !app.settings.rail_collapsed);
+    assert_eq!(app.sel, 0);
+    let mut sim = simulator((820.0, 700.0), view::view(&app));
+    assert!(has_text(&mut sim, &name), "opened on a narrow window");
 }
 
 /// The bottom drawer closes to its summary line.

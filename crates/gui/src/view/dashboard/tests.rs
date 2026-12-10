@@ -12,10 +12,22 @@ fn the_hero_is_about_half_the_window() {
 
 #[test]
 fn shown_series_toggle_promote_and_sole() {
+    // Every reading starts on (the owner's call); a chip click hides one.
     let mut s = Shown::default();
-    assert!(s.has(Metric::Util) && s.has(Metric::Vram) && !s.has(Metric::Power));
+    assert_eq!(s, Shown::all());
+    for m in Metric::ALL {
+        assert!(s.has(m), "{m:?} on by default");
+    }
     assert_eq!(s.sole(), None);
-    s.toggle(Metric::Vram);
+    for m in [
+        Metric::Vram,
+        Metric::Power,
+        Metric::Temp,
+        Metric::Clock,
+        Metric::Fan,
+    ] {
+        s.toggle(m);
+    }
     assert_eq!(s.sole(), Some(Metric::Util));
     s.toggle(Metric::Power);
     assert!(s.has(Metric::Power));

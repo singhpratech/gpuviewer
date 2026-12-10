@@ -108,9 +108,11 @@ impl Metric {
 pub struct Shown(u8);
 
 impl Default for Shown {
-    /// Utilization and VRAM: the questions people open a GPU monitor with.
+    /// Every reading on (the owner's call): the live chart starts with the whole trend —
+    /// util, VRAM, power, temperature, clock, fan — and a legend chip click hides one.
+    /// A reading this device does not report draws nothing and its chip says why.
     fn default() -> Self {
-        Shown(Metric::Util.bit() | Metric::Vram.bit())
+        Shown::all()
     }
 }
 
@@ -121,6 +123,10 @@ impl Shown {
 
     pub fn toggle(&mut self, m: Metric) {
         self.0 ^= m.bit();
+    }
+
+    pub fn all() -> Shown {
+        Shown(Metric::ALL.iter().fold(0, |b, m| b | m.bit()))
     }
 
     pub fn only(m: Metric) -> Shown {
@@ -254,6 +260,13 @@ pub enum Message {
     /// The window was resized to this logical width.
     Resized(f32),
     SelectDevice(usize),
+    /// A card in the COLLAPSED rail: select that GPU and expand the rail (the owner's
+    /// call — a collapsed card opens the list, on top of the chevron). `narrow` as in
+    /// [`Message::ToggleRail`].
+    OpenDevice {
+        idx: usize,
+        narrow: bool,
+    },
     Range(Range),
     /// A legend chip: show/hide that series in the main chart.
     ToggleSeries(Metric),
