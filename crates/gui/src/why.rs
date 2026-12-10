@@ -564,6 +564,14 @@ mod tests {
                 5000,
                 Some(VerdictKind::IdleBackoff),
             ),
+            // Checklist cycle 2: the collector keeps a stretched cadence through a
+            // light blip (<25%), so a 20%-busy GPU at 5 s is NOT idle in either UI.
+            (
+                "light blip at 5 s cadence",
+                vec![sample(0, 20.0, Some(false), 210)],
+                5000,
+                None,
+            ),
             (
                 "jittery 1 s cadence",
                 vec![sample(0, 1.0, Some(false), 210)],

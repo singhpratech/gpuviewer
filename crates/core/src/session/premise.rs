@@ -207,6 +207,13 @@ impl VramTrend {
     }
 }
 
+/// A device (or any of its processes) at or above this utilization is not idle: the
+/// collector's backoff idle test, and the premise the "idle, low-power cadence" verdict
+/// re-checks on the CURRENT sample — the collector keeps its stretched cadence through a
+/// light blip (under 25%, the TUI's `BLIP_*` rule), so a stretched cadence alone does not
+/// mean this GPU reads idle now.
+pub const IDLE_UTIL_PCT: f32 = 5.0;
+
 /// The collector's adaptive backoff: after a minute of all-idle ticks the cadence
 /// stretches to this multiple of the configured interval…
 pub const BACKOFF_MULTIPLIER: u64 = 5;
