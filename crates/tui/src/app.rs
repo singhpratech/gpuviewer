@@ -892,7 +892,7 @@ impl App {
         if self.mode != Mode::Live || self.view_file.is_some() {
             return;
         }
-        let now = now_ms();
+        let now = self.now();
         let span = CHART_ZOOMS[self.chart_zoom].span_ms;
         let from_ms = now.saturating_sub(span);
         let (ids, need) = {

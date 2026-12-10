@@ -90,6 +90,12 @@ fn viewer(db: &Path) -> App {
 /// ledger, derived events), with "now" pinned half a second after the last tick — so
 /// the live dashboard and the overview render the same bytes at any time of day.
 fn live_app() -> App {
+    live_app_over(T0, 600, None)
+}
+
+/// [`live_app`] with `ticks` 1s ticks from `start`, and optionally a recording behind
+/// it (the store the live chart backfills its window from).
+fn live_app_over(start: u64, ticks: u64, db: Option<&Path>) -> App {
     use gpuviewer_core::mock::MockBackend;
     use gpuviewer_core::{EventEngine, GpuBackend};
     let mut mock = MockBackend::new();
@@ -103,13 +109,13 @@ fn live_app() -> App {
             mock.static_info(&id).unwrap()
         })
         .collect();
-    let collector = Collector::stationary(infos.clone(), None);
-    let mut last = T0;
+    let collector = Collector::stationary(infos.clone(), db.map(Path::to_path_buf));
+    let mut last = start;
     {
         let mut sh = collector.shared.lock().unwrap();
         sh.mock = true;
-        for k in 0..600u64 {
-            let ts = T0 + k * 1000;
+        for k in 0..ticks {
+            let ts = start + k * 1000;
             last = ts;
             let ticks = mock.tick_at(ts);
             let mut events = Vec::new();
@@ -168,6 +174,72 @@ fn shot(out: &mut Vec<(String, String)>, app: &mut App, name: &str, main: Option
     }
     if let Some((w, h)) = main {
         out.push((name.to_string(), render(app, w, h)));
+    }
+}
+
+/// The sizes the narrow-chart goldens are pinned at (checklist 1.5's border fitting):
+/// the default terminal, and one where a reading used to lose its "%".
+const NARROW_SIZES: [(u16, u16); 2] = [(80, 24), (100, 30)];
+
+/// A recording of one integrated GPU with no utilization or VRAM counter (the real
+/// Intel iGPU case): util and memory are never written, clocks are.
+fn seed_no_util(path: &Path) {
+    use gpuviewer_core::{DeviceId, DynamicSample, Vendor};
+    use gpuviewer_history::{DataSource, Recorder};
+    let (store, _) = SqliteStore::open_recording(path, DataSource::Mock).unwrap();
+    let mut rec = Recorder::new(store);
+    let dev = DeviceId("mock:0000:00:02.0".into());
+    rec.store_mut()
+        .register_device(&dev, "Intel UHD Graphics 770", Vendor::Intel, None)
+        .unwrap();
+    for k in 0..600u64 {
+        let s = DynamicSample {
+            ts_ms: T0 + k * 1000,
+            sm_clock_mhz: Some(300 + (k % 7) as u32 * 100),
+            ..Default::default()
+        };
+        rec.observe(&dev, &s, &[]);
+    }
+    rec.flush();
+}
+
+/// The chart borders at [`NARROW_SIZES`]: a live session a few seconds old over an
+/// existing recording (the window backfills from the 10s rollups, so the hint carries
+/// its longest note), and replay of a device whose util was never recorded. The title
+/// — headline reading, absence reason, REPLAY — must survive whole; the hint gives way.
+fn narrow_chart_screens(dir: &Path, out: &mut Vec<(String, String)>) {
+    let db = dir.join("backfill.db");
+    crate::seed_demo(&db, T0, T0 + 1_800_000).unwrap();
+    // The new session's first ticks, right after the recorded half hour.
+    let mut app = live_app_over(T0 + 1_801_000, 3, Some(&db));
+    // A zoom change re-queries the rollups at once (the background tick would too).
+    app.handle_key(KeyCode::Char('+'));
+    app.handle_key(KeyCode::Char('-'));
+    assert!(app.live_backfill().is_some(), "the live window backfilled");
+    for (w, h) in NARROW_SIZES {
+        let got = render(&mut app, w, h);
+        let chart_title = got.lines().nth(2).unwrap_or_default();
+        assert!(
+            chart_title.contains("┌ util ") && chart_title.contains("% "),
+            "the util reading is whole at {w}x{h}:\n{got}"
+        );
+        assert!(
+            got.contains("10s rollups"),
+            "where the older part came from is still said at {w}x{h}:\n{got}"
+        );
+        out.push((format!("live-backfill-{w}x{h}"), got));
+    }
+
+    let db = dir.join("noutil.db");
+    seed_no_util(&db);
+    let mut app = viewer(&db);
+    for (w, h) in NARROW_SIZES {
+        let got = render(&mut app, w, h);
+        assert!(
+            got.contains("┌ util — not recorded REPLAY "),
+            "the absence reason and the REPLAY tag are whole at {w}x{h}:\n{got}"
+        );
+        out.push((format!("replay-noutil-{w}x{h}"), got));
     }
 }
 
@@ -251,6 +323,7 @@ fn screens() -> Vec<(String, String)> {
     app.chart_zoom = crate::app::CHART_DEFAULT_ZOOM;
     app.handle_key(KeyCode::Char('o'));
     shot(&mut out, &mut app, "overview", Some((144, 32)));
+    narrow_chart_screens(&dir, &mut out);
     let _ = std::fs::remove_dir_all(&dir);
     out
 }

@@ -1,13 +1,13 @@
-# style-digest: 9a429c85874417e4
+# style-digest: e87840ee990f9c24
   0  GeForce RTX… THERMAL THROTTLE  │  1  Radeon RX 7…  │  2  Intel Arc A…
-┌ power ■draw 329W ■ v:power·temp 2/4 · +/-:5m ┐┌ ▸ processes · mem↓ · +9 cols ┐
+┌ power ■draw 329W ■limit 450W ───────── v:2/4 ┐┌ ▸ processes · mem↓ · +9 cols ┐
 │450W│⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉││pid     name         mem      │
 │    │ ⠘⠛⠚⠙⠚⠛⠛⡇⢸    ⠛⠛⠛⠛⠛⠛⡇ ⡇   ⠘⠛⠛⠛⠛⠛⢳ ⡇   ⠘⠛⠛││4521    python train 21.9 GiB │
 │    │        ⡇⢸          ⡇ ⡇         ⢸ ⡇      ││1203    Xorg         420 MiB  │
 │0   │        ⠧⠼          ⠧⠤⠇         ⠸⠤⠇      ││                              │
 │thr  ·████████·····███████·····████████····███││                              │
 └──────────────────────────────────────────────┘│                              │
-┌ temp ■core 86°C ■junction 99°C ■mem 93°C ━slo┐│                              │
+┌ temp ■core 86°C ■junction 99°C ■mem 93°C…────┐│                              │
 │110°C│⣀⣠⠤⠤⠤⠤⠤⠤⡄ ⣀⣀⣀⣠⠤⠤⠤⠤⠤⢤⡀ ⣀⣀⣀⣠⠤⠤⠤⠤⠤⢤⡀⢀⢀⣀⣀⡤⠤⠤││                              │
 │     │⠉⠉⠉ ⠉ ⠉ ⠉⠲⠉⠁⠉⠉⠉ ⠉ ⠉⠈⠉⠶⠉⠁⠉⠉⠉ ⠉ ⠉⠈⠉⠞⠉⠋⠉⠉⠉ ││                              │
 │     │                                        ││                              │

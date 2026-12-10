@@ -1,0 +1,25 @@
+# style-digest: 44f44c8cffd8d6a3
+  0  GeForce RTX 409…  │  1  Radeon RX 7900 …  │  2  Intel Arc A770 …
+┌ util 91% ────────── v:util·vram 1/4 · +/-:5m ┐┌ ▸ processes · mem↓ · +9 cols ┐
+│100│ ⠒⠲⢤  ⢰⠒⠒⠒⠒⠒⠒⠒⠲⠤⡄⢰⠒⠒⠒⠚⠉⠓⠒⠒⠒⠦⢤ ⡖⠒⠒⠒⠒⠒⠒⠒⠒⠲⠤⡟││pid     name         mem      │
+│   │   ⢸  ⢸         ⡇⢸          ⢸ ⡇          ⡇││4521    python train 19.2 GiB │
+│50 │   ⢸ ⣀⣸         ⠧⠼          ⢸⣀⡇          ⡇││1203    Xorg         420 MiB  │
+│0  │   ⢸⣀⡇                                   ⡇││                              │
+│thr ██████····████████··███████████··█████████││                              │
+└ duty-cycle, not saturation ──── +10s rollups ┘│                              │
+┌ vram 19.9 GiB / 24.0 GiB ────────────────────┐│                              │
+│24G│ ⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⣄││                              │
+│   │                                          ││                              │
+│   │                                          ││                              │
+│0  │                                          ││                              │
+└──────────────────────────────────────────────┘│                              │
+┌ power ───────┐┌ temp ────────┐┌ fan · clock ─┐│                              │
+│█432W / 450W  ││█████58°C     ││fan 28% · 2434││                              │
+└──────────────┘└──────────────┘└──────────────┘└──────────────────────────────┘
+┌ story — what changed and why ────────────────────────────────────────────────┐
+│no events yet — throttling, VRAM pressure, process starts/exits and stalls are│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ gpuviewer (mock data)  ? help · q quit · p pause · r replay · t timeline

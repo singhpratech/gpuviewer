@@ -144,7 +144,9 @@ and its history behind it.
   explain themselves without pressing `i`.
 - **Chart panels.** `v` cycles util·VRAM → power·temp → clocks·fan → engines; `+`/`-`
   zoom the live window from 1m to 1h, backfilled from the 10s rollups once it reaches
-  past the in-memory ring (and labeled as such). A throttle strip under the chart marks
+  past the in-memory ring (and labeled as such — on a narrow terminal the label shortens
+  to "+10s rollups" and moves to the chart's bottom border; the chart's own title, its
+  reading and the REPLAY/STALE tag always win the top border). A throttle strip under the chart marks
   throttled time in red, readable-and-quiet time as a dim dot, and unobservable time as
   blank. A series the source did not report is not drawn, and its legend names the same
   cause as the `i` panel in a few words ("GT asleep (RC6)", "needs root (fdinfo)";

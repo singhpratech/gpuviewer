@@ -1,4 +1,4 @@
-# style-digest: 95b72e3b695d9bbd
+# style-digest: 5b7be9d35bdb4be3
   0  GeForce RTX… THERMAL THROTTLE  │  1  Radeon RX 7…  │  2  Intel Arc A…
 ┌ util 97% ────────── v:util·vram 1/4 · +/-:1m ┐┌ ▸ processes · mem↓ · +9 cols ┐
 │100│        ⡖⠚⠛⠉⠉⠙⠒⠒⠚⠉⠙⠒⠒⠒⠋⠉⠙⠋⠙⠒⠒⠒⠒⠒⠋⠉⠓⠒⠒⠚⠉⠓⠚⠉││pid     name         mem      │
@@ -6,7 +6,7 @@
 │50 │        ⡇                                 ││1203    Xorg         420 MiB  │
 │0  │⢀⣀⣀⣀⣀⣀⣀⣠⠇                                 ││                              │
 │thr ██····························████████████││                              │
-└ duty-cycle: time ≥1 kernel resident, not satu┘│                              │
+└ duty-cycle, not saturation ──────────────────┘│                              │
 ┌ vram 22.6 GiB / 24.0 GiB ────────────────────┐│                              │
 │24G│⠐⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒││                              │
 │   │                                          ││                              │
