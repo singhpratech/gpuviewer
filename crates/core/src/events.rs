@@ -140,7 +140,7 @@ const IDLE_HOLDER_MIN_BYTES: u64 = 256 * 1024 * 1024;
 /// the bar is deliberately steep: VRAM held but engines flat-dead, the holder's own util
 /// also flat, and the whole pattern sustained for ten unbroken minutes before we dare say
 /// "likely hung". A live trough that recovers, or any GPU activity, must not trip it.
-const HANG_DEVICE_UTIL_PCT: f32 = 2.0;
+pub const HANG_DEVICE_UTIL_PCT: f32 = 2.0;
 const HANG_PROC_UTIL_PCT: f32 = 2.0;
 const HANG_HOLDER_MIN_BYTES: u64 = 1024 * 1024 * 1024;
 const HANG_RESET_UTIL_PCT: f32 = 10.0;
@@ -152,7 +152,7 @@ const HANG_MIN_MS: u64 = 600_000;
 /// prematurely, and demand a high CPU bar plus a near-dead GPU before claiming it.
 const SPILLOVER_HOLDER_MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPILLOVER_WINDOW_MS: u64 = 90_000;
-const SPILLOVER_MAX_MEAN_UTIL_PCT: f64 = 15.0;
+pub const SPILLOVER_MAX_MEAN_UTIL_PCT: f64 = 15.0;
 const SPILLOVER_BUSY_UTIL_PCT: f32 = 30.0;
 const SPILLOVER_MIN_MEAN_CPU_PCT: f64 = 150.0;
 const SPILLOVER_MIN_CPU_SAMPLES: u32 = 3;

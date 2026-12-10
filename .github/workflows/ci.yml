@@ -249,7 +249,7 @@ jobs:
           floor 4     4    4   -p gpuviewer-history --test hostile_gpvr
           floor 15    12   15  -p gpuviewer-ipc --lib
           floor 78    63   78  -p gpuviewer-tray --bin gpuviewer-tray
-          floor 246   241  242 -p gpuviewer-tui --bin gpuviewer
+          floor 247   242  243 -p gpuviewer-tui --bin gpuviewer
           floor 5     5    5   -p gpuviewer-tui --test ndjson_contract
           floor 26    21   23  -p gpuviewer-tui --test launch_artifacts
           floor 20    12   19  -p gpuviewer-tui --test packaging

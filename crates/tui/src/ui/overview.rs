@@ -16,7 +16,9 @@
 //! bar only draws against a reported total (no fabricated scale); a device list longer
 //! than the screen scrolls with "+N more above/below" markers, never a silent cut.
 
-use gpuviewer_core::session::{throttle_badge, VRAM_PRESSURE_FRAC};
+use gpuviewer_core::session::{
+    throttle_badge, HANG_DEVICE_UTIL_PCT, SPILLOVER_MAX_MEAN_UTIL_PCT, VRAM_PRESSURE_FRAC,
+};
 use gpuviewer_core::{fmt_bytes, DynamicSample, Event, EventKind, StaticInfo};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -118,7 +120,7 @@ pub(crate) fn why_badge(
     let util = s.util_pct;
 
     // Each premise mirrors the event's own (see events.rs) and must still hold NOW.
-    if narrated(EventKind::HangSuspected) && util.is_some_and(|u| u <= 2.0) {
+    if narrated(EventKind::HangSuspected) && util.is_some_and(|u| u <= HANG_DEVICE_UTIL_PCT) {
         return likely("HANG suspected");
     }
     let below_max_gen = s
@@ -135,7 +137,9 @@ pub(crate) fn why_badge(
     if narrated(EventKind::VramPressure) && vram_high {
         return likely("VRAM pressure");
     }
-    if narrated(EventKind::CpuSpillover) && util.is_some_and(|u| u < 15.0) {
+    if narrated(EventKind::CpuSpillover)
+        && util.is_some_and(|u| f64::from(u) < SPILLOVER_MAX_MEAN_UTIL_PCT)
+    {
         return likely("CPU-bound");
     }
 
@@ -578,6 +582,26 @@ mod tests {
 
     fn text(b: Option<super::WhyBadge>) -> Option<String> {
         b.map(|b| b.text)
+    }
+
+    /// A badge's "still holds now" premise flips exactly at the event engine's own
+    /// threshold (shared through `core::session`), so the badge and the narration it
+    /// summarizes cannot drift apart when a constant in events.rs moves.
+    #[test]
+    fn badge_premises_flip_at_the_event_thresholds() {
+        use gpuviewer_core::session::{HANG_DEVICE_UTIL_PCT, SPILLOVER_MAX_MEAN_UTIL_PCT};
+        let inf = info(0);
+        let dev = inf.id.clone();
+        let hang = [event(EventKind::HangSuspected, &dev, NOW - 1_000)];
+        let at = sample(HANG_DEVICE_UTIL_PCT);
+        let above = sample(HANG_DEVICE_UTIL_PCT + 0.5);
+        assert!(why_badge(Some(&at), &inf, &hang, NOW, false).is_some());
+        assert_eq!(why_badge(Some(&above), &inf, &hang, NOW, false), None);
+
+        let cpu = [event(EventKind::CpuSpillover, &dev, NOW - 1_000)];
+        let edge = SPILLOVER_MAX_MEAN_UTIL_PCT as f32;
+        assert!(why_badge(Some(&sample(edge - 0.5)), &inf, &cpu, NOW, false).is_some());
+        assert_eq!(why_badge(Some(&sample(edge)), &inf, &cpu, NOW, false), None);
     }
 
     /// The badge table: facts plain, inferences "(likely)" and only while their premise
