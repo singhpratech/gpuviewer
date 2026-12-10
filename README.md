@@ -50,7 +50,9 @@ irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | 
 
 Or download a `.deb`, `.rpm`, AppImage (Linux), `.zip` (Windows) or `.tar.gz` from
 [Releases](https://github.com/singhpratech/gpuviewer/releases) — each with SHA256 checksums
-and build-provenance attestations. No root, no daemon, no kernel module. Details:
+and build-provenance attestations. The Homebrew tap follows new releases on its own (a
+daily bump job that checks each release's SHA256SUMS and runs `brew test` before
+committing). No root, no daemon, no kernel module. Details:
 [install guide](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md).
 
 **Try it without a GPU:**
@@ -226,6 +228,7 @@ wrong, the report is useful.
 - [User guide](https://github.com/singhpratech/gpuviewer/blob/main/docs/guide.md) — every view, every key, the tray, config, retention
 - [Architecture](https://github.com/singhpratech/gpuviewer/blob/main/docs/architecture.md) — backends, storage, testing, roadmap, the journey
 - [Honesty contract](https://github.com/singhpratech/gpuviewer/blob/main/docs/honesty.md)
+- [Performance](https://github.com/singhpratech/gpuviewer/blob/main/docs/performance.md) — measured cost on real GPUs: per-tick percentiles, idle CPU, a 75-minute soak of the whole stack, 16 × 5,000 scale
 - [NDJSON stream spec](https://github.com/singhpratech/gpuviewer/blob/main/docs/spec/ndjson-v1.md)
 - [Install guide](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md)
 - [Research and decision records](https://github.com/singhpratech/gpuviewer/tree/main/docs/research)

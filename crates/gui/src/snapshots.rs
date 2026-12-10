@@ -138,7 +138,7 @@ fn fixture() -> &'static Fixture {
 }
 
 /// The fixture app on `screen`, dark theme unless `light`.
-fn app_on(screen: Screen, light: bool) -> App {
+pub(crate) fn app_on(screen: Screen, light: bool) -> App {
     let f = fixture();
     let opts = Options {
         mock: true,
@@ -233,7 +233,7 @@ pub(crate) fn has_text(sim: &mut Simulator<'_, Message>, needle: &str) -> bool {
 }
 
 /// Render `app`, assert every needle is on screen, and return the snapshot.
-fn render(app: &App, needles: &[&str]) -> iced_test::simulator::Snapshot {
+pub(crate) fn render(app: &App, needles: &[&str]) -> iced_test::simulator::Snapshot {
     let theme: Theme = app.pal().iced_theme();
     let mut sim = simulator(SIZE, view::view(app));
     for n in needles {

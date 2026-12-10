@@ -650,6 +650,14 @@ impl App {
                 }
             }
             Message::Heartbeat => {
+                // CI launch smoke test: close like the window's close button would.
+                if self
+                    .opts
+                    .smoke_exit_after_s
+                    .is_some_and(|s| cli::process_age().as_secs() >= s)
+                {
+                    return iced::exit();
+                }
                 let now = self.now();
                 let mut task = Task::none();
                 if now.saturating_sub(self.last_db_poll) >= 10_000 {

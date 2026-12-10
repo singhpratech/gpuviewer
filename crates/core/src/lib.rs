@@ -27,8 +27,9 @@ pub mod amd;
 // macOS Apple Silicon backend (design §4). OS-facing tiers are macOS-only, but the module
 // also carries the pure IOReport/PerformanceStatistics parsing+maths layer, which must
 // compile and run its fixture tests on every OS (design §10) — hence the extra `test`
-// arm: non-test host builds never see this module, CI fixture tests always do.
-#[cfg(any(all(feature = "apple", target_os = "macos"), test))]
+// arm: non-test host builds never see this module, CI fixture tests always do (and so
+// do the cargo-fuzz targets, built with `--cfg fuzzing`).
+#[cfg(any(all(feature = "apple", target_os = "macos"), test, fuzzing))]
 pub mod apple;
 pub mod backend;
 pub mod events;

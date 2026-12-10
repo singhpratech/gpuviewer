@@ -155,6 +155,16 @@ fn main() -> ExitCode {
         }
     };
     let term = install_signals();
+    if let Some(secs) = o.smoke_exit_after_s {
+        // The same flag a SIGTERM sets: the frontend loop then runs the menu's clean
+        // Quit (child stopped, stop mark written). Works on every OS, signals or not.
+        let flag = Arc::clone(&term);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            log!("gpuviewer-tray: --smoke-exit-after {secs}s elapsed — quitting");
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
     let ctl = app::Controller::start(o);
     match run_frontend(Arc::clone(&ctl), term) {
         Ok(()) => ExitCode::SUCCESS,

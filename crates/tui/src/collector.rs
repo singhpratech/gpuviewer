@@ -4848,10 +4848,13 @@ pub(crate) mod scale {
         let (mut worst_tick, mut worst_fold) = (Duration::ZERO, Duration::ZERO);
         let mut rss_at_window = 0;
         let started = Instant::now();
+        let cpu0 = crate::bench::cpu_time();
+        let mut tick_walls = Vec::with_capacity(ticks as usize);
         for t in 1..=ticks {
             let t0 = Instant::now();
             let frame = engine.tick();
             let tick_dur = t0.elapsed();
+            tick_walls.push(tick_dur);
             let t1 = Instant::now();
             for (i, fd) in frame.devices.iter().enumerate() {
                 if let (Some(s), Some(p)) = (&fd.sample, &fd.processes) {
@@ -4882,6 +4885,15 @@ pub(crate) mod scale {
         if let Some(rec) = &engine.recorder {
             eprintln!("history writer at the end of the run: {:?}", rec.stats());
         }
+        // The docs/performance.md row: engine tick p50 | p95 | p99 | max, process CPU per
+        // tick (all threads, the writer included), RSS at the end.
+        eprintln!(
+            "| {DEVICES} GPUs × {PROCS} processes, {ticks} ticks, recording {} | {} | {:.1?} | {} MiB |",
+            if persist { "on" } else { "off" },
+            crate::bench::percentiles(tick_walls),
+            crate::bench::cpu_time().saturating_sub(cpu0) / ticks as u32,
+            rss_bytes().unwrap_or(0) >> 20
+        );
         drop(engine);
         let rss1 = rss_bytes().unwrap_or(0);
         eprintln!(

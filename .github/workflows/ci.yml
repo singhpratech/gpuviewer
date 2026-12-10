@@ -91,14 +91,15 @@ jobs:
       # (Windows: 62; Linux/macOS: 76 — the ten supervisor tests, the five socket
       # endpoint tests and the non-UTF-8 autostart refusal are unix-only, the registry
       # round trip Windows-only; the bounded child-line reader's four run everywhere).
+      # +1 everywhere: the --smoke-exit-after parse/never-forwarded test (Linux: 77).
       - name: Tray test-count floor
         shell: bash
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-tray -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-tray enumerates $n tests (floor: 62)"
-          if [ "$n" -lt 62 ]; then
-            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 62"
+          echo "gpuviewer-tray enumerates $n tests (floor: 63)"
+          if [ "$n" -lt 63 ]; then
+            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 63"
             exit 1
           fi
 
@@ -108,7 +109,9 @@ jobs:
       # Floor = the smallest per-OS count on 2026-12-09 after the live-stream source and
       # the hero-chart layout (Windows: 86; macOS: 98; Linux: 101 — the two fake-child
       # stream tests and the nine socket live-source tests are unix-only; the no-display
-      # and X11/Wayland checks are Linux-only). `--list`
+      # and X11/Wayland checks are Linux-only). +3 everywhere on 2026-12-09: the
+      # --smoke-exit-after test and the golden-hash pair (goldens_match + its ignored
+      # child; Linux: 106). `--list`
       # includes the ignored screenshot dump. The iced build needs no apt packages: winit/wayland/x11/xkbcommon
       # are all dlopen'd (verified building with pkg-config finding nothing).
       - name: GUI test-count floor
@@ -116,9 +119,9 @@ jobs:
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-gui -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-gui enumerates $n tests (floor: 86)"
-          if [ "$n" -lt 86 ]; then
-            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 86"
+          echo "gpuviewer-gui enumerates $n tests (floor: 89)"
+          if [ "$n" -lt 89 ]; then
+            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 89"
             exit 1
           fi
 
@@ -170,9 +173,43 @@ jobs:
           }
           # Floors = enumerated counts on 2026-12-08 (+1 each: the two-device per-pid cache test;
           # +1 each again: the garbage-sysfs / energy-leap break-it tests).
-          check_floor amd_fixtures 40
+          # amd +1 on 2026-12-09: the fd-link skip regression.
+          check_floor amd_fixtures 41
           check_floor intel_fixtures 53
           check_floor nvml_stub_loader 3
+          check_floor registry_dedupe 7
+
+      # The same guard for EVERY other test target (Linux leg: these are the Linux
+      # enumerations, where every cfg(unix)/cfg(linux) test exists; the Windows and macOS
+      # legs are guarded by the cross-OS tray/GUI/IPC floors above). Floors = counts on
+      # 2026-12-09. Raise them when tests land; never lower one without a recorded reason.
+      - if: runner.os == 'Linux'
+        name: Test-count floors (every target)
+        run: |
+          set -euo pipefail
+          floor() {
+            local want="$1" n
+            shift
+            n="$(cargo test "$@" -- --list | grep -c ': test$' || true)"
+            echo "$* enumerates $n tests (floor: $want)"
+            if [ "$n" -lt "$want" ]; then
+              echo "::error::$* enumerates $n tests, below the floor of $want"
+              exit 1
+            fi
+          }
+          floor 218 -p gpuviewer-core --lib
+          floor 57 -p gpuviewer-history --lib
+          floor 4 -p gpuviewer-history --test hostile_gpvr
+          floor 216 -p gpuviewer-tui --bin gpuviewer
+          floor 4 -p gpuviewer-tui --test ndjson_contract
+          floor 25 -p gpuviewer-tui --test launch_artifacts
+          floor 16 -p gpuviewer-tui --test packaging
+          floor 5 -p gpuviewer-ipc
+          # The ignored-by-default measurement/real-disk targets and the GUI's real-binary
+          # no-display test: tiny counts, but a cfg gate dropping them must still fail.
+          floor 1 -p gpuviewer-history --test db_growth
+          floor 1 -p gpuviewer-history --test real_enospc
+          floor 2 -p gpuviewer-gui --test no_display
 
   # The MSRV is a promise (rust-version = 1.95 in the workspace manifest, forced by
   # libsqlite3-sys's cfg_select!). The matrix above builds on stable only, so without this
@@ -190,8 +227,11 @@ jobs:
 
   # Every crate must package for crates.io as committed: a missing `include`d file, a path
   # dependency without a version, or a README the manifest cannot find fails here instead
-  # of at publish time. Packaging verifies each crate in dependency order against the
-  # workspace's own path crates (no registry access needed for those).
+  # of at publish time. Verification is ON: each packaged crate is unpacked and BUILT on
+  # its own, in dependency order, with the workspace's not-yet-published crates
+  # (core/history/ipc) served from cargo's temporary local registry — so a file the build
+  # needs but the package dropped fails here too (verified locally 2026-12-09; the job
+  # used to run --no-verify while this comment claimed verification).
   package:
     runs-on: ubuntu-latest
     steps:
@@ -200,4 +240,61 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo package --workspace --locked --no-verify
+      - run: cargo package --workspace --locked
+
+  # Launch smoke: the real desktop binaries on each OS's real window system. iced_test
+  # never opens a window and the unit tests never register a tray icon; this proves both
+  # start, stay up, and exit 0 through --smoke-exit-after (a clean quit: the tray stops
+  # its recorder child, stop mark included). Linux: Xvfb + xdotool/xwininfo prove the
+  # window is MAPPED, a private D-Bus session proves the StatusNotifierItem name is
+  # registered, and the recording carries its stop mark (tools/smoke-launch.sh).
+  # Windows/macOS: the runner's own desktop session; both binaries must start and exit 0
+  # on their own within the bound.
+  launch-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo build --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
+      - if: runner.os == 'Linux'
+        name: GUI window mapped + tray on D-Bus (Xvfb, dbus-run-session)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xdotool x11-utils dbus
+          tools/smoke-launch.sh target/debug
+      - if: runner.os != 'Linux'
+        name: GUI and tray start and exit cleanly on the native desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Both find `gpuviewer` as their sibling in target/debug (no GPUVIEWER_BIN: a
+          # Git-Bash path is not a Windows path).
+          # Bounded wait without coreutils `timeout` (absent on macOS).
+          run_bounded() {
+            local limit="$1"
+            shift
+            "$@" &
+            local pid=$!
+            for _ in $(seq "$limit"); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                wait "$pid"
+                return $?
+              fi
+              sleep 1
+            done
+            kill "$pid" 2>/dev/null || true
+            echo "::error::$1 did not exit within ${limit}s"
+            return 124
+          }
+          run_bounded 120 target/debug/gpuviewer-gui --mock --no-tray --smoke-exit-after 10
+          echo "gpuviewer-gui: exited 0 after --smoke-exit-after"
+          run_bounded 120 target/debug/gpuviewer-tray --mock --smoke-exit-after 8
+          echo "gpuviewer-tray: exited 0 after --smoke-exit-after"

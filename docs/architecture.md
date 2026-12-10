@@ -175,11 +175,42 @@ CI has no GPUs, by design, so the whole suite runs on any machine:
   storms, a full disk via `ulimit -f`, and a terminal that hangs up;
 - every parser has a fixed-seed fuzz test, and both front-ends have torture tests that
   render every screen at sizes from 1×1 up with 0 to 16 hostile devices;
-- CI runs on Linux, Windows and macOS on every push, with clippy on each leg, and guards
-  the test counts so a cfg gate cannot silently drop a suite.
+- key screens are pinned by goldens: the TUI's exact cell text plus a style digest
+  (`crates/tui/tests/goldens/`), the GUI's pixel hash under tiny-skia
+  (`crates/gui/tests/goldens/`); `UPDATE_GOLDENS=1` re-records them after an intended
+  change, and the diff is reviewed like code;
+- a recording session SIGKILLed at random points, repeatedly, must leave a database that
+  passes `quick_check`, holds no row outside the time the sessions ran, and makes the
+  next session narrate the unclean end (`launch_artifacts.rs`);
+- CI runs on Linux, Windows and macOS on every push, with clippy on each leg, guards the
+  test counts of every target so a cfg gate cannot silently drop a suite, verifies every
+  crate's package by building it, and launches the real GUI and tray on each OS's desktop
+  (on Linux: the window must be mapped and the tray's StatusNotifierItem registered).
+
+### Deep checks (daily, `.github/workflows/deep-checks.yml`)
+
+| check | covers | does not cover |
+|---|---|---|
+| **cargo-fuzz** (`fuzz/`, 16 targets, ~20 s each in CI; `fuzz/run-all.sh`) | every parser that reads input from outside the process: amdgpu and i915/xe fdinfo, AMD `gpu_metrics`, the whole AMD and Intel sysfs backends over mutated fixture trees (hwmon, DPM tables, throttle reasons), `/proc` stat/status/cmdline/cgroup/statm/meminfo, `/etc/passwd`, kmsg Xid lines, the tray handshake, NDJSON frames/events/reports as both the GUI and the tray decode them, `config.toml` and the GUI settings file (render → parse round trip), `--since`/`--until` time specs (never resolved into the future), `.gpvr` files through every read the UIs make, the IOReport/PerformanceStatistics parse layer, PDH instance names | NVML and the Windows/macOS OS APIs themselves (FFI — no input format to mutate); SQLite's C is linked but not coverage-instrumented |
+| **Miri** | core's pure parser unit tests: proc_meta, host, kmsg, amd, intel (fixture trees read with isolation off), apple's parse layer, wddm's PDH grammar, absence reasons, the model; the ipc handshake | anything behind FFI — NVML (dlopen), SQLite (so none of `gpuviewer-history`'s reads; its decode layer is covered by ASan and the `.gpvr` fuzz target instead), `/dev/kmsg`, the live backends, iced; the fixed-seed `mod fuzz` loops (too slow interpreted) |
+| **AddressSanitizer** (nightly, `-Zbuild-std`) | every core and history test, with the bundled SQLite compiled `-fsanitize=address` too — so the rusqlite boundary, the `.gpvr` mutation suite, the recorder and its writer thread run instrumented | the GUI and tray (their tests run uninstrumented); NVML (not present on CI) |
+| **30-minute soak** (`tools/soak.sh 30 --mock`) | tray + recorder child + GUI on Xvfb + TUI on a pty: fails if any process dies or grows its RSS >25% past the first minute | real GPUs (the 75-minute real-hardware soak is in [`performance.md`](performance.md)) |
+
+Before the targets went into CI they ran 4 minutes each locally (2026-12-09): from
+~10,000 executions for the `.gpvr` target (each one a whole SQLite file) to 90 million
+for `gpu_metrics`, with no crash, hang or out-of-memory. The two targets added after that
+(`timespec`, `gui_settings`) ran 4 minutes each too — 41 million and 6.4 million
+executions, no finding — and the 14 earlier ones re-ran 30 s each on the final tree. On the
+same day Miri passed the 137 selected core parser tests plus the ipc handshake, and ASan
+passed every core and history test (with SQLite instrumented), both locally with the
+exact commands the workflow runs. One defect came out of the
+extended `.gpvr` mutation suite instead: a `meta.data_source` cell planted as a BLOB or
+integer made the store's flavor check return an error instead of "unknown" — fixed, with
+`hostile_meta_value_reads_as_unknown` pinning it.
 
 Real-hardware checks are a manual pre-release checklist:
-[`release-checklist.md`](release-checklist.md).
+[`release-checklist.md`](release-checklist.md); performance evidence from real hardware
+is in [`performance.md`](performance.md).
 
 ## Roadmap
 

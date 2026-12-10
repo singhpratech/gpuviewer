@@ -17,6 +17,15 @@ pub struct Options {
     pub interval_ms: Option<u64>,
     /// Explicit `gpuviewer` binary.
     pub gpuviewer: Option<PathBuf>,
+    /// `--smoke-exit-after <secs>`: close the window cleanly after about this long (CI
+    /// launch smoke tests on real desktops). Never forwarded to a child or the tray.
+    pub smoke_exit_after_s: Option<u64>,
+}
+
+/// Time since this process started (first call happens in `main`).
+pub fn process_age() -> std::time::Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
 }
 
 pub enum Parsed {
@@ -42,6 +51,8 @@ pub fn help_text() -> String {
          \x20 --interval <ms>     collector tick interval (default: Settings, else 1000)\n\
          \x20 --gpuviewer <path>  the gpuviewer binary (default: $GPUVIEWER_BIN, then the one\n\
          \x20                     next to this executable, then PATH)\n\
+         \x20 --smoke-exit-after <secs>\n\
+         \x20                     close cleanly after about <secs> (launch smoke tests)\n\
          \x20 --version, -V       print version and exit\n\
          \x20 --help, -h          show this help",
         env!("CARGO_PKG_VERSION"),
@@ -65,6 +76,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
                     .parse::<u64>()
                     .map_err(|e| format!("--interval: invalid value {v:?}: {e}"))?;
                 o.interval_ms = Some(ms);
+            }
+            "--smoke-exit-after" => {
+                let v = value("--smoke-exit-after")?;
+                let secs = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("--smoke-exit-after: invalid value {v:?}: {e}"))?;
+                o.smoke_exit_after_s = Some(secs);
             }
             "--help" | "-h" => return Ok(Parsed::Help),
             "--version" | "-V" => return Ok(Parsed::Version),
@@ -261,6 +279,25 @@ mod tests {
             Parsed::Run(o) => o,
             _ => panic!("run expected"),
         }
+    }
+
+    /// `--smoke-exit-after` parses, refuses junk, and reaches no child: a tray started
+    /// with it would quit (and stop recording) seconds later.
+    #[test]
+    fn smoke_exit_after_parses_and_is_never_forwarded() {
+        let o = opts(&["--mock", "--no-tray", "--smoke-exit-after", "10"]);
+        assert_eq!(o.smoke_exit_after_s, Some(10));
+        for args in [
+            o.child_args(1000, false),
+            o.tray_args(None),
+            o.report_args("1h"),
+            o.source_args(),
+        ] {
+            assert!(!args.iter().any(|a| a.contains("smoke")), "{args:?}");
+        }
+        assert!(parse(["--smoke-exit-after".to_string(), "x".into()]).is_err());
+        assert!(parse(["--smoke-exit-after".to_string()]).is_err());
+        assert!(help_text().contains("--smoke-exit-after"));
     }
 
     #[test]
