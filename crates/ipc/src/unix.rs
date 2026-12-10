@@ -114,8 +114,12 @@ pub(crate) fn open_private_file(path: &Path, access: Access) -> io::Result<File>
         Access::Replace => o.write(true).create(true).truncate(false),
         Access::Read => o.read(true),
     };
+    // O_NONBLOCK: opening a FIFO planted at the path would otherwise block forever (a
+    // read-only open waits for a writer) before the regular-file check below could
+    // refuse it — a GUI polling for a raise request hung. On the regular files we
+    // accept, O_NONBLOCK changes nothing (reads, writes and flock ignore it).
     o.mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let f = o.open(path)?;
     let md = f.metadata()?;
     if md.uid() != euid() || !md.is_file() {

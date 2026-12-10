@@ -157,8 +157,12 @@ pub fn capture(root: &Path, out: &Path) -> Result<Capture> {
             }
             Some("0x8086") => {}
             other => {
-                cap.skipped_cards
-                    .push(format!("{name} (vendor {})", other.unwrap_or("unreadable")));
+                // The vendor file is the tree's text, not ours: one short printable line
+                // in MANIFEST.txt (an embedded newline used to forge manifest lines).
+                let shown: String = other
+                    .map(|v| gpuviewer_core::printable(v).chars().take(24).collect())
+                    .unwrap_or_else(|| "unreadable".into());
+                cap.skipped_cards.push(format!("{name} (vendor {shown})"));
                 continue;
             }
         }
@@ -348,8 +352,10 @@ fn capture_fdinfo(root: &Path, out: &Path, cap: &mut Capture) -> Result<()> {
         }
         let new = next;
         next += 1;
+        // A process name is any bytes but NUL (prctl PR_SET_NAME): one printable line, or
+        // a newline in it would forge MANIFEST.txt lines the reporter reviews.
         let comm = std::fs::read_to_string(pdir.join("comm"))
-            .map(|c| gpuviewer_core::printable_text(c.trim()).into_owned())
+            .map(|c| gpuviewer_core::printable(c.trim()).into_owned())
             .unwrap_or_default();
         for (fd, b) in kept {
             put(
@@ -560,5 +566,146 @@ mod tests {
         assert_eq!(cap.skipped_names, 1);
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// Break-it (grading cycle 3, row 4): `doctor --capture` walks a tree it does not
+    /// control. Seeded hostile trees — junk vendor files (newlines, escapes, megabytes),
+    /// non-portable and non-UTF-8 names, symlink loops and links out of the tree, deep
+    /// nesting, unreadable files, fdinfo with and without DRM keys, hostile `comm` — must
+    /// never panic, never write outside `out`, never copy a real pid, and leave a
+    /// MANIFEST.txt that is plain lines (no control characters a terminal would obey).
+    #[cfg(unix)]
+    #[test]
+    fn hostile_trees_capture_safely() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut state: u64 = 0x00ca_97e0_5eed;
+        let mut rnd = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n.max(1) as u64) as usize
+        };
+        const JUNK: [&[u8]; 10] = [
+            b"0x1002\n",
+            b"0x8086",
+            b"0x1002\nINJECTED LINE\n",
+            b"\x1b[2J0x10de",
+            b"",
+            b"\xff\xfe\x00",
+            b"drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\n",
+            b"drm-client-id: 7\n",
+            b"\x1b]0;owned\x07evil\n",
+            b"0x8086\r\n",
+        ];
+        let base = scratch("fuzz");
+        for round in 0..40 {
+            let root = base.join(format!("r{round}/root"));
+            let out = base.join(format!("r{round}/out"));
+            let drm = root.join("sys/class/drm");
+            std::fs::create_dir_all(&drm).unwrap();
+            let mut real_pids = Vec::new();
+            for c in 0..=rnd(3) {
+                let card = drm.join(format!("card{c}"));
+                let target = root.join(format!("devices/d{c}"));
+                std::fs::create_dir_all(&target).unwrap();
+                match rnd(4) {
+                    0 => std::os::unix::fs::symlink(&target, card.as_path()).unwrap_or(()),
+                    1 => std::fs::create_dir_all(&card).unwrap(),
+                    _ => {
+                        std::fs::create_dir_all(&card).unwrap();
+                        let dev = card.join("device");
+                        let link_to = match rnd(3) {
+                            0 => card.clone(),         // a loop
+                            1 => root.join("nowhere"), // dangling
+                            _ => target.clone(),
+                        };
+                        let _ = std::os::unix::fs::symlink(&link_to, &dev);
+                    }
+                }
+                let dev = card.join("device");
+                let _ = std::fs::write(dev.join("vendor"), JUNK[rnd(JUNK.len())]);
+                if rnd(4) == 0 {
+                    let _ = std::fs::write(dev.join("vendor"), vec![b'7'; 2 << 20]);
+                }
+                // A random subtree under the device: deep, odd names, odd contents.
+                let mut dir = target.clone();
+                for d in 0..rnd(9) {
+                    dir = dir.join(match rnd(5) {
+                        0 => format!("hwmon{d}"),
+                        1 => "power".into(),
+                        2 => format!("weird name:{d}"),
+                        _ => format!("gt{d}"),
+                    });
+                    let _ = std::fs::create_dir_all(&dir);
+                    let name = match rnd(6) {
+                        0 => std::ffi::OsStr::from_bytes(b"bad\xffname").to_os_string(),
+                        1 => "serial_number".into(),
+                        2 => "x".repeat(150).into(),
+                        _ => format!("f{d}").into(),
+                    };
+                    let f = dir.join(name);
+                    let _ = std::fs::write(&f, JUNK[rnd(JUNK.len())]);
+                    if rnd(5) == 0 {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let _ =
+                            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000));
+                    }
+                    if rnd(6) == 0 {
+                        let _ = std::os::unix::fs::symlink("/etc", dir.join("escape"));
+                    }
+                }
+            }
+            for _ in 0..rnd(4) {
+                let pid = 50_000 + rnd(9_000) as u32;
+                let pdir = root.join(format!("proc/{pid}"));
+                let _ = std::fs::create_dir_all(pdir.join("fdinfo"));
+                for fd in 0..rnd(4) {
+                    let _ =
+                        std::fs::write(pdir.join(format!("fdinfo/{fd}")), JUNK[rnd(JUNK.len())]);
+                }
+                let _ = std::fs::write(pdir.join("comm"), JUNK[rnd(JUNK.len())]);
+                real_pids.push(pid);
+            }
+            let _ = std::fs::create_dir_all(root.join("proc/not-a-pid/fdinfo"));
+            let res = capture(&root, &out);
+            if let Ok(cap) = &res {
+                for (f, _) in &cap.files {
+                    assert!(!f.contains(".."), "{f}");
+                    assert!(!Path::new(f).is_absolute(), "{f}");
+                    for pid in &real_pids {
+                        assert!(!f.contains(&format!("proc/{pid}/")), "real pid copied: {f}");
+                    }
+                }
+                let m = std::fs::read_to_string(out.join("MANIFEST.txt")).unwrap();
+                assert!(
+                    !m.chars().any(|c| c.is_control() && c != '\n'),
+                    "control characters in MANIFEST.txt: {m:?}"
+                );
+                assert!(
+                    !m.lines()
+                        .any(|l| l.to_ascii_uppercase().starts_with("INJECTED")),
+                    "tree text forged a MANIFEST line: {m}"
+                );
+            }
+            // Nothing escaped `out`: every file written is below it.
+            fn walk_all(d: &Path, out: &mut Vec<PathBuf>) {
+                for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if p.is_dir() && !p.is_symlink() {
+                        walk_all(&p, out);
+                    } else {
+                        out.push(p);
+                    }
+                }
+            }
+            let mut written = Vec::new();
+            walk_all(&out, &mut written);
+            assert!(written.iter().all(|p| p.starts_with(&out)));
+            assert!(
+                written.iter().all(|p| !p.is_symlink()),
+                "a capture holds no links"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

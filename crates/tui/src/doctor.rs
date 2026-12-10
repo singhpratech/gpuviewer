@@ -914,4 +914,85 @@ mod tests {
         assert!(dev0["process_absent"].is_array(), "{dev0}");
         assert!(dev0["limits_absent"].is_array(), "{dev0}");
     }
+
+    /// Break-it (grading cycle 3, row 4): the three OS-version readers take text from
+    /// outside the process (os-release, `reg query` output, SystemVersion.plist). Seeded
+    /// mutations of real inputs plus junk: never panic (byte slicing across a multi-byte
+    /// char was the risk), and whatever comes back is bounded, printable text.
+    #[test]
+    fn os_version_readers_survive_hostile_text() {
+        let mut state: u64 = 0x0000_57e1_ea5e;
+        let mut rnd = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n.max(1) as u64) as usize
+        };
+        const SEEDS: [&str; 3] = [
+            "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n",
+            "    ProductName    REG_SZ    Windows 10 Pro\n    CurrentBuildNumber    REG_SZ    \
+             26100\n    UBR    REG_DWORD    0xa2d\n    DisplayVersion    REG_SZ    24H2\n",
+            "<plist><dict><key>ProductVersion</key><string>15.2</string>\
+             <key>ProductBuildVersion</key><string>24C101</string></dict></plist>",
+        ];
+        const PIECES: [&str; 16] = [
+            "PRETTY_NAME=",
+            "\"",
+            "'",
+            "\\\"",
+            "\n",
+            "\r\n",
+            "\u{0}",
+            "\u{1b}[2J",
+            "é",
+            "日本",
+            "🚀",
+            "\u{202e}",
+            "REG_SZ",
+            "0x",
+            "<string>",
+            "</key>",
+        ];
+        for _ in 0..4_000 {
+            let mut t: Vec<char> = SEEDS[rnd(3)].chars().collect();
+            for _ in 0..=rnd(6) {
+                let at = rnd(t.len() + 1);
+                match rnd(4) {
+                    0 if !t.is_empty() => {
+                        let end = (at + rnd(8)).min(t.len());
+                        t.drain(at.min(end)..end);
+                    }
+                    1 => {
+                        let piece = PIECES[rnd(PIECES.len())];
+                        t.splice(at..at, piece.chars());
+                    }
+                    2 => {
+                        let n = rnd(200);
+                        t.splice(at..at, std::iter::repeat_n('x', n));
+                    }
+                    _ => {
+                        let c = char::from_u32(rnd(0x3000) as u32).unwrap_or('?');
+                        t.insert(at, c);
+                    }
+                }
+            }
+            let text: String = t.into_iter().collect();
+            if let Some(v) = os_release_pretty(&text) {
+                assert!(v.len() <= 80 && !v.chars().any(char::is_control), "{v:?}");
+            }
+            if let Some(v) = windows_version(&text) {
+                assert!(
+                    v.len() <= 220 && v.is_ascii() && !v.chars().any(|c| c.is_control()),
+                    "{v:?}"
+                );
+                assert!(v.contains("(build "), "{v:?}");
+            }
+            if let Some(v) = macos_version(&text) {
+                assert!(
+                    v.len() <= 90 && v.is_ascii() && !v.chars().any(|c| c.is_control()),
+                    "{v:?}"
+                );
+            }
+        }
+    }
 }

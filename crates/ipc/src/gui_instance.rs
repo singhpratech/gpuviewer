@@ -148,4 +148,82 @@ mod tests {
         assert!(target.exists(), "and its target is untouched");
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// Break-it (grading cycle 3, row 4): whatever sits at the request path — junk
+    /// bytes, megabytes, non-UTF-8, a symlink, a directory, a FIFO — `take_raise` never
+    /// panics or blocks, honors only a regular file of ours (and then consumes it), reads
+    /// at most 256 bytes, says `about` only for a second word of exactly "about", and
+    /// never touches what a planted symlink points at.
+    #[cfg(unix)]
+    #[test]
+    fn take_raise_survives_hostile_requests() {
+        let dir = scratch("fuzz");
+        let lock = lock_path(&dir, false);
+        let req = raise_path(&lock);
+        let decoy = dir.join("decoy");
+        let mut state: u64 = 0x7a4e_0005_eed5;
+        let mut rnd = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n.max(1) as u64) as usize
+        };
+        const WORDS: [&[u8]; 8] = [
+            b"123",
+            b" ",
+            b"about",
+            b"About",
+            b"\n",
+            b"\xff\xfe",
+            b"\0",
+            b"about\n",
+        ];
+        for _ in 0..600 {
+            let _ = std::fs::remove_file(&req);
+            let _ = std::fs::remove_dir(&req);
+            let mut body = Vec::new();
+            for _ in 0..rnd(8) {
+                body.extend_from_slice(WORDS[rnd(WORDS.len())]);
+            }
+            if rnd(10) == 0 {
+                body.extend(std::iter::repeat_n(b'a', 1 << 20));
+            }
+            let kind = rnd(6);
+            match kind {
+                0 => {
+                    std::fs::write(&decoy, &body).unwrap();
+                    std::os::unix::fs::symlink(&decoy, &req).unwrap();
+                }
+                1 => std::fs::create_dir(&req).unwrap(),
+                2 => {
+                    // A FIFO: a read-only open of one blocks until a writer appears.
+                    let ok = std::process::Command::new("mkfifo").arg(&req).status();
+                    assert!(ok.is_ok_and(|s| s.success()), "mkfifo");
+                }
+                _ => std::fs::write(&req, &body).unwrap(),
+            }
+            let got = take_raise(&lock);
+            match kind {
+                0 => {
+                    assert_eq!(got, None, "a planted symlink is never honored");
+                    assert_eq!(
+                        std::fs::read(&decoy).unwrap(),
+                        body,
+                        "its target is untouched"
+                    );
+                }
+                1 | 2 => assert_eq!(got, None),
+                _ => {
+                    let first256 = &body[..body.len().min(256)];
+                    let text = String::from_utf8_lossy(first256);
+                    let about = text.split_whitespace().nth(1) == Some("about");
+                    // A non-UTF-8 prefix reads as nothing (read_to_string fails): no About.
+                    let about = about && std::str::from_utf8(first256).is_ok();
+                    assert_eq!(got, Some(Raise { about }), "{body:?}");
+                    assert!(!req.exists(), "consumed");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

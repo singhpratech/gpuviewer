@@ -111,7 +111,10 @@ jobs:
       # (2026-12-10); no_network is a Linux-only /proc probe. Cycle 3 raised core (+7:
       # streaming-key redaction, the shared ledger, text cleaning), packaging (+1 unix
       # fork-lock guard), ipc (+1 unix squatted state dir), tray (+3, +1 unix scale
-      # forward), GUI (+2) and added code_quality (unsafe inventory, line budget, no net).
+      # forward), GUI (+2) and added code_quality (unsafe inventory, line budget, no net);
+      # then the break-it cases: TUI bin +2 (OS-version readers; Linux capture trees),
+      # ipc +1 unix (take_raise vs hostile request files); core +1 and GUI +1 for the
+      # shared "why" verdict.
       - name: Test-count floors (every target, every OS)
         shell: bash
         run: |
@@ -137,22 +140,22 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 288   195  172  -p gpuviewer-core --lib
+          floor 289   196  173  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
           floor  62    59   62  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
-          floor 272   260  261  -p gpuviewer-tui --bin gpuviewer
+          floor 274   261  262  -p gpuviewer-tui --bin gpuviewer
           floor   6     6    6  -p gpuviewer-tui --test ndjson_contract
           floor  28    23   25  -p gpuviewer-tui --test launch_artifacts
           floor  28    17   27  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
           floor   3     3    3  -p gpuviewer-tui --test code_quality
-          floor  19    14   19  -p gpuviewer-ipc
+          floor  20    14   20  -p gpuviewer-ipc
           floor  84    68   84  -p gpuviewer-tray
-          floor 177   163  175  -p gpuviewer-gui --bin gpuviewer-gui
+          floor 178   164  176  -p gpuviewer-gui --bin gpuviewer-gui
           floor   3     -    -  -p gpuviewer-gui --test no_display
 
       # The Homebrew tap's bump script (staged in packaging/homebrew-tap until the owner
