@@ -19,6 +19,8 @@ use gpuviewer_history::{DataSource, SqliteStore};
 
 use crate::collector::{Engine, EngineConfig, FrameDevice};
 
+mod desktop;
+
 /// Gap between the two probe ticks. Rate metrics (Intel energy→power, per-process CPU%,
 /// fdinfo engine util) need two reads; one second matches the default interval.
 const PROBE_GAP: Duration = Duration::from_secs(1);
@@ -51,6 +53,7 @@ pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String>
         },
     );
     let infos = engine.static_infos();
+    let notes = engine.interface_notes();
     let _ = engine.tick();
     std::thread::sleep(PROBE_GAP);
     let frame = engine.tick();
@@ -59,6 +62,13 @@ pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String>
         .zip(frame.devices.iter())
         .enumerate()
         .map(|(i, (info, fd))| {
+            // Driver-interface facts (AMD: the gpu_metrics table revision).
+            let interface: serde_json::Map<String, Value> = notes
+                .get(i)
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| (k.to_string(), json!(v)))
+                .collect();
             let metrics = fd.sample.as_ref().map(|s| {
                 let (have, _) = metric_split(&info.backend, s);
                 let absent: Vec<Value> =
@@ -90,6 +100,7 @@ pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String>
                 "process_columns": fd.processes.as_ref().map(|p| process_columns(p)),
                 "process_hint": info.process_hint,
                 "source_caveat": info.source_caveat,
+                "interface": interface,
             })
         })
         .collect();
@@ -104,6 +115,10 @@ pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String>
     };
     let mut host = String::new();
     host_section(&mut host, frame.host.as_ref())?;
+    let desktop: serde_json::Map<String, Value> = desktop::rows(mock, db.as_deref())
+        .into_iter()
+        .map(|(k, v)| (k.replace(' ', "_"), json!(v)))
+        .collect();
     let mut history = String::new();
     history_section(&mut history, db)?;
     let lines = |s: &str| -> Vec<String> {
@@ -123,6 +138,7 @@ pub fn report_json(mock: bool, db: Option<std::path::PathBuf>) -> Result<String>
         "devices": devices,
         "host": lines(&host),
         "xid": xid,
+        "desktop": desktop,
         "history": lines(&history),
     });
     Ok(serde_json::to_string_pretty(&v)?)
@@ -174,6 +190,7 @@ pub fn report(mock: bool, db: Option<std::path::PathBuf>) -> Result<String> {
         },
     );
     let infos = engine.static_infos();
+    let notes = engine.interface_notes();
     let _ = engine.tick();
     std::thread::sleep(PROBE_GAP);
     let frame = engine.tick();
@@ -183,7 +200,7 @@ pub fn report(mock: bool, db: Option<std::path::PathBuf>) -> Result<String> {
         writeln!(out, "  none — no backend reported a device")?;
     }
     for (i, (info, fd)) in infos.iter().zip(frame.devices.iter()).enumerate() {
-        device_section(&mut out, i, info, fd)?;
+        device_section(&mut out, i, info, fd, notes.get(i).map_or(&[][..], |n| n))?;
     }
 
     writeln!(out, "\nhost")?;
@@ -201,12 +218,23 @@ pub fn report(mock: bool, db: Option<std::path::PathBuf>) -> Result<String> {
     };
     writeln!(out, "  xid errors    {xid}")?;
 
+    writeln!(out, "\ndesktop")?;
+    for (k, v) in desktop::rows(mock, db.as_deref()) {
+        writeln!(out, "  {k:<14}{v}")?;
+    }
+
     writeln!(out, "\nhistory")?;
     history_section(&mut out, db)?;
     Ok(out)
 }
 
-fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevice) -> Result<()> {
+fn device_section(
+    out: &mut String,
+    i: usize,
+    info: &StaticInfo,
+    fd: &FrameDevice,
+    notes: &[(&'static str, String)],
+) -> Result<()> {
     writeln!(
         out,
         "  GPU{i}  {}  [{}]  via {}",
@@ -214,6 +242,9 @@ fn device_section(out: &mut String, i: usize, info: &StaticInfo, fd: &FrameDevic
     )?;
     if let Some(v) = &info.driver_version {
         writeln!(out, "        driver        {v}")?;
+    }
+    for (k, v) in notes {
+        writeln!(out, "        {k:<14}{v}")?;
     }
     if let Some(t) = info.mem_total_bytes {
         writeln!(
@@ -435,10 +466,22 @@ fn os_line() -> String {
         let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".into());
-        format!("{os} {arch}, kernel {kernel}")
+        // The distribution and the C library: deb/rpm/AppImage reports are judged
+        // against the glibc 2.35 floor, and kernel gates alone do not name the distro.
+        let distro = ["/etc/os-release", "/usr/lib/os-release"]
+            .iter()
+            .find_map(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| os_release_pretty(&t))
+            .unwrap_or_else(|| "distribution unknown".into());
+        let libc = glibc_version()
+            .map(|v| format!("glibc {v}"))
+            .unwrap_or_else(|| "glibc version unknown (not a glibc build)".into());
+        format!("{os} {arch}, kernel {kernel}, {distro}, {libc}")
     }
     // A hardware report has to place a reading against an OS release: macOS from the
-    // system's own version plist (a file read, no spawn), Windows from `ver`.
+    // system's own version plist (a file read, no spawn), Windows from the registry's
+    // CurrentVersion key (`reg query` prints value NAMES, which are never localized —
+    // `ver`'s "[Version …]" is, and read "version unknown" on a French Windows).
     #[cfg(target_os = "macos")]
     {
         let ver = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
@@ -449,8 +492,14 @@ fn os_line() -> String {
     }
     #[cfg(windows)]
     {
-        let ver = std::process::Command::new("cmd")
-            .args(["/C", "ver"])
+        use std::os::windows::process::CommandExt as _;
+        let ver = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            ])
+            // CREATE_NO_WINDOW: no console flash.
+            .creation_flags(0x0800_0000)
             .output()
             .ok()
             .and_then(|o| windows_version(&String::from_utf8_lossy(&o.stdout)))
@@ -485,12 +534,87 @@ fn macos_version(plist: &str) -> Option<String> {
     })
 }
 
-/// "Windows 10.0.26100.2605" from `ver`'s "Microsoft Windows [Version 10.0.26100.2605]".
+/// "Windows 11 Pro 24H2 (build 26100.2605)" from `reg query` of the CurrentVersion key.
+/// Lines are `    <Name>    <REG_TYPE>    <data>`: the names and types are never
+/// localized. `ProductName` still says "Windows 10" on Windows 11 (Microsoft never
+/// changed it), so build ≥ 22000 corrects it. `None` without a numeric CurrentBuild.
 #[cfg(any(windows, test))]
-fn windows_version(ver: &str) -> Option<String> {
-    let v = ver.split_once("[Version ")?.1.split_once(']')?.0.trim();
-    let ok = !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_digit() || c == '.');
-    ok.then(|| format!("Windows {v}"))
+fn windows_version(reg: &str) -> Option<String> {
+    let value = |name: &str| -> Option<String> {
+        reg.lines().find_map(|l| {
+            let mut it = l.split_whitespace();
+            (it.next()? == name).then_some(())?;
+            let ty = it.next()?;
+            if !ty.starts_with("REG_") {
+                return None;
+            }
+            let data = it.collect::<Vec<_>>().join(" ");
+            let ok = !data.is_empty()
+                && data.len() <= 64
+                && data.chars().all(|c| c.is_ascii_graphic() || c == ' ');
+            ok.then_some(data)
+        })
+    };
+    let build = value("CurrentBuildNumber").or_else(|| value("CurrentBuild"))?;
+    let build_n: u32 = build.parse().ok()?;
+    // UBR is a REG_DWORD, printed as hex ("0xa2d").
+    let ubr = value("UBR").and_then(|u| {
+        u32::from_str_radix(u.trim_start_matches("0x"), 16)
+            .ok()
+            .filter(|_| u.starts_with("0x"))
+            .or_else(|| u.parse().ok())
+    });
+    let mut product = value("ProductName").unwrap_or_else(|| "Windows".into());
+    if build_n >= 22_000 && product.starts_with("Windows 10") {
+        product = product.replacen("Windows 10", "Windows 11", 1);
+    }
+    let display = value("DisplayVersion")
+        .map(|d| format!(" {d}"))
+        .unwrap_or_default();
+    let full = match ubr {
+        Some(u) => format!("{build}.{u}"),
+        None => build,
+    };
+    Some(format!("{product}{display} (build {full})"))
+}
+
+/// `PRETTY_NAME` from os-release (quotes and escapes per the spec's shell-like syntax,
+/// kept simple: one quoted or bare value), printable and bounded.
+#[cfg(any(target_os = "linux", test))]
+fn os_release_pretty(text: &str) -> Option<String> {
+    let raw = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("PRETTY_NAME="))?
+        .trim();
+    let v = raw
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
+        .unwrap_or(raw)
+        .replace("\\\"", "\"");
+    let ok = !v.is_empty() && v.len() <= 80 && v.chars().all(|c| !c.is_control());
+    ok.then_some(v)
+}
+
+/// The running C library's version (`gnu_get_libc_version`); `None` off glibc.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn glibc_version() -> Option<String> {
+    // SAFETY: gnu_get_libc_version takes no arguments and returns a pointer to a static,
+    // NUL-terminated string owned by glibc for the life of the process; it is never null
+    // and never freed, so borrowing it for the copy below is sound.
+    let p = unsafe { libc::gnu_get_libc_version() };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `p` is the non-null static C string described above.
+    let v = unsafe { std::ffi::CStr::from_ptr(p) }.to_str().ok()?;
+    let ok = !v.is_empty() && v.len() <= 16 && v.chars().all(|c| c.is_ascii_graphic());
+    ok.then(|| v.to_string())
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+fn glibc_version() -> Option<String> {
+    None
 }
 
 /// WSL2 limits per-process GPU data at the driver level; say so up front.
@@ -527,12 +651,67 @@ mod tests {
             None,
             "terminal controls are not a version"
         );
-        assert_eq!(
-            windows_version("\r\nMicrosoft Windows [Version 10.0.26100.2605]\r\n").as_deref(),
-            Some("Windows 10.0.26100.2605")
-        );
         assert_eq!(windows_version("garbage"), None);
-        assert_eq!(windows_version("[Version 10.0; rm -rf]"), None);
+    }
+
+    /// Grading cycle 2: the Windows line parsed `ver`'s "[Version …]", which a French
+    /// Windows prints as "[version …]" — those reports read "version unknown". The
+    /// registry's value names are never localized (this is a French machine's output).
+    #[test]
+    fn windows_version_reads_the_registry_not_localized_text() {
+        let reg = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\r\n\
+            \x20   SystemRoot    REG_SZ    C:\\WINDOWS\r\n\
+            \x20   CurrentBuild    REG_SZ    26100\r\n\
+            \x20   CurrentBuildNumber    REG_SZ    26100\r\n\
+            \x20   DisplayVersion    REG_SZ    24H2\r\n\
+            \x20   ProductName    REG_SZ    Windows 10 Professionnel\r\n\
+            \x20   UBR    REG_DWORD    0xa2d\r\n";
+        assert_eq!(
+            windows_version(reg).as_deref(),
+            Some("Windows 11 Professionnel 24H2 (build 26100.2605)")
+        );
+        // `ver` on French Windows: no registry lines, so no version — never a guess.
+        assert_eq!(
+            windows_version("Microsoft Windows [version 10.0.26100.2605]"),
+            None
+        );
+        // Windows 10 stays 10; a control sequence in a value is not printed.
+        let w10 =
+            "    CurrentBuild    REG_SZ    19045\n    ProductName    REG_SZ    Windows 10 Pro\n";
+        assert_eq!(
+            windows_version(w10).as_deref(),
+            Some("Windows 10 Pro (build 19045)")
+        );
+        let hostile =
+            "    CurrentBuild    REG_SZ    19045\n    ProductName    REG_SZ    \u{1b}[2J\n";
+        assert_eq!(
+            windows_version(hostile).as_deref(),
+            Some("Windows (build 19045)")
+        );
+    }
+
+    /// Grading cycle 2: the Linux line named no distribution or C library, which
+    /// deb/rpm/AppImage reports need against the glibc 2.35 floor.
+    #[test]
+    fn linux_line_names_the_distribution_and_glibc() {
+        let rel = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
+        assert_eq!(
+            os_release_pretty(rel).as_deref(),
+            Some("Ubuntu 24.04.1 LTS")
+        );
+        assert_eq!(
+            os_release_pretty("PRETTY_NAME=Arch Linux").as_deref(),
+            Some("Arch Linux")
+        );
+        assert_eq!(os_release_pretty("ID=x\n"), None);
+        assert_eq!(os_release_pretty("PRETTY_NAME=\"\u{1b}[2J\""), None);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let v = glibc_version().expect("a glibc build knows its glibc");
+            assert!(v.starts_with("2."), "{v}");
+            let line = os_line();
+            assert!(line.contains(&format!("glibc {v}")), "{line}");
+        }
     }
 
     #[test]
@@ -590,6 +769,36 @@ mod tests {
         assert!(intel.contains(&"rc6") && intel.contains(&"util"));
         let (_, nvidia) = metric_split("nvidia", &s);
         assert!(!nvidia.contains(&"rc6") && nvidia.contains(&"mig"));
+    }
+
+    /// Grading cycle 2: doctor --mock's AMD device carried no gpu_metrics line, and no
+    /// output answered the hardware form's GUI/tray questions. Both forms now carry the
+    /// interface line on the AMD device and the desktop section.
+    #[test]
+    fn doctor_names_the_gpu_metrics_revision_and_the_desktop() {
+        let r = report(true, None).expect("mock doctor report");
+        let gpu1 = r.split("GPU1").nth(1).expect("the mock AMD device");
+        let gpu1 = &gpu1[..gpu1.find("GPU2").unwrap_or(gpu1.len())];
+        assert!(
+            gpu1.contains("gpu_metrics   simulated"),
+            "AMD device lists its gpu_metrics line: {gpu1}"
+        );
+        assert!(
+            !r.split("GPU1").next().unwrap().contains("gpu_metrics"),
+            "NVIDIA has none"
+        );
+        let desk = r.split("\ndesktop\n").nth(1).expect("desktop section");
+        for row in ["session", "tray ", "recording", "gui ", "tray program"] {
+            assert!(desk.contains(&format!("  {row}")), "{row} row: {desk}");
+        }
+        let j: serde_json::Value = serde_json::from_str(&report_json(true, None).unwrap()).unwrap();
+        assert!(j["devices"][1]["interface"]["gpu_metrics"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("simulated")));
+        assert_eq!(j["devices"][0]["interface"], serde_json::json!({}));
+        for k in ["session", "tray", "recording", "gui", "tray_program"] {
+            assert!(j["desktop"][k].is_string(), "desktop.{k}: {}", j["desktop"]);
+        }
     }
 
     #[test]

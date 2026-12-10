@@ -92,7 +92,9 @@ hicolor icons.
 
 The deb/rpm/AppImage deliberately bundle **no** NVIDIA driver pieces and declare no
 NVIDIA package dependency. gpuviewer dlopens `libnvidia-ml.so.1` at runtime and degrades
-gracefully when it is absent. AMD and Intel need no driver package at all: they are read
+gracefully when it is absent. **`nvidia-smi` is not required** (nor the CUDA toolkit):
+NVML's `libnvidia-ml.so.1` ships with every NVIDIA driver, and on Windows `nvml.dll`
+comes with the driver the same way. AMD and Intel need no driver package at all: they are read
 via sysfs/fdinfo. The tray needs a StatusNotifierItem host. KDE, Xfce, Cinnamon and most
 others have one; stock GNOME needs the "AppIndicator and KStatusNotifierItem Support"
 extension.

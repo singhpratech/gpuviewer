@@ -259,6 +259,19 @@ impl GpuBackend for MockBackend {
         self.ids.to_vec()
     }
 
+    /// The simulated AMD board has no `gpu_metrics` node behind it; `doctor --mock` says
+    /// so in the same line a real AMD device fills with its table revision.
+    fn interface_notes(&mut self, dev: &DeviceId) -> Vec<(&'static str, String)> {
+        if *dev == self.ids[1] {
+            vec![(
+                "gpu_metrics",
+                "simulated — no gpu_metrics table behind a mock device".into(),
+            )]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn static_info(&mut self, dev: &DeviceId) -> Result<StaticInfo, BackendError> {
         if *dev == self.ids[0] {
             Ok(StaticInfo {

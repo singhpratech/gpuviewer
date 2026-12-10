@@ -46,6 +46,14 @@ pub trait GpuBackend: Send {
 
     /// Called every tick, separately from dynamic info (some sources differ).
     fn refresh_processes(&mut self, dev: &DeviceId) -> Result<Vec<ProcessSample>, BackendError>;
+
+    /// Facts about the device's driver interface that a hardware report must state —
+    /// e.g. AMD's `gpu_metrics` table revision, which decides every throttle decoder —
+    /// as `(label, value)` lines for `gpuviewer doctor`. Read on demand, never per tick.
+    /// Default: none.
+    fn interface_notes(&mut self, _dev: &DeviceId) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
 }
 
 /// Explicit registry — no constructor/inventory magic. Each backend's failed init is

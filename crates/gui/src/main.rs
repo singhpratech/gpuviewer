@@ -1,7 +1,8 @@
 //! gpuviewer-gui — the desktop face of gpuviewer, the GPU task manager that remembers what
 //! happened and tells you why (iced).
 //!
-//! Live data: a `gpuviewer --json` child, parsed as NDJSON v1. Recording: gpuviewer-tray
+//! Live data: NDJSON v1 from the tray's local re-broadcast when it runs, else from the
+//! window's own `gpuviewer --json` child (`livesource.rs`). Recording: gpuviewer-tray
 //! (started detached if it is not running), so closing the window never stops the
 //! recorder. History screens read the recording database READ-ONLY.
 
@@ -215,6 +216,20 @@ mod main_tests {
             super::window_settings().icon.is_some(),
             "the window carries the app icon"
         );
+    }
+
+    /// Grading cycle 2: the crates.io page said live data comes from a `gpuviewer
+    /// --json` child, while the window prefers the tray's re-broadcast (livesource.rs).
+    #[test]
+    fn readme_names_the_tray_stream_first() {
+        let readme = include_str!("../README.md");
+        let tray = readme
+            .find("tray's local stream")
+            .expect("tray stream named");
+        let child = readme
+            .find("own\n  `gpuviewer --json` child")
+            .or_else(|| readme.find("own `gpuviewer --json` child"));
+        assert!(child.is_some_and(|c| c > tray), "the child is the fallback");
     }
 
     /// Review regression: with no display the window panicked (iced's

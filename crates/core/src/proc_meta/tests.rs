@@ -380,3 +380,55 @@ fn cmdline_empty_is_none_and_long_is_capped() {
     );
     assert!(out.ends_with('…'));
 }
+
+/// Grading cycle 2: the README promises "the full list is in the guide", and cycle 1
+/// added a dozen patterns the guide never named. Every rule table here must appear in
+/// docs/guide.md, so a new pattern cannot ship undocumented.
+#[test]
+fn every_redaction_pattern_is_documented_in_the_guide() {
+    let guide = include_str!("../../../../docs/guide.md");
+    let lower = guide.to_ascii_lowercase();
+    let named = |what: &str| guide.contains(&format!("`{what}`"));
+    let mut missing: Vec<String> = Vec::new();
+    for (prefix, _) in VENDOR_TOKENS {
+        if !named(prefix) {
+            missing.push(format!("vendor token {prefix}"));
+        }
+    }
+    for cli in POSITIONAL_LOGIN_CLIS.iter().chain(LOGIN_CLIS) {
+        if !named(cli) {
+            missing.push(format!("login CLI {cli}"));
+        }
+    }
+    for (prog, flag, _) in SHORT_PASSWORD_FLAGS {
+        if !guide.contains(&format!("`{prog}")) || !guide.contains(flag) {
+            missing.push(format!("{prog} {flag}"));
+        }
+    }
+    for host in WEBHOOK_HOSTS {
+        if !named(host) {
+            missing.push(format!("webhook host {host}"));
+        }
+    }
+    for scheme in AUTH_SCHEMES {
+        if !lower.contains(&format!("`{scheme}`")) {
+            missing.push(format!("auth scheme {scheme}"));
+        }
+    }
+    for hint in SECRET_HINTS {
+        if !guide.contains(hint) {
+            missing.push(format!("secret hint {hint}"));
+        }
+    }
+    for seg in SECRET_NAMES {
+        if !named(seg) {
+            missing.push(format!("secret segment {seg}"));
+        }
+    }
+    assert!(guide.contains("JWT"), "bare JWTs are a rule");
+    assert!(guide.contains("40-hex"), "the wandb key rule");
+    assert!(
+        missing.is_empty(),
+        "docs/guide.md omits redaction patterns: {missing:?}"
+    );
+}

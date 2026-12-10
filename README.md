@@ -55,6 +55,10 @@ daily bump job that checks each release's SHA256SUMS and runs `brew test` before
 committing). No root, no daemon, no kernel module. Details:
 [install guide](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md).
 
+**NVIDIA: `nvidia-smi` is not required**, and neither is the CUDA toolkit. gpuviewer reads
+NVML, the library that ships inside every NVIDIA driver (`libnvidia-ml.so.1` on Linux,
+`nvml.dll` on Windows), and loads it at run time; AMD and Intel need nothing extra.
+
 **Try it without a GPU:**
 
 ```sh
@@ -233,6 +237,13 @@ wrong, the report is useful.
 - [NDJSON stream spec](https://github.com/singhpratech/gpuviewer/blob/main/docs/spec/ndjson-v1.md)
 - [Install guide](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md)
 - [Research and decision records](https://github.com/singhpratech/gpuviewer/tree/main/docs/research)
+
+## Credits
+
+gpuviewer stands on open-source work: iced, ratatui, rusqlite and SQLite, nvml-wrapper,
+windows-rs, objc2, ksni, tray-icon, the Fira fonts and more. `gpuviewer about` (or the
+window's **About** box, F1) lists every project with its license and home, and each
+release archive carries `THIRD-PARTY-NOTICES.txt` with their full license texts.
 
 ## License
 

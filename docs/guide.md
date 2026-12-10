@@ -27,6 +27,8 @@ gpuviewer export --since 2h oom.gpvr # shareable incident slice
 gpuviewer export --since 01:00 --until 03:00 night.gpvr   # just the incident
 gpuviewer view oom.gpvr              # replays anywhere — no GPU required
 gpuviewer doctor                     # what this build can see here — paste into bug reports
+gpuviewer doctor --capture ~/gpv-cap # Linux AMD/Intel: copy the sysfs/fdinfo files read, for a fixture
+gpuviewer about                      # version, license, credits for every open-source project used
 gpuviewer --once                     # nvidia-smi-style plain-text snapshot (records nothing)
 gpuviewer config                     # where config.toml lives and each key's effective value
 gpuviewer-tray                       # keep recording in the background, from the system tray
@@ -41,6 +43,12 @@ on the calendar). The default window is 24h. Subcommands must be the first argum
 No GPU? `--mock` (also the automatic fallback) runs everything on simulated GPUs. Mock
 data is always labeled "(mock data)" and records to a separate database, never your real
 history.
+
+**What you need:** nothing beyond your GPU driver. On NVIDIA, gpuviewer reads NVML — the
+library inside the driver itself (`libnvidia-ml.so.1` / `nvml.dll`), loaded at run time —
+so `nvidia-smi` and the CUDA toolkit are **not** required. AMD and Intel are read from the
+kernel's sysfs and fdinfo files. `gpuviewer about` lists every open-source project
+gpuviewer is built on, with its license (the same list as the window's About box).
 
 ## Three views on one recording
 
@@ -113,21 +121,42 @@ and its history behind it.
 Process rows carry the command line (`python train.py --config big.yaml`), so three
 `python` processes are told apart. Values matching a documented set of secret patterns are
 redacted at capture, including programs that rewrite their whole command line into argv0
-(setproctitle): flags and `KEY=value` names containing token/secret/pass/pwd/key/auth/
-credential/private/bearer/cookie/session/signature/cert/jwt or a `sig`/`pw`/`pat`/`sas`/
-`otp`/`pin` segment (`--hf-token=…`, `--password …`, `GITHUB_PAT=…`), URL userinfo,
-webhook paths and secret query parameters, `Authorization: Bearer …`-style header words,
-the attached/positional password forms of mysql-family `-p`, `sshpass -p`,
-`redis-cli -a`, `smbclient -U user%pw`, `curl -u`/`-U`/`--user`/`--proxy-user` (also
-`--user=…`), `wget --password`, `openssl -k`/`-K` (and `-pass`/`-passin pass:…` via the
-`pass` name rule), and `-p` of `docker`/`podman`/`nerdctl`/`buildah`/`skopeo`/`helm` —
-under `login` only, since elsewhere `-p` publishes a port; and bare vendor tokens anywhere
-in a word, prefix kept (`hf_***`): `hf_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
-`github_pat_`, `sk-`/`sk-ant-`/`sk-proj-`, `glpat-` (each followed by ≥20 token
-characters, so `sk-learn` stays), `xoxb-`/`xoxa-`/`xoxp-`/`xapp-` (≥10), and `AKIA` +
-exactly 16 upper-case letters/digits. It is pattern
-matching, not a guarantee: a secret in an unrecognized shape passes through, which is why
-a `.gpvr` omits command lines unless you ask for them.
+(setproctitle). The full list (`crates/core/src/proc_meta.rs`; a test fails if a pattern
+there is missing here):
+
+- **Secret-named flags and variables.** The value of a flag or `KEY=value` whose name
+  contains token/secret/pass/pwd/key/auth/credential/private/bearer/cookie/session/
+  signature/cert/jwt, or has a `sig`/`pw`/`pat`/`sas`/`otp`/`pin` segment
+  (`--hf-token=…`, `--password …`, `GITHUB_PAT=…`), including `Name: value` header words.
+- **Secret-named positional words.** The word after `token`, `secret`, `password`,
+  `apikey`, `key` and similar names (`aws configure set aws_secret_access_key X`,
+  `gh secret set TOKEN X`).
+- **Auth headers and URLs.** The word after an auth scheme (`Bearer`, `Basic`, `Token`,
+  `Digest`, `ApiKey`), URL userinfo (`https://user:pw@host`), secret query parameters,
+  and the whole path of a webhook URL on `hooks.slack.com`, `discord.com`,
+  `discordapp.com`, `canary.discord.com`, `ptb.discord.com`, `outlook.office.com`,
+  `webhook.office.com`, `hooks.zapier.com`, `maker.ifttt.com` or `api.telegram.org`.
+- **Tool password flags.** `-p` of `mysql`, `mysqldump`, `mysqladmin`, `mysqlimport`,
+  `mysqlshow`, `mariadb`, `mariadb-dump` and `sshpass` (attached too: `-pHUNTER2`);
+  `-a` of `redis-cli`/`valkey-cli`; `-U user%pw` of `smbclient`; `curl -u`/`-U`/`--user`/
+  `--proxy-user` (attached and `--user=…` too); `wget --password`; `openssl -k`/`-K`
+  (`-pass`/`-passin pass:…` fall under the name rule).
+- **Login commands.** `-p` of `docker`, `podman`, `nerdctl`, `buildah`, `skopeo`, `helm`
+  and `az`, under `login` only (elsewhere `-p` publishes a port); every positional word
+  after `login` for `wandb`, `huggingface-cli`, `hf` and `replicate` (`wandb login KEY`);
+  and a 40-hex-digit Weights & Biases key after a word naming wandb (`--wandb KEY`; a bare
+  40-hex word is usually a git commit and stays).
+- **Bare vendor tokens anywhere in a word**, prefix kept (`hf_***`), each only when
+  followed by enough token characters that ordinary words stay readable (`sk-learn`,
+  `hf_hub`): Hugging Face `hf_`; GitHub `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
+  `github_pat_`; OpenAI/Anthropic `sk-`, `sk-proj-`, `sk-ant-`; Stripe `sk_live_`,
+  `sk_test_`, `rk_live_`, `rk_test_`; GitLab `glpat-`; Groq `gsk_`; npm `npm_`; PyPI
+  `pypi-`; Replicate `r8_`; Google `AIza`; Slack `xoxb-`, `xoxa-`, `xoxp-`, `xapp-`,
+  `xoxe-`, `xoxs-`; AWS `AKIA` + exactly 16 upper-case letters/digits; and bare JWTs
+  (`eyJ….….…` → `eyJ***`).
+
+It is pattern matching, not a guarantee: a secret in an unrecognized shape passes
+through, which is why a `.gpvr` omits command lines unless you ask for them.
 
 <p align="center">
   <img src="assets/process.svg" width="880" alt="gpuviewer process detail popup in replay: the command line, first recorded time and seen-for span, VRAM and util peaks with sparklines, and device energy while it ran" />
@@ -233,9 +262,10 @@ replay and overview, and Ctrl+1–4 switch screens (`?` lists them all). The mai
 zooms with the wheel (at the cursor) or `+`/`-`, drag selects a span, shift- or
 middle-drag pans, and a double-click or Ctrl+0 resets; a window older than this session
 reads the recording's rollups. A process row's right-click menu (or **Actions…**, or `K`)
-ends a process after a confirm — SIGTERM or SIGKILL on Linux and macOS,
-TerminateProcess on Windows (it has no polite signal, and the confirm says so) — refused
-for a simulated, exited, recycled or foreign process. The confirm states exactly which
+ends a process after a confirm — **Interrupt (SIGINT)**, what Ctrl-C sends, so a Python
+job raises `KeyboardInterrupt` and can checkpoint; **SIGTERM**; or **SIGKILL** on Linux
+and macOS, TerminateProcess for every choice on Windows (it has no polite signal, and the
+confirm says so) — refused for a simulated (`--mock`), exited, recycled or foreign process. The confirm states exactly which
 guards that row gets: the start-time check only when the row knew its start time.
 Below the chart, a details row carries the vendor readings (clocks, PCIe traffic, BAR1,
 GTT, ECC, media engines, RC6 …) for the selected GPU — each "—" says why on hover — and in
@@ -388,7 +418,7 @@ instead of quitting.
 | `S` | sort: mem · util · cpu · host mem · enc · dec · pid · user · name · runtime · gpu |
 | `R` | reverse the sort direction (unknown values stay last) |
 | `T` | process tree by parent pid (live) |
-| `K` | end the selected live process — confirm with `y` (SIGTERM) or `K` (SIGKILL); only your own processes, and refused if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
+| `K` | end the selected live process — confirm with `i` (SIGINT, what Ctrl-C sends: Python raises `KeyboardInterrupt`), `y` (SIGTERM) or `K` (SIGKILL); any other key cancels. Only your own processes; refused for a simulated `--mock` row (its pid is invented) and if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
 | `/` | filter (name, command line, user, container, pid); `Enter` keeps it, `Esc` clears it |
 | `Space` | process detail; `Enter` there rewinds to its first sighting, `Esc` closes |
 | `x` | show/hide recently exited processes (live) |

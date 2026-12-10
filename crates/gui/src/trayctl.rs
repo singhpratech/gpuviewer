@@ -5,7 +5,6 @@
 //! lock for an instant: held means a tray runs. The path rule, the pid note and the
 //! exit code are the shared contract in `gpuviewer_ipc` — one copy for both programs.
 
-use std::fs::TryLockError;
 use std::path::Path;
 
 pub use gpuviewer_ipc::{default_tray_lock_path as default_lock_path, launch_log_path, pid_path};
@@ -15,46 +14,8 @@ pub use gpuviewer_ipc::{default_tray_lock_path as default_lock_path, launch_log_
 /// running".
 pub const TRAY_ALREADY_RUNNING_EXIT: i32 = gpuviewer_ipc::ALREADY_RUNNING_EXIT as i32;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TrayState {
-    NotRunning,
-    /// A tray holds the lock; `pid` from its note when readable.
-    Running {
-        pid: Option<u32>,
-    },
-    /// The lock could not be probed (permissions, I/O): unknown, never "not running".
-    Unknown(String),
-}
-
-/// Probe the tray's instance lock without creating anything.
-pub fn probe(lock: &Path) -> TrayState {
-    // Read-only and never created; O_NOFOLLOW and owner-checked on Unix — a file another
-    // user planted is "unknown", never "a tray of ours".
-    let file = match gpuviewer_ipc::open_private_file(lock, gpuviewer_ipc::Access::Read) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TrayState::NotRunning,
-        Err(e) => return TrayState::Unknown(format!("{}: {e}", lock.display())),
-    };
-    match file.try_lock() {
-        // Free: no tray. The lock drops with `file` at once.
-        Ok(()) => TrayState::NotRunning,
-        Err(TryLockError::WouldBlock) => TrayState::Running {
-            pid: read_pid(&pid_path(lock)),
-        },
-        Err(TryLockError::Error(e)) => TrayState::Unknown(format!("{}: {e}", lock.display())),
-    }
-}
-
-fn read_pid(p: &Path) -> Option<u32> {
-    use std::io::Read;
-    let mut s = String::new();
-    gpuviewer_ipc::open_private_file(p, gpuviewer_ipc::Access::Read)
-        .ok()?
-        .take(64)
-        .read_to_string(&mut s)
-        .ok()?;
-    s.trim().parse().ok().filter(|&p| p > 1)
-}
+/// Whether a tray runs, and the probe: shared with `gpuviewer doctor` (one copy, in ipc).
+pub use gpuviewer_ipc::{probe_tray as probe, TrayState};
 
 /// The pid-reuse rule for the tray's pid note: the tray writes the note right after it
 /// takes its lock, so the process behind the pid must have STARTED before the note was

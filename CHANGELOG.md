@@ -30,6 +30,25 @@ tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over on
   0.3.0 also **host memory** (RSS), **parent pid**, and per-process **video encoder/decoder**
   share (NVIDIA on Linux).
 - `doctor --json`; every absent metric in `doctor` now carries its reason.
+- **Ending a process offers SIGINT** (`i` in the TUI confirm, "Interrupt (SIGINT)…" in the
+  GUI) beside SIGTERM and SIGKILL — what Ctrl-C sends, so a Python job raises
+  `KeyboardInterrupt` and can checkpoint. Same guards as the other two.
+- `doctor` reports the OS release (macOS from its version plist; Windows build from the
+  registry; Linux distribution from `/etc/os-release` and the glibc version), a
+  **desktop** section (session type, whether a StatusNotifierItem host is on the session
+  bus, the tray's lock/pid and the recording-lock holder, the GUI and tray versions next
+  to it), and the AMD `gpu_metrics` table revision each device exposes, or
+  "unsupported vX.Y".
+- `doctor --capture <dir>`: copies the sysfs/hwmon/`gpu_metrics` and DRM fdinfo files the
+  AMD/Intel backends read, pids renumbered and nothing user-identifying kept, so a
+  hardware report can become a test fixture. The first real capture (an i915 iGPU) is
+  committed beside the synthetic trees.
+- `gpuviewer about`: version, author, license, and credit to every open-source project
+  gpuviewer is built on (the same list as the GUI's About box). Release archives carry
+  `THIRD-PARTY-NOTICES.txt` and the bundled fonts' `OFL.txt`.
+- The stall-then-exit narration: a stall that ends in the job's exit is narrated once,
+  as likely; an exit after a signal sent from gpuviewer says so.
+- NVIDIA boards without a fan record the observed cause (`no_fan`) instead of a bare "—".
 - NDJSON: frame `cadence_ms` (the sleep actually taken — backoff is visible to
   consumers); process `ppid`/`host_mem_bytes`/`enc_pct`/`dec_pct`; the `report` object.
   The JSON Schema is now validated against the live stream by the contract suite.
@@ -43,17 +62,40 @@ tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over on
   holding VRAM is not a stalled job).
 - Command-line redaction widened to a documented pattern set (see the guide).
 - History writes moved to a dedicated writer thread.
+- **`report` numbers changed**: utilization is now weighted by each bucket's frame count
+  (a session's 1-frame partial bucket no longer counts as much as a full one) and memory is the
+  window's **peak**, not its mean — `report --json` prints different numbers for the
+  same recording than 0.2 did.
+- amdgpu/i915/xe report the in-tree driver version (the kernel release) instead of "—".
+- Temperatures are labelled by each source's own sensor (NVIDIA core, AMD edge, Intel package).
+- A throttle end never claims "recovered" off an idle clock.
+- Vendors with no device here stay silent at launch (`doctor` still lists them).
 
 ### Fixed
 - A hostile or corrupted `.gpvr`/history file can no longer crash `view` or surface
   fabricated numbers: out-of-range cells read as unknown (seeded mutation suite).
 - `--on-event` on Windows: event text is stripped of `cmd.exe` metacharacters, so a crafted
   process name cannot inject through `%GPV_EVENT_*%`; the event JSON is also on stdin.
+- `K` on a simulated (`--mock`) process is refused: its pid is invented, and a real
+  signal could have landed on an unrelated process with that number.
+- `view`/`report`/`export`/`doctor` refuse a FIFO, socket or device path instead of
+  blocking on it.
+- `--once` aligns its user column; the TUI info panel's labels no longer collide.
 
 ### Security
 - History databases, locks, pid notes and logs are owner-only (`0600`) in `0700`
   directories; lock files refuse symlinks and foreign owners. The tray↔GUI endpoint checks
   the peer's uid (Unix) / the pipe owner's SID (Windows). See `SECURITY.md`.
+- `report`, `doctor` and `--once` strip terminal control sequences and bidi overrides from
+  recorded strings (process names, command lines), so a hostile process name cannot
+  rewrite your terminal.
+- Command-line redaction also covers `az login -p`, positional login tokens of `wandb`,
+  `huggingface-cli`/`hf` and `replicate`, Stripe `sk_live_`/`rk_live_`, Groq `gsk_`,
+  `npm_`, `pypi-`, Replicate `r8_`, Google `AIza`, Slack `xoxe-`/`xoxs-`, bare JWTs and
+  40-hex Weights & Biases keys (full list in the guide).
+- The GUI's "quit the tray" goes through the same guarded signal path as ending a process,
+  with a pid-note age check — never a bare `kill`; the tray's macOS launch script is
+  private and uniquely named.
 
 ## 0.2.2 — 2026-11-08
 ### Fixed

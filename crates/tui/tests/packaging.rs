@@ -743,3 +743,40 @@ fn hardware_report_form_asks_about_every_binary() {
     assert!(t.contains("gpuviewer-gui") && t.contains("gpuviewer-tray"));
     assert!(t.contains(r#"labels: ["hardware-report"]"#));
 }
+
+/// Grading cycle 2: a report could not become a fixture (no capture asked for), and the
+/// tray question never asked whether recording continued after the window closed — the
+/// tray's core promise.
+#[test]
+fn hardware_report_form_asks_for_a_capture_and_the_tray_promise() {
+    let t = read(".github/ISSUE_TEMPLATE/hardware-report.yml");
+    assert!(t.contains("id: capture"));
+    assert!(t.contains("gpuviewer doctor --capture"));
+    assert!(t.contains("recording continued after closing the window"));
+    assert!(t.contains("recording did NOT continue after closing the window"));
+    // The doctor section it points at exists.
+    let doctor = read("crates/tui/src/doctor.rs");
+    assert!(doctor.contains("\\ndesktop") && doctor.contains("interface_notes"));
+}
+
+/// Owner request (2026-12-09): the docs must say plainly that nvidia-smi is NOT required
+/// (NVML ships inside every NVIDIA driver), and point at the credits.
+#[test]
+fn docs_say_nvidia_smi_is_not_required_and_point_at_the_credits() {
+    for f in ["README.md", "docs/guide.md", "docs/packaging/installing.md"] {
+        let t = read(f);
+        let l = t.to_ascii_lowercase();
+        assert!(
+            l.contains("`nvidia-smi` is not required")
+                || l.contains("`nvidia-smi` and the cuda toolkit are **not** required"),
+            "{f} must say nvidia-smi is not required"
+        );
+        assert!(
+            t.contains("libnvidia-ml.so.1"),
+            "{f} names the library that is"
+        );
+    }
+    let readme = read("README.md");
+    assert!(readme.contains("## Credits") && readme.contains("`gpuviewer about`"));
+    assert!(readme.contains("THIRD-PARTY-NOTICES.txt"));
+}

@@ -545,3 +545,67 @@ pub(super) fn residency_delta(prev: &ResidencyAcc, cur: &ResidencyAcc) -> Option
 pub fn decode_gpu_metrics_throttle_delta(prev: &[u8], cur: &[u8]) -> Option<ThrottleReasons> {
     residency_delta(&residency_snapshot(prev)?, &residency_snapshot(cur)?)
 }
+
+/// What a device's `gpu_metrics` node is, in one line for `gpuviewer doctor`: the
+/// `(format, content)` revision its header declares and what this build does with it —
+/// the first thing an AMD hardware report has to establish, because every decoder above
+/// is per revision. `None` = the node is absent or unreadable.
+///
+/// Never guesses: a header too short to read says so; a known revision whose declared
+/// size differs from the struct this build knows is reported as such (and decodes
+/// nothing — the size gate above); an unknown revision is "unsupported vX.Y".
+pub fn gpu_metrics_revision(blob: Option<&[u8]>) -> String {
+    let Some(buf) = blob else {
+        return "absent — this kernel/ASIC exposes no gpu_metrics node (throttle \
+                unobservable)"
+            .into();
+    };
+    if buf.len() < HEADER_LEN {
+        return format!(
+            "unreadable — {} byte(s), shorter than the 4-byte header",
+            buf.len()
+        );
+    }
+    let size = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+    let (format, content) = (buf[2], buf[3]);
+    let rev = format!("v{format}.{content}");
+    if size < HEADER_LEN || buf.len() < size {
+        return format!(
+            "{rev} with an implausible header (declares {size} bytes, node holds {}) — \
+             not decoded",
+            buf.len()
+        );
+    }
+    if matches!((format, content), (1, 7) | (1, 8)) {
+        return if residency_snapshot(buf).is_some() {
+            format!("{rev}, {size} bytes — throttle from residency deltas between reads")
+        } else {
+            format!("{rev}, {size} bytes — residency block unreadable, throttle not decoded")
+        };
+    }
+    if (format, content) == (3, 0) {
+        return format!(
+            "{rev}, {size} bytes — recognised; accumulator-only revision, throttle not \
+             decoded per sample"
+        );
+    }
+    match throttle_layout(format, content) {
+        Some(l) if l.size == size => {
+            let media = if decode_gpu_metrics_media(buf).is_some() {
+                ", media busy"
+            } else {
+                ""
+            };
+            format!("{rev}, {size} bytes — decoded (throttle{media})")
+        }
+        Some(l) => format!(
+            "{rev} declares {size} bytes, this build knows {} — not decoded (please attach \
+             `gpuviewer doctor --capture`)",
+            l.size
+        ),
+        None => format!(
+            "unsupported {rev} ({size} bytes) — throttle unobservable here (please attach \
+             `gpuviewer doctor --capture`)"
+        ),
+    }
+}

@@ -21,6 +21,8 @@
 mod app;
 #[cfg(test)]
 mod bench;
+#[cfg(target_os = "linux")]
+mod capture;
 mod collector;
 mod config;
 mod doctor;
@@ -97,6 +99,12 @@ fn main() -> Result<()> {
         Some("config") => {
             let _ = raw.next();
             return run_config(raw);
+        }
+        Some("about") => {
+            // Version, author, license and every open-source project gpuviewer is built
+            // on — the same table as the window's About box (gpuviewer_ipc::about).
+            emit(&gpuviewer_ipc::about::about_text(env!("CARGO_PKG_VERSION")));
+            return Ok(());
         }
         _ => {}
     }

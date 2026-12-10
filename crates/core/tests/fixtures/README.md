@@ -1,9 +1,20 @@
 # Test fixture trees
 
 **These trees are SYNTHETIC** — hand-written for deterministic tests, not captured from
-real hardware. The values are realistic but invented. Per the testing strategy in
-CLAUDE.md, they should be replaced/augmented with trees captured from real machines, with
-new captures taken per kernel/driver release.
+real hardware — with ONE exception named below. The values are realistic but invented.
+Per the testing strategy in CLAUDE.md, they should be replaced/augmented with trees
+captured from real machines, with new captures taken per kernel/driver release.
+
+**Captured from real hardware** (`gpuviewer doctor --capture <dir>` — the copy of every
+file the AMD/Intel backends read, pids renumbered from 1000, its `MANIFEST.txt` committed
+beside it; a hardware report's tarball becomes a tree here unchanged):
+
+- `intel-i915-rpl-p-captured-kernel7.0/` — REAL. Raptor Lake-P Iris Xe iGPU
+  (`8086:a7a0`, i915) on Linux 7.0.0-42-generic, captured 2026-12-09 on the owner's
+  verified RTX 4090 Laptop + i915 machine (the NVIDIA card was skipped by vendor — NVML
+  has no file tree). Idle moment: `gt_act_freq_mhz` 0 (GT in RC6), RP0 1500 MHz, every
+  `throttle_reason_*` 0, no hwmon, no DRM client of this user on the iGPU (empty
+  `proc/`). `intel_fixtures::captured_i915_igpu_reads_as_the_real_machine_did`.
 
 - `amd-rx7900xtx-kernel6.8/` — models a Radeon RX 7900 XTX (Navi 31, `1002:744c` rev
   `c8`) on the in-tree amdgpu driver around kernel 6.8: full sysfs device metrics, hwmon
