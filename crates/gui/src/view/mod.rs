@@ -202,7 +202,7 @@ fn about_box(app: &App) -> El<'_> {
         .spacing(16)
         .align_y(Alignment::Center),
         row![
-            t("Made by", 13.0, pal.text),
+            t("Created by", 13.0, pal.text),
             link(about::AUTHOR, about::AUTHOR_URL),
             t(format!("· license {}", about::LICENSE), 13.0, pal.text),
         ]

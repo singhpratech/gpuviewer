@@ -183,7 +183,7 @@ pub const NVML_NOTE: &str = "NVIDIA readings come from NVML, the library inside 
 /// The plain-text About + credits (`gpuviewer about`, the tray), for `version`.
 pub fn about_text(version: &str) -> String {
     let mut s = format!(
-        "gpuviewer {version} — {}\n\nMade by {AUTHOR} ({AUTHOR_URL}) · license {LICENSE}\n{REPO_URL}\n{SITE_URL}\n\
+        "gpuviewer {version} — {}\n\nCreated by {AUTHOR} ({AUTHOR_URL}) · license {LICENSE}\n{REPO_URL}\n{SITE_URL}\n\
          Report how it runs on your hardware: {HARDWARE_REPORT_URL}\n\n{NVML_NOTE}\n\n\
          Built on these open-source projects — thank you:\n",
         crate::TAGLINE
