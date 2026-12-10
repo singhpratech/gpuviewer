@@ -383,7 +383,7 @@ jobs:
         name: GUI window mapped + tray on D-Bus (Xvfb, dbus-run-session)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb xdotool x11-utils dbus
+          sudo apt-get install -y -qq xvfb xdotool x11-utils dbus libxkbcommon-x11-0
           tools/smoke-launch.sh target/debug
       - if: runner.os != 'Linux'
         name: GUI and tray prove a window, an icon and a stop mark on the native desktop

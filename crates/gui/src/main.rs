@@ -108,7 +108,8 @@ fn main() {
     // and report it as the clear error it is; any other panic keeps its normal course.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if !is_event_loop_failure(&panic_text(info.payload())) {
+        let text = panic_text(info.payload());
+        if !is_event_loop_failure(&text) && missing_library(&text).is_none() {
             default_hook(info);
         }
     }));
@@ -141,6 +142,9 @@ fn main() {
         }
         Err(payload) => {
             let text = panic_text(payload.as_ref());
+            if let Some(lib) = missing_library(&text) {
+                no_window(&missing_library_help(&lib));
+            }
             if is_event_loop_failure(&text) {
                 let detail = text
                     .trim_start_matches("Create event loop")
@@ -191,6 +195,40 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
         .cloned()
         .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
         .unwrap_or_default()
+}
+
+/// A system library the windowing stack loads at run time is absent: winit's dlopen
+/// loaders (xkbcommon-dl and friends) panic with "Library <name> could not be loaded."
+/// Returns the library's file name.
+fn missing_library(panic: &str) -> Option<String> {
+    let rest = panic.strip_prefix("Library ")?;
+    let (name, tail) = rest.split_once(' ')?;
+    tail.starts_with("could not be loaded")
+        .then(|| name.to_string())
+}
+
+/// What to install for a missing windowing library, per distro family.
+fn missing_library_help(lib: &str) -> String {
+    let (deb, rpm, arch) = if lib.starts_with("libxkbcommon-x11") {
+        ("libxkbcommon-x11-0", "libxkbcommon-x11", "libxkbcommon-x11")
+    } else if lib.starts_with("libxkbcommon") {
+        ("libxkbcommon0", "libxkbcommon", "libxkbcommon")
+    } else if lib.starts_with("libwayland") {
+        ("libwayland-client0", "libwayland-client", "wayland")
+    } else if lib.starts_with("libX") || lib.starts_with("libx") {
+        (
+            "libx11-xcb1 libxcursor1 libxi6",
+            "libX11-xcb libXcursor libXi",
+            "libx11 libxcursor libxi",
+        )
+    } else {
+        return format!("the system library {lib} is not installed");
+    };
+    format!(
+        "the system library {lib} is not installed. Install it with: \
+         sudo apt install {deb}   (Debian/Ubuntu) · sudo dnf install {rpm}   (Fedora) · \
+         sudo pacman -S {arch}   (Arch)"
+    )
 }
 
 /// iced_winit's `expect("Create event loop")`: the display could not be opened.
@@ -329,5 +367,15 @@ mod main_tests {
             "Create event loop: Os(OsError { error: Misc(\"neither WAYLAND_DISPLAY nor DISPLAY\") })"
         ));
         assert!(!super::is_event_loop_failure("index out of bounds"));
+        // A missing dlopen'd windowing library is a clear install hint, never a panic.
+        assert_eq!(
+            super::missing_library("Library libxkbcommon-x11.so could not be loaded.").as_deref(),
+            Some("libxkbcommon-x11.so")
+        );
+        assert_eq!(super::missing_library("index out of bounds"), None);
+        assert_eq!(super::missing_library("Library"), None);
+        let help = super::missing_library_help("libxkbcommon-x11.so");
+        assert!(help.contains("apt install libxkbcommon-x11-0"), "{help}");
+        assert!(help.contains("dnf install libxkbcommon-x11"), "{help}");
     }
 }
