@@ -46,17 +46,30 @@ impl App {
             return Some(KeyOutcome::Continue);
         }
         if self.procs.filter_editing {
+            let fresh = std::mem::replace(&mut self.procs.filter_fresh, false);
             match code {
                 KeyCode::Esc => {
                     self.procs.filter.clear();
                     self.procs.filter_editing = false;
                 }
-                KeyCode::Enter => self.procs.filter_editing = false,
+                KeyCode::Enter => {
+                    self.procs.filter_editing = false;
+                    self.select_first_match();
+                }
+                // The re-opened needle is "selected": Backspace deletes all of it.
+                KeyCode::Backspace if fresh => self.procs.filter.clear(),
                 KeyCode::Backspace => {
                     self.procs.filter.pop();
                 }
-                KeyCode::Char(c) => self.procs.filter.push(c),
-                _ => {}
+                // →/End deselect: keep the old needle and type after it.
+                KeyCode::Right | KeyCode::End => {}
+                KeyCode::Char(c) => {
+                    if fresh {
+                        self.procs.filter.clear();
+                    }
+                    self.procs.filter.push(c);
+                }
+                _ => self.procs.filter_fresh = fresh,
             }
             return Some(KeyOutcome::Continue);
         }
@@ -68,10 +81,14 @@ impl App {
             KeyCode::Char('K') if self.mode == Mode::Live => self.open_signal_confirm(),
             KeyCode::Char('m') if self.mode == Mode::Live => self.toggle_mark(),
             KeyCode::Char('T') if self.mode != Mode::Replay => self.procs.tree = !self.procs.tree,
-            KeyCode::Char('/') => self.procs.filter_editing = true,
+            KeyCode::Char('/') => {
+                self.procs.filter_editing = true;
+                self.procs.filter_fresh = !self.procs.filter.is_empty();
+            }
             KeyCode::Char(' ') => self.open_proc_popup(),
             KeyCode::Char('x') => self.procs.show_exited = !self.procs.show_exited,
             KeyCode::Char('u') => self.procs.all_gpus = !self.procs.all_gpus,
+            KeyCode::Char('z') => self.procs.maximized = !self.procs.maximized,
             KeyCode::Esc if !self.procs.filter.is_empty() => self.procs.filter.clear(),
             // Marks are cleared before Esc may quit or leave the view (like the filter).
             KeyCode::Esc if !self.procs.marks.is_empty() && self.mode == Mode::Live => {
@@ -275,6 +292,16 @@ impl App {
             Some(p) => p.saturating_add_signed(delta).min(n - 1),
         };
         self.procs.selected = rows.get(i).map(|r| r.key);
+    }
+
+    /// After a filter is applied: when the selection is not among the matching rows,
+    /// select the first match — filtering down to one process and pressing `K` or Space
+    /// must act on that process, not answer "select a process first".
+    pub(super) fn select_first_match(&mut self) {
+        let rows = self.proc_rows();
+        if rows.position(self.procs.selected).is_none() {
+            self.procs.selected = rows.get(0).map(|r| r.key);
+        }
     }
 
     /// Space: open the detail popup on the selected row (the top row when nothing is

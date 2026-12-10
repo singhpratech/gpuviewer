@@ -82,8 +82,12 @@ and its history behind it.
   parent (by `ppid`, live), `/` filters by name, command line, user, container or pid, `u`
   merges every GPU's processes into one list. Columns join as the pane widens: `host mem`
   (the process's CPU-side resident memory — never GPU memory) wherever `/proc` is
-  readable, and `enc`/`dec` (per-process video engine share) on NVIDIA under Linux, the
-  one source that attributes them per process. Processes that left
+  readable, and `enc`/`dec` (per-process video engine share, always as a pair) and
+  `mem bw` (the process's share of memory BANDWIDTH — NVML's `memUtil`, nvitop's %GMBW —
+  never memory used) on NVIDIA under Linux, the one source that attributes them per
+  process. The pane widens to fit its default columns on a wide terminal; an enabled
+  column that still does not fit is counted in the title ("+2 cols hidden (z widens)"),
+  and `z` gives the table the charts' width too. Processes that left
   the GPU this session stay in a **left the GPU** section (`x` toggles it) with when
   they left, whether the process then exited or is still running (leaving the GPU is
   not exiting; the same process re-attaching moves back to the live list), how long
@@ -306,8 +310,14 @@ filter, `S` sorts by the next column and `R` reverses, `x` shows exited processe
 every GPU's processes, `f` cycles the event filter, `e` shows the selected event in full
 (kind, FACT or LIKELY, evidence), `i` the GPU's static facts, `p` holds the live chart
 where it is (and says so) until `p` again, `q` closes the window, `t`/`r`/`o` open the
-timeline, replay and overview, and Ctrl+1–4 switch screens. `?` lists them all, plus the
-TUI keys the window does not bind and why (`T` tree, `m` marks, `c`/`v` chart style).
+timeline, replay and overview (`r` in replay returns to live), and Ctrl+1–4 switch
+screens. In replay PgUp/PgDn (`A`/`D`) scrub 5 minutes and Home/End (`g`/`G`) jump to the
+oldest/newest recorded moment; on the timeline ←/→ (`a`/`d`) move a cursor, PgUp/PgDn ten
+steps, Home/End to the window edges, and Enter replays there. On a process record Enter
+rewinds to its first sighting and `e` shows its environment (your own running process,
+secrets redacted). `?` lists them all, plus the TUI keys the window does not bind and why
+(`T` tree, `m` marks, `c`/`v` chart style, `F2`/`C` column setup, `z` full-width table) —
+derived from the TUI's own key map, so a new TUI key without an answer fails a test.
 `gpuviewer-gui --about` opens on the About box. The main chart
 zooms with the wheel (at the cursor) or `+`/`-`, drag selects a span, shift- or
 middle-drag pans, and a double-click or Ctrl+0 resets; a window older than this session
@@ -408,7 +418,7 @@ failed start; `gpuviewer config` prints the effective values and where each came
 — only those two lines change; comments and every other key stay as they were. The
 name column always shows, one chart panel always stays on, and a column still appears
 only where it can carry data (`gpu` in the all-GPUs list, `user`/`runtime` live,
-`host_mem`/`enc`/`dec`/`gpu_sysmem` when the source reports them). `gpu_sysmem` is an
+`host_mem`/`enc`/`dec`/`mem_bw`/`gpu_sysmem` when the source reports them). `gpu_sysmem` is an
 integrated GPU's per-process memory in system RAM (Intel fdinfo `system0`, kernel 6.8+;
 xe `system` + `gtt`) — its own column, never counted as VRAM.
 
@@ -475,7 +485,8 @@ instead of quitting.
 | `T` | process tree by parent pid (live) |
 | `m` | mark / unmark the selected live process for one `K` (a `●` in the gutter; `Esc` clears the marks) |
 | `K` | end the selected (or every marked) live process — confirm with `i` (SIGINT, what Ctrl-C sends: Python raises `KeyboardInterrupt`), `y` (SIGTERM) or `K` (SIGKILL), or `m` for SIGHUP · SIGUSR1 · SIGUSR2 · SIGSTOP · SIGCONT; any other key cancels. Only your own processes; refused for a simulated `--mock` row (its pid is invented) and if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
-| `/` | filter (name, command line, user, container, pid); `Enter` keeps it, `Esc` clears it |
+| `/` | filter (name, command line, user, container, pid); `Enter` keeps it (and selects the first match when the selection was filtered away), `Esc` clears it. Re-opening `/` shows the old text selected: typing replaces it, `Backspace` clears it, `→` keeps it |
+| `z` | process table full width (the charts' column too) — every enabled column; `z` again restores |
 | `Space` | process detail; `Enter` there rewinds to its first sighting, `e` shows its environment (live, your own processes, redacted), `Esc` closes |
 | `x` | show/hide processes that left the GPU (live) |
 | `u` | all GPUs' processes in one list |
@@ -570,8 +581,9 @@ each with the number of rows dropped. On shutdown the writer is drained before t
 | macOS | `~/Library/Application Support/gpuviewer` |
 | Windows | `%LOCALAPPDATA%\gpuviewer` |
 
-`--db` overrides it, `--no-persist` disables recording (which the replay view and `report`
-need). `--mock` records to `history-mock.db` and `demo` to `history-demo.db` — your real
+`--db` overrides it, `--no-persist` disables recording for the session (replay and the
+timeline still read history already on disk, read-only — the default file, or `--db`).
+`--mock` records to `history-mock.db` and `demo` to `history-demo.db` — your real
 history is never polluted by simulations, and recording the wrong flavour into a database
 is refused before a single row lands. One recorder owns a database at a time (an exclusive
 lock on `<db>.lock`); a second gpuviewer opened by hand runs live-only and says so.

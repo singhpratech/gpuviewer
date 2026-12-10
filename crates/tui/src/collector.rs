@@ -59,6 +59,32 @@ pub struct Frame {
 
 /// The holder label of whoever holds the recording lock on `db` (its note, else plain
 /// "gpuviewer" — a holder that predates the note is still some gpuviewer).
+/// The recording a `--no-persist` session may replay: `explicit` (`--db`) else the
+/// default file for the session's flavor — only when it exists, opens read-only, and
+/// holds THIS session's kind of data. A mock session must never replay real history
+/// under its "(mock data)" label (nor the reverse), so the file's data-source stamp must
+/// match; an unstamped (pre-marker) file qualifies only as the default file, whose
+/// name encodes its flavor.
+pub fn existing_history(explicit: Option<&Path>, mock: bool) -> Option<PathBuf> {
+    let path = match explicit {
+        Some(p) => p.to_path_buf(),
+        None => SqliteStore::default_path(mock).ok()?,
+    };
+    if !path.is_file() {
+        return None;
+    }
+    let want = if mock {
+        DataSource::Mock
+    } else {
+        DataSource::Real
+    };
+    match SqliteStore::open_readonly(&path).ok()?.data_source() {
+        Ok(Some(s)) if s == want => Some(path),
+        Ok(None) if explicit.is_none() => Some(path),
+        _ => None,
+    }
+}
+
 pub fn recorder_label(db: &Path) -> String {
     gpuviewer_history::store::lock_holder(db).unwrap_or_else(|| "gpuviewer".into())
 }
@@ -209,6 +235,11 @@ pub struct EngineConfig {
     /// fresh, healthy file and would report no reset — silently starting history over.
     /// Set, it narrates the `history_reset` fact exactly as an engine-side reset does.
     pub preflight_reset: bool,
+    /// A session that does not record (`--no-persist`) still replays history already on
+    /// disk: `db_path` (else the default file for its flavor), read-only and lock-free,
+    /// when it exists and holds this session's kind of data ([`existing_history`]).
+    /// Off by default — only the interactive TUI has a replay to offer.
+    pub replay_existing: bool,
 }
 
 impl Default for EngineConfig {
@@ -221,6 +252,7 @@ impl Default for EngineConfig {
             on_event: None,
             replay_db_path: None,
             preflight_reset: false,
+            replay_existing: false,
         }
     }
 }
@@ -491,6 +523,11 @@ impl Engine {
                 recorded_by = Some(recorder_label(p));
             }
             db_path = config.replay_db_path;
+        }
+        // --no-persist records nothing, but history already on disk is still history:
+        // replay and the timeline read it read-only and lock-free, as a lock loser does.
+        if db_path.is_none() && !config.persist && config.replay_existing {
+            db_path = existing_history(config.db_path.as_deref(), mock_in_use);
         }
 
         let sink = config.on_event.map(EventSink::new);

@@ -299,6 +299,93 @@ pub extern "C" fn nvmlDeviceGetMigMode(
     NVML_ERROR_NOT_SUPPORTED
 }
 
+const NVML_ERROR_INSUFFICIENT_SIZE: c_uint = 7;
+/// The one process the stub reports.
+const STUB_PID: c_uint = 4242;
+
+/// `nvmlProcessInfo_t` (the _v3 list's element: pid, used memory, GI/CI ids).
+#[repr(C)]
+pub struct ProcessInfo {
+    pid: c_uint,
+    used_gpu_memory: u64,
+    gpu_instance_id: c_uint,
+    compute_instance_id: c_uint,
+}
+
+/// `nvmlProcessUtilizationSample_t`.
+#[repr(C)]
+pub struct ProcessUtilizationSample {
+    pid: c_uint,
+    time_stamp: u64,
+    sm_util: c_uint,
+    mem_util: c_uint,
+    enc_util: c_uint,
+    dec_util: c_uint,
+}
+
+/// One compute process, 512 MiB — the NVML count-then-fill protocol (a short buffer is
+/// INSUFFICIENT_SIZE with the needed count).
+///
+/// # Safety
+/// `count` must be valid; `infos` null or valid for `*count` elements.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetComputeRunningProcesses_v3(
+    _device: *mut c_void,
+    count: *mut c_uint,
+    infos: *mut ProcessInfo,
+) -> c_uint {
+    if count.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    if infos.is_null() || unsafe { *count } < 1 {
+        unsafe { *count = 1 };
+        return NVML_ERROR_INSUFFICIENT_SIZE;
+    }
+    unsafe {
+        *infos = ProcessInfo {
+            pid: STUB_PID,
+            used_gpu_memory: 512 << 20,
+            gpu_instance_id: u32::MAX,
+            compute_instance_id: u32::MAX,
+        };
+        *count = 1;
+    }
+    NVML_SUCCESS
+}
+
+/// One utilization sample for that process: SM 61%, MEMORY (bandwidth) 37%, encoder
+/// 4%, decoder 2% — four distinct values, so a field read from the wrong slot shows.
+///
+/// # Safety
+/// `count` must be valid; `samples` null or valid for `*count` elements.
+#[no_mangle]
+pub unsafe extern "C" fn nvmlDeviceGetProcessUtilization(
+    _device: *mut c_void,
+    samples: *mut ProcessUtilizationSample,
+    count: *mut c_uint,
+    _last_seen: u64,
+) -> c_uint {
+    if count.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    if samples.is_null() || unsafe { *count } < 1 {
+        unsafe { *count = 1 };
+        return NVML_ERROR_INSUFFICIENT_SIZE;
+    }
+    unsafe {
+        *samples = ProcessUtilizationSample {
+            pid: STUB_PID,
+            time_stamp: 1_000_000,
+            sm_util: 61,
+            mem_util: 37,
+            enc_util: 4,
+            dec_util: 2,
+        };
+        *count = 1;
+    }
+    NVML_SUCCESS
+}
+
 // Deliberately NOT exported (do not add without updating the loader test's
 // FailedToLoadSymbol assertions): nvmlDeviceGetTemperature, nvmlDeviceGetMemoryInfo_v2,
 // nvmlDeviceGetUtilizationRates, nvmlDeviceGetFanSpeedRPM, nvmlDeviceGetPciInfo_v3,

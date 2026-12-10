@@ -50,7 +50,7 @@ pub mod proc_meta;
 // Ending a user-chosen process behind identity/ownership guards (TUI `K`, GUI actions).
 // Every OS: the platform half is cfg-gated inside, an unsupported one says so.
 pub mod proc_signal;
-// The opt-in, same-user, redacted environment view (TUI process detail, `e`).
+// The opt-in, same-user, redacted environment view (TUI process detail `e`, GUI record `e`).
 pub mod proc_env;
 // The vendor readings both front ends show (info panel, GUI chips), formatted once.
 pub mod readings;

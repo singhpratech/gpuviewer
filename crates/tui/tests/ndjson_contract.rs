@@ -250,6 +250,7 @@ fn assert_frame_device(dev: &Value) {
             "host_mem_bytes",
             "enc_pct",
             "dec_pct",
+            "mem_bw_pct",
         ] {
             assert!(
                 p.get(key).is_some(),
@@ -406,7 +407,7 @@ fn v03_additive_fields_serialize_per_spec_and_old_lines_still_parse() {
     let v = serde_json::to_value(ProcessSample::default()).unwrap();
     assert!(v["user"].is_null() && v["start_ms"].is_null());
     // 0.3.0 additive process fields: present as keys, null when unknown — never 0.
-    for k in ["ppid", "host_mem_bytes", "enc_pct", "dec_pct"] {
+    for k in ["ppid", "host_mem_bytes", "enc_pct", "dec_pct", "mem_bw_pct"] {
         assert!(v.get(k).is_some_and(Value::is_null), "{k}: {v}");
     }
     let old: ProcessSample = serde_json::from_str(
@@ -414,8 +415,8 @@ fn v03_additive_fields_serialize_per_spec_and_old_lines_still_parse() {
     )
     .expect("a pre-0.3 process object still parses");
     assert_eq!(
-        (old.ppid, old.host_mem_bytes, old.enc_pct),
-        (None, None, None)
+        (old.ppid, old.host_mem_bytes, old.enc_pct, old.mem_bw_pct),
+        (None, None, None, None)
     );
 
     let h = HostSample {

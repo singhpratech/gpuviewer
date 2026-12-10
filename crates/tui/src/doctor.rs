@@ -422,7 +422,7 @@ fn process_columns(backend: &str, p: &[ProcessSample]) -> String {
     let n = p.len();
     let count = |f: fn(&ProcessSample) -> bool| p.iter().filter(|x| f(x)).count();
     let applies = |f: &str| gpuviewer_core::absence::proc_applies(backend, f);
-    let cols: [(&str, usize, bool); 11] = [
+    let cols: [(&str, usize, bool); 12] = [
         ("vram", count(|x| x.mem_bytes.is_some()), true),
         (
             "gpu mem (system RAM)",
@@ -438,6 +438,11 @@ fn process_columns(backend: &str, p: &[ProcessSample]) -> String {
         ("host mem", count(|x| x.host_mem_bytes.is_some()), true),
         ("enc", count(|x| x.enc_pct.is_some()), applies("enc_pct")),
         ("dec", count(|x| x.dec_pct.is_some()), applies("dec_pct")),
+        (
+            "mem bw",
+            count(|x| x.mem_bw_pct.is_some()),
+            applies("mem_bw_pct"),
+        ),
     ];
     cols.iter()
         .filter(|c| c.2)

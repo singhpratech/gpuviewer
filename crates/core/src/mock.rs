@@ -558,6 +558,8 @@ impl TrainSim {
                 host_mem_bytes: Some(14 * GIB + 200 * 1024 * 1024),
                 enc_pct: Some(0.0),
                 dec_pct: Some(0.0),
+                // The memory controller's share (NVML memUtil): busy while training.
+                mem_bw_pct: Some(if idle { 0.0 } else { 38.0 }),
                 gpu_sysmem_bytes: None,
                 absence: None,
             },
@@ -576,6 +578,7 @@ impl TrainSim {
                 host_mem_bytes: Some(180 * 1024 * 1024),
                 enc_pct: Some(0.0),
                 dec_pct: Some(0.0),
+                mem_bw_pct: Some(1.0),
                 gpu_sysmem_bytes: None,
                 absence: None,
             },
@@ -690,6 +693,7 @@ impl DesktopSim {
             host_mem_bytes: Some(420 * 1024 * 1024),
             enc_pct: None,
             dec_pct: None,
+            mem_bw_pct: None,
             gpu_sysmem_bytes: None,
             absence: None,
         }];
@@ -711,6 +715,7 @@ impl DesktopSim {
                 host_mem_bytes: Some(2 * GIB + 100 * 1024 * 1024),
                 enc_pct: None,
                 dec_pct: None,
+                mem_bw_pct: None,
                 gpu_sysmem_bytes: None,
                 absence: None,
             });
@@ -859,6 +864,7 @@ impl IntelSim {
             host_mem_bytes: Some(GIB + 800 * 1024 * 1024),
             enc_pct: None,
             dec_pct: None,
+            mem_bw_pct: None,
             gpu_sysmem_bytes: None,
             absence: None,
         }];
@@ -880,6 +886,7 @@ impl IntelSim {
                 host_mem_bytes: Some(240 * 1024 * 1024),
                 enc_pct: None,
                 dec_pct: None,
+                mem_bw_pct: None,
                 gpu_sysmem_bytes: None,
                 absence: None,
             });

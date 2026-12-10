@@ -78,6 +78,7 @@ pub(super) fn run_demo(args: DemoArgs) -> Result<()> {
         replay_db_path: None,
         // The demo file was just deleted and reseeded: nothing was reset behind the user.
         preflight_reset: false,
+        replay_existing: false,
     });
     let collector = Collector::start(engine, interval, true);
     let mut app = app::App::new(collector);

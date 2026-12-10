@@ -69,6 +69,7 @@ fn first_process_observation_does_not_flood_events() {
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        mem_bw_pct: None,
         gpu_sysmem_bytes: None,
         absence: None,
     }];
@@ -154,6 +155,7 @@ fn unobservable_process_list_narrates_no_exit() {
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        mem_bw_pct: None,
         gpu_sysmem_bytes: None,
         absence: None,
     }];
@@ -475,6 +477,7 @@ fn vram_pressure_holder_requires_known_size() {
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        mem_bw_pct: None,
         gpu_sysmem_bytes: None,
         absence: None,
     };
@@ -565,6 +568,7 @@ fn python_proc() -> ProcessSample {
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        mem_bw_pct: None,
         gpu_sysmem_bytes: None,
         absence: None,
     }
@@ -842,6 +846,7 @@ fn proc_with(
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        mem_bw_pct: None,
         gpu_sysmem_bytes: None,
         absence: None,
     }

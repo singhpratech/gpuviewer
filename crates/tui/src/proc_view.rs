@@ -135,6 +135,8 @@ pub struct ProcRow {
     /// Per-process video encoder / decoder share (NVML on Linux only).
     pub enc: Option<f32>,
     pub dec: Option<f32>,
+    /// Per-process memory-bandwidth share (NVML memUtil, Linux only) — not memory used.
+    pub mem_bw: Option<f32>,
     /// Tree view: nesting depth under another listed GPU process (0 = a root).
     pub depth: u16,
     /// `m` marked it for a multi-process `K` (live only).
@@ -164,6 +166,7 @@ impl ProcRow {
             sysmem: p.gpu_sysmem_bytes,
             enc: p.enc_pct,
             dec: p.dec_pct,
+            mem_bw: p.mem_bw_pct,
             depth: 0,
             marked: false,
         }
@@ -206,6 +209,7 @@ impl ProcRow {
             sysmem: None,
             enc: None,
             dec: None,
+            mem_bw: None,
             depth: 0,
             marked: false,
         }
@@ -387,6 +391,10 @@ pub struct ProcView {
     pub filter: String,
     /// The `/` input line is open and consuming keys.
     pub filter_editing: bool,
+    /// The input was re-opened over an existing needle, which reads as SELECTED: the
+    /// first typed character replaces it (Backspace clears it, →/End keep it and append)
+    /// — re-opening `/` and typing "Xorg" once produced the filter "glxXorg".
+    pub filter_fresh: bool,
     /// `x`: the recently-exited section (on by default; it renders only when non-empty).
     pub show_exited: bool,
     /// `u`: every GPU's processes in one list, with a GPU column.
@@ -399,6 +407,9 @@ pub struct ProcView {
     /// `m`: processes marked for one `K` over all of them (nvitop's tagging). Live
     /// processes only; Esc clears them.
     pub marks: Vec<Mark>,
+    /// `z`: the process table takes the charts' width too (nvtop/nvitop show every
+    /// column full-width; beside the charts some enabled columns cannot fit).
+    pub maximized: bool,
 }
 
 impl Default for ProcView {
@@ -408,12 +419,14 @@ impl Default for ProcView {
             selected: None,
             filter: String::new(),
             filter_editing: false,
+            filter_fresh: false,
             show_exited: true,
             all_gpus: false,
             popup: None,
             reverse: false,
             tree: false,
             marks: Vec::new(),
+            maximized: false,
         }
     }
 }
@@ -771,6 +784,7 @@ mod tests {
             sysmem: None,
             enc: None,
             dec: None,
+            mem_bw: None,
             depth: 0,
             marked: false,
         }

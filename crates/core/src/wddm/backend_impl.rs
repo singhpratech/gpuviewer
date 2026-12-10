@@ -241,6 +241,7 @@ impl GpuBackend for WddmBackend {
                     host_mem_bytes: None,
                     enc_pct: None,
                     dec_pct: None,
+                    mem_bw_pct: None,
                     gpu_sysmem_bytes: None,
                     absence: None,
                 }

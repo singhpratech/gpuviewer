@@ -741,7 +741,7 @@ fn config_subcommand_reports_path_and_effective_values() {
         "color = \"auto\"    # default — colors on",
         "no_backoff = false    # default",
         "pcie_throughput = false    # default",
-        "process_columns = \"pid,gpu,name,user,type,mem,gpu_sysmem,util,cpu,enc,dec,host_mem,runtime\"    # default",
+        "process_columns = \"pid,gpu,name,user,type,mem,gpu_sysmem,util,cpu,enc,dec,mem_bw,host_mem,runtime\"    # default",
         "chart_panels = \"util_vram,power_temp,clocks_fan,engines\"    # default",
     ] {
         assert!(stdout.contains(needle), "missing {needle:?}:\n{stdout}");

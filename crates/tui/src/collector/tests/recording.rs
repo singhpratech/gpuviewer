@@ -678,6 +678,74 @@ fn lock_loser_records_nothing_but_replay_reads_the_holders_file() {
     cleanup_db(&path);
 }
 
+/// Cycle-3 grading (row 7): `--no-persist` disabled replay and the timeline of history
+/// that ALREADY existed ("replay needs persistence"), while a lock loser replays the
+/// holder's file. A non-recording TUI session now reads the existing file read-only —
+/// writing nothing, not even a session mark — and only a file holding its own kind of
+/// data (a mock session never replays real history under "(mock data)"); a missing
+/// file stays missing (never created) and the `--json` default never opens one.
+#[test]
+fn no_persist_replays_existing_history_read_only_and_never_writes() {
+    let path = scratch_db();
+    let mock =
+        || -> Vec<Box<dyn GpuBackend>> { vec![Box::new(gpuviewer_core::mock::MockBackend::new())] };
+    let mut rec = Engine::with_backends(
+        mock(),
+        EngineConfig {
+            persist: true,
+            db_path: Some(path.clone()),
+            ..Default::default()
+        },
+    );
+    rec.tick();
+    drop(rec);
+    let marks = |p: &PathBuf| {
+        SqliteStore::open_readonly(p)
+            .unwrap()
+            .events_between(0, now_ms() + 60_000)
+            .unwrap()
+            .len()
+    };
+    let before = marks(&path);
+
+    let reader = |db: Option<PathBuf>, replay_existing: bool| {
+        Engine::with_backends(
+            mock(),
+            EngineConfig {
+                persist: false,
+                db_path: db,
+                replay_existing,
+                ..Default::default()
+            },
+        )
+    };
+    let mut r = reader(Some(path.clone()), true);
+    assert_eq!(r.db_path(), Some(path.clone()), "replay reads the file");
+    assert!(!r.is_recording());
+    r.tick();
+    drop(r);
+    assert_eq!(
+        marks(&path),
+        before,
+        "a --no-persist session writes nothing"
+    );
+
+    // `--json` (replay_existing off) never opens it.
+    assert_eq!(reader(Some(path.clone()), false).db_path(), None);
+
+    // A real-stamped file is not this mock session's history.
+    let real = scratch_db();
+    drop(SqliteStore::open_recording(&real, DataSource::Real).unwrap());
+    assert_eq!(reader(Some(real.clone()), true).db_path(), None);
+
+    // A missing file is not created.
+    let missing = scratch_db();
+    assert_eq!(reader(Some(missing.clone()), true).db_path(), None);
+    assert!(!missing.exists(), "a reader never creates a database");
+    cleanup_db(&path);
+    cleanup_db(&real);
+}
+
 /// The engine stamps a fresh --db with what the backends ACTUALLY are, not what the
 /// flags said: mock backends claim mock, real (non-mock) backends claim real.
 #[test]

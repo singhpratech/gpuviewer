@@ -1,26 +1,26 @@
-# style-digest: 7ab0971bca0dd63d
+# style-digest: 1ac66f9a0cbb8886
   0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
-┌ ▸ info — REPLAY: static facts + recorded (i close) ───────────────────────────────────┐┌ processes · mem↓ ───────────────────────────────────┐
-│live readings are not recorded                                                         ││pid     name                   mem       util  cpu   │
-│backend       file                                                                     ││4521    python train.py --conf 19.6 GiB  96%   180%  │
-│driver        —                                                                        ││1203    Xorg                   420 MiB   2%    6%    │
-│id            mock:0000:01:00.0                                                        ││                                                     │
-│PCIe link     —                                                                        ││                                                     │
-│power limit   —                                                                        ││                                                     │
-│memory        24.0 GiB total                                                           ││                                                     │
-│mem clock     —                                                                        ││                                                     │
-│sm clock      — (max —)                                                                ││                                                     │
-│enc / dec     — / —                                                                    ││                                                     │
-│pstate        —                                                                        ││                                                     │
-│mem busy      —                                                                        ││                                                     │
-│temps         GPU — · jct — · mem —                                                    ││                                                     │
-│slowdown at   —                                                                        ││                                                     │
-│voltage       —                                                                        ││                                                     │
-│fan           — · —                                                                    ││                                                     │
-│caveat        —                                                                        ││                                                     │
-│procs note    —                                                                        ││                                                     │
-│↓ lines 1–18 of 21 · +3 more · ↑↓ scroll                                               ││                                                     │
-└───────────────────────────────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────┘
+┌ ▸ info — REPLAY: static facts + recorded (i close) ──────────────────┐┌ processes · mem↓ ────────────────────────────────────────────────────┐
+│live readings are not recorded                                        ││pid     name                               type mem       util  cpu   │
+│backend       file                                                    ││4521    python train.py --config configs/l C    19.6 GiB  96%   180%  │
+│driver        —                                                       ││1203    Xorg                               G    420 MiB   2%    6%    │
+│id            mock:0000:01:00.0                                       ││                                                                      │
+│PCIe link     —                                                       ││                                                                      │
+│power limit   —                                                       ││                                                                      │
+│memory        24.0 GiB total                                          ││                                                                      │
+│mem clock     —                                                       ││                                                                      │
+│sm clock      — (max —)                                               ││                                                                      │
+│enc / dec     — / —                                                   ││                                                                      │
+│pstate        —                                                       ││                                                                      │
+│mem busy      —                                                       ││                                                                      │
+│temps         GPU — · jct — · mem —                                   ││                                                                      │
+│slowdown at   —                                                       ││                                                                      │
+│voltage       —                                                       ││                                                                      │
+│fan           — · —                                                   ││                                                                      │
+│caveat        —                                                       ││                                                                      │
+│procs note    —                                                       ││                                                                      │
+│↓ lines 1–18 of 21 · +3 more · ↑↓ scroll                              ││                                                                      │
+└──────────────────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────┘
 ┌ story — events 19:54:32–20:04:32 ────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │19:57:14 · likely GPU0 sat idle 15s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall                         │
 │19:57:49 ⚠ GPU0 began throttling (thermal) — clocks 2438→1830 MHz                                                                             │

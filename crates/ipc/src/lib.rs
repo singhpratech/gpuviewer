@@ -56,6 +56,10 @@ pub mod signals;
 /// (or the tray's "Open gpuviewer") leaves for it.
 pub mod gui_instance;
 
+/// The terminal app's key map: the TUI's `?` overlay renders it and the window app's
+/// keyboard-parity test derives the TUI's keys from it (one table, no hand copy).
+pub mod tui_keys;
+
 /// The one-sentence identity every gpuviewer program leads its `--help` with (a test in
 /// each binary pins it): what it is AND the differentiator — it keeps the history and
 /// narrates the cause, with evidence.

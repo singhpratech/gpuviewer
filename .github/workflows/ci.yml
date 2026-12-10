@@ -219,7 +219,7 @@ jobs:
           # thresholds), intel 63 (+ redacted process names, iGPU system-RAM memory).
           check_floor amd_fixtures 50
           check_floor intel_fixtures 63
-          check_floor nvml_stub_loader 5
+          check_floor nvml_stub_loader 6
           check_floor registry_dedupe 7
 
   # The MSRV is a promise (rust-version = 1.95 in the workspace manifest, forced by

@@ -39,9 +39,14 @@ pub(super) fn render_story(f: &mut Frame, area: Rect, app: &App, shared: &Shared
     let items = if items.is_empty() {
         let text = if app.story_filter.label().is_some() {
             "no events match this filter — f cycles it"
-        } else {
+        } else if shared.db_path.is_some() {
             "no events yet — throttling, VRAM pressure, process starts/exits and stalls \
              are narrated here as they happen (r replays the recording)"
+        } else {
+            // Nothing recorded to rewind (--no-persist with no history yet, or the
+            // store would not open): never promise a replay that `r` cannot give.
+            "no events yet — throttling, VRAM pressure, process starts/exits and stalls \
+             are narrated here as they happen (no recording to replay this session)"
         };
         vec![ListItem::new(Line::styled(
             text,

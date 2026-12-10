@@ -687,12 +687,13 @@ pub fn why_static_absent(backend: &str, metric: &str) -> &'static str {
 
 /// `(display name, ProcessSample field)` for the per-process columns a backend may leave
 /// `None`. The field is the key of `ProcessSample::absence`.
-pub const PROC_COLUMNS: [(&str, &str); 10] = [
+pub const PROC_COLUMNS: [(&str, &str); 11] = [
     ("vram", "mem_bytes"),
     ("util", "util_pct"),
     ("cpu", "cpu_pct"),
     ("enc", "enc_pct"),
     ("dec", "dec_pct"),
+    ("mem bw", "mem_bw_pct"),
     ("user", "user"),
     ("start time", "start_ms"),
     ("cmdline", "cmdline"),
@@ -708,6 +709,7 @@ pub fn proc_present(p: &ProcessSample, field: &str) -> bool {
         "cpu_pct" => p.cpu_pct.is_some(),
         "enc_pct" => p.enc_pct.is_some(),
         "dec_pct" => p.dec_pct.is_some(),
+        "mem_bw_pct" => p.mem_bw_pct.is_some(),
         "user" => p.user.is_some(),
         "start_ms" => p.start_ms.is_some(),
         "cmdline" => p.cmdline.is_some(),
@@ -722,7 +724,9 @@ pub fn proc_present(p: &ProcessSample, field: &str) -> bool {
 /// fdinfo only).
 pub fn proc_applies(backend: &str, field: &str) -> bool {
     match field {
-        "enc_pct" | "dec_pct" => matches!(backend, "nvidia" | "mock") && !cfg!(windows),
+        "enc_pct" | "dec_pct" | "mem_bw_pct" => {
+            matches!(backend, "nvidia" | "mock") && !cfg!(windows)
+        }
         "gpu_sysmem_bytes" => matches!(backend, "intel" | "mock"),
         _ => backend != "apple",
     }
@@ -766,10 +770,10 @@ pub fn why_proc_absent(backend: &str, field: &str, p: &ProcessSample) -> &'stati
             "NVML reports this process's memory as unavailable (normal under WDDM and WSL2, \
              and for MIG instances)"
         }
-        ("nvidia", "util_pct" | "enc_pct" | "dec_pct") if cfg!(windows) => {
+        ("nvidia", "util_pct" | "enc_pct" | "dec_pct" | "mem_bw_pct") if cfg!(windows) => {
             "no Windows GPU-engine (PDH) counter for this pid on this GPU"
         }
-        ("nvidia", "util_pct" | "enc_pct" | "dec_pct") => {
+        ("nvidia", "util_pct" | "enc_pct" | "dec_pct" | "mem_bw_pct") => {
             "NVML gave no utilization sample for this process (it ran no GPU work since \
              the last tick, or the call is unsupported here)"
         }

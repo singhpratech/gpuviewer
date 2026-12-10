@@ -1158,6 +1158,7 @@ impl GpuBackend for NvidiaBackend {
                         host_mem_bytes: None,
                         enc_pct: None,
                         dec_pct: None,
+                        mem_bw_pct: None,
                         gpu_sysmem_bytes: None,
                         absence: None,
                     });
@@ -1187,6 +1188,8 @@ impl GpuBackend for NvidiaBackend {
                             // The same sample carries the video engines: nvtop's ENC/DEC.
                             p.enc_pct = Some(s.enc_util as f32);
                             p.dec_pct = Some(s.dec_util as f32);
+                            // …and the memory controller's share (nvitop's %GMBW).
+                            p.mem_bw_pct = Some(s.mem_util as f32);
                         }
                     }
                     self.last_util_ts.insert(i, newest);
@@ -1197,7 +1200,7 @@ impl GpuBackend for NvidiaBackend {
                 Err(e) => error_cause(&e).unwrap_or(cause::QUERY_FAILED),
             };
             for p in by_pid.values_mut().filter(|p| p.util_pct.is_none()) {
-                for f in ["util_pct", "enc_pct", "dec_pct"] {
+                for f in ["util_pct", "enc_pct", "dec_pct", "mem_bw_pct"] {
                     p.note_absent(f, missing);
                 }
             }
@@ -1272,6 +1275,7 @@ impl GpuBackend for NvidiaBackend {
                             host_mem_bytes: None,
                             enc_pct: None,
                             dec_pct: None,
+                            mem_bw_pct: None,
                             gpu_sysmem_bytes: None,
                             absence: None,
                         },

@@ -597,7 +597,8 @@
         "ppid",
         "host_mem_bytes",
         "enc_pct",
-        "dec_pct"
+        "dec_pct",
+        "mem_bw_pct"
       ],
       "properties": {
         "pid": {
@@ -696,6 +697,15 @@
           ],
           "minimum": 0,
           "description": "Per-process video decoder share, percent (NVML, Linux). Additive (0.3.0)."
+        },
+        "mem_bw_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Per-process memory-bandwidth share (memory-controller busy time), percent: NVML memUtil (Linux), nvitop's %GMBW. Not memory used. Additive (0.3.0)."
         },
         "gpu_sysmem_bytes": {
           "type": [

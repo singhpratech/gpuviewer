@@ -248,6 +248,29 @@ fn backend_maps_031_metrics_and_names_why_the_rest_are_absent() {
     assert_eq!(s.absence_cause("pcie_tx_kb_s"), Some(cause::DRIVER_TOO_OLD));
 }
 
+/// Cycle-3 grading (row 1): nvitop's %GMBW — the per-process memory-BANDWIDTH share —
+/// was in every NVML utilization sample (`memUtil`) and never read. The real
+/// `refresh_processes` against the stub reads each of the sample's four values into its
+/// own field (distinct values, so a slot mix-up fails).
+#[test]
+fn per_process_memory_bandwidth_is_read_from_the_utilization_sample() {
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::GpuBackend;
+
+    let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    let procs = b.refresh_processes(&dev).expect("a process list");
+    let p = procs
+        .iter()
+        .find(|p| p.pid == 4242)
+        .unwrap_or_else(|| panic!("the stub's process: {procs:?}"));
+    assert_eq!(p.mem_bytes, Some(512 << 20));
+    assert_eq!(
+        (p.util_pct, p.mem_bw_pct, p.enc_pct, p.dec_pct),
+        (Some(61.0), Some(37.0), Some(4.0), Some(2.0))
+    );
+}
+
 #[test]
 fn missing_library_is_an_error_not_a_panic() {
     // The no-driver case: load failure is a normal, reportable outcome (the backend maps
