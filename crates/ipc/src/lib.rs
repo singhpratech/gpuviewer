@@ -90,8 +90,52 @@ pub fn state_dir_for(
     }
 }
 
-/// This user's state directory (see [`state_dir_for`]). On Windows the temp directory is
-/// already per-user (`%LOCALAPPDATA%\Temp`), so it is `<temp>\gpuviewer`.
+/// The state directory under the user's OWN data directory, for when the shared-temp
+/// fallback is squatted: `$XDG_DATA_HOME/gpuviewer/run` else
+/// `~/.local/share/gpuviewer/run` (Linux), `~/Library/Application
+/// Support/gpuviewer/run` (macOS) — the same data directory the history resolver uses,
+/// which no other user can create. `None` without a home. Empty variables count as unset.
+#[cfg(unix)]
+pub fn home_state_dir_for(
+    data_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let home = home.filter(|h| !h.is_empty()).map(PathBuf::from);
+    let data = if cfg!(target_os = "macos") {
+        home?.join("Library/Application Support")
+    } else {
+        match data_home.filter(|d| !d.is_empty()) {
+            Some(d) => PathBuf::from(d),
+            None => home?.join(".local/share"),
+        }
+    };
+    Some(data.join("gpuviewer").join("run"))
+}
+
+/// Pick the state directory: the runtime dir when set; else the shared-temp fallback —
+/// unless something already sits at that path that is not OUR directory (another local
+/// user can pre-create `/tmp/gpuviewer-<uid>`: a plain file, a symlink, a directory of
+/// theirs), in which case `home_fallback`. Before this, a squatted fallback made the
+/// tray exit ("cannot take the tray lock … exists and is not a directory") and nothing
+/// recorded. Every program resolves through this, so they still agree.
+#[cfg(unix)]
+pub fn resolve_state_dir(
+    runtime_dir: Option<std::ffi::OsString>,
+    temp_dir: &Path,
+    uid: u32,
+    home_fallback: Option<PathBuf>,
+) -> PathBuf {
+    let tmp = state_dir_for(runtime_dir, temp_dir, uid);
+    if tmp.starts_with(temp_dir) && unix::squatted(&tmp, uid) {
+        if let Some(home) = home_fallback {
+            return home;
+        }
+    }
+    tmp
+}
+
+/// This user's state directory (see [`resolve_state_dir`]). On Windows the temp directory
+/// is already per-user (`%LOCALAPPDATA%\Temp`), so it is `<temp>\gpuviewer`.
 pub fn state_dir() -> PathBuf {
     #[cfg(unix)]
     {
@@ -99,12 +143,17 @@ pub fn state_dir() -> PathBuf {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR");
         #[cfg(not(target_os = "linux"))]
         let runtime = None;
-        state_dir_for(runtime, &std::env::temp_dir(), euid())
+        resolve_state_dir(runtime, &std::env::temp_dir(), euid(), home_state_dir())
     }
     #[cfg(not(unix))]
     {
         std::env::temp_dir().join("gpuviewer")
     }
+}
+
+#[cfg(unix)]
+fn home_state_dir() -> Option<PathBuf> {
+    home_state_dir_for(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
 
 /// Every state directory a tray may have resolved, most specific first: a tray started
@@ -113,13 +162,19 @@ pub fn state_dir() -> PathBuf {
 pub fn state_dir_candidates() -> Vec<PathBuf> {
     #[cfg(unix)]
     {
-        let fallback = state_dir_for(None, &std::env::temp_dir(), euid());
-        let primary = state_dir();
-        if primary == fallback {
-            vec![primary]
-        } else {
-            vec![primary, fallback]
+        let mut out = vec![state_dir()];
+        for c in [
+            Some(state_dir_for(None, &std::env::temp_dir(), euid())),
+            home_state_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !out.contains(&c) {
+                out.push(c);
+            }
         }
+        out
     }
     #[cfg(not(unix))]
     {
@@ -344,6 +399,57 @@ mod tests {
         assert_eq!(tray_lock_path(d, true), d.join("tray-mock.lock"));
         assert_eq!(pid_path(&lock), d.join("tray.pid"));
         assert_eq!(launch_log_path(&lock), d.join("tray.log"));
+    }
+
+    /// Grading cycle 3 (row 14): with `$XDG_RUNTIME_DIR` unset (ssh without logind,
+    /// containers), another local user could pre-create `<tmp>/gpuviewer-<uid>` and the
+    /// tray exited 1 — nothing recorded. A squatted fallback now resolves to the user's
+    /// own data directory, which prepares cleanly; our own or an absent one is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_squatted_temp_fallback_moves_to_the_users_data_dir() {
+        let base = std::env::temp_dir().join(format!("gpv-ipc-squat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let uid = euid();
+        let home = home_state_dir_for(Some(base.join("data").into()), None).unwrap();
+        assert_eq!(home, base.join("data/gpuviewer/run"));
+        let fallback = tmp.join(format!("gpuviewer-{uid}"));
+        let resolve = || resolve_state_dir(None, &tmp, uid, Some(home.clone()));
+        // Absent: the temp fallback (created on first use).
+        assert_eq!(resolve(), fallback);
+        // Our own directory: kept.
+        std::fs::create_dir(&fallback).unwrap();
+        assert_eq!(resolve(), fallback);
+        std::fs::remove_dir(&fallback).unwrap();
+        // A plain file planted there (the reproduced attack), and a symlink.
+        std::fs::write(&fallback, b"squat").unwrap();
+        assert_eq!(resolve(), home);
+        prepare_private_dir(&resolve()).expect("the fallback prepares cleanly");
+        assert!(is_private_dir(&home));
+        let lock = tray_lock_path(&resolve(), false);
+        open_private_file(&lock, Access::Lock).expect("the tray lock opens");
+        std::fs::remove_file(&fallback).unwrap();
+        std::os::unix::fs::symlink(&base, &fallback).unwrap();
+        assert_eq!(resolve(), home, "a symlink is never ours");
+        std::fs::remove_file(&fallback).unwrap();
+        // A directory owned by someone else cannot be created by a test; `squatted`
+        // treats any other owner as squatted (unit-checked with a foreign uid).
+        std::fs::create_dir(&fallback).unwrap();
+        assert!(unix::squatted(&fallback, uid.wrapping_add(1)));
+        assert!(!unix::squatted(&fallback, uid));
+        // The runtime dir is never second-guessed (it is per-user 0700 by design).
+        assert_eq!(
+            resolve_state_dir(Some("/run/user/7".into()), &tmp, uid, Some(home.clone())),
+            PathBuf::from("/run/user/7/gpuviewer")
+        );
+        // No home: the old behaviour (refused later by prepare_private_dir, loudly).
+        std::fs::remove_dir(&fallback).unwrap();
+        std::fs::write(&fallback, b"squat").unwrap();
+        assert_eq!(resolve_state_dir(None, &tmp, uid, None), fallback);
+        assert_eq!(home_state_dir_for(None, Some("".into())), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

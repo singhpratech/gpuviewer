@@ -38,7 +38,9 @@ second collector of its own (`crates/tray/src/{broadcast,endpoint}.rs`,
 
 - **Endpoint.** Linux/macOS: a Unix domain socket, `live.sock` (`live-mock.sock` for a
   `--mock` tray), in `$XDG_RUNTIME_DIR/gpuviewer/` on Linux when that is set, else in
-  `<temp dir>/gpuviewer-<uid>/` (on macOS `$TMPDIR`, which is already per-user). This is
+  `<temp dir>/gpuviewer-<uid>/` (on macOS `$TMPDIR`, which is already per-user) — or,
+  when another user squatted that shared-temp path, the user's own
+  `<data dir>/gpuviewer/run/` (`gpuviewer_ipc::resolve_state_dir`). This is
   session state, like the tray's instance lock beside it, so it stays out of the
   history-db resolver and the tray keeps its no-path-dependency rule. Windows: a named pipe,
   `\\.\pipe\gpuviewer-live-<user SID>[-mock]`.

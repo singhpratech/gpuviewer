@@ -207,7 +207,8 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
 - `crates/ipc` — the tray⇄GUI contract both sides compile from ONE source (it used to be
   mirrored, pinned by text-comparing tests): `TAGLINE` (every `--help`'s first line),
   `ALREADY_RUNNING_EXIT`, endpoint/lock/pid/launch-log naming, `state_dir`
-  (`$XDG_RUNTIME_DIR/gpuviewer` else `<tmp>/gpuviewer-<uid>`), `prepare_private_dir` (0700;
+  (`$XDG_RUNTIME_DIR/gpuviewer` else `<tmp>/gpuviewer-<uid>`; a squatted tmp path →
+  `<data dir>/gpuviewer/run`, `resolve_state_dir`), `prepare_private_dir` (0700;
   refuses a foreign-owned or non-directory path, tightens our own), `open_private_file`
   (`Access::{Lock,Replace,Read}` — O_NOFOLLOW, 0600, owner check, truncate only after the
   check), `euid`/`peer_uid` (unix), the Windows SID owner check, the `Hello` handshake,

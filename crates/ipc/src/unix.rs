@@ -89,6 +89,16 @@ pub(crate) fn prepare_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Something sits at `dir` that is not a directory owned by `uid` (a plain file, a
+/// symlink, another user's directory) — or it cannot even be inspected. Absent is not
+/// squatted: it will be created.
+pub(crate) fn squatted(dir: &Path, uid: u32) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) => !(md.is_dir() && md.uid() == uid),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 pub(crate) fn is_private_dir(dir: &Path, uid: u32) -> bool {
     std::fs::symlink_metadata(dir)
         .map(|d| d.is_dir() && d.uid() == uid && d.mode() & 0o077 == 0)
