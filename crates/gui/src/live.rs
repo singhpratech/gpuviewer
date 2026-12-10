@@ -163,6 +163,32 @@ pub struct LiveModel {
     /// When the stream last said `recording_started` (its event time): the recorder is
     /// writing although its first 10 s bucket may not have landed yet.
     pub recording_started_ms: Option<u64>,
+    /// The newest frame's `unmonitored` list: backends that failed and boards that could
+    /// not be opened, with the observed cause. A board NVML counts but cannot open has
+    /// no device entry at all, so without this the rail and the overview dropped it in
+    /// silence (the launch warning only ever reached this window's OWN child's stderr —
+    /// never the tray's re-broadcast).
+    pub unmonitored: Vec<gpuviewer_core::Unmonitored>,
+}
+
+/// The rail/overview card text for one [`LiveModel::unmonitored`] entry: (title, cause).
+/// A failed backend is "not monitored" (it may have failed before seeing any board); a
+/// board it could not open is "present — could not be opened". Never a reading.
+pub fn unmonitored_text(u: &gpuviewer_core::Unmonitored) -> (String, String) {
+    let who = match u.backend.as_str() {
+        "nvidia" => "NVIDIA",
+        "amd" => "AMD",
+        "intel" => "Intel",
+        "wddm" => "Windows GPU",
+        "apple" => "Apple GPU",
+        other => other,
+    };
+    let title = if u.backend_failed {
+        format!("{who} — not monitored")
+    } else {
+        format!("{who} GPU present — could not be opened")
+    };
+    (title, u.reason.clone())
 }
 
 impl LiveModel {
@@ -215,6 +241,7 @@ impl LiveModel {
         }
         self.last_frame_ms = Some(f.ts_ms);
         self.announced_cadence_ms = f.cadence_ms;
+        self.unmonitored = f.unmonitored;
         self.frames += 1;
         if f.host.is_some() {
             self.host = f.host;
@@ -348,6 +375,7 @@ pub(crate) mod tests {
             }],
             host: None,
             cadence_ms: None,
+            unmonitored: Vec::new(),
         }
     }
 

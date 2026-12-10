@@ -136,6 +136,7 @@ fn app_with(n: usize, db: &Path) -> App {
                 mem_total_bytes: Some(0),
             }),
             cadence_ms: None,
+            unmonitored: Vec::new(),
         })))));
         if t % 10 == 0 && n > 0 {
             let _ = app.update(Message::Feed(Feed::Line(Line::Event(Box::new(Event {

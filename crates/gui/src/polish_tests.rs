@@ -116,6 +116,7 @@ pub(crate) fn igpu_app(n: u64) -> App {
             }],
             host: None,
             cadence_ms: Some(1000),
+            unmonitored: Vec::new(),
         }));
     }
     app

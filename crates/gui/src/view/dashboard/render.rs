@@ -329,6 +329,57 @@ pub(super) fn badge_colors(lvl: Level, pal: Pal) -> (Color, Color) {
     }
 }
 
+/// How many unmonitored entries a list shows before "+N more".
+pub const UNMONITORED_SHOWN: usize = 4;
+
+/// The rail's cards for [`crate::live::LiveModel::unmonitored`] (`None` when there are
+/// none): title + cause, never clickable (there is no dashboard to open). Collapsed, one
+/// warning chip whose tooltip carries every entry.
+pub fn unmonitored_cards(app: &App, collapsed: bool) -> Option<El<'_>> {
+    let all = &app.model.unmonitored;
+    if all.is_empty() {
+        return None;
+    }
+    let pal = app.pal();
+    if collapsed {
+        let hint = all
+            .iter()
+            .map(|u| {
+                let (title, why) = crate::live::unmonitored_text(u);
+                format!("{title}: {why}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(tip(
+            container(t(format!("!{}", all.len()), 12.0, pal.amber))
+                .padding([6, 4])
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .style(pal.sunken()),
+            hint,
+            pal,
+        ));
+    }
+    let mut col = column![].spacing(6);
+    for u in all.iter().take(UNMONITORED_SHOWN) {
+        let (title, why) = crate::live::unmonitored_text(u);
+        col = col.push(
+            container(column![t(title, 12.0, pal.amber), t(why, 11.0, pal.muted)].spacing(3))
+                .padding(10)
+                .width(Length::Fill)
+                .style(pal.sunken()),
+        );
+    }
+    if all.len() > UNMONITORED_SHOWN {
+        col = col.push(t(
+            format!("+{} more not monitored", all.len() - UNMONITORED_SHOWN),
+            11.0,
+            pal.muted,
+        ));
+    }
+    Some(col.into())
+}
+
 /// The note under the rail: who records, and whether closing this window stops it —
 /// true to what is actually running. With "Keep recording in the tray" on, the claim
 /// that the tray records is made only while the database itself says a recording is
@@ -485,6 +536,11 @@ pub(super) fn rail<'a>(app: &'a App, d: &Dash, collapsed: bool, narrow: bool) ->
                 .style(pal.card(selected, c.lost))
                 .on_press(Message::SelectDevice(c.idx)),
         );
+    }
+    // Present but not monitored (a GPU NVML counts but cannot open, a backend that
+    // failed): named with its observed cause, live only — replay shows the recording.
+    if let Some(cards) = unmonitored_cards(app, collapsed).filter(|_| d.replay_at.is_none()) {
+        col = col.push(cards);
     }
     if d.cards.len() > 1 && d.replay_at.is_none() {
         let b = if collapsed {

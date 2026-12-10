@@ -21,6 +21,12 @@ pub(super) struct FrameLine<'a> {
     /// (adaptive backoff). A consumer's staleness rule must read this rather than assume
     /// the configured interval, or a deliberate backed-off gap reads as a stall.
     pub(super) cadence_ms: u64,
+    /// Present but not monitored (additive, 0.3): every backend that FAILED and every
+    /// board an initialized backend could not open, with the observed cause — the launch
+    /// warnings, on every frame, so a viewer of the tray's re-broadcast (which never sees
+    /// this process's stderr, and may join hours later) can still name a GPU it cannot
+    /// show. Always present; `[]` when nothing is missing.
+    pub(super) unmonitored: &'a [gpuviewer_core::Unmonitored],
 }
 
 /// A frame device on the wire: the collector's [`FrameDevice`] plus the additive `info`
@@ -91,6 +97,7 @@ pub(super) fn run_json(
     interval: Duration,
     once: bool,
     backoff: bool,
+    unmonitored: &[gpuviewer_core::Unmonitored],
 ) -> Result<()> {
     // Static facts are queried once at startup; serialize them once per device id.
     let infos: std::collections::HashMap<DeviceId, WireInfo> = engine
@@ -156,6 +163,7 @@ pub(super) fn run_json(
                 })
                 .collect(),
             host: frame.host.as_ref(),
+            unmonitored,
         })?];
         for event in &frame.events {
             lines.push(serde_json::to_string(&EventLine {

@@ -14,6 +14,12 @@
 #              DELETES rows; the summary then reports the row counts and db size before
 #              and after the first deleting prune. Never a real recording's setting.
 #   --no-gui   skip the GUI (no Xvfb needed)        --no-tui  skip the TUI (no `script`)
+#   GPV_SOAK_MAX_GROWTH_PCT=N  fail when a process's RSS grew more than N% from the
+#              baseline minute to the end. GPV_SOAK_GROWTH_FROM=M (default 2, past the
+#              warm-up) is that baseline: the LIVE windows fill first — the TUI's ring holds
+#              1,800 samples per device (30 min at a 1 s cadence), the GUI keeps 60 min of
+#              frames — and filling them is growth by design, not a leak. Gate a soak on
+#              growth only from a minute after they are full.
 #   --out DIR  where samples.csv / summary.md / the recording land (default: a mktemp dir)
 #
 # Linux only (reads /proc). Needs dbus-run-session (the tray's SNI icon registers on a
@@ -101,7 +107,10 @@ cleanup() {
     sleep 0.1
   done
   for p in "${procs[@]}" "${wrappers[@]}"; do kill -KILL "$p" 2>/dev/null || true; done
-  exec 9>&- 2>/dev/null || true
+  # Close the TUI's FIFO. NOT `exec 9>&- 2>/dev/null`: an `exec` with no command applies
+  # EVERY redirection to the shell itself, so that sent the rest of the script's stderr —
+  # every FAIL verdict below — to /dev/null, and CI's soak failed with no reason shown.
+  exec 9>&- || true
 }
 trap cleanup EXIT
 
@@ -218,7 +227,8 @@ trap - EXIT
   echo
   echo "| process | warm-up CPU (min 1) | steady CPU (min 2..end, mean) | RSS min 2 | RSS end | RSS max | peak (VmHWM) |"
   echo "|---|---|---|---|---|---|---|"
-  awk -F, 'NR > 1 && $4 != "DEAD" {
+  awk -F, 'NR > 1 && $4 == "DEAD" { if (!($2 in dead)) dead[$2] = $1; seen_dead[$2] = 1 }
+    NR > 1 && $4 != "DEAD" {
       r = $2
       if ($1 == 1) { warm[r] = $4 }
       else { s[r] += $4; n[r]++; if (!(r in r2)) r2[r] = $5; rend[r] = $5 }
@@ -229,6 +239,10 @@ trap - EXIT
     END {
       for (r in seen)
         printf "| %s | %.2f%% | %.2f%% | %.1f MiB | %.1f MiB | %.1f MiB | %.1f MiB |\n", r, warm[r], (n[r] ? s[r]/n[r] : 0), r2[r]/1024, rend[r]/1024, rmax[r]/1024, hwm[r]/1024
+      # A process that died still gets its row: a role silently missing from the table
+      # is how the CI soak once hid a GUI that never started.
+      for (r in seen_dead)
+        printf "| %s | DEAD from minute %d | | | | | |\n", r, dead[r]
     }' "$out/samples.csv" | sort
   echo
   echo "db at end: $(( $(fsize "$db") / 1024 )) KiB (+ WAL $(( $(fsize "$db-wal") / 1024 )) KiB at the last sample before shutdown: $(tail -1 "$out/samples.csv" | cut -d, -f10) B)"
@@ -277,26 +291,41 @@ cat "$out/summary.md"
 # Verdicts (what the scheduled CI soak gates on): nothing died, and — when
 # GPV_SOAK_MAX_GROWTH_PCT is set — no process's RSS grew by more than that from minute 2
 # (past warm-up) to the end.
+# Every verdict goes to stderr AND to summary.md (CI appends that to the job summary).
 status=0
-if grep -q ',DEAD,' "$out/samples.csv"; then
-  echo "FAIL: a measured process died during the soak (DEAD rows in samples.csv)" >&2
+verdict() { echo "$*" >&2; echo "$*" >>"$out/summary.md"; }
+dead_roles="$(awk -F, 'NR > 1 && $4 == "DEAD" && !($2 in d) { d[$2] = $1; print $2 " " $1 }' "$out/samples.csv")"
+if [ -n "$dead_roles" ]; then
+  while read -r role minute; do
+    verdict "FAIL: $role died during the soak (first seen dead at minute $minute)."
+    log="$out/$role.log"
+    [ "$role" = collector ] && log="$out/tray.log"
+    if [ -s "$log" ]; then
+      verdict "  last lines of $(basename "$log"):"
+      tail -n 15 "$log" | sed 's/^/    /' | while IFS= read -r l; do verdict "$l"; done
+    else
+      verdict "  ($(basename "$log") is empty)"
+    fi
+  done <<<"$dead_roles"
   status=1
 fi
 if [ -n "${GPV_SOAK_MAX_GROWTH_PCT:-}" ]; then
-  if ! awk -F, -v pct="$GPV_SOAK_MAX_GROWTH_PCT" 'NR > 1 && $4 != "DEAD" && $1 >= 2 {
-        if (!($2 in first)) first[$2] = $5
-        last[$2] = $5
-      }
-      END {
-        bad = 0
-        for (r in first)
-          if (last[r] > first[r] * (1 + pct / 100)) {
-            printf "FAIL: %s RSS grew %d -> %d KiB (> %s%%)\n", r, first[r], last[r], pct > "/dev/stderr"
-            bad = 1
-          }
-        exit bad
-      }' "$out/samples.csv"; then
+  from="${GPV_SOAK_GROWTH_FROM:-2}"
+  if [ "$from" -ge "$minutes" ]; then
+    verdict "FAIL: GPV_SOAK_GROWTH_FROM=$from leaves no minutes to judge in a $minutes-minute soak"
     status=1
   fi
+  growth="$(awk -F, -v pct="$GPV_SOAK_MAX_GROWTH_PCT" -v from="$from" 'NR > 1 && $4 != "DEAD" && $1 >= from {
+        if (!($2 in first)) { first[$2] = $5; fm[$2] = $1 }
+        last[$2] = $5; lm[$2] = $1
+      }
+      END {
+        for (r in first) {
+          g = first[r] ? (last[r] - first[r]) * 100 / first[r] : 0
+          printf "%s %s RSS %d -> %d KiB from minute %d to %d (%+.1f%%, limit %s%%)\n", (last[r] > first[r] * (1 + pct / 100)) ? "FAIL:" : "ok:", r, first[r], last[r], fm[r], lm[r], g, pct
+        }
+      }' "$out/samples.csv" | sort)"
+  while IFS= read -r l; do [ -n "$l" ] && verdict "$l"; done <<<"$growth"
+  grep -q '^FAIL:' <<<"$growth" && status=1
 fi
 exit "$status"
