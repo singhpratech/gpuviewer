@@ -315,19 +315,26 @@ fn distribution_drafts_track_the_workspace_version_and_all_three_binaries() {
     assert!(installer.contains(&format!("gpuviewer-{v}-x86_64-pc-windows-msvc.zip")));
 }
 
+/// Serializes EVERY test in this file that forks a process. The `scripts` tests write
+/// stub executables and then exec them; a fork in any parallel test thread inherits the
+/// momentarily-open write fd until its own exec, and the stub's exec then fails with
+/// ETXTBSY ("Text file busy"). The lock used to cover only the `scripts` module, while
+/// `release_notes_come_from_the_changelog_section` forked `sh` outside it — the race
+/// behind a one-off `appimage_holds_the_mount…` failure in a full parallel run.
+/// `forks_outside_the_lock_are_never_added` keeps it that way.
+#[cfg(unix)]
+fn exec_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(unix)]
 mod scripts {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Output};
 
-    /// Serializes this module's tests. They write stub executables and then exec them; a
-    /// fork in a parallel test thread inherits the momentarily-open write fd and the exec
-    /// fails with ETXTBSY ("Text file busy"). One script test at a time closes that race.
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    use super::exec_serial as serial;
 
     fn scratch(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -791,6 +798,7 @@ fn package_descriptions_lead_with_the_tagline() {
 #[cfg(unix)]
 #[test]
 fn release_notes_come_from_the_changelog_section() {
+    let _serial = exec_serial();
     let script = repo().join("tools/changelog-section.sh");
     let changelog = repo().join("CHANGELOG.md");
     let run = |ver: &str| {
@@ -1022,4 +1030,50 @@ fn homebrew_tap_pins_its_actions_and_bumps_on_release_dispatch() {
     assert!(fire.contains("\"event_type\": \"gpuviewer-release\""));
     assert!(fire.contains("repos/singhpratech/homebrew-tap/dispatches"));
     assert!(read(".github/workflows/ci.yml").contains("working-directory: packaging/homebrew-tap"));
+}
+
+/// Every test in this file that spawns a process holds [`exec_serial`] (see there): a
+/// new forking test outside the lock would reopen the ETXTBSY race.
+#[cfg(unix)]
+#[test]
+fn forks_outside_the_lock_are_never_added() {
+    let src = read("crates/tui/tests/packaging.rs");
+    // Every function (top level or in a module), cut at the next one.
+    let mut fns: Vec<(String, String)> = Vec::new();
+    for line in src.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("fn ") {
+            fns.push((
+                rest.split('(').next().unwrap_or("").to_string(),
+                String::new(),
+            ));
+        } else if let Some((_, body)) = fns.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    let helpers = [
+        "package",
+        "tar_list",
+        "apprun",
+        "appdir",
+        "stub",
+        "notices",
+        "scratch",
+        "exec_serial",
+        "forks_outside_the_lock_are_never_added",
+    ];
+    let unguarded: Vec<&str> = fns
+        .iter()
+        .filter(|(name, body)| {
+            let forks = body.contains("Command::new")
+                || body.contains("apprun(")
+                || body.contains("package(&");
+            forks && !helpers.contains(&name.as_str()) && !body.contains("serial()")
+        })
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert!(
+        unguarded.is_empty(),
+        "tests forking without exec_serial(): {unguarded:?}"
+    );
 }

@@ -273,9 +273,15 @@ jobs:
 
   # Miri on every push over the pure parsers (the same selection deep-checks ran nightly,
   # plus redaction, the PCIe cadence rule, terminal sanitizing, and the parsers that live
-  # in the tray/GUI/TUI binaries: NDJSON status folding, the GUI wire decoder and settings
-  # file, config.toml and the time specs). FFI-backed tests cannot run under Miri — see
-  # docs/architecture.md "Deep checks".
+  # in the tray/TUI binaries: NDJSON status folding, config.toml and the time specs).
+  # FFI-backed tests cannot run under Miri — see docs/architecture.md "Deep checks".
+  # NOT the GUI's wire decoder or settings file: the gpuviewer-gui test binary cannot
+  # start under Miri at all — tiny-xlib (in iced's winit graph) runs a `ctor` at load
+  # that dlopen()s libX11, which Miri does not support (checked 2026-12-10:
+  # `cargo +nightly miri test -p gpuviewer-gui --bin gpuviewer-gui -- wire::` aborts with
+  # "can't call foreign function `dlopen`" before any test runs). Those two parsers are
+  # covered by their fixed-seed fuzz tests and the `ndjson_frame`/`gui_settings`
+  # cargo-fuzz targets instead.
   miri:
     runs-on: ubuntu-latest
     timeout-minutes: 60

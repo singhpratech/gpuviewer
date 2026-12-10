@@ -479,6 +479,7 @@ pub(crate) fn documented_scale_frame(gpus: usize, procs: usize, ts_ms: u64) -> S
 /// Cycle 3: the tray folds a documented-scale frame — and does it without
 /// materializing the process lists (`parse_line` keeps only the keys it reads).
 #[test]
+#[cfg_attr(miri, ignore = "a 42 MB frame is hours under the interpreter")]
 fn a_documented_scale_frame_folds_without_its_processes() {
     let line = documented_scale_frame(16, 5_000, 7);
     assert!(
