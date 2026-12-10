@@ -135,6 +135,16 @@ pub(crate) fn fixture() -> &'static Fixture {
             t_end,
             Some((t_end - 4 * 3_600_000, t_end - 4 * 3_600_000 + 25 * 60_000)),
         );
+        // The default 0.3 story: the tray's child recorded it. The seed's own Recorder
+        // left the generic "gpuviewer" holder note, which the rail and the pill read
+        // as "a gpuviewer (the TUI) holds the lock" — true of the test, not the story.
+        let mut holder = db.clone().into_os_string();
+        holder.push(".lock.holder");
+        std::fs::write(
+            holder,
+            format!("{}\npid 1\n", gpuviewer_history::store::TRAY_RECORDER),
+        )
+        .unwrap();
         Fixture { db, lines, t_end }
     })
 }
