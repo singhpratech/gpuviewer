@@ -517,7 +517,8 @@ GUI (`crates/gui/src/app.rs` `on_key` + `SHORTCUTS`, the `?` list — pinned by
 processes and `w``s` events in any focus, Enter opens, `K` end process, `+`/`-`/Ctrl+0
 chart zoom (on Live while following now `+`/`-` stay anchored at now, like the TUI; the range presets are buttons, no key), `t`/`r`/`o`, Ctrl+1-4 screens, Ctrl+,
 settings (Cmd on macOS), Esc, `?`; Shift+←→ pans the chart (and the timeline) a quarter
-window; TUI-parity keys `/ S R x u Space a d f e i p q` (`i` GPU facts dialog, `e` the
+window; a process pane narrower than `view::procs::TABLE_MIN_W` scrolls the table
+sideways (Shift+wheel; the plain wheel still scrolls the page); TUI-parity keys `/ S R x u Space a d f e i p q` (`i` GPU facts dialog, `e` the
 event in full, `p` freezes the live chart — the caption says "held at"); the `?` list
 names the TUI-only keys (`T`, `m`, `!`, `c`/`v`, `F2`/`C`, `z`, Ctrl-C) with a reason
 — the parity test derives the TUI's keys from `gpuviewer_ipc::tui_keys` (the table the
@@ -639,7 +640,11 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   "The journey"). They are different issues; neither citation is a typo for the other.
 - Polling has side effects: NVML PCIe-throughput calls block ~20ms each; AMD GRBM register
   polling breaks GFXOFF; NVIDIA temp polling keeps GPUs awake (bottom #1291). Adaptive
-  cadence and opt-in perf-counter polling are requirements.
+  cadence and opt-in perf-counter polling are requirements. But the docs claim only what
+  was measured: idle backoff means FEWER READS (5× less often, every 5 s at the default
+  interval) to cut polling wakeups — never that the GPU sleeps or power is saved
+  (`docs/performance.md` "GPU sleep (not measured)"; pinned by packaging.rs
+  `no_page_claims_the_idle_backoff_lets_the_gpu_sleep`).
 - NVML "utilization" is duty-cycle (time ≥1 kernel resident), not capacity — label it
   honestly in the UI; never present it as saturation.
 - fdinfo per-process for **other users'** processes needs root/CAP_SYS_PTRACE — show
@@ -726,7 +731,15 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   iced_test snapshot of every screen, and `torture.rs` (every screen at 1×1/320×240/
   1440×980/3840×2160 with 0/1/16 hostile devices over seeded/missing/corrupt/foreign dbs;
   the dead/unstartable-child banners), the header unclipped at 320×240/640×480/4K
-  (`fully_visible` checks text bounds, not mere presence), keyboard shortcuts + the `?`
+  (`fully_visible` checks text bounds, not mere presence), no text's ink past its own box
+  at any width 320–1440 px plus 1920/2880 (`layout_tests::overflowing_texts` re-lays each
+  text at its box width — iced shrinks a box to fit its button, so bounds alone lied; the
+  narrow-layout switches `RECORD_HEAD_WIDE_W`, `REPLAY_BAR_ONE_LINE_W`,
+  `SETTINGS_LINE_WIDE_W`, `TABLE_MIN_W` are label-width estimates the sweep pins on both
+  sides), the hero chart's reference labels laid out together (`chart/refs.rs
+  layout_ref_labels`: never overlapping each other or a line, hidden when no room — the
+  dashed line still draws), the hover crosshair repainting exactly under partial redraws
+  on tiny-skia, keyboard shortcuts + the `?`
   list (`app::SHORTCUTS`), and the honesty affordances ("—", "+N more", STALE,
   "LOST · frozen"). Every test simulator is built through
   `snapshots::simulator`, which serializes renderer construction: locally (no
