@@ -135,6 +135,11 @@ const IDLE_GAP_MIN_MS: u64 = 10_000;
 /// How long a signal sent from gpuviewer stays attributable to a later exit of that pid.
 pub const SIGNAL_NOTE_TTL_MS: u64 = 10 * 60 * 1000;
 const IDLE_HOLDER_MIN_BYTES: u64 = 256 * 1024 * 1024;
+/// A holder's OWN util (per-process attribution) must have reached this during the busy
+/// run before the gap for it to anchor a stall: a bystander that sat at ~0% the whole
+/// time (a Jupyter kernel, a second CUDA process, gpuviewer-gui itself) did not stall —
+/// it was never working.
+const IDLE_PROC_ACTIVE_PCT: f32 = 10.0;
 
 /// Hang-suspicion thresholds. The most confidently-wrong-prone inference in the product, so
 /// the bar is deliberately steep: VRAM held but engines flat-dead, the holder's own util
@@ -194,6 +199,12 @@ struct DevState {
     /// as a training stall if real work preceded it (a desktop idling is no story).
     idle_eligible: bool,
     idle_gap: Option<IdleGap>,
+    /// Per-process util peak during the run of work before a gap (pid → max own util),
+    /// and whether ANY process on this device reported its own util in that run — the
+    /// source attributes utilization per process (NVML on Linux, fdinfo). Cleared when a
+    /// new run of work begins.
+    run_proc_util: HashMap<u32, f32>,
+    run_attributed: bool,
     hang: Option<HangEpisode>,
     /// Open CPU-spillover assessments keyed by the holder's pid; one per new big-memory
     /// process, closed (and judged) when its window elapses or it is cancelled.
@@ -209,10 +220,18 @@ struct IdleGap {
     /// Running mean of util inside the gap (sum and sample count).
     util_sum: f64,
     util_n: u32,
-    /// pid → (name, mem at gap start) for processes holding ≥ `IDLE_HOLDER_MIN_BYTES`
-    /// when the gap opened; pruned as they exit. Empty at gap end means nobody stayed
-    /// attached, so the process_exited event already tells the story.
-    holders: HashMap<u32, (String, u64)>,
+    /// pid → (name, mem at gap start, own util peak in the run before) for the
+    /// processes that can anchor the stall: holding ≥ `IDLE_HOLDER_MIN_BYTES`, not
+    /// graphics-only, and — where the source attributes util per process — ACTIVE before
+    /// the gap (own util ≥ `IDLE_PROC_ACTIVE_PCT`). Pruned as they exit.
+    holders: HashMap<u32, (String, u64, Option<f32>)>,
+    /// The source attributed util per process in the run before the gap, so `holders`
+    /// are the processes that were actually working.
+    attributed: bool,
+    /// A holder left during the gap. Without per-process attribution nobody can tell
+    /// whether the one that left or one that stayed was the stalled job, so the
+    /// recovery narration is refused rather than pinned on a possible bystander.
+    holder_left: bool,
     /// Set when a `HangSuspected` event fired while this gap was open. A hang is just an
     /// idle gap that lasted long enough to look dead; narrating both for one trough would
     /// double-count the same incident, so the gap stays silent on recovery.
@@ -582,10 +601,14 @@ fn process_events(
             // gap exits, the gap is narrated HERE — as its own Likely idle_gap ending at
             // the exit — and consumed, so it can never be narrated twice. The exit itself
             // stays a plain fact.
+            // With per-process attribution the exiting holder is KNOWN to have been
+            // working before the gap, so its exit narrates the stall whoever else is
+            // still attached (a bystander must neither hide the stall nor inherit it at
+            // the next recovery). Without attribution, only the last holder's exit can.
             if let Some(gap) = st.idle_gap.as_ref() {
                 let dur_ms = ts_ms.saturating_sub(gap.start_ms);
                 if gap.holders.contains_key(&p.pid)
-                    && remaining_holders == Some(0)
+                    && (gap.attributed || remaining_holders == Some(0))
                     && dur_ms >= IDLE_GAP_MIN_MS
                     && !gap.hang_narrated
                 {
@@ -605,12 +628,13 @@ fn process_events(
                         evidence: format!(
                             "util {:.0}% → mean {mean:.1}% over {dur} ({}..{ts_ms} ms); {} \
                              (pid {}) held {} for the whole gap and left without the device \
-                             recovering",
+                             recovering{}",
                             gap.pre_util_pct,
                             gap.start_ms,
                             p.name,
                             p.pid,
                             fmt_bytes(gap.holders[&p.pid].1),
+                            own_util_note(gap.holders[&p.pid].2),
                         ),
                     });
                     stalled_out = true;
@@ -637,6 +661,13 @@ fn process_events(
     st.procs = now.into_iter().map(|(k, v)| (k, v.clone())).collect();
 }
 
+/// "; its own util peaked at 87% before the gap" — the evidence that the anchored holder
+/// was working, when the source attributes util per process.
+fn own_util_note(peak: Option<f32>) -> String {
+    peak.map(|u| format!(" (its own util peaked at {u:.0}% before the gap)"))
+        .unwrap_or_default()
+}
+
 fn idle_gap_events(
     st: &mut DevState,
     device: &DeviceId,
@@ -656,7 +687,9 @@ fn idle_gap_events(
     if let Some(mut gap) = st.idle_gap.take() {
         // Holders must stay attached for the WHOLE gap; one that exits mid-gap is
         // already narrated by process_exited — an idle_gap on top would double-count.
+        let before = gap.holders.len();
         gap.holders.retain(|pid, _| st.procs.contains_key(pid));
+        gap.holder_left |= gap.holders.len() < before;
 
         if util < IDLE_ACTIVE_UTIL_PCT {
             gap.util_sum += util as f64;
@@ -667,41 +700,86 @@ fn idle_gap_events(
 
         // Gap over — its duration is finally known, so decide whether it narrates.
         let dur_ms = sample.ts_ms.saturating_sub(gap.start_ms);
-        let holder = gap
+        let mut holders: Vec<(u32, String, u64, Option<f32>)> = gap
             .holders
             .iter()
-            .max_by_key(|(_, (_, mem))| *mem)
-            .map(|(pid, (pname, mem))| (*pid, pname.clone(), *mem));
-        if dur_ms >= IDLE_GAP_MIN_MS && !gap.hang_narrated {
-            if let Some((pid, pname, mem)) = holder {
-                let dur = fmt_dur_ms(dur_ms);
-                let mean_util = gap.util_sum / gap.util_n.max(1) as f64;
-                out.push(Event {
-                    ts_ms: sample.ts_ms,
-                    device: device.clone(),
-                    kind: EventKind::IdleGap,
-                    severity: Severity::Info,
-                    confidence: Confidence::Likely,
-                    title: format!(
-                        "{name} sat idle {dur} while {pname} (pid {pid}) stayed attached \
-                         — likely a dataloader or checkpoint stall"
-                    ),
-                    evidence: format!(
-                        "util {:.0}% → mean {mean_util:.1}% over {dur} ({}..{} ms); \
-                         {pname} (pid {pid}) held {} for the whole gap",
-                        gap.pre_util_pct,
-                        gap.start_ms,
-                        sample.ts_ms,
-                        fmt_bytes(mem),
-                    ),
-                });
-            }
+            .map(|(pid, (n, mem, peak))| (*pid, n.clone(), *mem, *peak))
+            .collect();
+        // Largest first; pid breaks ties so the wording is deterministic.
+        holders.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        // Unattributed and a holder left mid-gap: the one that left may have been the
+        // stalled job and the ones still here bystanders — refuse to name anyone.
+        let ambiguous = !gap.attributed && gap.holder_left;
+        if dur_ms >= IDLE_GAP_MIN_MS && !gap.hang_narrated && !ambiguous && !holders.is_empty() {
+            let dur = fmt_dur_ms(dur_ms);
+            let mean_util = gap.util_sum / gap.util_n.max(1) as f64;
+            let who = if holders.len() == 1 || gap.attributed {
+                let (pid, pname, _, _) = &holders[0];
+                format!("{pname} (pid {pid}) stayed attached")
+            } else {
+                // No per-process util: every holder is equally (un)implicated, so none
+                // is singled out as the stalled job.
+                let names: Vec<String> = holders
+                    .iter()
+                    .map(|(pid, n, _, _)| format!("{n} (pid {pid})"))
+                    .collect();
+                format!(
+                    "{} processes stayed attached ({})",
+                    names.len(),
+                    names.join(", ")
+                )
+            };
+            let held: Vec<String> = holders
+                .iter()
+                .map(|(pid, n, mem, peak)| {
+                    format!(
+                        "{n} (pid {pid}) held {}{}",
+                        fmt_bytes(*mem),
+                        own_util_note(*peak)
+                    )
+                })
+                .collect();
+            out.push(Event {
+                ts_ms: sample.ts_ms,
+                device: device.clone(),
+                kind: EventKind::IdleGap,
+                severity: Severity::Info,
+                confidence: Confidence::Likely,
+                title: format!(
+                    "{name} sat idle {dur} while {who} — likely a dataloader or checkpoint \
+                     stall"
+                ),
+                evidence: format!(
+                    "util {:.0}% → mean {mean_util:.1}% over {dur} ({}..{} ms); {} for the \
+                     whole gap",
+                    gap.pre_util_pct,
+                    gap.start_ms,
+                    sample.ts_ms,
+                    held.join("; "),
+                ),
+            });
         }
         // Recovery starts a fresh activity clock: the next gap only narrates after the
         // device has re-earned IDLE_ACTIVE_MIN_MS of sustained work.
         st.active_since = Some(sample.ts_ms);
         st.idle_eligible = false;
+        st.run_proc_util.clear();
+        st.run_attributed = false;
         return;
+    }
+
+    // No gap open: remember each process's own util peak over this run of work.
+    if util >= IDLE_ACTIVE_UTIL_PCT && st.active_since.is_none() {
+        // A new run begins: what processes did in an earlier one is not this run's.
+        st.run_proc_util.clear();
+        st.run_attributed = false;
+    }
+    for p in st.procs.values() {
+        if let Some(u) = p.util_pct.filter(|u| u.is_finite()) {
+            st.run_attributed = true;
+            let peak = st.run_proc_util.entry(p.pid).or_insert(u);
+            *peak = peak.max(u);
+        }
     }
 
     if util >= IDLE_ACTIVE_UTIL_PCT {
@@ -722,13 +800,21 @@ fn idle_gap_events(
     // for the whole session and idle whenever the screen is still, so a "dataloader or
     // checkpoint stall" blamed on gnome-shell is confidently wrong. Compute, C+G and
     // Unknown (fdinfo sources that cannot tell) still qualify.
-    let holders: HashMap<u32, (String, u64)> = st
+    //
+    // Where the source attributes util per process, only a holder that was itself
+    // WORKING in the run before the gap can anchor it: a co-resident bystander (a
+    // Jupyter kernel, another idle CUDA process, gpuviewer-gui's own context) holds
+    // memory but never ran — blaming it for the stall is confidently wrong.
+    let attributed = st.run_attributed;
+    let holders: HashMap<u32, (String, u64, Option<f32>)> = st
         .procs
         .values()
         .filter(|p| p.kind != ProcessKind::Graphics)
         .filter_map(|p| {
             let mem = p.mem_bytes?;
-            (mem >= IDLE_HOLDER_MIN_BYTES).then(|| (p.pid, (p.name.clone(), mem)))
+            let peak = st.run_proc_util.get(&p.pid).copied();
+            let active = !attributed || peak.is_some_and(|u| u >= IDLE_PROC_ACTIVE_PCT);
+            (mem >= IDLE_HOLDER_MIN_BYTES && active).then(|| (p.pid, (p.name.clone(), mem, peak)))
         })
         .collect();
     st.idle_gap = Some(IdleGap {
@@ -737,6 +823,8 @@ fn idle_gap_events(
         util_sum: util as f64,
         util_n: 1,
         holders,
+        attributed,
+        holder_left: false,
         hang_narrated: false,
     });
 }

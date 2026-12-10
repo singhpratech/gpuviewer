@@ -493,7 +493,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   non-zero at first sight) as Facts, plus five hedged
   Likely inferences with hard-coded thresholds (consts in `events.rs`): VramPressure (≥85% of
   total climbing ≥16 MiB/min over a 180s window), IdleGap (util <10% for ≥10s after ≥30s of
-  ≥50%, with a ≥256 MiB holder attached throughout; narrated at recovery), HangSuspected
+  ≥50%, with a ≥256 MiB holder attached throughout — and, where per-process util is
+  attributed, a holder whose OWN util reached ≥10% before the gap: a ~0% bystander never
+  anchors it; narrated at recovery, or at that holder's exit), HangSuspected
   (device ≤2% + an idle ≥1 GiB holder unbroken for 600s), CpuSpillover (new ≥2 GiB holder, 90s
   window, mean util <15% + mean CPU ≥150% of a core) — all three never count a
   `ProcessKind::Graphics` holder (a compositor holding VRAM is not a stalled job), PcieLinkDegraded (≥50% util unbroken
