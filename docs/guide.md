@@ -365,11 +365,11 @@ instead of quitting.
 |---|---|
 | `q` / `Esc` | quit (`Esc` first closes the info panel / clears a process filter) |
 | `←` `→` / `a` `d` / `[` `]` | switch device |
-| `Tab` / `Shift-Tab` | move focus between the process list and the story feed (the focused pane's title carries `▸`) |
+| `Tab` / `Shift-Tab` | move focus: process list → story feed → info panel (while open); the focused pane's title carries `▸` |
 | `↑` `↓` | move the selection in the focused pane — the process list by default, like nvtop/htop and the GUI |
 | `0`–`9` | jump to GPU N (the number on its tab) |
 | `o` | multi-GPU overview (`↑` `↓` / `j` `k` select, `Enter` opens, `o` / `Esc` close) |
-| `i` | device info panel |
+| `i` | device info panel — opens focused; `↑↓` (or the wheel over it) scroll every reading and every "—" reason |
 | `p` | pause/resume collection |
 | `w` `s` (any focus), or `↑` `↓` with the story focused | select a story-feed event |
 | `Enter` | story focused: replay at the selected event; processes focused: the process detail |
@@ -404,7 +404,7 @@ instead of quitting.
 | `PgUp` / `PgDn` / `A` / `D` | scrub 5m |
 | `Home` / `g` | oldest recorded moment |
 | `End` / `G` | newest recorded moment |
-| `Tab` / `Shift-Tab` | focus the process list ⇄ the story feed |
+| `Tab` / `Shift-Tab` | focus the process list → the story feed → the info panel (while open) |
 | `↑` `↓` (focused pane) / `w` `s` (story) then `Enter` | jump to the selected event (`Enter` on a process opens its detail) |
 | `e` | event detail with raw evidence (`Enter` seeks to it) |
 | `[` `]` / `0`–`9` / `i` / `v` | switch GPU · jump to GPU · info panel · chart panels |

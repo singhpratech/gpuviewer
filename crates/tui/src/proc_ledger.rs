@@ -170,14 +170,14 @@ impl ProcLedger {
             // The same process re-attaching after it left the GPU (a context released
             // and re-created) is ONE process: its record moves back to the live list,
             // so it is never listed as gone while it is on the GPU again.
-            if !live.contains_key(&p.pid) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = live.entry(p.pid) {
                 if let Some(i) = self
                     .exited
                     .iter()
                     .position(|e| e.rec.dev == dev && same_identity(&e.rec.sample, p))
                 {
                     if let Some(e) = self.exited.remove(i) {
-                        live.insert(p.pid, e.rec);
+                        slot.insert(e.rec);
                     }
                 }
             }

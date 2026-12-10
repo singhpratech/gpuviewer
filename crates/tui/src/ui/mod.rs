@@ -260,7 +260,19 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
                 let key = app.cursor_ms - app.cursor_ms % Tier::TenSec.width_ms();
                 rows.iter().find(|r| r.bucket_ms == key).map(|r| r.extra)
             });
-            info::render_info(f, a, info, sample, recorded.as_ref(), fresh);
+            let max = info::render_info(
+                f,
+                a,
+                info,
+                sample,
+                recorded.as_ref(),
+                fresh,
+                info::Scroll {
+                    offset: app.info_scroll,
+                    focused: app.focus == Focus::Info,
+                },
+            );
+            app.info_max_scroll.set(max);
         }
     }
     if let Some(n) = lay.note {
@@ -293,6 +305,8 @@ pub(crate) enum Hit {
     Procs(Option<usize>),
     /// A timeline strip/lane column, as the timestamp the column owns.
     TimelineAt(u64),
+    /// The `i` info panel.
+    Info,
     Nothing,
 }
 
@@ -325,6 +339,11 @@ pub(crate) fn hit_test(app: &App, shared: &Shared, area: Rect, x: u16, y: u16) -
         return Hit::Nothing;
     }
     let lay = dashboard_layout(area);
+    if let (_, Some(info_a)) = info::split_for_info(lay.charts, app.info_open) {
+        if inside(info_a) {
+            return Hit::Info;
+        }
+    }
     if inside(lay.tabs) {
         return tabs::tab_at(app, shared, lay.tabs, x).map_or(Hit::Nothing, Hit::Tab);
     }

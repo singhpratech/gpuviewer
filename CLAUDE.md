@@ -418,7 +418,8 @@ so NOT 1-9) · **focus model**: Tab/⇧Tab toggles `App::focus` between the proc
 (procs: select / detail popup; story: select / replay at event), `j``k` are ALWAYS processes
 and `w``s` ALWAYS story; a click/wheel on a pane focuses it, `e` focuses the story · `o`
 overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close — Esc never quits
-there) · `i` info panel (Esc closes it before quitting) · `p` pause · `r` replay · `t`
+there) · `i` info panel (opens focused, ↑↓ scroll it; Tab cycles procs → story → info; Esc
+closes it before quitting) · `p` pause · `r` replay · `t`
 timeline · `c` chart style · `v` chart panel set (the shown ones) · `F2`/`C` setup screen (columns + panels, modal, saves on close) · `+`/`-` live zoom 1m/5m/15m/1h · `f` story
 filter · `?` help. Processes (live+replay, never timeline): `S` sort · `/` filter input ·
 `Space` detail popup (Enter = replay at first sighting) · `x` exited section · `u` all GPUs;

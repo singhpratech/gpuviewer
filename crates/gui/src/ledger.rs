@@ -153,14 +153,14 @@ impl Ledger {
         for p in procs {
             // The same process re-attaching is ONE run: back to the running list, never
             // listed as gone while it is on the GPU again.
-            if !live.contains_key(&p.pid) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = live.entry(p.pid) {
                 if let Some(i) = self
                     .exited
                     .iter()
                     .position(|e| e.rec.dev == *dev && same_identity(&e.rec.sample, p))
                 {
                     if let Some(e) = self.exited.remove(i) {
-                        live.insert(p.pid, e.rec);
+                        slot.insert(e.rec);
                     }
                 }
             }

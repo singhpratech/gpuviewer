@@ -855,14 +855,14 @@ fn unattributed_idle_gap_never_singles_out_a_possible_bystander() {
         &dev,
         51_000..=60_000,
         Some(1.0),
-        &[b.clone()],
+        std::slice::from_ref(&b),
     ));
     out.extend(drive_opt(
         &mut engine,
         &dev,
         61_000..=65_000,
         Some(95.0),
-        &[b.clone()],
+        std::slice::from_ref(&b),
     ));
     assert_eq!(count(&out, EventKind::IdleGap), 0, "{out:#?}");
 

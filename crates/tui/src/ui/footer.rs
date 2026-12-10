@@ -180,6 +180,7 @@ pub(super) fn context_hint(app: &App) -> &'static str {
             " · ↑↓ move · Enter detail · S/R sort · / filter · K end · Tab → story"
         }
         Focus::Procs => " · ↑↓ select a process · Tab → story",
+        Focus::Info => " · ↑↓ scroll info · Tab → processes · i close",
     }
 }
 
