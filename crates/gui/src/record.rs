@@ -44,6 +44,8 @@ pub struct RecordData {
     pub energy_wh: Option<f64>,
     /// "(from 10s averages)" / "(power unobserved for 3m)" / "(from the energy counter)".
     pub energy_note: String,
+    /// How long the device's power went unread while the process was attached.
+    pub energy_unobserved_ms: u64,
     /// Other processes that shared the device during the run (`None` = unknown).
     pub shared_with: Option<usize>,
     pub not_recorded_ms: u64,
@@ -200,6 +202,7 @@ pub fn build(
             }
         }
         r.energy_wh = mj.map(|mj| mj / 3_600_000.0);
+        r.energy_unobserved_ms = unobserved;
         r.energy_note = if unobserved > 0 {
             format!(
                 "from 10s averages · power unobserved for {}",
@@ -248,6 +251,7 @@ pub fn build(
             .map(|p| Pt::new(p.ts_ms, p.mem.map(|m| m as f64)))
             .collect();
         r.energy_wh = rec.energy.wh();
+        r.energy_unobserved_ms = rec.energy.unobserved_ms;
         let mut notes = Vec::new();
         if rec.energy.from_counter {
             notes.push("partly from the device energy counter".to_string());

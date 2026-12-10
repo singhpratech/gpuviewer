@@ -306,3 +306,150 @@ fn readings_and_process_names_never_wrap() {
         );
     }
 }
+
+/// Cycle-3 grading: the process record's "whole run" over 8 h of 10 s rollups was a
+/// solid blue block, its 1,090 event dots one continuous band, and its axis ran 13 min
+/// past now. More samples than pixels fold to one column per pixel (mean line, min–max
+/// band); dots closer than a dot merge into one counted dot; the window ends at now.
+#[test]
+fn a_long_run_record_chart_stays_readable() {
+    use crate::chart::{dense, pixel_columns, Fmt, Marker, Series, TimeChart, MARKER_CLUSTER_PX};
+    use crate::fmt::Units;
+    use crate::theme::Pal;
+    use iced::{Point, Size};
+    // The fold: per-pixel min/max/mean, nothing dropped.
+    let raw: Vec<Point> = (0..30)
+        .map(|i| Point::new(i as f32 / 3.0, if i % 2 == 0 { 10.0 } else { 90.0 }))
+        .collect();
+    assert!(dense(&raw));
+    let cols = pixel_columns(&raw);
+    assert_eq!(cols.len(), 5, "2 px columns, 6 samples each");
+    assert!(cols.iter().all(|c| c.top == 10.0 && c.bottom == 90.0));
+    assert!(!dense(&[
+        Point::new(0.0, 1.0),
+        Point::new(10.0, 1.0),
+        Point::new(20.0, 1.0)
+    ]));
+
+    // 8 h of 10 s rollups alternating 0 % / 100 % with 1,090 events, in a 1000 px chart.
+    let (t0, t1) = (0u64, 8 * 3_600_000u64);
+    let size = Size::new(1000.0, 240.0);
+    let pal = Pal::DARK;
+    let mk = || {
+        let mut c: TimeChart<crate::app::Message> = TimeChart::new(t0, t1, pal, Units::default());
+        c.axis = true;
+        c.series.push(
+            Series::line(
+                "util",
+                pal.util,
+                (0..2880u64)
+                    .map(|i| {
+                        crate::chart::Pt::new(
+                            i * 10_000 + 5_000,
+                            Some(if i % 2 == 0 { 0.0 } else { 100.0 }),
+                        )
+                    })
+                    .collect(),
+                0.0,
+                100.0,
+                Fmt::Pct,
+            )
+            .gap(25_000),
+        );
+        c.markers = (0..1090u64)
+            .map(|i| Marker {
+                t: i * (t1 / 1090),
+                color: pal.util,
+                label: format!("event {i}"),
+            })
+            .collect();
+        c
+    };
+    let c = mk();
+    let map = c.layout(size);
+    let clusters = c.marker_clusters(&map);
+    assert_eq!(clusters.iter().map(|(_, m)| m.len()).sum::<usize>(), 1090);
+    assert!(
+        clusters.len() as f32 <= map.plot.width / MARKER_CLUSTER_PX + 1.0,
+        "{} dots in {} px",
+        clusters.len(),
+        map.plot.width
+    );
+    // Pixels: the plot is no longer one opaque block of the series colour.
+    let el: iced::Element<'_, crate::app::Message> =
+        mk().view(iced::Length::Fill, iced::Length::Fill);
+    let mut sim = simulator((size.width, size.height), el);
+    let snap = sim.snapshot(&pal.iced_theme()).unwrap();
+    let (w, h, px) = crate::snapshots::pixels(&snap);
+    let scale = w as f32 / size.width;
+    let blue = pal.util.into_rgba8();
+    let (mut solid, mut total) = (0usize, 0usize);
+    for y in
+        ((map.plot.y + 2.0) * scale) as u32..((map.plot.y + map.plot.height - 2.0) * scale) as u32
+    {
+        for x in ((map.plot.x + 2.0) * scale) as u32
+            ..((map.plot.x + map.plot.width - 2.0) * scale) as u32
+        {
+            let i = ((y * w + x) * 4) as usize;
+            total += 1;
+            let d: i32 = (0..3)
+                .map(|k| (px[i + k] as i32 - blue[k] as i32).abs())
+                .sum();
+            if d < 40 {
+                solid += 1;
+            }
+        }
+    }
+    let _ = h;
+    assert!(
+        (solid as f32) < 0.25 * total as f32,
+        "the run is a solid block: {solid} of {total} plot pixels are the line colour"
+    );
+
+    // The window ends at now, not 13 minutes after it.
+    let r = crate::record::RecordData {
+        first_ms: 1_000_000,
+        last_ms: 1_000_000 + 8 * 3_600_000,
+        ..Default::default()
+    };
+    let now = r.last_ms + 2_000;
+    let (a, b) = view::record::run_window(&r, now);
+    assert!(a < r.first_ms && b <= now && b >= r.last_ms, "{a}..{b}");
+    // An exited run keeps its air on the right when now is far later.
+    let (_, b) = view::record::run_window(&r, r.last_ms + 86_400_000);
+    assert!(b > r.last_ms);
+}
+
+/// The energy tile's line stays short (one line in a 200 px tile); the whole story —
+/// sharing and how long power went unread — is in its tooltip, never dropped.
+#[test]
+fn the_energy_tile_is_one_line_with_the_story_on_hover() {
+    use view::record::{energy_story, energy_sub};
+    let mut r = crate::record::RecordData {
+        shared_with: Some(12),
+        energy_note: "from 10s averages · power unobserved for 3h 2m".into(),
+        energy_unobserved_ms: 3 * 3_600_000 + 120_000,
+        ..Default::default()
+    };
+    assert_eq!(energy_sub(&r), "whole GPU · 3h 2m unread");
+    let story = energy_story(&r);
+    assert!(
+        story.contains("shared with 12 other processes") && story.contains("3h 2m"),
+        "{story}"
+    );
+    r.energy_unobserved_ms = 0;
+    for n in [Some(0), Some(1), Some(12), None] {
+        r.shared_with = n;
+        let s = energy_sub(&r);
+        assert!(s.chars().count() <= 24, "{s:?}");
+    }
+    // Rendered: the record's tiles all keep the same height.
+    let app = crate::snapshots::app_on(Screen::Record, false);
+    let mut sim = simulator((1000.0, 1400.0), view::view(&app));
+    let texts = crate::polish_tests::texts(&mut sim);
+    let sub = texts
+        .iter()
+        .find(|(c, _)| c.starts_with("whole GPU"))
+        .expect("the energy tile");
+    assert!(sub.1.height < 20.0, "{sub:?} wraps");
+}

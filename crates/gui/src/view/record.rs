@@ -11,6 +11,50 @@ use crate::chart::{auto_range, Fmt, Marker, Series, TimeChart};
 use crate::fmt::{self, NA};
 use crate::theme::Pal;
 
+/// The whole-run chart's window: the run with a little air on each side — but never
+/// past now (an 8 h run's 12 min of padding ran the axis 13 min into the future).
+pub fn run_window(r: &crate::record::RecordData, now: u64) -> (u64, u64) {
+    let t1 = r.last_ms.max(r.first_ms + 60_000);
+    let pad = (t1 - r.first_ms) / 40;
+    (
+        r.first_ms.saturating_sub(pad),
+        (t1 + pad).min(now.max(r.last_ms)).max(r.first_ms + 1),
+    )
+}
+
+/// The energy tile's line: who the energy is shared with, or — when the device's power
+/// went unread for part of the run — how long. Short enough for one line in a 200 px tile
+/// (it wrapped to three while its neighbours used two).
+pub fn energy_sub(r: &crate::record::RecordData) -> String {
+    if r.energy_unobserved_ms > 0 {
+        return format!("whole GPU · {} unread", fmt::dur(r.energy_unobserved_ms));
+    }
+    match r.shared_with {
+        Some(0) => "whole GPU, alone on it".into(),
+        Some(n) => format!("whole GPU, +{n} other{}", if n == 1 { "" } else { "s" }),
+        None => "whole GPU while it ran".into(),
+    }
+}
+
+/// The energy tile's tooltip: everything [`energy_sub`] leaves out.
+pub fn energy_story(r: &crate::record::RecordData) -> String {
+    let who = match r.shared_with {
+        Some(0) => {
+            "The whole GPU's energy while this process ran — it was alone on it.".to_string()
+        }
+        Some(n) => format!(
+            "The whole GPU's energy while this process ran, shared with {n} other process{}.",
+            if n == 1 { "" } else { "es" }
+        ),
+        None => "The whole GPU's energy while this process ran.".to_string(),
+    };
+    if r.energy_note.is_empty() {
+        who
+    } else {
+        format!("{who} Source: {}.", r.energy_note)
+    }
+}
+
 pub fn view(app: &App) -> El<'_> {
     let pal = app.pal();
     let units = app.settings.units;
@@ -168,21 +212,7 @@ pub fn view(app: &App) -> El<'_> {
                     fmt::energy_wh(wh)
                 )
             }),
-            {
-                let who = match r.shared_with {
-                    Some(0) => "whole GPU, alone on it".to_string(),
-                    Some(n) => format!(
-                        "whole GPU, shared with {n} process{}",
-                        if n == 1 { "" } else { "es" }
-                    ),
-                    None => "whole GPU while it ran".to_string(),
-                };
-                if r.energy_note.is_empty() {
-                    who
-                } else {
-                    format!("{who} · {}", r.energy_note)
-                }
-            },
+            energy_sub(r),
             pal.amber,
             "Board power was not reported, so no energy can be computed.",
             pal,
@@ -212,15 +242,17 @@ pub fn view(app: &App) -> El<'_> {
             pal,
         ));
     }
+    // The energy tile's whole story (who shared the GPU, where the numbers come from,
+    // how long power went unread) on hover; its line under the value stays short.
+    let energy = tiles.remove(4);
+    tiles.insert(4, tip(energy, energy_story(r), pal));
     let tiles = grid(tiles)
         .fluid(200)
         .spacing(10)
         .height(iced::widget::grid::Sizing::EvenlyDistribute(Length::Shrink));
 
     // ---- whole-run chart ----
-    let t1 = r.last_ms.max(r.first_ms + 60_000);
-    let pad = (t1 - r.first_ms) / 40;
-    let (c0, c1) = (r.first_ms.saturating_sub(pad), t1 + pad);
+    let (c0, c1) = run_window(r, app.now());
     let vhi = r
         .mem_total
         .map(|v| v as f64)
@@ -291,7 +323,8 @@ pub fn view(app: &App) -> El<'_> {
             ch.view(Length::Fill, 240),
             t(
                 "Blue = this process's GPU util, orange = its VRAM, red bands = the DEVICE was throttling \
-                 (observed), hatching = not recorded.",
+                 (observed), hatching = not recorded. With more samples than pixels a line is the \
+                 average and its pale band the min–max; a numbered dot counts the events there.",
                 12.0,
                 pal.muted
             ),
