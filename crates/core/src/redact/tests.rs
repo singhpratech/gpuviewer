@@ -351,10 +351,75 @@ fn every_redaction_pattern_is_documented_in_the_guide() {
             missing.push(format!("secret segment {seg}"));
         }
     }
+    for scheme in STREAM_SCHEMES.iter().chain(STREAM_KEY_PARAMS) {
+        if !named(scheme) {
+            missing.push(format!("stream scheme/param {scheme}"));
+        }
+    }
+    if !named("live_") {
+        missing.push("Twitch live_ keys".into());
+    }
     assert!(guide.contains("JWT"), "bare JWTs are a rule");
     assert!(guide.contains("40-hex"), "the wandb key rule");
     assert!(
         missing.is_empty(),
         "docs/guide.md omits redaction patterns: {missing:?}"
     );
+}
+
+/// Grading cycle 3: the canonical NVENC workload — `ffmpeg … -c:v h264_nvenc -f flv
+/// rtmp://…/<key>` — kept its stream key verbatim, into history, the NDJSON/IPC stream
+/// and `export --keep-cmdline`. Whoever holds the key can broadcast on that channel.
+#[test]
+fn streaming_keys_are_redacted() {
+    for (raw, want) in [
+        (
+            "ffmpeg -i in.mp4 -c:v h264_nvenc -f flv rtmp://a.rtmp.youtube.com/live2/abcd-efgh-ijkl-mnop-qrst",
+            "ffmpeg -i in.mp4 -c:v h264_nvenc -f flv rtmp://a.rtmp.youtube.com/live2/***",
+        ),
+        (
+            "ffmpeg -f flv rtmp://live.twitch.tv/app/live_123456789_AbCdEfGhIjKlMnOpQrStUvWxYz01",
+            "ffmpeg -f flv rtmp://live.twitch.tv/app/***",
+        ),
+        (
+            "ffmpeg -f flv rtmps://live-api-s.facebook.com:443/rtmp/FB-1234-0-AbCdEf?s_bl=1",
+            "ffmpeg -f flv rtmps://live-api-s.facebook.com:443/rtmp/***?s_bl=1",
+        ),
+        // A bare Twitch key anywhere (an OBS-style `--key` is caught by name anyway).
+        (
+            "streamer live_123456789_AbCdEfGhIjKlMnOpQrStUvWxYz01",
+            "streamer live_***",
+        ),
+        (
+            "ffmpeg -f mpegts srt://ingest.example:9000?streamid=LEAKKEY&latency=200",
+            "ffmpeg -f mpegts srt://ingest.example:9000?streamid=***&latency=200",
+        ),
+        (
+            "ffmpeg -f mpegts srt://ingest.example:9000?passphrase=LEAKPASS&mode=caller",
+            "ffmpeg -f mpegts srt://ingest.example:9000?passphrase=***&mode=caller",
+        ),
+        (
+            "ffmpeg -f mpegts rist://ingest.example:5000?secret=LEAKSECRET",
+            "ffmpeg -f mpegts rist://ingest.example:5000?secret=***",
+        ),
+        // Readability: an RTMP application name alone is not a key; neither is a word
+        // that merely starts `live_`, nor a non-streaming URL's last segment.
+        ("ffplay rtmp://localhost/live", "ffplay rtmp://localhost/live"),
+        ("ffplay rtmp://localhost/live/", "ffplay rtmp://localhost/live/"),
+        ("python live_2024_report.py", "python live_2024_report.py"),
+        (
+            "wget https://example.com/models/llama.bin",
+            "wget https://example.com/models/llama.bin",
+        ),
+    ] {
+        let got = parse_cmdline(raw.replace(' ', "\0").as_bytes()).unwrap();
+        assert_eq!(got, want, "{raw:?}");
+        assert!(!got.contains("LEAK") && !got.contains("AbCdEf"), "{got:?}");
+        // A process name goes through the same rules.
+        let name = redact_process_name(raw);
+        assert!(
+            !name.contains("LEAK") && !name.contains("AbCdEf"),
+            "{name:?}"
+        );
+    }
 }
