@@ -38,6 +38,8 @@ mod glyphs;
 #[cfg(test)]
 mod goldens;
 #[cfg(test)]
+mod grade3_tests;
+#[cfg(test)]
 mod manual;
 #[cfg(test)]
 mod polish_tests;

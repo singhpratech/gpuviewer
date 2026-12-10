@@ -445,7 +445,7 @@ fn a_report_event_row_rewinds_to_it() {
 }
 
 /// Every visible text on screen: `(content, bounds)`.
-fn texts(sim: &mut iced_test::Simulator<'_, Message>) -> Vec<(String, iced::Rectangle)> {
+pub(crate) fn texts(sim: &mut iced_test::Simulator<'_, Message>) -> Vec<(String, iced::Rectangle)> {
     use iced_test::selector::Candidate;
     let mut out = Vec::new();
     let _ = sim.find(|c: Candidate<'_>| {

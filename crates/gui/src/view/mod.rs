@@ -440,10 +440,14 @@ pub fn header(app: &App, width: f32) -> El<'_> {
         .on_press(Message::Nav(Screen::Settings));
     // The shortcut list, reachable by mouse too (the header tooltips promise `?`).
     let help = tip(
-        button(semi(SHORTCUTS_BTN, if tiny { 14.0 } else { 16.0 }, pal.muted))
-            .padding(if tiny { [2, 7] } else { [3, 9] })
-            .style(pal.ghost())
-            .on_press(Message::Shortcuts(true)),
+        button(semi(
+            SHORTCUTS_BTN,
+            if tiny { 14.0 } else { 16.0 },
+            pal.muted,
+        ))
+        .padding(if tiny { [2, 7] } else { [3, 9] })
+        .style(pal.ghost())
+        .on_press(Message::Shortcuts(true)),
         "Keyboard shortcuts (?)".to_string(),
         pal,
     );

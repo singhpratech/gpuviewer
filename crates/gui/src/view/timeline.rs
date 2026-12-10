@@ -1,7 +1,9 @@
 //! Timeline overview: one strip per recorded device, the event lane, the 1h–7d zoom
 //! ladder; a click drills into replay at that moment.
 
+use gpuviewer_core::DeviceId;
 use gpuviewer_core::EventKind;
+use gpuviewer_history::SampleRollup;
 use gpuviewer_history::Tier;
 use iced::widget::{button, canvas, column, container, row, scrollable, Space};
 use iced::{Alignment, Length};
@@ -20,6 +22,32 @@ pub fn young_note(app: &App, note: String) -> El<'_> {
         .width(Length::Fill)
         .style(pal.tooltip())
         .into()
+}
+
+/// What an empty strip says. "Nothing recorded" only when the window holds no row for
+/// the GPU; rows whose utilization and memory use are all unreported (a real i915 iGPU
+/// without fdinfo access) were recorded — the strip is unhatched — so it says that, with
+/// the cause the live backend observes when the GPU is present now (the legend's text).
+pub(crate) fn strip_note(app: &App, dev: &DeviceId, rows: &[SampleRollup]) -> String {
+    if rows.is_empty() {
+        return "Nothing recorded for this GPU in this window".into();
+    }
+    let mut lines =
+        vec!["Recorded, but this GPU reported no utilization or memory use here".to_string()];
+    if let Some(d) = app.model.devices.iter().find(|d| d.id == *dev) {
+        use crate::view::dashboard::na_why;
+        let backend = d.info.backend.as_deref();
+        let caveat = d.info.source_caveat.as_deref();
+        lines.push(na_why(backend, "utilization", "util", caveat, d.latest()));
+        lines.push(na_why(
+            backend,
+            "memory use",
+            "vram used",
+            caveat,
+            d.latest(),
+        ));
+    }
+    lines.join("\n")
 }
 
 pub fn view(app: &App) -> El<'_> {
@@ -155,7 +183,7 @@ pub fn view(app: &App) -> El<'_> {
         ch.throttle = history::throttle_spans(rows, *tier);
         ch.holes = history::holes(rows, *tier, t0, t1);
         ch.axis = true;
-        ch.empty_note = Some("Nothing recorded for this GPU in this window".into());
+        ch.empty_note = Some(strip_note(app, &dev.device_id, rows));
         let id = dev.device_id.clone();
         ch.on_click = Some(Box::new(move |t| Message::Rewind(Some(id.clone()), t)));
         ch.on_gesture = Some(Box::new(Message::TlGesture));

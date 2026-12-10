@@ -907,7 +907,10 @@ fn shifted_keys_act_as_typed_on_a_real_keyboard() {
     assert_eq!(app.sort.1, !before.1, "Shift+R reverses");
     // Unshifted keys still act as themselves.
     let _ = app.update(press("s", "s", Modifiers::empty()));
-    assert!(app.sel_event.is_some(), "plain s moves the events selection");
+    assert!(
+        app.sel_event.is_some(),
+        "plain s moves the events selection"
+    );
     // Ctrl/Cmd shortcuts match the plain key (Ctrl+2 = Timeline).
     let _ = app.update(press("2", "2", Modifiers::COMMAND));
     assert_eq!(app.screen, Screen::Timeline);
