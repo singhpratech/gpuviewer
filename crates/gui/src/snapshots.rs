@@ -642,6 +642,61 @@ fn settings_tell_the_truth_about_a_running_tray() {
     drop(held);
 }
 
+/// Checklist cycle 2: with "Keep recording in the tray" on, the rail promised "Closing
+/// this window keeps recording in the tray" even when the running tray records ANOTHER
+/// database (`gpuviewer-gui --mock --db history-demo.db` beside the mock tray recording
+/// `history-mock.db`): the window ran a `--no-persist` child and nothing recorded. The
+/// note now follows the database's own recording state, like the header pill.
+#[test]
+fn the_rail_note_never_promises_a_tray_that_records_another_db() {
+    use crate::app::RecStatus;
+    use crate::view::dashboard::recording_note;
+    let mut app = app_on(Screen::Live, false);
+    assert!(app.tray_owns_recording());
+    // Hours after the fixture's last row; the tray answered for another database.
+    app.fixed_now = Some(fixture().t_end + 3 * 3_600_000);
+    let why = "gpuviewer-tray records /x/history-mock.db; this window reads /y/history-demo.db";
+    let _ = app.update(Message::Feed(crate::procs::Feed::Source(
+        crate::livesource::LiveSource::Own { why: why.into() },
+    )));
+    assert!(matches!(app.rec, RecStatus::Off(_)), "{:?}", app.rec);
+    let note = recording_note(&app);
+    assert!(!note.contains("keeps recording in the tray"), "{note}");
+    assert!(
+        note.contains("Nothing is recording this database"),
+        "{note}"
+    );
+    assert!(note.contains("history-mock.db"), "{note}");
+    let mut sim = simulator(SIZE, view::view(&app));
+    assert!(has_text(&mut sim, &note), "the rail shows it");
+    drop(sim);
+    // Rows landing, written by the tray: the promise is true.
+    app.rec = RecStatus::Recording {
+        kept_ms: 60_000,
+        holder: Some(gpuviewer_history::store::TRAY_RECORDER.into()),
+    };
+    assert!(recording_note(&app).contains("keeps recording in the tray"));
+    // Written by a TUI that won the lock first: named, and no tray promise.
+    app.rec = RecStatus::Recording {
+        kept_ms: 60_000,
+        holder: Some("gpuviewer".into()),
+    };
+    let note = recording_note(&app);
+    assert!(
+        note.starts_with("gpuviewer is recording this database"),
+        "{note}"
+    );
+    assert!(!note.contains("in the tray"), "{note}");
+    // Nothing landed yet and we do not stream from the tray: no promise either.
+    app.rec = RecStatus::Paused("starting — no rows recorded yet".into());
+    assert!(!recording_note(&app).contains("keeps recording in the tray"));
+    app.live_source = Some(crate::livesource::LiveSource::Tray {
+        pid: Some(7),
+        interval_ms: None,
+    });
+    assert!(recording_note(&app).contains("keeps recording in the tray"));
+}
+
 #[test]
 fn dashboard_light_theme_and_other_devices() {
     let mut app = app_on(Screen::Live, true);

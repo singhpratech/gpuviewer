@@ -483,12 +483,10 @@ impl<Message> TimeChart<Message> {
             mouse::Interaction::Grab
         } else if self.on_click.is_some()
             || (self.on_marker.is_some()
-                && cursor
-                    .position_in(bounds)
-                    .is_some_and(|p| {
-                        self.marker_hit(p.x, p.y, &self.layout(bounds.size()))
-                            .is_some()
-                    }))
+                && cursor.position_in(bounds).is_some_and(|p| {
+                    self.marker_hit(p.x, p.y, &self.layout(bounds.size()))
+                        .is_some()
+                }))
         {
             mouse::Interaction::Pointer
         } else if self.hover || self.on_gesture.is_some() {

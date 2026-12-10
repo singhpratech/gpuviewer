@@ -360,7 +360,10 @@ fn every_redaction_pattern_is_documented_in_the_guide() {
         ("location=rtmp://", "a stream URL as a name=value value"),
         ("|[f=flv]rtmp://", "the tee muxer's outputs"),
         ("?backup=1/***", "a stream key inside an RTMP query"),
-        ("Proxy-Authorization:", "an unlisted scheme after an Authorization header"),
+        (
+            "Proxy-Authorization:",
+            "an unlisted scheme after an Authorization header",
+        ),
     ] {
         if !guide.contains(shape) {
             missing.push(what.into());
