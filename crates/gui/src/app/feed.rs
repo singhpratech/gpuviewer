@@ -60,6 +60,17 @@ impl App {
             }
             Feed::Line(Line::Ignored) => {}
             Feed::Note(n) => {
+                // A launch warning (a backend that failed, a GPU it could not open) is
+                // raised as a toast: the notes are shown only while waiting for a first
+                // frame, and a faulted GPU missing from a running dashboard said nothing.
+                if gpuviewer_core::is_launch_warning(&n) {
+                    let msg = n.strip_prefix("gpuviewer: ").unwrap_or(&n);
+                    self.toast = Some((
+                        gpuviewer_core::printable(msg).into_owned(),
+                        true,
+                        self.now(),
+                    ));
+                }
                 self.notes.push(n);
                 if self.notes.len() > 8 {
                     self.notes.remove(0);
@@ -100,5 +111,30 @@ impl App {
             }),
             move |_: Result<(), String>| Message::RestartChild(g),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checklist 3.1/5.4: a GPU the collector could not open (NVML handle error 999) is
+    /// named on the child's stderr at launch; with frames already flowing the notes are
+    /// never shown, so the GUI said nothing. A launch warning is a toast; other stderr
+    /// chatter is not.
+    #[test]
+    fn a_launch_warning_from_the_child_is_raised_as_a_toast() {
+        let mut app = crate::polish_tests::fresh_app();
+        let _ = app.update(Message::Feed(Feed::Note(
+            "gpuviewer: recording to history.db".into(),
+        )));
+        assert!(app.toast.is_none(), "ordinary stderr stays in the notes");
+        let line = "gpuviewer: nvidia backend skipped: unavailable: NVML counts 1 NVIDIA GPU \
+                    but could not open it (index 0: Unknown Error (NVML_ERROR_UNKNOWN = 999))";
+        let _ = app.update(Message::Feed(Feed::Note(line.into())));
+        let (msg, err, _) = app.toast.as_ref().expect("a toast");
+        assert!(*err, "shown as an error");
+        assert!(msg.starts_with("nvidia backend skipped") && msg.contains("Unknown Error"));
+        assert_eq!(app.notes.len(), 2, "still kept in the notes");
     }
 }

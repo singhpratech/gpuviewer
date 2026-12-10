@@ -69,8 +69,9 @@ pub mod text;
 pub mod wddm;
 
 pub use backend::{
-    all_backends, discover_devices, launch_warnings, probe_backends, probe_backends_detailed,
-    BackendError, Discovered, DiscoverySkip, GpuBackend, SkippedBackend,
+    all_backends, backends_with_warnings, discover_devices, is_launch_warning, launch_warnings,
+    probe_backends, probe_backends_detailed, unserved_warnings, BackendError, Discovered,
+    DiscoverySkip, GpuBackend, SkippedBackend,
 };
 pub use events::{Confidence, Event, EventEngine, EventKind, Severity};
 pub use host::HostSampler;

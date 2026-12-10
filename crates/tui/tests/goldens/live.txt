@@ -1,4 +1,4 @@
-# style-digest: aa4b6a665ab1633a
+# style-digest: fce7e4f69208f02a
   0  GeForce RTX 4090 (mock) THERMAL THROTTLE  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
 ┌ util 97% ────────────────────────────────── v:util·vram 1/4 · +/-:5m ┐┌ ▸ processes · mem↓ · +5 cols hidden (z widens) ──────────────────────┐
 │100│⠒⠓⠞⠶⠷⠷⠻⠖⠦⠷⠞⠖⠾⡇ ⢸⠿⠓⠶⠷⠞⠳⠚⠾⠓⠲⠾⠿⠶⠖⠺⠶⢿  ⢸⠿⠞⠳⠟⠶⠛⠿⠖⠞⠷⠒⠾⠖⠷⠺⠷⢲  ⡾⠟⠾⠳⠞⠾⠓⠾⠷⠾⠖││pid     name                  mem       util  cpu    host mem  runtime│
@@ -29,5 +29,5 @@
 │12:08:54 · ollama (pid 7777) attached to GPU1, using 11.3 GiB                                                                                 │
 │12:08:15 ⚠ GPU0 began throttling (thermal) — clocks 2442→1790 MHz                                                                             │
 │12:07:55 ⚠ likely GPU0 VRAM 92% and climbing ~270 MiB/min — likely full in ~8 min (largest holder: python pid 4521)                           │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+└───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── ↓ +26 older ┘
  gpuviewer (mock data)  ? help · q quit · p pause · r replay · t timeline · ↑↓ select a process · Tab → story

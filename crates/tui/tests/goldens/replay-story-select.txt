@@ -1,4 +1,4 @@
-# style-digest: a0bf9f5a01f4251a
+# style-digest: e36ab5d08d649dbe
   0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
 ┌ util 94% REPLAY ────────────────────────────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ ──────────────────────────────────────────────────┐
 │100│ ⠒⠒⠒⠒⠦⢤ ⢰⠚⠙⠒⠒⠒⠒⠦⡄ ⢰⠒⠒⠒⠒⠒⠒⠦⡄ ⡖⠒⠒⠒⠒⠒⠲⠤⡄                             ││pid     name                               type mem       util  cpu   │
@@ -29,5 +29,5 @@
 │19:58:46 · likely GPU0 sat idle 17s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall                         │
 │19:59:23 ⚠ GPU0 began throttling (thermal) — clocks 2507→1759 MHz                                                                             │
 │19:59:32 · ollama (pid 7777) attached to GPU1, using 11.3 GiB                                                                                 │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+└───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── ↑ +8 earlier · cursor ↓ ┘
  REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub · ↑↓ move · Enter detail · S/R sort · / filter · K end

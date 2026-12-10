@@ -175,7 +175,10 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
 
 - `crates/core` — model (`model.rs`), `GpuBackend` trait + registry (`backend.rs`; a
   vendor that simply is not here is `BackendError::NoDevices` and stays silent at launch
-  — only real failures print, via `launch_warnings` — while `doctor` lists both),
+  — only real failures print, via `launch_warnings` — while `doctor` lists both; a
+  board the backend enumerated but cannot open is NEVER silent: NVML count>0 with every
+  handle failing is `Unavailable` naming the error, a partial failure is
+  `GpuBackend::unserved` — launch warning (TUI footer, GUI toast) + doctor line),
   `text.rs` (`printable`/`printable_text`: every human text sink — report, doctor,
   `--once` — strips C0/C1 controls and bidi overrides from recorded strings, since a
   `.gpvr` is untrusted), event

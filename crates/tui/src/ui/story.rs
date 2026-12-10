@@ -32,6 +32,19 @@ pub(super) fn render_story(f: &mut Frame, area: Rect, app: &App, shared: &Shared
     let sel = app.story_selected;
     // Newest first; skip just enough of the newest rows to keep the selection visible.
     let skip = live_story_skip(app, cap);
+    let admitted = shared
+        .history
+        .events()
+        .iter()
+        .filter(|e| app.story_filter.admits(e))
+        .count();
+    let shown = admitted.saturating_sub(skip).min(cap);
+    // What scrolling hid: newer rows above (the selection scrolled down), older below.
+    let more = hidden_label(
+        (skip.min(admitted), "newer"),
+        (admitted.saturating_sub(skip).saturating_sub(shown), "older"),
+        None,
+    );
     let items: Vec<ListItem> = shared
         .history
         .events()
@@ -62,15 +75,42 @@ pub(super) fn render_story(f: &mut Frame, area: Rect, app: &App, shared: &Shared
     };
 
     let mark = super::focus_mark(app, Focus::Story);
-    let list = List::new(items).block(
-        super::pane_block(app, Focus::Story)
-            .title(match app.story_filter.label() {
-                Some(l) => format!(" {mark}story — what changed and why [{l}] "),
-                None => format!(" {mark}story — what changed and why "),
-            })
-            .title_style(Style::default().add_modifier(Modifier::BOLD)),
-    );
-    f.render_widget(list, area);
+    let block = super::pane_block(app, Focus::Story)
+        .title(match app.story_filter.label() {
+            Some(l) => format!(" {mark}story — what changed and why [{l}] "),
+            None => format!(" {mark}story — what changed and why "),
+        })
+        .title_style(Style::default().add_modifier(Modifier::BOLD));
+    f.render_widget(List::new(items).block(with_more(block, more)), area);
+}
+
+/// "↑ +N newer · ↓ +M older" — the rows a feed's scroll position hides, above and below,
+/// plus an optional note (where the replay cursor marker went). `None` when nothing is
+/// hidden. A feed that cut rows silently read as "this is everything" (checklist 5.3).
+pub(crate) fn hidden_label(
+    above: (usize, &str),
+    below: (usize, &str),
+    note: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if above.0 > 0 {
+        parts.push(format!("↑ +{} {}", above.0, above.1));
+    }
+    if below.0 > 0 {
+        parts.push(format!("↓ +{} {}", below.0, below.1));
+    }
+    parts.extend(note.map(str::to_string));
+    (!parts.is_empty()).then(|| format!(" {} ", parts.join(" · ")))
+}
+
+/// The feed's block with its hidden-rows label on the bottom border (the same place and
+/// color as the process pane's "+N more").
+fn with_more(block: Block<'static>, more: Option<String>) -> Block<'static> {
+    match more {
+        Some(label) => block
+            .title_bottom(Line::styled(label, Style::default().fg(Color::Yellow)).right_aligned()),
+        None => block,
+    }
 }
 
 /// Replay story feed: the window's events in chronological order, with a marker row
@@ -122,6 +162,23 @@ pub(super) fn live_story_skip(app: &App, cap: usize) -> usize {
 pub(super) fn render_story_replay(f: &mut Frame, area: Rect, app: &App, w: &ReplayWindow) {
     let cap = area.height.saturating_sub(2) as usize;
     let (rows, skip) = replay_story_rows(app, w, cap);
+    // Chronological: earlier rows scroll off the top, later ones are cut at the bottom.
+    // Only events are counted; the cursor marker, when cut, is named on its own.
+    let skip_n = skip.min(rows.len());
+    let end = (skip_n + cap).min(rows.len());
+    let events = |r: &[Option<usize>]| r.iter().filter(|i| i.is_some()).count();
+    let marker = if rows[..skip_n].contains(&None) {
+        Some("cursor ↑")
+    } else if rows[end..].contains(&None) {
+        Some("cursor ↓")
+    } else {
+        None
+    };
+    let more = hidden_label(
+        (events(&rows[..skip_n]), "earlier"),
+        (events(&rows[end..]), "later"),
+        marker,
+    );
     let items: Vec<ListItem> = rows
         .into_iter()
         .map(|idx| {
@@ -143,21 +200,19 @@ pub(super) fn render_story_replay(f: &mut Frame, area: Rect, app: &App, w: &Repl
         })
         .collect();
 
-    let list = List::new(items).block(
-        super::pane_block(app, Focus::Story)
-            .title(format!(
-                " {}story — events {}–{}{} ",
-                super::focus_mark(app, Focus::Story),
-                fmt_clock(w.from_ms),
-                fmt_clock(w.to_ms),
-                app.story_filter
-                    .label()
-                    .map(|l| format!(" [{l}]"))
-                    .unwrap_or_default()
-            ))
-            .title_style(Style::default().add_modifier(Modifier::BOLD)),
-    );
-    f.render_widget(list, area);
+    let block = super::pane_block(app, Focus::Story)
+        .title(format!(
+            " {}story — events {}–{}{} ",
+            super::focus_mark(app, Focus::Story),
+            fmt_clock(w.from_ms),
+            fmt_clock(w.to_ms),
+            app.story_filter
+                .label()
+                .map(|l| format!(" [{l}]"))
+                .unwrap_or_default()
+        ))
+        .title_style(Style::default().add_modifier(Modifier::BOLD));
+    f.render_widget(List::new(items).block(with_more(block, more)), area);
 }
 
 /// The cursor's own row in the replay story feed — "you are here" among the events.

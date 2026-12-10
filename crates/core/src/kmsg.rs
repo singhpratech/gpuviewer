@@ -129,6 +129,32 @@ impl XidWatcher {
     }
 }
 
+/// The GPUs the loaded NVIDIA kernel driver lists (`<root>/proc/driver/nvidia/gpus/<bdf>`),
+/// sorted — whether or not NVML can open them. This is what "a real NVIDIA device is
+/// here" means for the Xid line: a board in a driver fault (handle error 999) is exactly
+/// the one whose Xid errors matter, and it is in no frame. Empty when the driver is not
+/// loaded or the directory is unreadable.
+pub fn nvidia_driver_gpus_in(root: &std::path::Path) -> Vec<String> {
+    let mut gpus: Vec<String> = std::fs::read_dir(root.join("proc/driver/nvidia/gpus"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    gpus.sort();
+    gpus
+}
+
+/// [`nvidia_driver_gpus_in`] on this host: Linux only (the `/proc` listing is the Linux
+/// driver's); empty elsewhere.
+pub fn nvidia_driver_gpus() -> Vec<String> {
+    if cfg!(target_os = "linux") {
+        nvidia_driver_gpus_in(std::path::Path::new("/"))
+    } else {
+        Vec::new()
+    }
+}
+
 /// Probe whether Xid watching is possible on this host, for `gpuviewer doctor`:
 /// `Ok(())` when the kernel log is readable, else the reason.
 pub fn xid_watch_status() -> Result<(), String> {
@@ -201,6 +227,25 @@ mod tests {
         ] {
             assert_eq!(parse_xid(l), None, "{l:?}");
         }
+    }
+
+    /// The driver's own GPU list, read whether or not NVML can open a board — the key
+    /// for "a real NVIDIA device is here" (a faulted board is in no frame).
+    #[test]
+    #[cfg_attr(miri, ignore)] // filesystem
+    fn the_driver_gpu_list_is_read_from_proc_and_empty_without_the_driver() {
+        let root = std::env::temp_dir().join(format!("gpv-nvidia-gpus-{}", std::process::id()));
+        let gpus = root.join("proc/driver/nvidia/gpus");
+        // Colon-free names: the test runs on Windows too, and the function never parses.
+        for bdf in ["0000_02_00.0", "0000_01_00.0"] {
+            std::fs::create_dir_all(gpus.join(bdf)).unwrap();
+        }
+        assert_eq!(
+            nvidia_driver_gpus_in(&root),
+            vec!["0000_01_00.0".to_string(), "0000_02_00.0".to_string()]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(nvidia_driver_gpus_in(&root).is_empty(), "no driver: none");
     }
 
     #[test]

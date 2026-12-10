@@ -53,6 +53,20 @@ const SCRUB_PAGE_MS: u64 = 300_000;
 /// PgUp/PgDn jump for the timeline cursor, in rendered columns.
 const TIMELINE_PAGE_COLS: u64 = 10;
 
+/// The startup footer notice for the launch warnings (a backend that failed, a GPU it
+/// could not open): stderr is behind the alternate screen, and a faulted GPU missing
+/// from the tabs with no word read as "this machine has one GPU". Until the first key.
+pub fn launch_notice(warnings: &[String]) -> Option<String> {
+    // The observation only (before the " — " guidance): one footer line is short, and
+    // `gpuviewer doctor` / stderr carry the whole sentence.
+    let parts: Vec<&str> = warnings
+        .iter()
+        .map(|w| w.strip_prefix("gpuviewer: ").unwrap_or(w))
+        .map(|w| w.split(" — ").next().unwrap_or(w))
+        .collect();
+    (!parts.is_empty()).then(|| format!("⚠ {} · details: gpuviewer doctor", parts.join(" · ")))
+}
+
 /// Which timeline the dashboard shows: the live tick stream, a recorded window scrolled
 /// back to [`App::cursor_ms`], or the zoomed-out timeline overview above both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

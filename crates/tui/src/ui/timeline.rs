@@ -92,8 +92,15 @@ pub(super) fn render_timeline(f: &mut Frame, app: &App, shared: &Shared, w: &Tim
 
     let ncols = timeline_strip_cols(f.area().width);
     let span_ms = w.to_ms.saturating_sub(w.from_ms).max(1);
-    let col_label = fmt_span((span_ms / ncols as u64).max(1));
     let bucket_w_ms = w.tier.width_ms();
+    let col_ms = (span_ms / ncols as u64).max(1);
+    // A column finer than the tier's bucket does not resolve finer than the bucket:
+    // say the real resolution beside it rather than imply "<1s" detail.
+    let col_label = if col_ms < bucket_w_ms {
+        format!("{} · {} buckets", fmt_span(col_ms), fmt_span(bucket_w_ms))
+    } else {
+        fmt_span(col_ms)
+    };
     let samples: &[SampleRollup] = w
         .samples
         .get(app.selected)

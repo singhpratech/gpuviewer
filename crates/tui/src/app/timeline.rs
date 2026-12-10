@@ -57,13 +57,32 @@ pub const TIMELINE_ZOOMS: [TimelineZoom; 7] = [
 /// ago", narrow enough that one column is still a couple of minutes.
 pub const TIMELINE_DEFAULT_ZOOM: usize = 2;
 
+/// The tier a window of `span_ms` across `cols` columns actually reads: the rung's,
+/// unless a column is narrower than HALF a 1m bucket — then each minute would paint
+/// several columns solid, and a hole shorter than a minute (two sessions inside the
+/// same few minutes) would render as recorded under a caption claiming sub-minute
+/// columns. There the 10s tier is read, while the 10s detail is retained across the
+/// span (well inside [`gpuviewer_history::RETAIN_10S_MS`]).
+pub(super) fn timeline_tier(rung: Tier, span_ms: u64, cols: usize) -> Tier {
+    let col_ms = span_ms / cols.max(1) as u64;
+    if rung == Tier::OneMin
+        && col_ms < Tier::OneMin.width_ms() / 2
+        && span_ms <= gpuviewer_history::RETAIN_10S_MS / 2
+    {
+        Tier::TenSec
+    } else {
+        rung
+    }
+}
+
 /// One queried timeline-overview window, cached like [`super::ReplayWindow`] so rendering never
 /// touches SQLite. Holds the raw rollup rows: bucket→column aggregation happens at render
 /// time because it depends on the terminal width.
 pub struct TimelineWindow {
     pub from_ms: u64,
     pub to_ms: u64,
-    /// The rollup tier the window was queried at (10s for the 1h zoom, else 1m).
+    /// The rollup tier the window was queried at: 10s for the 1h zoom and for any window
+    /// whose columns are finer than half a minute ([`timeline_tier`]), else 1m.
     pub tier: Tier,
     /// True when `from_ms` was pulled in to the start of recorded history — the requested
     /// zoom is wider than the recording, and the UI must show the actual span.

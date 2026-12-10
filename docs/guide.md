@@ -66,7 +66,9 @@ The timeline zooms from 1h to 7d (`+`/`-`). Each column is the recorded peak, an
 that was not recorded stays blank, never painted as zero. The footer says exactly how much
 of the window is real, summing the recorded buckets so a gap between sessions never counts:
 "12h (8h recorded)" for a young recording, "6h (2h10m recorded of 6h)" for one with holes
-(a "≤" marks a stretch only the 1m tier still holds).
+(a "≤" marks a stretch only the 1m tier still holds). When a column is finer than half a
+minute (a young recording) the strips read the 10 s buckets, and whenever a column is finer
+than the buckets behind it the caption says so ("1 col ≈ <1s · 10s buckets").
 
 <p align="center">
   <img src="assets/timeline.svg" width="920" alt="gpuviewer timeline view: hours of utilization and VRAM history as solid strips with an event lane and time cursor">
@@ -143,7 +145,9 @@ and its history behind it.
   throttled time in red, readable-and-quiet time as a dim dot, and unobservable time as
   blank.
 - **Quality of life.** `?` shows every key; the mouse selects tabs, story and process
-  rows, scrolls both lists and moves the timeline cursor; `e` opens a story event with its
+  rows, scrolls both lists and moves the timeline cursor; a story feed longer than its pane
+  counts what it hides on its bottom border ("↑ +3 newer · ↓ +12 older", in replay
+  "earlier"/"later"); `e` opens a story event with its
   raw evidence and whether it is a fact or a "likely" inference; the footer names the keys
   for whatever is selected; terminals down to 60×16 get a compact layout (smaller ones get
   a short "terminal too small" notice, not a squashed lie);

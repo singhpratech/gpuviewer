@@ -1,4 +1,4 @@
-# style-digest: 40fb86c38eff4e0b
+# style-digest: 4e351a85f86de6d9
   0  GeForce RTX 409…  │  1  Radeon RX 7900 …  │  2  Intel Arc A770 …
 ┌ util 94% REPLAY ────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ · +3 cols ┐
 │100│⠈⠉⠉⠙⡆⢸⠉⠉⠉⠙⡆⣸⠉⠉⠉⠉⢳ ⡏⠉⠉⠉⢳                   ││pid     name         mem      │
@@ -21,5 +21,5 @@
 │19:58:46 · likely GPU0 sat idle 17s while python (pid 4521) stayed attached — │
 │19:59:23 ⚠ GPU0 began throttling (thermal) — clocks 2507→1759 MHz             │
 │19:59:32 · ollama (pid 7777) attached to GPU1, using 11.3 GiB                 │
-└──────────────────────────────────────────────────────────────────────────────┘
+└──────────────────────────────────────────────────── ↑ +11 earlier · cursor ↓ ┘
  REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub

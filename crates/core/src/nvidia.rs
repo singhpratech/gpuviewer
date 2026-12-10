@@ -303,6 +303,8 @@ fn remapped_rows(nvml: &Nvml, d: &nvml_wrapper::Device) -> Result<RemappedRows, 
 
 mod hints;
 use hints::*;
+mod open;
+use open::nvml_init_error;
 
 /// Per-process VRAM honesty, shared by Linux and Windows and *load-bearing* on Windows:
 /// under WDDM, NVML reports `Unavailable` for every process (the Windows kernel memory
@@ -322,6 +324,8 @@ pub struct NvidiaBackend {
     nvml: Nvml,
     /// (nvml index, stable id) established at init.
     devs: Vec<(u32, DeviceId)>,
+    /// Boards NVML counted but would not open at init, one note each (see `open.rs`).
+    unserved: Vec<String>,
     /// Per-device adapter LUID from the §2.5 LUID↔PCI match, parallel to `devs` —
     /// the key that filters the shared PDH snapshot for this device. `None` = the match
     /// failed: an **honest terminal state** (§2.5) — the device keeps its NVML metrics,
@@ -349,19 +353,6 @@ pub struct NvidiaBackend {
     /// Per device (NVML index): the previous clocks-event counter reading (ts ms,
     /// counters ns), for the per-interval shares.
     clocks_prev: HashMap<u32, (u64, [Option<u64>; 5])>,
-}
-
-/// An NVML init failure, classified: a missing library (no NVIDIA driver installed — the
-/// usual case on an AMD/Intel-only machine) means this machine has no NVIDIA device to
-/// serve and is [`BackendError::NoDevices`]; anything else (a driver/library mismatch,
-/// a driver that failed to load, no permission) is a real failure worth a warning.
-pub(crate) fn nvml_init_error(e: NvmlError) -> BackendError {
-    match e {
-        NvmlError::LibloadingError(_) | NvmlError::LibraryNotFound => {
-            BackendError::NoDevices(format!("no NVIDIA driver library (NVML): {e}"))
-        }
-        e => BackendError::Unavailable(format!("NVML unavailable: {e}")),
-    }
 }
 
 impl NvidiaBackend {
@@ -403,9 +394,16 @@ impl NvidiaBackend {
             .map_err(|e| BackendError::Unavailable(format!("NVML device count: {e}")))?;
 
         let mut devs = Vec::new();
+        // A counted board that will not open is kept as an observation (`nvidia/open.rs`):
+        // skipping it silently hid a faulted GPU behind "no devices".
+        let mut failed: Vec<open::HandleFailure> = Vec::new();
         for i in 0..count {
-            let Ok(dev) = nvml.device_by_index(i) else {
-                continue;
+            let dev = match nvml.device_by_index(i) {
+                Ok(dev) => dev,
+                Err(e) => {
+                    failed.push((i, open::handle_error(&e)));
+                    continue;
+                }
             };
             // The PCI-address id is what cross-backend dedupe keys on; on Windows it is
             // also the value the wddm backend's LUID→BDF map joins against (§2.5).
@@ -416,8 +414,9 @@ impl NvidiaBackend {
             devs.push((i, id));
         }
         if devs.is_empty() {
-            return Err(BackendError::NoDevices("NVML loaded but no devices".into()));
+            return Err(open::none_opened(count, &failed));
         }
+        let unserved = open::unserved_notes(count, &failed);
 
         // §2.5: build the session's LUID↔PCI map once at init (LUIDs are session-scoped
         // but stable within one) by matching each NVML device's normalized PCI BDF
@@ -449,6 +448,7 @@ impl NvidiaBackend {
         Ok(Self {
             nvml,
             devs,
+            unserved,
             #[cfg(all(target_os = "windows", feature = "wddm"))]
             luids,
             #[cfg(target_os = "linux")]
@@ -614,6 +614,10 @@ impl GpuBackend for NvidiaBackend {
 
     fn devices(&mut self) -> Vec<DeviceId> {
         self.devs.iter().map(|(_, id)| id.clone()).collect()
+    }
+
+    fn unserved(&self) -> Vec<String> {
+        self.unserved.clone()
     }
 
     fn static_info(&mut self, dev: &DeviceId) -> Result<StaticInfo, BackendError> {

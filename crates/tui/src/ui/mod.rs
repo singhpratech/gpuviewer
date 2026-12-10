@@ -47,6 +47,8 @@ use procs::{render_processes, render_processes_replay};
 use story::{render_story, render_story_replay};
 use tabs::render_tabs;
 use timeline::render_timeline;
+#[cfg(test)]
+pub(crate) use timeline::timeline_columns;
 pub(crate) use timeline::timeline_strip_cols;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;

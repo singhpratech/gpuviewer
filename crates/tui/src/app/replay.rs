@@ -124,7 +124,11 @@ impl App {
                     .unwrap_or(earliest);
             }
         }
-        from_ms -= from_ms % zoom.tier.width_ms();
+        // A window narrower than its rung (a young recording, clamped) can have columns
+        // finer than the rung's tier: each 1m bucket then painted ~60 columns and filled
+        // the hole between two sessions. `timeline_tier` reads the 10s tier there.
+        let tier = timeline_tier(zoom.tier, to_ms.saturating_sub(from_ms), self.timeline_cols);
+        from_ms -= from_ms % tier.width_ms();
 
         let (ids, seq) = {
             let sh = self.collector.shared.lock().unwrap();
@@ -136,7 +140,7 @@ impl App {
             .iter()
             .map(|id| {
                 store
-                    .samples_between(id, from_ms, to_ms, zoom.tier)
+                    .samples_between(id, from_ms, to_ms, tier)
                     .unwrap_or_default()
             })
             .collect();
@@ -161,7 +165,7 @@ impl App {
         self.timeline = Some(TimelineWindow {
             from_ms,
             to_ms,
-            tier: zoom.tier,
+            tier,
             clamped,
             recorded_from_ms,
             recorded_ms: (covered, upper_bound),
@@ -253,7 +257,9 @@ impl App {
             .map(|id| store.processes_at(id, cursor_ms).unwrap_or_default())
             .collect();
         let events = store.events_between(from_ms, to_ms).unwrap_or_default();
-        let recorded_since = store.earliest_bucket_ms().ok().flatten();
+        // The first recorded bucket, as the timeline's note says — not the minute floor
+        // `earliest_bucket_ms` (MIN across tiers) is, which claimed up to 59 s more.
+        let recorded_since = store.earliest_recorded_ms().ok().flatten();
         // The story selection is an index into the window's events, and the window was
         // just re-queried: carry it over by identity (the store's dedupe key), so a scrub
         // never leaves it on a different event — or past the end of the new list. An
