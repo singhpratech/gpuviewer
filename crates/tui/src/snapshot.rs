@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use anyhow::Result;
-use gpuviewer_core::{fmt_bytes, DynamicSample, HostSample, ProcessSample, StaticInfo};
+use gpuviewer_core::{fmt_bytes, printable, DynamicSample, HostSample, ProcessSample, StaticInfo};
 
 use crate::collector::{Engine, EngineConfig, FrameDevice};
 
@@ -110,12 +110,12 @@ fn device_block(out: &mut String, i: usize, info: &StaticInfo, fd: Option<&Frame
     let _ = writeln!(
         out,
         "GPU{i}  {}  [{}]  via {}{}",
-        info.name,
-        info.id,
+        printable(&info.name),
+        printable(&info.id.0),
         info.backend,
         info.driver_version
             .as_deref()
-            .map(|d| format!("  driver {d}"))
+            .map(|d| format!("  driver {}", printable(d)))
             .unwrap_or_default()
     );
     let Some(s) = fd.and_then(|d| d.sample.as_ref()) else {
@@ -128,13 +128,13 @@ fn device_block(out: &mut String, i: usize, info: &StaticInfo, fd: Option<&Frame
     let busiest = s
         .util_engine
         .as_deref()
-        .map(|e| format!(", busiest engine: {e}"))
+        .map(|e| format!(", busiest engine: {}", printable(e)))
         .unwrap_or_default();
     let _ = writeln!(out, "  util      {} (duty-cycle{busiest})", pct(s.util_pct));
     if let Some(engines) = s.engines.as_deref().filter(|e| !e.is_empty()) {
         let list: Vec<String> = engines
             .iter()
-            .map(|e| format!("{} {:.0}%", e.name, e.pct))
+            .map(|e| format!("{} {:.0}%", printable(&e.name), e.pct))
             .collect();
         let _ = writeln!(out, "  engines   {}", list.join(" · "));
     }
@@ -255,7 +255,7 @@ fn procs_block(out: &mut String, info: &StaticInfo, procs: Option<&[ProcessSampl
     // USER_MAX with an ellipsis) — a fixed 10 let `svc-inference` shove every later
     // column right on its row only.
     let user_cell = |p: &ProcessSample| -> String {
-        let u = p.user.as_deref().unwrap_or(DASH);
+        let u = printable(p.user.as_deref().unwrap_or(DASH));
         if u.chars().count() > USER_MAX {
             let cut: String = u.chars().take(USER_MAX - 1).collect();
             format!("{cut}…")
@@ -275,11 +275,14 @@ fn procs_block(out: &mut String, info: &StaticInfo, procs: Option<&[ProcessSampl
         "pid", "user", "type", "mem", "util", "cpu", "runtime"
     );
     for p in procs {
+        // Every one of these is another process's (or user's) text — a name set through
+        // prctl(PR_SET_NAME) may hold a '\n'. Flattened per field: the final
+        // `printable_text` pass keeps '\n' as layout, so a raw one would forge a line.
         let name = match (&p.cmdline, &p.container) {
-            (Some(c), Some(k)) => format!("{c} [{k}]"),
-            (Some(c), None) => c.clone(),
-            (None, Some(k)) => format!("{} [{k}]", p.name),
-            (None, None) => p.name.clone(),
+            (Some(c), Some(k)) => format!("{} [{}]", printable(c), printable(k)),
+            (Some(c), None) => printable(c).into_owned(),
+            (None, Some(k)) => format!("{} [{}]", printable(&p.name), printable(k)),
+            (None, None) => printable(&p.name).into_owned(),
         };
         let _ = writeln!(
             out,
@@ -407,6 +410,77 @@ mod tests {
         );
         // An absent per-process CPU reads as a dash, never as 0%.
         assert!(!text.contains(" 0%"), "None must never print as 0:\n{text}");
+    }
+
+    /// Cycle-2 grading: another user's process named through prctl with a '\n' (or a
+    /// device/engine/user string carrying one) forged a whole line in `--once` — the
+    /// final `printable_text` pass keeps '\n' as layout. Every field is flattened first,
+    /// so hostile text adds no line and the output stays readable.
+    #[test]
+    fn hostile_newlines_in_fields_never_add_a_line() {
+        let mk = |name: &str, user: &str, cmdline: Option<&str>, container: Option<&str>| {
+            ProcessSample {
+                pid: 7,
+                name: name.into(),
+                kind: ProcessKind::Compute,
+                user: Some(user.into()),
+                cmdline: cmdline.map(Into::into),
+                container: container.map(Into::into),
+                ..Default::default()
+            }
+        };
+        let clean = |procs| {
+            format_snapshot(
+                &[info()],
+                &[device(Some(DynamicSample::default()), Some(procs))],
+                None,
+                0,
+                false,
+                false,
+            )
+        };
+        let baseline = clean(vec![
+            mk("a", "u", None, None),
+            mk("b", "u", Some("c"), None),
+            mk("d", "u", None, Some("k")),
+            mk("e", "u", Some("c"), Some("k")),
+        ]);
+        let forged = "GPU1  THROTTLING (thermal)";
+        let hostile = clean(vec![
+            mk(&format!("evil\n{forged}"), "u\nx", None, None),
+            mk("b", "u", Some(&format!("c\r\n{forged}")), None),
+            mk("d", "u", None, Some(&format!("k\n{forged}"))),
+            mk("e", "u\t", Some("c\n1"), Some("k\n2")),
+        ]);
+        let mut hinfo = info();
+        hinfo.name = format!("Test\n{forged}");
+        hinfo.driver_version = Some("1\n2".into());
+        let hdev = format_snapshot(
+            &[hinfo],
+            &[device(Some(DynamicSample::default()), Some(vec![]))],
+            None,
+            0,
+            false,
+            false,
+        );
+        let base_dev = format_snapshot(
+            &[info()],
+            &[device(Some(DynamicSample::default()), Some(vec![]))],
+            None,
+            0,
+            false,
+            false,
+        );
+        assert_eq!(
+            hostile.lines().count(),
+            baseline.lines().count(),
+            "{hostile}"
+        );
+        assert_eq!(hdev.lines().count(), base_dev.lines().count(), "{hdev}");
+        for t in [&hostile, &hdev] {
+            assert!(!t.lines().any(|l| l.starts_with("GPU1")), "{t}");
+            assert!(t.contains("THROTTLING (thermal)"), "still readable: {t}");
+        }
     }
 
     /// Cycle-1 grading: a user name over 10 characters shoved the type/mem columns of its

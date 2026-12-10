@@ -589,6 +589,10 @@ pub fn tooltip_text(s: &Status, now_ms: u64, max_chars: Option<usize>) -> String
 mod tests {
     use super::*;
 
+    /// Seeded-fuzz iterations: the full run natively, a slice under Miri (an
+    /// interpreter ~1000x slower), where the point is UB in the parse, not volume.
+    const MIRI_SCALED_ITERS: u32 = if cfg!(miri) { 200 } else { 20_000 };
+
     const GIB: u64 = 1 << 30;
 
     fn frame(devices: &str) -> String {
@@ -987,7 +991,7 @@ mod tests {
             x ^= x << 17;
             x
         };
-        for _ in 0..20_000 {
+        for _ in 0..MIRI_SCALED_ITERS {
             let src = if next() % 2 == 0 { &base } else { event };
             let mut line: Vec<char> = src.chars().collect();
             for _ in 0..=(next() % 4) {

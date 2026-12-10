@@ -23,6 +23,8 @@
 //! stack sudoless on current macOS. Every symbol is looked up individually and reported
 //! as present/absent: a missing symbol is a *finding*, never a crash.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+
 #[cfg(not(target_os = "macos"))]
 fn main() {
     println!("macos_probe: macOS-only ground-truth probe; nothing to do on this OS.");
@@ -65,21 +67,29 @@ mod macos {
 
     /// CFStringRef → String; NULL or conversion failure → empty string (the fixture
     /// format treats empty fields as legitimate — e.g. unit-less channels).
+    ///
+    /// # Safety
+    /// `s` is NULL or a live CFString.
     unsafe fn cfstring_to_string(s: *const c_void) -> String {
         if s.is_null() {
             return String::new();
         }
         let mut buf = [0 as c_char; 512];
-        if CFStringGetCString(
-            s,
-            buf.as_mut_ptr(),
-            buf.len() as isize,
-            K_CF_STRING_ENCODING_UTF8,
-        ) == 0
-        {
+        // SAFETY: `s` is a live CFString (caller contract); `buf` has `buf.len()` bytes
+        // of capacity and the call is told exactly that.
+        let ok = unsafe {
+            CFStringGetCString(
+                s,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
             return String::new();
         }
-        std::ffi::CStr::from_ptr(buf.as_ptr())
+        // SAFETY: on success CFStringGetCString NUL-terminated within `buf`.
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
             .to_string_lossy()
             .into_owned()
     }

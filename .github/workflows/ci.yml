@@ -156,6 +156,36 @@ jobs:
           sudo chown "$(id -u):$(id -g)" /mnt/gpv-full
           GPV_ENOSPC_DIR=/mnt/gpv-full cargo test -p gpuviewer-history --test real_enospc -- --ignored
 
+      # The same real full disk on macOS (a 16 MiB HFS+ RAM disk) and Windows (a 16 MiB
+      # fixed NTFS VHD via diskpart): SQLITE_FULL must degrade → recover on every OS.
+      - if: runner.os == 'macOS'
+        name: Full-disk recording (real ENOSPC on a RAM disk)
+        run: |
+          set -euo pipefail
+          dev="$(hdiutil attach -nomount ram://32768 | awk '{print $1}')"
+          diskutil erasevolume HFS+ gpvfull "$dev"
+          GPV_ENOSPC_DIR=/Volumes/gpvfull cargo test -p gpuviewer-history --test real_enospc -- --ignored
+          hdiutil detach "$dev" || true
+      - if: runner.os == 'Windows'
+        name: Full-disk recording (real ENOSPC on a VHD)
+        shell: pwsh
+        run: |
+          $vhd = Join-Path $env:RUNNER_TEMP 'gpvfull.vhdx'
+          $script = Join-Path $env:RUNNER_TEMP 'gpvfull.diskpart'
+          @(
+            "create vdisk file=`"$vhd`" maximum=16 type=fixed",
+            "select vdisk file=`"$vhd`"",
+            "attach vdisk",
+            "create partition primary",
+            "format fs=ntfs quick label=gpvfull",
+            "assign letter=R"
+          ) | Set-Content -Encoding ascii $script
+          diskpart /s $script
+          if ($LASTEXITCODE -ne 0) { throw "diskpart failed ($LASTEXITCODE)" }
+          $env:GPV_ENOSPC_DIR = 'R:\'
+          cargo test -p gpuviewer-history --test real_enospc -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # Lying-green guard (research 07 §P1-13): the fixture-driven suites only prove
       # anything if cargo actually enumerates their tests — an accidental cfg gate or a
       # silently-missing fixture tree can shrink a suite toward zero and still exit
@@ -177,43 +207,60 @@ jobs:
           }
           # Floors = enumerated counts on 2026-12-08 (+1 each: the two-device per-pid cache test;
           # +1 each again: the garbage-sysfs / energy-leap break-it tests).
-          check_floor amd_fixtures 48
-          check_floor intel_fixtures 60
+          check_floor amd_fixtures 49
+          check_floor intel_fixtures 61
           check_floor nvml_stub_loader 5
           check_floor registry_dedupe 7
 
-      # The same guard for EVERY other test target (Linux leg: these are the Linux
-      # enumerations, where every cfg(unix)/cfg(linux) test exists; the Windows and macOS
-      # legs are guarded by the cross-OS tray/GUI/IPC floors above). Floors = counts on
-      # 2026-12-09. Raise them when tests land; never lower one without a recorded reason.
-      - if: runner.os == 'Linux'
-        name: Test-count floors (every target)
+      # The same guard for EVERY test target, on EVERY leg, each with its own OS's floor
+      # (`floor <linux> <windows> <macos> <cargo target args>`; 0 = the target compiles to
+      # no tests there by design, e.g. the Linux fixture suites, and is not checked).
+      # Floors = the counts on 2026-12-09 (grading cycle 2). The Windows/macOS columns were
+      # taken without running those OSes: `RUSTC_BOOTSTRAP=1 cargo rustc <args> --profile
+      # test --target <triple> -- -Zunpretty=expanded` and counting `rustc_test_marker`
+      # (the harness's per-test items, after cfg stripping) — the method reproduces every
+      # Linux `--list` count exactly and the tray's committed Windows floor (63). Raise
+      # them when tests land; never lower one without a recorded reason.
+      - name: Test-count floors (every target, per OS)
+        shell: bash
         run: |
           set -euo pipefail
           floor() {
-            local want="$1" n
-            shift
+            local want
+            case "$RUNNER_OS" in
+              Linux) want="$1" ;;
+              Windows) want="$2" ;;
+              macOS) want="$3" ;;
+            esac
+            shift 3
+            [ "$want" -gt 0 ] || { echo "$* has no tests on $RUNNER_OS (by design)"; return; }
+            local n
             n="$(cargo test "$@" -- --list | grep -c ': test$' || true)"
-            echo "$* enumerates $n tests (floor: $want)"
+            echo "$* enumerates $n tests on $RUNNER_OS (floor: $want)"
             if [ "$n" -lt "$want" ]; then
-              echo "::error::$* enumerates $n tests, below the floor of $want"
+              echo "::error::$* enumerates $n tests on $RUNNER_OS, below the floor of $want"
               exit 1
             fi
           }
-          floor 256 -p gpuviewer-core --lib
-          floor 61 -p gpuviewer-history --lib
-          floor 4 -p gpuviewer-history --test hostile_gpvr
-          floor 241 -p gpuviewer-tui --bin gpuviewer
-          floor 5 -p gpuviewer-tui --test ndjson_contract
-          floor 26 -p gpuviewer-tui --test launch_artifacts
-          floor 20 -p gpuviewer-tui --test packaging
-          floor 2 -p gpuviewer-tui --test hostile_inputs
-          floor 13 -p gpuviewer-ipc
+          #     linux win  mac
+          floor 260   176  155 -p gpuviewer-core --lib
+          floor 7     7    7   -p gpuviewer-core --test registry_dedupe
+          floor 62    59   62  -p gpuviewer-history --lib
+          floor 4     4    4   -p gpuviewer-history --test hostile_gpvr
+          floor 15    12   15  -p gpuviewer-ipc --lib
+          floor 78    63   78  -p gpuviewer-tray --bin gpuviewer-tray
+          floor 247   242  243 -p gpuviewer-tui --bin gpuviewer
+          floor 5     5    5   -p gpuviewer-tui --test ndjson_contract
+          floor 26    21   23  -p gpuviewer-tui --test launch_artifacts
+          floor 20    12   19  -p gpuviewer-tui --test packaging
+          floor 3     2    3   -p gpuviewer-tui --test hostile_inputs
+          floor 2     0    0   -p gpuviewer-tui --test no_network
+          floor 138   124  136 -p gpuviewer-gui --bin gpuviewer-gui
           # The ignored-by-default measurement/real-disk targets and the GUI's real-binary
           # no-display test: tiny counts, but a cfg gate dropping them must still fail.
-          floor 1 -p gpuviewer-history --test db_growth
-          floor 1 -p gpuviewer-history --test real_enospc
-          floor 2 -p gpuviewer-gui --test no_display
+          floor 1     1    1   -p gpuviewer-history --test db_growth
+          floor 1     1    1   -p gpuviewer-history --test real_enospc
+          floor 2     0    0   -p gpuviewer-gui --test no_display
 
   # The MSRV is a promise (rust-version = 1.95 in the workspace manifest, forced by
   # libsqlite3-sys's cfg_select!). The matrix above builds on stable only, so without this
@@ -228,6 +275,106 @@ jobs:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo check --workspace --all-targets --locked
+
+  # Coverage-guided fuzzing gates EVERY push, not only the nightly run: every cargo-fuzz
+  # target (fuzz/fuzz_targets, 17) for 4 s each from the generated seed corpora — about a
+  # minute of libFuzzer, enough to catch a parser that now panics on its own seeds or on
+  # the first mutations. The long run (20 s/target) stays in deep-checks.yml.
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            .
+            fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo build --locked -p gpuviewer-tui
+      - run: fuzz/seed-corpora.sh target/debug/gpuviewer
+      - run: cargo +nightly fuzz build -O
+        working-directory: fuzz
+      - run: fuzz/run-all.sh 4
+
+  # Miri on every push over the pure parsers (the same selection deep-checks ran nightly,
+  # plus redaction, the PCIe cadence rule, terminal sanitizing, and the parsers that live
+  # in the tray/GUI/TUI binaries: NDJSON status folding, the GUI wire decoder and settings
+  # file, config.toml and the time specs). FFI-backed tests cannot run under Miri — see
+  # docs/architecture.md "Deep checks".
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      MIRIFLAGS: -Zmiri-disable-isolation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+      - run: cargo +nightly miri setup
+      - name: Miri — core parsers, redaction, options, text
+        run: >
+          cargo +nightly miri test -p gpuviewer-core --lib --no-default-features --features wddm --
+          proc_meta::tests host::tests kmsg::tests amd::tests intel::tests apple::tests wddm::
+          absence:: model:: redact::tests::real_world redact::tests::setproctitle
+          redact::tests::argv0 options:: text::tests::escapes
+      - name: Miri — ipc handshake
+        run: "cargo +nightly miri test -p gpuviewer-ipc --lib -- hello"
+      - name: Miri — tray NDJSON folding
+        run: "cargo +nightly miri test -p gpuviewer-tray --bin gpuviewer-tray -- status::"
+      - name: Miri — TUI config.toml and time specs
+        run: "cargo +nightly miri test -p gpuviewer-tui --bin gpuviewer -- config::tests timespec::"
+
+  # ThreadSanitizer over the two concurrent pieces: the history writer thread
+  # (BackgroundRecorder: bounded queue, shedding, sync/drop grace) and the tray's
+  # broadcast hub (per-subscriber writer threads). std is rebuilt instrumented
+  # (-Zbuild-std) and the bundled SQLite compiled with -fsanitize=thread, so its own
+  # mutexes are visible to TSan instead of reading as races across the FFI boundary.
+  tsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -Zsanitizer=thread
+      RUSTDOCFLAGS: -Zsanitizer=thread
+      CFLAGS: -fsanitize=thread
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1:suppressions=${{ github.workspace }}/tools/tsan-suppressions.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+          components: rust-src
+      - name: TSan — history writer thread
+        run: >
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu
+          -p gpuviewer-history --lib -- writer::
+      - name: TSan — tray broadcast hub
+        run: >
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu
+          -p gpuviewer-tray --bin gpuviewer-tray -- broadcast::
+
+  # "No network calls", dependency half: deny.toml bans every HTTP/TLS/socket/telemetry
+  # crate from the graph (the runtime half is crates/tui/tests/no_network.rs and
+  # tools/assert-no-inet.sh in launch-smoke). Bans only: licenses/advisories are not
+  # what this job promises.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo install --locked cargo-deny@0.19.6
+      - run: cargo deny --all-features check bans
 
   # Every crate must package for crates.io as committed: a missing `include`d file, a path
   # dependency without a version, or a README the manifest cannot find fails here instead

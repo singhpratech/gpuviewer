@@ -267,6 +267,10 @@ fn malformed(lineno: usize, why: &str) -> (Config, Vec<String>) {
 mod tests {
     use super::*;
 
+    /// Seeded-fuzz iterations: the full run natively, a slice under Miri (an
+    /// interpreter ~1000x slower), where the point is UB in the parse, not volume.
+    const MIRI_SCALED_ITERS: u32 = if cfg!(miri) { 200 } else { 20_000 };
+
     #[test]
     fn parses_every_key_with_comments_and_quotes() {
         let text = "# gpuviewer config\n\
@@ -444,7 +448,7 @@ mod tests {
             x ^= x << 17;
             x
         };
-        for i in 0..20_000 {
+        for i in 0..MIRI_SCALED_ITERS {
             let mut t: Vec<char> = base.chars().collect();
             if i % 5 == 0 {
                 t.clear();

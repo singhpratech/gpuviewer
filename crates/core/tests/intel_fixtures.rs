@@ -1742,3 +1742,51 @@ fn integrated_gpu_absences_say_integrated() {
     let s = b.refresh_dynamic(&dev).unwrap();
     assert_eq!(s.absence_cause("mem_used_bytes"), None);
 }
+
+/// Cycle-2 grading: a process that set its name to its whole command line (prctl,
+/// setproctitle) was recorded verbatim — `train --api-key=… hf_…` reached history, NDJSON
+/// viewers and exports. The backend redacts it with the command-line rules.
+#[test]
+fn a_secret_in_a_process_name_is_never_recorded() {
+    let scratch = std::env::temp_dir().join(format!("gpuviewer-intel-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let dev = scratch.join("sys/class/drm/card0/device");
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::write(dev.join("vendor"), "0x8086\n").unwrap();
+    std::fs::write(
+        dev.join("uevent"),
+        "DRIVER=xe\nPCI_SLOT_NAME=0000:03:00.0\n",
+    )
+    .unwrap();
+    for (pid, comm) in [
+        (
+            4101u32,
+            "train --api-key=LEAK1 hf_LEAK2abcdefghijklmnopqrstu\n",
+        ),
+        (4102, "hf_LEAK3abcdefghijklmnopqrstuvwx\n"),
+        (4103, "--hf-token=LEAK4\n"),
+    ] {
+        let proc_dir = scratch.join(format!("proc/{pid}"));
+        std::fs::create_dir_all(proc_dir.join("fdinfo")).unwrap();
+        std::fs::write(proc_dir.join("comm"), comm).unwrap();
+        std::fs::write(
+            proc_dir.join("fdinfo/5"),
+            "drm-driver:\txe\ndrm-pdev:\t0000:03:00.0\ndrm-total-vram0:\t1024 KiB\n",
+        )
+        .unwrap();
+    }
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let devs = b.devices();
+    let procs = b.refresh_processes(&devs[0]).unwrap();
+    let mut names: Vec<(u32, String)> = procs.iter().map(|p| (p.pid, p.name.clone())).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            (4101, "train --api-key=*** hf_***".to_string()),
+            (4102, "hf_***".to_string()),
+            (4103, "--hf-token=***".to_string()),
+        ]
+    );
+    std::fs::remove_dir_all(&scratch).ok();
+}

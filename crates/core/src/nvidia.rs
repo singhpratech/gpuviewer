@@ -508,21 +508,28 @@ impl NvidiaBackend {
 
     fn process_name(&self, pid: u32) -> String {
         if let Ok(name) = self.nvml.sys_process_name(pid, 128) {
-            // NVML returns the full path; keep the basename for readability (both
-            // separators: Linux `/`, Windows `\`).
-            if let Some(base) = name.rsplit(['/', '\\']).next() {
-                if !base.is_empty() {
-                    return base.to_string();
-                }
+            // On Linux NVML's name is argv[0], which a setproctitle/`exec -a` process can
+            // make its WHOLE command line (`train --api-key=… hf_…`): redacted with the
+            // command-line rules, then only its first word basenamed.
+            #[cfg(target_os = "linux")]
+            let name = crate::redact::argv0_process_name(&name);
+            // Windows: an image path (spaces are legal in it) — keep the basename (both
+            // separators: `/`, `\`).
+            #[cfg(not(target_os = "linux"))]
+            let name = match name.rsplit(['/', '\\']).next() {
+                Some(base) if !base.is_empty() => base.to_string(),
+                _ => name,
+            };
+            if !name.is_empty() {
+                return name;
             }
-            return name;
         }
         // Fallback: /proc/<pid>/comm on Linux.
         #[cfg(target_os = "linux")]
         if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-            let comm = comm.trim();
+            let comm = crate::proc_meta::redact_process_name(&comm);
             if !comm.is_empty() {
-                return comm.to_string();
+                return comm;
             }
         }
         format!("pid {pid}")

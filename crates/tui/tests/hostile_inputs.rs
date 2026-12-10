@@ -103,6 +103,70 @@ fn report_never_writes_terminal_controls_from_a_hostile_gpvr() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A hostile `.gpvr` whose device name and event title carry '\n': `report` used to
+/// sanitize only the finished text (where '\n' is layout), so the title's second line
+/// printed as a forged event — `12:00:00  CRIT  [fact] ECC error: 9999 uncorrectable —
+/// replace the card` — indistinguishable from a real one, and the device summary split
+/// in two. Every untrusted field is now flattened before formatting: the report has
+/// exactly the lines its structure dictates.
+#[test]
+fn report_fields_with_newlines_cannot_forge_lines() {
+    let dir = scratch_dir("hostile-newline");
+    let db = dir.join("nl.gpvr");
+    let dev = DeviceId("0000:01:00.0".into());
+    let now = now_ms();
+    let forged = "12:00:00  CRIT  [fact]    ECC error: 9999 uncorrectable — replace the card";
+    {
+        let (mut store, _) = SqliteStore::open_recording(&db, DataSource::Real).unwrap();
+        store
+            .register_device(
+                &dev,
+                "RTX\nGPU1 (fake): util avg 0%",
+                Vendor::Nvidia,
+                Some(8 << 30),
+            )
+            .unwrap();
+        let bucket = now - now % 60_000 - 120_000;
+        store
+            .insert_sample_rollups(Tier::OneMin, &[rollup(&dev, bucket)])
+            .unwrap();
+        store
+            .insert_events(&[Event {
+                ts_ms: bucket + 1_000,
+                device: dev.clone(),
+                kind: EventKind::ThrottleStart,
+                severity: Severity::Warning,
+                confidence: Confidence::Fact,
+                title: format!("GPU0 began throttling\r\n{forged}\n\t"),
+                evidence: "line1\nline2".into(),
+            }])
+            .unwrap();
+    }
+    let out = bin_hermetic(&dir)
+        .args(["report", "--since", "30d", "--db"])
+        .arg(&db)
+        .output()
+        .expect("spawn");
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    // header, blank, 1 device line, blank, 1 event line, blank, retention footer.
+    assert_eq!(text.lines().count(), 7, "{text}");
+    assert!(
+        !text.lines().any(|l| l.starts_with("12:00:00")),
+        "the forged event must not start a line: {text}"
+    );
+    assert_eq!(
+        text.lines().filter(|l| l.starts_with("GPU")).count(),
+        1,
+        "the device name must not split its summary line: {text}"
+    );
+    assert!(
+        text.contains("ECC error: 9999") && text.contains("GPU1 (fake)"),
+        "the text itself stays readable, inline: {text}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `gpuviewer view <fifo>` used to hang forever (SQLite blocks on the pipe's first read;
 /// killed by `timeout 10`, rc=124, no message). Every read path refuses a non-regular
 /// file with one line: view, report, export, doctor.

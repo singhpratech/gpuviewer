@@ -509,7 +509,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 - **Backoff policy** (tested constants — change together with `ui/footer.rs`): idle = <5% util, with a
   util-less fallback for Intel (encoder/decoder ≥5%, an asserted throttle bit, ≥4 MiB VRAM
   delta, or >25 MHz clock jitter); 60 consecutive all-idle ticks stretch cadence to 5×
-  interval capped at 10s, and any activity snaps back instantly; **a failed probe is not idle**
+  interval capped at 10s, and any activity snaps back instantly — except a LIGHT blip
+  (<25% util, probe answered, no throttle) while the last 30 ticks hold <3 busy ones,
+  which neither adds to nor resets the streak (`BLIP_*` consts); **a failed probe is not idle**
   — faults are watched at full rate. Stall threshold = `max(3×cadence, 5s)` where cadence is
   the sleep the collector actually takes (`Engine::set_cadence`) — judging a backed-off 5s
   sleep against the 1s interval narrated a false stall every low-power tick; 3 consecutive
@@ -663,7 +665,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   inline xorshift. Invariants: never panic; utilizations `None` or finite 0..=100; garbage
   reads as `None`, never a wrapped/saturated number. Add a case when adding a parser.
   Coverage-guided on top: `fuzz/` is a cargo-fuzz crate OUTSIDE the workspace (root
-  `exclude`; own lockfile) with 16 targets; core exposes private parsers to it only under
+  `exclude`; own lockfile) with 17 targets (`gpvr_rows` = hostile rows in a valid store); core exposes private parsers to it only under
   `cfg(fuzzing)` (`amd::fuzzing`/`intel::fuzzing`, declared in core's `check-cfg`), and the
   NDJSON/config/settings/timespec targets `#[path]`-include the gui/tray/tui source with
   tiny shims (tui `timespec.rs` exists as its own chrono-only module for this).
@@ -674,6 +676,8 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   key skips with a note). Both re-exec the test binary as a child with `TZ=UTC` (chrono
   Local) — the GUI also with `FONTCONFIG_FILE` → an empty font dir on Linux so system fonts
   cannot leak in. `UPDATE_GOLDENS=1` re-records; review the diff like code.
+- Per push (ci.yml): `fuzz-smoke` (every target 4 s), `miri` (the parser subset below plus
+  tray status, tui config/timespec), `tsan` (history writer + tray broadcast), `deny`.
 - Deep checks (`.github/workflows/deep-checks.yml`, daily + manual): fuzz (~20 s/target),
   Miri over core's pure parser tests + the ipc hello (sysconf-backed tests are
   `cfg_attr(miri, ignore)`, `page_size`/`clk_tck` return None under Miri), ASan over

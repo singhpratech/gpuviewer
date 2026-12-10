@@ -305,12 +305,16 @@ pub(super) fn build_report(store: &SqliteStore, from: u64, to: u64) -> Result<St
                 .samples_between(&d.device_id, from, to, Tier::TenSec)
                 .unwrap_or_default();
         }
+        // Every field from the file is flattened to one line HERE, per field: a shared
+        // `.gpvr` whose device name holds a '\n' must not split its summary line or
+        // forge a line of its own (the final `printable_text` pass keeps '\n' as layout).
+        let name = gpuviewer_core::printable(&d.name);
         let short = label
             .get(&d.device_id)
             .cloned()
-            .unwrap_or_else(|| d.name.clone());
+            .unwrap_or_else(|| name.to_string());
         if rows.is_empty() {
-            out.push_str(&format!("{short} ({}): no samples in window\n", d.name));
+            out.push_str(&format!("{short} ({name}): no samples in window\n"));
             continue;
         }
         let util_avg = util_mean(&rows);
@@ -330,8 +334,7 @@ pub(super) fn build_report(store: &SqliteStore, from: u64, to: u64) -> Result<St
         };
 
         out.push_str(&format!(
-            "{short} ({}): util avg {} / max {}, temp max {}, mem max {}, {throttle}{}\n",
-            d.name,
+            "{short} ({name}): util avg {} / max {}, temp max {}, mem max {}, {throttle}{}\n",
             fmt_pct(util_avg),
             fmt_pct(util_max),
             fmt_temp(temp_max),
@@ -358,11 +361,12 @@ pub(super) fn build_report(store: &SqliteStore, from: u64, to: u64) -> Result<St
             // The stored title already begins with the device's short name (the event engine
             // narrates "GPU0 began throttling …"), so we do NOT prefix the label again — that
             // would read "GPU0 GPU0 …". A title that does not name a device (e.g. a collector
-            // stall) carries its own context.
+            // stall) carries its own context. The title is flattened per field: a '\n' in
+            // it would otherwise start a forged event line indistinguishable from a real one.
             out.push_str(&format!(
                 "{}  {sev}  {conf}  {}\n",
                 fmt_clock_full(e.ts_ms),
-                e.title,
+                gpuviewer_core::printable(&e.title),
             ));
         }
     }

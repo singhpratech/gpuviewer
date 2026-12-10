@@ -17,6 +17,9 @@
 
 // Every unsafe block states why it is sound (`// SAFETY:`), enforced here.
 #![deny(clippy::undocumented_unsafe_blocks)]
+// Edition 2021 lets an `unsafe fn` body skip `unsafe {}` blocks; every unsafe operation
+// must sit in its own block with a SAFETY comment (docs/architecture.md "Unsafe").
+#![deny(unsafe_op_in_unsafe_fn)]
 
 mod app;
 #[cfg(test)]
@@ -213,13 +216,31 @@ fn main() -> Result<()> {
         }
     }
 
+    // PCIe throughput blocks ~45 ms per NVIDIA GPU per tick: warn when that is a real share
+    // of the tick, raise the cadence when it would be most of it (options.rs).
+    let interval = if args.pcie_throughput {
+        let nvidia = engine
+            .static_infos()
+            .iter()
+            .filter(|i| i.backend == "nvidia")
+            .count();
+        let (interval, warning) =
+            gpuviewer_core::options::pcie_throughput_cadence(nvidia, args.interval);
+        if let Some(w) = warning {
+            eprintln!("gpuviewer: {w}");
+        }
+        interval
+    } else {
+        args.interval
+    };
+
     // Live modes only: these hold a recording whose tail and stop mark a signal must not
     // throw away (see signals.rs).
     signals::install();
     if args.json {
-        run_json(engine, args.interval, args.once, args.backoff)
+        run_json(engine, interval, args.once, args.backoff)
     } else {
-        let collector = Collector::start(engine, args.interval, args.backoff);
+        let collector = Collector::start(engine, interval, args.backoff);
         let mut app = app::App::new(collector);
         apply_ui_prefs(&mut app, &args);
         app.run()

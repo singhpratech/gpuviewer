@@ -125,7 +125,13 @@ under `login` only, since elsewhere `-p` publishes a port; and bare vendor token
 in a word, prefix kept (`hf_***`): `hf_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
 `github_pat_`, `sk-`/`sk-ant-`/`sk-proj-`, `glpat-` (each followed by ≥20 token
 characters, so `sk-learn` stays), `xoxb-`/`xoxa-`/`xoxp-`/`xapp-` (≥10), and `AKIA` +
-exactly 16 upper-case letters/digits. It is pattern
+exactly 16 upper-case letters/digits; also `xai-`, `glsa_`, `dop_v1_`/`doo_v1_`/`dor_v1_`,
+SendGrid `SG.….…` keys and Telegram bot tokens (`123456:…`). Secret-named `key=value` pairs
+inside a word are caught too (`client=OpenAI(api_key='…')`, an Azure connection string's
+`AccountKey=…;`), as is DSN userinfo (`app:pw@tcp(db:3306)/x`), and `wandb login KEY` is
+recognized behind an interpreter (`python3 ~/.local/bin/wandb login KEY`). Process NAMES
+go through the same rules (a program can set its name to its whole command line), and
+`export` re-applies them to every name it copies. It is pattern
 matching, not a guarantee: a secret in an unrecognized shape passes through, which is why
 a `.gpvr` omits command lines unless you ask for them.
 

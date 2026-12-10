@@ -248,6 +248,7 @@ dependencies = [
  "gpuviewer-history",
  "gpuviewer-ipc",
  "libfuzzer-sys",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

@@ -10,6 +10,9 @@
 
 // Every unsafe block states why it is sound (`// SAFETY:`), enforced here.
 #![deny(clippy::undocumented_unsafe_blocks)]
+// Edition 2021 lets an `unsafe fn` body skip `unsafe {}` blocks; every unsafe operation
+// must sit in its own block with a SAFETY comment (docs/architecture.md "Unsafe").
+#![deny(unsafe_op_in_unsafe_fn)]
 // Release builds on Windows are GUI-subsystem: no console window behind the tray icon.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 

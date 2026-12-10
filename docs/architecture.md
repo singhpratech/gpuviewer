@@ -162,6 +162,26 @@ shown in the footer).
   and a conformance test that runs the built binary), `--once` (plain-text snapshot),
   `config`, the `--on-event` command sink, adaptive idle backoff.
 
+## Unsafe
+
+Every crate root denies `clippy::undocumented_unsafe_blocks` and `unsafe_op_in_unsafe_fn`:
+each unsafe operation sits in its own `unsafe {}` block with a `// SAFETY:` comment, and
+each `unsafe fn` states its caller contract under `# Safety`. `gpuviewer-gui` and
+`gpuviewer-history` forbid `unsafe` outright (history outside tests). The inventory, by
+reason — all of it is calls into OS interfaces, none is a performance trick:
+
+| where | what the unsafe is for |
+|---|---|
+| `core/src/apple/{cf,ioreport,iokit}.rs` | CoreFoundation, IOKit and the private `libIOReport` (via `dlopen2`): raw CF pointers, Get/Create-rule ownership, one `Send` impl for the IOReport sampler |
+| `core/src/wddm.rs`, `wddm/{pdh,adapters}.rs` | Windows PDH counters, DXGI adapter enumeration, D3DKMT queries, `OpenProcess`/`QueryFullProcessImageNameW` |
+| `core/src/nvidia.rs` | one call: `nvmlDeviceGetRemappedRows` through its raw symbol (nvml-wrapper exposes no safe wrapper) |
+| `core/src/proc_signal.rs` | `pidfd_open`/`pidfd_send_signal`/`kill`, `getpid`/`geteuid`, macOS `proc_pidinfo` for the start-time identity check (the TUI `K` / GUI end-process path) |
+| `core/src/proc_meta.rs` | `sysconf(_SC_PAGESIZE)`, `sysconf(_SC_CLK_TCK)` |
+| `ipc/src/{unix,win}.rs` | `geteuid`, the socket peer-uid query, Windows SID/ACL and pipe-owner checks |
+| `tray/src/{endpoint,autostart,supervisor}.rs` | the Windows named pipe (owner+DACL, overlapped writes), the HKCU Run key, sending SIGTERM to the child |
+| `tui/src/{signals.rs,app/run.rs}` | signal-hook handler registration (SIGTERM/SIGINT/SIGHUP/SIGXFSZ), writing the terminal-restore sequence to fd 1 from the second-signal exit, `poll(2)` on stdin, `isatty` |
+| tests only | `core/tests/nvml_stub/stub.rs` (the C-ABI NVML stub), `history/src/tests.rs` (env vars), `tui/tests/launch_artifacts.rs` (a pty pair and `setrlimit` for the hang-up and `ulimit -f` tests) |
+
 ## How it is tested
 
 CI has no GPUs, by design, so the whole suite runs on any machine:
@@ -191,9 +211,10 @@ CI has no GPUs, by design, so the whole suite runs on any machine:
 
 | check | covers | does not cover |
 |---|---|---|
-| **cargo-fuzz** (`fuzz/`, 16 targets, ~20 s each in CI; `fuzz/run-all.sh`) | every parser that reads input from outside the process: amdgpu and i915/xe fdinfo, AMD `gpu_metrics`, the whole AMD and Intel sysfs backends over mutated fixture trees (hwmon, DPM tables, throttle reasons), `/proc` stat/status/cmdline/cgroup/statm/meminfo, `/etc/passwd`, kmsg Xid lines, the tray handshake, NDJSON frames/events/reports as both the GUI and the tray decode them, `config.toml` and the GUI settings file (render → parse round trip), `--since`/`--until` time specs (never resolved into the future), `.gpvr` files through every read the UIs make, the IOReport/PerformanceStatistics parse layer, PDH instance names | NVML and the Windows/macOS OS APIs themselves (FFI — no input format to mutate); SQLite's C is linked but not coverage-instrumented |
-| **Miri** | core's pure parser unit tests: proc_meta, host, kmsg, amd, intel (fixture trees read with isolation off), apple's parse layer, wddm's PDH grammar, absence reasons, the model; the ipc handshake | anything behind FFI — NVML (dlopen), SQLite (so none of `gpuviewer-history`'s reads; its decode layer is covered by ASan and the `.gpvr` fuzz target instead), `/dev/kmsg`, the live backends, iced; the fixed-seed `mod fuzz` loops (too slow interpreted) |
+| **cargo-fuzz** (`fuzz/`, 17 targets, ~20 s each daily and 4 s each on every push (`fuzz-smoke` in ci.yml); `fuzz/run-all.sh`) | every parser that reads input from outside the process: amdgpu and i915/xe fdinfo, AMD `gpu_metrics`, the whole AMD and Intel sysfs backends over mutated fixture trees (hwmon, DPM tables, throttle reasons), `/proc` stat/status/cmdline/cgroup/statm/meminfo, `/etc/passwd`, kmsg Xid lines, the tray handshake, NDJSON frames/events/reports as both the GUI and the tray decode them, `config.toml` and the GUI settings file (render → parse round trip), `--since`/`--until` time specs (never resolved into the future), `.gpvr` files through every read the UIs make (byte-level, plus `gpvr_rows`: hostile ROWS in a valid store: in 60 s from an empty corpus on 2026-12-09, 249 exec/s and 226 new coverage units, against 53 exec/s and 1 new unit for the byte-level target on the same loaded machine), the IOReport/PerformanceStatistics parse layer, PDH instance names | NVML and the Windows/macOS OS APIs themselves (FFI — no input format to mutate); SQLite's C is linked but not coverage-instrumented |
+| **Miri** (daily, and on every push in ci.yml's `miri` job) | core's pure parser unit tests: proc_meta, host, kmsg, amd, intel (fixture trees read with isolation off), apple's parse layer, wddm's PDH grammar, absence reasons, the model; cmdline/process-name redaction, the PCIe cadence rule, terminal sanitizing; the ipc handshake; per push also the tray's NDJSON folding and the TUI's config.toml and time-spec parsers (their seeded loops run 200 iterations under Miri, `MIRI_SCALED_ITERS`) | anything behind FFI — NVML (dlopen), SQLite (so none of `gpuviewer-history`'s reads; its decode layer is covered by ASan and the `.gpvr` fuzz target instead), `/dev/kmsg`, the live backends, iced; the fixed-seed `mod fuzz` loops (too slow interpreted) |
 | **AddressSanitizer** (nightly, `-Zbuild-std`) | every core and history test, with the bundled SQLite compiled `-fsanitize=address` too — so the rusqlite boundary, the `.gpvr` mutation suite, the recorder and its writer thread run instrumented | the GUI and tray (their tests run uninstrumented); NVML (not present on CI) |
+| **ThreadSanitizer** (every push, ci.yml `tsan`; nightly, `-Zbuild-std`, SQLite built `-fsanitize=thread`) | the history writer thread (`BackgroundRecorder`: bounded queue, shedding, sync/drop grace) and the tray's broadcast hub (per-viewer writer threads) | the collector tick loop and the GUI (not run under TSan) |
 | **30-minute soak** (`tools/soak.sh 30 --mock`) | tray + recorder child + GUI on Xvfb + TUI on a pty: fails if any process dies or grows its RSS >25% past the first minute | real GPUs (the 75-minute real-hardware soak is in [`performance.md`](performance.md)) |
 
 Before the targets went into CI they ran 4 minutes each locally (2026-12-09): from

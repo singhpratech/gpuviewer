@@ -1085,6 +1085,24 @@ impl SqliteStore {
             ),
             params![from, to],
         )?;
+        // Process NAMES are redacted again on the way out (with or without
+        // `--keep-cmdline`): capture has redacted them only since 0.3 — a recording made
+        // earlier can hold a setproctitle name that is a whole command line
+        // (`train --api-key=…`), and a `.gpvr` is made to be shared.
+        let names: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT DISTINCT name FROM processes_10s")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for name in names {
+            let clean = gpuviewer_core::redact::redact_process_name(&name);
+            if clean != name {
+                tx.execute(
+                    "UPDATE processes_10s SET name = ?1 WHERE name = ?2",
+                    params![clean, name],
+                )?;
+            }
+        }
         // Fresh autoincrement ids in the copy; ORDER BY preserves the source's intra-tick
         // event order so `events_between` reads the export in the original sequence.
         // OR IGNORE because the source is opened read-only and may predate the dedupe

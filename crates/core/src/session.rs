@@ -18,7 +18,8 @@ use std::collections::BTreeSet;
 use crate::model::{DynamicSample, ThrottleReasons};
 
 pub use crate::events::{
-    PCIE_BUSY_UTIL_PCT, PCIE_DEGRADED_MIN_MS, VRAM_MIN_SLOPE_BYTES_PER_MIN, VRAM_PRESSURE_FRAC,
+    HANG_DEVICE_UTIL_PCT, PCIE_BUSY_UTIL_PCT, PCIE_DEGRADED_MIN_MS, SPILLOVER_MAX_MEAN_UTIL_PCT,
+    VRAM_MIN_SLOPE_BYTES_PER_MIN, VRAM_PRESSURE_FRAC,
 };
 
 /// How much per-pid VRAM/util history the ledger keeps: the popup's sparkline window.

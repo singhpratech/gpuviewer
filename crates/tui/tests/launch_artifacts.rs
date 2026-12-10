@@ -1696,7 +1696,8 @@ fn pcie_throughput_is_opt_in_from_flag_and_config() {
 /// sessions actually ran (nothing from the future, nothing wrapped), and (3) makes the
 /// NEXT session narrate the unclean end in its `recording_started` mark. Seeded from the
 /// clock and printed in every message; `GPV_KILL_SEED=<n>` replays one sequence.
-#[cfg(unix)]
+/// Every OS: `Child::kill` is SIGKILL on unix and TerminateProcess on Windows — both end
+/// the process mid-write with no chance to clean up.
 #[test]
 fn sigkill_at_random_points_leaves_a_sound_db_and_an_honest_next_start() {
     use std::io::{BufRead, BufReader};
@@ -1754,25 +1755,45 @@ fn sigkill_at_random_points_leaves_a_sound_db_and_an_honest_next_start() {
         }
         if round == KILLS {
             // The last session ends cleanly and proves the file still records.
-            Command::new("kill")
-                .args(["-TERM", &child.id().to_string()])
-                .status()
-                .expect("kill");
-            let mut rest = String::new();
-            std::io::Read::read_to_string(&mut reader, &mut rest).unwrap();
+            #[cfg(unix)]
+            {
+                Command::new("kill")
+                    .args(["-TERM", &child.id().to_string()])
+                    .status()
+                    .expect("kill");
+                let mut rest = String::new();
+                std::io::Read::read_to_string(&mut reader, &mut rest).unwrap();
+                assert_eq!(
+                    event_kinds(&rest).last().map(String::as_str),
+                    Some("recording_stopped"),
+                    "seed {seed}: the last session's stop mark is its final line"
+                );
+            }
+            // Windows: closing the collector's stdout is its clean-shutdown path (the
+            // tray's quit); the stop mark is then checked in the database below.
+            #[cfg(not(unix))]
+            drop(reader);
             assert!(
                 child.wait().unwrap().success(),
                 "seed {seed}: clean last stop"
-            );
-            assert_eq!(
-                event_kinds(&rest).last().map(String::as_str),
-                Some("recording_stopped"),
-                "seed {seed}: the last session's stop mark is its final line"
             );
         } else {
             std::thread::sleep(std::time::Duration::from_millis(rand(100)));
             child.kill().expect("SIGKILL");
             child.wait().expect("reap");
+            // LockFileEx locks may take OS-dependent time to release after
+            // TerminateProcess (flock: immediate): wait, bounded, before the next session
+            // so it records instead of running live-only.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                match SqliteStore::open_recording(&db, DataSource::Mock) {
+                    Ok(store) => break drop(store),
+                    Err(StoreError::Locked { .. }) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(e) => panic!("seed {seed} round {round}: lock after kill: {e}"),
+                }
+            }
         }
 
         let c =

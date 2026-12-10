@@ -30,6 +30,22 @@ The whole collector tick (both devices, event derivation, process ledger, record
 |---|---|---|---|---|---|
 | 2 real devices (NVIDIA + Intel) | 18.86 ms | 22.80 ms | 26.38 ms | 31.31 ms | 19.42 ms |
 
+**With recording on** (`bench_real_tick_percentiles_recording`: the same tick with the
+background writer active, into a scratch db — the tray's recorder configuration), measured
+back to back with a recording-off control on 2026-12-09 while the machine was heavily
+loaded (load average 18–23 from other jobs), so read the tails as contention, not cost:
+
+| setup (119 ticks at 1 s) | p50 | p95 | p99 | max | CPU per tick (all threads) |
+|---|---|---|---|---|---|
+| recording off (control, same load) | 20.01 ms | 57.12 ms | 76.15 ms | 92.77 ms | 20.75 ms |
+| recording on | 17.75 ms | 46.89 ms | 206.43 ms | 224.39 ms | 17.75 ms |
+
+The tick never waits on the disk (the writer thread does, behind a bounded queue that
+sheds rather than blocks), so the medians match; the CPU column includes the writer
+thread's SQLite work and stays within the control's noise. The recording run's p99/max
+are two slow ticks out of 119 under that load; whether they recur on a quiet machine has
+not been measured yet (re-run the command above and compare).
+
 Where the time goes: Intel (and AMD) per-process numbers come from walking
 `/proc/<pid>/fdinfo` for every process — about 600 on this desktop. NVML answers in a
 couple of milliseconds; the fdinfo walk is the dominant cost.
@@ -47,6 +63,24 @@ only `/dev/...` fds have their fdinfo read. Measured on the same machine:
 and the recorder's whole-process CPU in the soak below dropped from 4.6% to 1.9% of a
 core. A regression test pins the skip for both vendors
 (`fdinfo_walk_skips_fds_that_are_not_device_nodes`, `fdinfo_walk_skips_fds_whose_link_is_not_a_device_node`).
+
+## PCIe throughput (`--pcie-throughput`)
+
+Off by default. `cargo test --release -p gpuviewer-tui --bin gpuviewer -- --ignored
+bench_real_pcie_throughput_cost --nocapture` — NVIDIA `refresh_dynamic` per GPU, 60 calls
+each, 2026-12-09:
+
+| `refresh_dynamic` per GPU | p50 | p95 | p99 | max |
+|---|---|---|---|---|
+| pcie_throughput off | 2.91 ms | 3.54 ms | 3.86 ms | 8.55 ms |
+| pcie_throughput on | 45.06 ms | 48.05 ms | 49.77 ms | 55.76 ms |
+
+So the two NVML throughput reads cost about **42 ms per NVIDIA GPU per tick** (each one
+counts bytes over a ~20 ms window inside the driver), serially. At 16 GPUs that would be
+~700 ms of a 1 s tick. gpuviewer therefore warns on stderr when the cost passes a quarter of
+the interval, and past half it raises the cadence to twice the cost, rounded up to 100 ms
+(16 GPUs at 1 s → 1.5 s), saying so (`options::pcie_throughput_cadence`, unit-tested; the
+constant it uses is 45 ms per GPU).
 
 ## Idle cost on real GPUs
 
@@ -71,6 +105,18 @@ read 0% throughout: a 150 s `--json` capture taken right after it shows 59 frame
 between the runs is mostly that. The threshold is a documented, tested constant
 (`collector/backoff.rs IDLE_UTIL_PCT`); the mock-backed numbers in the [guide](guide.md) show
 the fully backed-off steady state.
+
+**Since grading cycle 2 the streak has hysteresis**: a light blip (under 25%, probe
+answered, no throttle) is absorbed while the last 30 ticks hold fewer than 3 busy ones, so
+run A's "5% for a few seconds every minute" no longer restarts it; real work, a throttle
+onset, a failed probe or sustained light activity still snap back at once
+(`BLIP_*` in `collector/backoff.rs`, pinned by `isolated_light_blips_do_not_reset_the_streak`
+and `sustained_or_real_activity_still_snaps_back`, the first of which replays run A's
+blip shape). Re-measured on the same laptop after the change (300 s, recording on, load
+average 21–23 from other jobs): **1.97%** of a core for the first 60 s, **0.43%** for the
+remaining 240 s, peak RSS 24.9 MiB; 59 frames at 1 s, then every frame at 5 s from frame
+60. The GPU read 0% throughout that run, so it shows the steady state, not the blip path
+itself — the scripted tests do that.
 
 ## At scale (simulated)
 
@@ -152,12 +198,35 @@ and the fdinfo walk above — the collector's own logic is the mock row. CI runs
 harness for 30 minutes daily (`.github/workflows/deep-checks.yml`) and fails on a dead
 process or RSS growth past 25%.
 
+## The GUI by window size
+
+`tools/bench-gui.sh <seconds> <WxH>` starts `gpuviewer-gui --no-tray` against this
+machine's real GPUs, resizes its window with `xdotool`, waits 20 s and then measures the
+GUI process alone (its collector child excluded) for 120 s. It also lists the GPU device
+nodes the GUI holds, i.e. which GPU wgpu renders on. Measured 2026-12-09 on the RTX 4090
+Laptop box at a load average of 15–23 from other jobs:
+
+| display | window | GUI CPU (% of one core) | RSS | renders on |
+|---|---|---|---|---|
+| real X11 session (Xorg + Mutter, via xrdp) | 1146×636 | 0.72–0.78% | 216–217 MiB | NVIDIA (`/dev/nvidia0`) |
+| Xvfb 3840×2160 | 1440×900 | 0.78% | 221 MiB | NVIDIA (`/dev/nvidia0`) |
+| Xvfb 3840×2160 | 3840×2160 | 1.71% | 277 MiB | NVIDIA (`/dev/nvidia0`) |
+
+What the first row does and does not show: this box's only X session that an
+unprivileged user can reach is an xrdp desktop with a 1146×719 screen. Its window manager
+clamps every requested size to the screen, so both 1440×900 and 3840×2160 ran at 1146×636
+there; the row is the real-session cost at that size. The 1440×900 and 4K rows come from
+Xvfb with a 4K screen, which takes the requested size as is. There, a 4K window cost
+about twice the CPU of a 1440×900 one and 56 MiB more memory; the breakdown of where
+that goes has not been profiled. A 1440×900 or 4K run on a real monitor is still owed.
+
 ## Run it yourself
 
 ```sh
 cargo build --release -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
 cargo test --release -p gpuviewer-tui --bin gpuviewer -- --ignored bench_ --nocapture
 GPV_BENCH_REAL=1 tools/bench-idle.sh 300
+tools/bench-gui.sh 120 1440x900   # inside an X session; needs xdotool
 tools/soak.sh 75             # needs dbus-run-session, xvfb-run, script (util-linux)
 ```
 

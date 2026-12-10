@@ -142,6 +142,12 @@ pub fn with_mutated_tree(t: &Trees, data: &[u8], drive: impl FnOnce(&Path)) {
 /// replay/timeline), asserting what comes back is plausible — the coverage-guided
 /// twin of `crates/history/tests/hostile_gpvr.rs`.
 pub fn read_gpvr(path: &Path) {
+    read_gpvr_with(path, true);
+}
+
+/// [`read_gpvr`], with the export pass optional: a structure-aware target that reuses one
+/// file runs it only when the input asks (it writes a whole new database).
+pub fn read_gpvr_with(path: &Path, export: bool) {
     const MAX_TS_MS: u64 = 253_402_300_799_999;
     const MAX_MEM: u64 = 1 << 50;
     let Ok(store) = SqliteStore::open_readonly(path) else {
@@ -187,7 +193,9 @@ pub fn read_gpvr(path: &Path) {
         assert!(e.ts_ms <= MAX_TS_MS, "event ts {}", e.ts_ms);
     }
     let _ = store.latest_event_ms(None);
-    let out = path.with_extension("out.gpvr");
-    let _ = store.export_to(&out, 0, u64::MAX, false);
-    let _ = fs::remove_file(&out);
+    if export {
+        let out = path.with_extension("out.gpvr");
+        let _ = store.export_to(&out, 0, u64::MAX, false);
+        let _ = fs::remove_file(&out);
+    }
 }

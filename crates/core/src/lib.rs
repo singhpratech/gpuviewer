@@ -20,6 +20,9 @@
 
 // Every unsafe block states why it is sound (`// SAFETY:`), enforced here.
 #![deny(clippy::undocumented_unsafe_blocks)]
+// Edition 2021 lets an `unsafe fn` body skip `unsafe {}` blocks; every unsafe operation
+// must sit in its own block with a SAFETY comment (docs/architecture.md "Unsafe").
+#![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod absence;
 #[cfg(target_os = "linux")]
@@ -49,6 +52,7 @@ pub mod proc_meta;
 pub mod proc_signal;
 // The vendor readings both front ends show (info panel, GUI chips), formatted once.
 pub mod readings;
+pub mod redact;
 pub mod session;
 pub mod text;
 // Deliberately no target_os fence (unlike the design §9 sketch): the module's
