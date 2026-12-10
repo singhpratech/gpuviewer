@@ -272,6 +272,9 @@ pub fn view(app: &App) -> El<'_> {
             row![
                 semi("Settings", 18.0, pal.text),
                 Space::new().width(Length::Fill),
+                button(t("About & credits", 13.0, pal.link))
+                    .style(pal.link_btn())
+                    .on_press(Message::About(true)),
                 button(t("Done", 13.0, pal.link))
                     .style(pal.link_btn())
                     .on_press(Message::Key(iced::keyboard::Key::Named(

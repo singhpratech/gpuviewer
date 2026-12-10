@@ -28,6 +28,10 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+,  (Cmd+, on macOS)", "Settings"),
     ("Esc", "close / back / clear the filter"),
     ("?", "this list"),
+    (
+        "F1  ·  click the logo",
+        "About gpuviewer: version, author, license, credits",
+    ),
 ];
 
 /// The next selection when moving `down` (or up) through `keys` from `cur`: the first

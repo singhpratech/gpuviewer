@@ -15,6 +15,16 @@ impl App {
             _ => None,
         };
         let esc = matches!(&k, Key::Named(Named::Escape));
+        // F1 opens the About box from anywhere; it is modal like the shortcut list.
+        if matches!(&k, Key::Named(Named::F1)) {
+            return self.update(Message::About(!self.about_open));
+        }
+        if self.about_open {
+            if esc {
+                self.about_open = false;
+            }
+            return Task::none();
+        }
         // The shortcut overlay is modal: Esc or `?` closes it, nothing else acts under it.
         if self.shortcuts_open {
             if esc || ch == Some("?") {

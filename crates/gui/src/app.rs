@@ -330,6 +330,10 @@ pub enum Message {
     CloseOverlay,
     SetAutoDpi(bool),
     DismissToast,
+    /// Open / close the About box (logo click, F1, Settings, the shortcut list).
+    About(bool),
+    /// Open one of the About box's links in the system browser.
+    OpenUrl(&'static str),
     /// A dead live child's backoff elapsed: start generation `.0` + 1 (ignored when a
     /// newer restart already happened).
     RestartChild(u32),
@@ -444,6 +448,8 @@ pub struct App {
     pub toast: Option<(String, bool, u64)>,
     /// `?`: the keyboard-shortcut overlay is open (Esc or `?` closes it).
     pub shortcuts_open: bool,
+    /// The About box (logo, version, author, license, links, credits) is open.
+    pub about_open: bool,
     /// The window's logical width (resize events), which the header's layout follows.
     /// Starts at the opening size main.rs requests.
     pub win_w: f32,
@@ -584,6 +590,7 @@ impl App {
             record: None,
             toast: None,
             shortcuts_open: false,
+            about_open: false,
             win_w: crate::WINDOW_SIZE.0,
             fixed_now: None,
             last_db_poll: 0,
@@ -905,6 +912,7 @@ impl App {
             Message::CloseOverlay => {
                 self.proc_menu = None;
                 self.kill = None;
+                self.about_open = false;
             }
             Message::SetAutoDpi(on) => {
                 self.settings.auto_dpi = on;

@@ -795,3 +795,56 @@ fn the_header_logo_is_the_product_mark() {
     assert!(near(ORANGE), "the orange rim and playhead");
     assert!(near(CYAN), "the cyan waveform");
 }
+
+/// The About box: opened by the logo (Message::About), F1 and Settings; it shows the
+/// version, author, license, the no-nvidia-smi note and every credited project; Esc and
+/// a click outside close it.
+#[test]
+fn the_about_box_credits_everyone() {
+    use iced::keyboard::{key::Named, Key};
+    let mut app = app_on(Screen::Live, false);
+    let _ = app.update(Message::About(true));
+    assert!(app.about_open);
+    let mut sim = simulator((1440.0, 2400.0), view::view(&app));
+    for needle in [
+        "gpuviewer",
+        gpuviewer_ipc::about::AUTHOR,
+        "Built on these open-source projects — thank you",
+        "iced",
+        "SQLite",
+        "Fira Sans, Fira Mono",
+    ] {
+        assert!(
+            has_text(&mut sim, needle),
+            "{needle} missing from the About box"
+        );
+    }
+    for c in gpuviewer_ipc::about::CREDITS {
+        assert!(has_text(&mut sim, c.name), "credit {} not shown", c.name);
+    }
+    drop(sim);
+    let _ = app.update(Message::Key(Key::Named(Named::Escape)));
+    assert!(!app.about_open, "Esc closes it");
+    let _ = app.update(Message::Key(Key::Named(Named::F1)));
+    assert!(app.about_open, "F1 opens it");
+    let _ = app.update(Message::CloseOverlay);
+    assert!(!app.about_open, "a click outside closes it");
+    // Settings carries the entry too; a small window still renders (it scrolls).
+    let app = app_on(Screen::Settings, false);
+    let mut sim = simulator(SIZE, view::view(&app));
+    assert!(has_text(&mut sim, "About & credits"));
+    drop(sim);
+    let mut app = app_on(Screen::Live, false);
+    let _ = app.update(Message::About(true));
+    let mut sim = simulator((320.0, 240.0), view::view(&app));
+    sim.snapshot(&app.pal().iced_theme())
+        .expect("renders at 320x240");
+}
+
+/// The About links only ever hand fixed https URLs to the system opener.
+#[test]
+fn the_url_opener_refuses_anything_but_https() {
+    assert!(crate::procs::open_url("file:///etc/passwd").is_err());
+    assert!(crate::procs::open_url("https://x \"; rm -rf ~").is_err());
+    assert!(crate::procs::open_url("javascript:alert(1)").is_err());
+}

@@ -38,6 +38,9 @@ pub use unix::{euid, peer_uid};
 #[cfg(windows)]
 pub mod win;
 
+/// About gpuviewer + third-party credits, shared by the GUI, the CLI and the tray.
+pub mod about;
+
 /// The one per-user `config.toml` the TUI and the GUI share (not a tray⇄window concern,
 /// but a both-programs-must-agree one, so it lives with the rest of that contract).
 pub mod config;

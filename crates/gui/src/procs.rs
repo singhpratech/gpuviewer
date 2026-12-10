@@ -111,6 +111,33 @@ pub(crate) fn command(bin: &Path) -> Command {
     cmd
 }
 
+/// Open an `https://` link (the About box's) in the system browser: `xdg-open` on
+/// Linux/BSD, `open` on macOS, `explorer` on Windows. Only fixed `https://` URLs are
+/// accepted, so nothing user-supplied ever reaches the opener; the opener is spawned
+/// and left to run (reaped by a thread), the app makes no network call itself.
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c == '"') {
+        return Err("not an https link".into());
+    }
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut cmd = command(Path::new(opener));
+    cmd.arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("{opener}: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// Run a subcommand to completion: stdout on success, a readable error otherwise.
 pub fn run_capture(bin: &Path, args: &[String]) -> Result<String, String> {
     let out = command(bin)

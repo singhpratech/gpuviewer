@@ -11,7 +11,7 @@ pub mod settings;
 pub mod timeline;
 pub mod widgets;
 
-use iced::widget::{button, column, container, mouse_area, opaque, row, stack, Space};
+use iced::widget::{button, column, container, mouse_area, opaque, row, scrollable, stack, Space};
 use iced::{Alignment, Length};
 
 use crate::app::{App, Message, RecStatus, Screen};
@@ -66,6 +66,9 @@ pub fn view(app: &App) -> El<'_> {
     }
     if app.shortcuts_open {
         layers = layers.push(shortcuts_overlay(app));
+    }
+    if app.about_open {
+        layers = layers.push(modal(app, about_box(app)));
     }
     if let Some(a) = &app.kill {
         layers = layers.push(modal(app, procs::confirm(app, a)));
@@ -146,6 +149,87 @@ fn shortcuts_overlay(app: &App) -> El<'_> {
         .into()
 }
 
+/// The About box: the mark, version, tagline, author, license, links, the NVML note and
+/// credit to every open-source project gpuviewer is built on (`gpuviewer_ipc::about`, the
+/// same table `gpuviewer about` prints). Scrolls on a small window.
+fn about_box(app: &App) -> El<'_> {
+    use gpuviewer_ipc::about::{self, CREDITS};
+    let pal = app.pal();
+    let link = |label: &'static str, url: &'static str| {
+        button(t(label, 13.0, pal.link))
+            .padding([2, 0])
+            .style(pal.link_btn())
+            .on_press(Message::OpenUrl(url))
+    };
+    let mut credits = column![].spacing(8);
+    for c in CREDITS {
+        credits = credits.push(
+            column![
+                row![
+                    button(semi(c.name, 13.0, pal.link))
+                        .padding(0)
+                        .style(pal.link_btn())
+                        .on_press(Message::OpenUrl(c.url)),
+                    Space::new().width(Length::Fill),
+                    mono(c.license, 11.0, pal.muted),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                t(c.what, 12.0, pal.muted),
+            ]
+            .spacing(1),
+        );
+    }
+    let body = column![
+        row![
+            icon(Icon::Logo, 64.0, pal),
+            column![
+                semi("gpuviewer", 24.0, pal.text),
+                mono(
+                    format!("version {}", env!("CARGO_PKG_VERSION")),
+                    12.0,
+                    pal.muted
+                ),
+                t(gpuviewer_ipc::TAGLINE, 13.0, pal.text),
+            ]
+            .spacing(4),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center),
+        t(
+            format!("Made by {} · license {}", about::AUTHOR, about::LICENSE),
+            13.0,
+            pal.text
+        ),
+        row![
+            link("Source & releases", about::REPO_URL),
+            t("·", 13.0, pal.muted),
+            link("Website", about::SITE_URL),
+            t("·", 13.0, pal.muted),
+            link("Report your hardware", about::HARDWARE_REPORT_URL),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        t(about::NVML_NOTE, 12.0, pal.muted),
+        semi(
+            "Built on these open-source projects — thank you",
+            14.0,
+            pal.text
+        ),
+        credits,
+        row![
+            Space::new().width(Length::Fill),
+            button(t("Close", 13.0, pal.link))
+                .style(pal.link_btn())
+                .on_press(Message::About(false)),
+        ],
+    ]
+    .spacing(12)
+    .width(Length::Fixed(600.0));
+    // The modal bounds the height to the window, so a small window scrolls the credits.
+    scrollable(body).height(Length::Shrink).into()
+}
+
 fn text_of<'a>(label: &'static str, on: bool, pal: Pal) -> El<'a> {
     if on {
         semi(label, 13.0, pal.text).into()
@@ -172,12 +256,21 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     let units = app.settings.units;
     let narrow = width < HEADER_WIDE_W;
     let tiny = width < HEADER_TINY_W;
-    let mut brand = row![icon(Icon::Logo, 26.0, pal)]
+    let mut brand_row = row![icon(Icon::Logo, 26.0, pal)]
         .spacing(8)
         .align_y(Alignment::Center);
     if width >= HEADER_BRAND_W {
-        brand = brand.push(semi("gpuviewer", 16.0, pal.text));
+        brand_row = brand_row.push(semi("gpuviewer", 16.0, pal.text));
     }
+    // The brand opens the About box (version, author, license, credits).
+    let brand = tip(
+        button(brand_row)
+            .padding(2)
+            .style(pal.ghost())
+            .on_press(Message::About(true)),
+        "About gpuviewer (F1)".to_string(),
+        pal,
+    );
     let nav = container(
         row![
             nav_btn(app, "Live", "1", Screen::Live, tiny),

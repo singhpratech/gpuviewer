@@ -247,6 +247,17 @@ impl App {
             }
             Message::Key(k) => return self.on_key(k, keyboard::Modifiers::empty()),
             Message::DismissToast => self.toast = None,
+            Message::About(open) => {
+                self.about_open = open;
+                if open {
+                    self.shortcuts_open = false;
+                }
+            }
+            Message::OpenUrl(url) => {
+                if let Err(e) = crate::procs::open_url(url) {
+                    self.toast = Some((format!("Could not open {url}: {e}"), true, self.now()));
+                }
+            }
             _ => {}
         }
         Task::none()
