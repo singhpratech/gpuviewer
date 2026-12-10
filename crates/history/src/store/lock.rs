@@ -183,6 +183,17 @@ pub fn lock_holder(db_path: &Path) -> Option<String> {
     sane_label(note.lines().next()?).map(str::to_string)
 }
 
+/// [`lock_holder`] plus when its note was written (the moment that holder WON the lock).
+/// A viewer uses it to credit a recorder that just started and has not closed its first
+/// 10 s bucket yet; an old note says nothing about now.
+pub fn lock_holder_since(db_path: &Path) -> Option<(String, SystemTime)> {
+    let holder = lock_holder(db_path)?;
+    let at = std::fs::metadata(holder_path_for(db_path))
+        .and_then(|m| m.modified())
+        .ok()?;
+    Some((holder, at))
+}
+
 /// Percent-encode a filesystem path for a `file:` SQLite URI: `%`, `?`, and `#` would
 /// otherwise read as URI syntax. SQLite percent-decodes the path, so this is lossless.
 pub(super) fn uri_path(p: &Path) -> String {

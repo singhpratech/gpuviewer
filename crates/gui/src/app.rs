@@ -330,6 +330,8 @@ pub enum Message {
     ToggleDrawer {
         small: bool,
     },
+    /// Expand / collapse the hero's Details row.
+    ToggleDetails,
     /// Quit the running gpuviewer-tray (Settings offers it when recording is set to this
     /// window but a tray still records).
     QuitTray,
@@ -403,9 +405,16 @@ pub enum RecStatus {
         holder: Option<String>,
     },
     Paused(String),
+    /// The recorder announced itself (its `recording_started` on the live stream, or a
+    /// fresh lock-holder note) but its first 10 s bucket has not landed yet.
+    Starting(String),
     Off(String),
     Unknown,
 }
+
+/// How long a just-started recorder is credited as "Recording · starting" without a
+/// fresh row — after that the database's own freshness decides again.
+pub const REC_STARTING_GRACE_MS: u64 = 90_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct RangeCache {
@@ -531,6 +540,10 @@ pub struct App {
     pub rail_narrow_open: bool,
     /// The drawer opened by hand on a window too short for it (this session only).
     pub drawer_small_open: bool,
+    /// The hero's "Details" row (the vendor readings and limits: clocks, PCIe traffic,
+    /// encoder, BAR1, ECC, temperature limits, …) is expanded. Starts closed: as an
+    /// always-open wall of chips it took the big chart's height.
+    pub details_open: bool,
     /// The tray's instance lock (set at boot; `None` = never probed — tests).
     pub tray_lock: Option<PathBuf>,
     /// Whether a gpuviewer-tray runs, from the last probe of its lock.
@@ -674,6 +687,7 @@ impl App {
             shown: Shown::default(),
             rail_narrow_open: false,
             drawer_small_open: false,
+            details_open: false,
             tray_lock: None,
             tray_state: None,
             focus: Focus::Procs,
@@ -836,6 +850,9 @@ impl App {
                 kept_ms: now.saturating_sub(a),
                 holder,
             },
+            (true, _) if self.recorder_starting().is_some() => {
+                RecStatus::Starting(self.recorder_starting().unwrap_or_default())
+            }
             (true, Some((_, b))) => RecStatus::Off(format!(
                 "last recorded {} ago — is gpuviewer-tray running (or paused)?",
                 crate::fmt::dur(now.saturating_sub(b))
@@ -848,6 +865,50 @@ impl App {
                 _ => RecStatus::Paused("starting — no rows recorded yet".into()),
             },
         };
+    }
+
+    /// Why the tray's recorder counts as recording although no fresh row has landed:
+    /// the window that follows its start, before the first 10 s bucket closes. `None`
+    /// when nothing says a recorder just started.
+    pub fn recorder_starting(&self) -> Option<String> {
+        let now = self.now();
+        let recent = |t: u64| now.saturating_sub(t) <= REC_STARTING_GRACE_MS;
+        // The tray's own stream said recording_started (and nothing stopped it since).
+        let via_tray = matches!(
+            self.live_source,
+            Some(crate::livesource::LiveSource::Tray { .. })
+        );
+        if via_tray && self.model.child_recording == ChildRecording::Recording {
+            if let Some(t) = self.model.recording_started_ms.filter(|&t| recent(t)) {
+                return Some(format!(
+                    "gpuviewer-tray started recording at {}; its first 10 s bucket lands \
+                     within about 10 s.",
+                    crate::fmt::day_clock(t)
+                ));
+            }
+        }
+        // The recorder's lock-holder note, written the moment it won the lock — only
+        // while the tray is known to run (a note outlives an exited holder).
+        let tray_up = self.tray_running()
+            || matches!(
+                self.tray,
+                Some(TrayLaunch::Started | TrayLaunch::AlreadyRunning)
+            );
+        let (holder, at) = self
+            .db_path
+            .as_deref()
+            .and_then(gpuviewer_history::store::lock_holder_since)?;
+        let at_ms = at
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as u64)?;
+        (tray_up && holder == gpuviewer_history::store::TRAY_RECORDER && recent(at_ms)).then(|| {
+            format!(
+                "gpuviewer-tray took the recording lock at {}; its first 10 s bucket \
+                     lands within about 10 s.",
+                crate::fmt::day_clock(at_ms)
+            )
+        })
     }
 
     /// The interface scale factor iced applies on top of the OS's own: the automatic

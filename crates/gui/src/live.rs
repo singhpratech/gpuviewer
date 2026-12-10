@@ -162,6 +162,9 @@ pub struct LiveModel {
     pub frames: u64,
     pub ledger: Ledger,
     pub child_recording: ChildRecording,
+    /// When the stream last said `recording_started` (its event time): the recorder is
+    /// writing although its first 10 s bucket may not have landed yet.
+    pub recording_started_ms: Option<u64>,
 }
 
 impl LiveModel {
@@ -280,7 +283,10 @@ impl LiveModel {
                     }
                 }
             }
-            EventKind::RecordingStarted => self.child_recording = ChildRecording::Recording,
+            EventKind::RecordingStarted => {
+                self.child_recording = ChildRecording::Recording;
+                self.recording_started_ms = Some(e.ts_ms);
+            }
             EventKind::RecordingStopped => self.child_recording = ChildRecording::Stopped,
             EventKind::RecordingDegraded => {
                 // The same kind narrates both directions: failing writes are Critical,

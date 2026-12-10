@@ -414,6 +414,15 @@ pub fn header(app: &App, width: f32) -> El<'_> {
             rec_tooltip(app.tray_owns_recording(), holder.as_deref()),
         ),
         RecStatus::Paused(why) => (pal.amber, "Recording starting".to_string(), why.clone()),
+        RecStatus::Starting(why) => (
+            pal.red,
+            if tiny {
+                "Rec · starting".to_string()
+            } else {
+                "Recording · starting".to_string()
+            },
+            why.clone(),
+        ),
         RecStatus::Off(why) => (pal.muted, "Not recording".to_string(), why.clone()),
         RecStatus::Unknown => (
             pal.muted,

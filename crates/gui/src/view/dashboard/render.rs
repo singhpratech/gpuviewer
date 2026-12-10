@@ -10,11 +10,36 @@ pub fn view<'a>(app: &'a App, d: Dash) -> El<'a> {
 }
 
 /// Pixel height of the hero chart for a body of `size` (the window minus the header):
-/// about [`HERO_SHARE`] of the window, less the hero's header and legend rows.
-pub fn hero_chart_height(body_h: f32) -> f32 {
+/// about [`HERO_SHARE`] of the window, less the hero's header and legend rows — and
+/// never under [`HERO_FLOOR`] of the window, so the main chart stays the big thing on
+/// the page at common sizes (1280×800, a 1146×636 desktop) with the drawer open.
+///
+/// It is also capped to what the body leaves under the hero's rows above the chart
+/// (`above_h`: header, ranges, verdict, legend), so on a short window the floor never
+/// pushes the chart below the bottom edge.
+pub fn hero_chart_height(body_h: f32, above_h: f32) -> f32 {
     let window_h = body_h + 60.0;
-    (window_h * HERO_SHARE - 130.0).clamp(160.0, 1400.0)
+    (window_h * HERO_SHARE - 130.0)
+        .max(window_h * HERO_FLOOR)
+        .min(body_h - above_h)
+        .clamp(160.0, 1400.0)
 }
+
+/// The hero's rows above its chart, plus the page padding: header with the ranges on
+/// one line (wide) or two (narrow), the verdict detail and the legend's rows.
+pub fn hero_above_h(narrow: bool) -> f32 {
+    if narrow {
+        305.0
+    } else {
+        245.0
+    }
+}
+
+/// The closed Details toggle's line.
+pub const DETAILS_TOGGLE_H: f32 = 30.0;
+
+/// The least share of the window's height the hero chart gets with the drawer open.
+pub const HERO_FLOOR: f32 = 0.42;
 
 /// The hero chart's height when the drawer is CLOSED: what the body leaves after the
 /// hero's own rows (header, legend, caption, sparklines; [`HERO_ROWS_H`]), the details
@@ -97,13 +122,20 @@ pub(super) fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
         } else {
             // The details row lives inside the hero's share: the chart gives up its
             // height, so the drawer below never moves for it.
-            let details = details_height(d.details.len(), size.width);
+            let details = match (d.details.is_empty(), app.details_open) {
+                (true, _) => 0.0,
+                (false, true) => DETAILS_TOGGLE_H + details_height(d.details.len(), size.width),
+                (false, false) => DETAILS_TOGGLE_H,
+            };
             let h = if drawer_shut {
                 hero_chart_height_drawer_closed(size.height, details)
             } else {
-                (hero_chart_height(size.height) - details).max(160.0)
+                hero_chart_height(size.height, hero_above_h(size.width < 1280.0))
             };
-            hero(app, d, h, size.width < 1280.0)
+            // The hero's inner column: the body less the rail, the page padding (16
+            // each side), the hero's (16 each side) and the scrollbar.
+            let inner_w = size.width - rail_w - 64.0 - 10.0;
+            hero(app, d, h, size.width < 1280.0, inner_w)
         });
     } else if d.replay_at.is_none() {
         main = main.push(waiting(app));
@@ -218,6 +250,7 @@ pub(super) fn hero_compact<'a>(app: &'a App, d: &Dash, chart_h: f32, chars: usiz
             .push(why)
             .push(range_row(app, d))
             .push(row(chips).spacing(6).wrap().vertical_spacing(6))
+            .push(details_toggle(app, d))
             .push(details_row(app, d))
             .spacing(8),
     )
@@ -479,7 +512,13 @@ pub(super) fn why_pill<'a>(w: &Why, pal: Pal) -> El<'a> {
     )
 }
 
-pub(super) fn hero<'a>(app: &'a App, d: &Dash, chart_h: f32, compact: bool) -> El<'a> {
+pub(super) fn hero<'a>(
+    app: &'a App,
+    d: &Dash,
+    chart_h: f32,
+    compact: bool,
+    inner_w: f32,
+) -> El<'a> {
     let pal = app.pal();
     let mut head = row![].spacing(10).align_y(Alignment::Center);
     if let Some(c) = d.cards.get(d.sel) {
@@ -542,7 +581,10 @@ pub(super) fn hero<'a>(app: &'a App, d: &Dash, chart_h: f32, compact: bool) -> E
         ]
         .spacing(12),
     );
-    col = col.push(sparks(app, d));
+    col = col.push(sparks(app, d, inner_w));
+    if let Some(b) = details_toggle(app, d) {
+        col = col.push(b);
+    }
     if let Some(row) = details_row(app, d) {
         col = col.push(row);
     }
@@ -560,10 +602,47 @@ pub(super) fn swatch<'a>(c: Color, area: bool, on: bool) -> El<'a> {
         .into()
 }
 
-/// The details row under the chart: the vendor readings as small read-only chips, each
-/// "—" with its reason on hover. `None` when the source has none.
-pub(super) fn details_row<'a>(app: &'a App, d: &Dash) -> Option<El<'a>> {
+/// The "Details" disclosure under the sparklines: how many readings it holds, and how
+/// many of them this GPU does not report. `None` when the source has none.
+pub(super) fn details_toggle<'a>(app: &'a App, d: &Dash) -> Option<El<'a>> {
     if d.details.is_empty() {
+        return None;
+    }
+    let pal = app.pal();
+    let open = app.details_open;
+    let n = d.details.len();
+    let absent = d.details.iter().filter(|r| r.value.is_none()).count();
+    let mut label = format!(
+        "Details · {n} more reading{}",
+        if n == 1 { "" } else { "s" }
+    );
+    if absent > 0 {
+        label.push_str(&format!(" ({absent} not reported)"));
+    }
+    Some(
+        button(
+            row![
+                icon(
+                    Icon::Chevron(if open { Dir::Down } else { Dir::Right }),
+                    12.0,
+                    pal
+                ),
+                t(label, 12.0, pal.link),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 4])
+        .style(pal.link_btn())
+        .on_press(Message::ToggleDetails)
+        .into(),
+    )
+}
+
+/// The details row under the chart: the vendor readings as small read-only chips, each
+/// "—" with its reason on hover. `None` when the source has none or the row is closed.
+pub(super) fn details_row<'a>(app: &'a App, d: &Dash) -> Option<El<'a>> {
+    if d.details.is_empty() || !app.details_open {
         return None;
     }
     let pal = app.pal();
@@ -583,6 +662,46 @@ pub(super) fn details_row<'a>(app: &'a App, d: &Dash) -> Option<El<'a>> {
         )
     });
     Some(row(chips).spacing(6).wrap().vertical_spacing(6).into())
+}
+
+/// How the sparkline tiles fit a hero column `inner_w` px wide with `n` tiles: stacked
+/// (the mini chart under the text) when a tile is too narrow to put them side by side,
+/// and how many mono 13 px characters the reading line holds.
+pub fn spark_fit(inner_w: f32, n: usize) -> (bool, usize) {
+    let n = n.max(1) as f32;
+    let tile = (inner_w - 8.0 * (n - 1.0)) / n;
+    let stacked = tile < 250.0;
+    // The tile's padding (10 each side), and beside the chart its 90 px + 10 px gap.
+    let text_w = tile - 20.0 - if stacked { 0.0 } else { 100.0 };
+    (
+        stacked,
+        (text_w / (13.0 * 0.6)).floor().clamp(4.0, 80.0) as usize,
+    )
+}
+
+/// A sparkline reading in at most `chars` characters: whole when it fits, else its
+/// first part (before " · " or " / " — "2053 rpm · 67%" → "2053 rpm", "302 / 450 W" →
+/// "302 W"), else ellipsized.
+pub fn spark_value(v: &str, chars: usize) -> String {
+    if v.chars().count() <= chars {
+        return v.to_string();
+    }
+    let short = if let Some((a, _)) = v.split_once(" · ") {
+        a.to_string()
+    } else if let Some((a, b)) = v.split_once(" / ") {
+        // "302 / 450 W": keep the unit of the limit on the value.
+        match b.rsplit_once(' ') {
+            Some((_, unit)) => format!("{a} {unit}"),
+            None => a.to_string(),
+        }
+    } else {
+        v.to_string()
+    };
+    if short.chars().count() <= chars {
+        short
+    } else {
+        fmt::ellipsize(&short, chars)
+    }
 }
 
 /// Legend-as-readings: each chip shows its series' value now and its context; clicking
@@ -693,56 +812,70 @@ pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
 
 /// The sparkline strip: power vs limit, temperature, SM clock, fan. Clicking one
 /// promotes it — the main chart then shows only that reading.
-pub(super) fn sparks<'a>(app: &'a App, d: &Dash) -> El<'a> {
+pub(super) fn sparks<'a>(app: &'a App, d: &Dash, inner_w: f32) -> El<'a> {
     let pal = app.pal();
-    let tiles = [Metric::Power, Metric::Temp, Metric::Clock, Metric::Fan]
+    let shown: Vec<&Track> = [Metric::Power, Metric::Temp, Metric::Clock, Metric::Fan]
         .into_iter()
         .filter_map(|m| d.track(m))
-        .map(|tr| {
-            let mut c: TimeChart<Message> = TimeChart::new(d.t0, d.t1, pal, app.settings.units);
-            c.series = tr
-                .series
-                .iter()
-                .take(1)
-                .cloned()
-                .map(|s| {
-                    let mut s = s.gap(d.gap_ms);
-                    s.width = 1.5;
-                    s.fill = false;
-                    s
-                })
-                .collect();
-            c.refs = tr
-                .refs
-                .iter()
-                .cloned()
-                .map(|mut r| {
-                    r.label.clear();
-                    r
-                })
-                .collect();
-            c.holes = d.holes.clone();
-            c.hover = false;
-            let solo = app.shown.sole() == Some(tr.metric);
-            button(
-                row![
-                    column![
-                        t(tr.title, 11.0, pal.muted),
-                        mono_b(tr.now.clone(), 13.0, pal.text)
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    c.view(90, 28),
-                ]
+        .collect();
+    let (stacked, chars) = spark_fit(inner_w, shown.len());
+    let tiles = shown.into_iter().map(|tr| {
+        let mut c: TimeChart<Message> = TimeChart::new(d.t0, d.t1, pal, app.settings.units);
+        c.series = tr
+            .series
+            .iter()
+            .take(1)
+            .cloned()
+            .map(|s| {
+                let mut s = s.gap(d.gap_ms);
+                s.width = 1.5;
+                s.fill = false;
+                s
+            })
+            .collect();
+        c.refs = tr
+            .refs
+            .iter()
+            .cloned()
+            .map(|mut r| {
+                r.label.clear();
+                r
+            })
+            .collect();
+        c.holes = d.holes.clone();
+        c.hover = false;
+        let solo = app.shown.sole() == Some(tr.metric);
+        // Every tile's reading stays on ONE line: compact form first (the extra
+        // after " · " / the " / limit" goes), then "…" — the full text on hover.
+        let now = spark_value(&tr.now, chars);
+        let cut = now != tr.now;
+        let one = iced::widget::text::Wrapping::None;
+        let text = column![
+            t(tr.title, 11.0, pal.muted).wrapping(one),
+            mono_b(now, 13.0, pal.text).wrapping(one),
+        ]
+        .spacing(2)
+        .width(Length::Fill)
+        .clip(true);
+        let body: El<'a> = if stacked {
+            column![text, c.view(Length::Fill, 22)].spacing(4).into()
+        } else {
+            row![text, c.view(90, 28)]
                 .spacing(10)
-                .align_y(Alignment::Center),
-            )
+                .align_y(Alignment::Center)
+                .into()
+        };
+        let b = button(body)
             .padding([8, 10])
             .width(Length::Fill)
             .style(pal.chip(solo))
-            .on_press(Message::Promote(tr.metric))
-            .into()
-        });
+            .on_press(Message::Promote(tr.metric));
+        if cut {
+            tip(b, format!("{}: {}", tr.title, tr.now), pal)
+        } else {
+            b.into()
+        }
+    });
     container(row(tiles).spacing(8).width(Length::Fill))
         .padding(iced::Padding {
             top: 8.0,

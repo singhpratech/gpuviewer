@@ -370,7 +370,8 @@ fn ending_a_process_goes_through_a_confirm() {
     // The row offers its actions on right-click.
     {
         let _ = app.update(Message::SelectProc(key.clone()));
-        let mut sim = simulator(SNAP_SIZE, view::view(&app));
+        // Tall enough that the table is on screen under the (big) hero chart.
+        let mut sim = simulator((SNAP_SIZE.0, 1800.0), view::view(&app));
         let pid_text = pid.to_string();
         let b = sim
             .find(move |c: Candidate<'_>| match c {

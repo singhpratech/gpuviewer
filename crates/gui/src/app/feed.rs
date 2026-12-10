@@ -22,7 +22,10 @@ impl App {
                 self.paced = paced;
                 return Task::batch(tasks);
             }
-            Feed::Source(src) => self.live_source = Some(src),
+            Feed::Source(src) => {
+                self.live_source = Some(src);
+                self.refresh_rec_status();
+            }
             Feed::Started { pid } => {
                 self.child = ChildState::Running(pid);
                 self.child_restart.started_ms = Some(self.now());
@@ -42,7 +45,19 @@ impl App {
                     self.refresh_range(false);
                 }
             }
-            Feed::Line(Line::Event(e)) => self.model.fold_event(*e),
+            Feed::Line(Line::Event(e)) => {
+                use gpuviewer_core::EventKind as K;
+                let rec = matches!(
+                    e.kind,
+                    K::RecordingStarted | K::RecordingStopped | K::RecordingDegraded
+                );
+                self.model.fold_event(*e);
+                // The recording pill follows the recorder's own session marks at once
+                // (the database only shows a new session once its first bucket lands).
+                if rec {
+                    self.refresh_rec_status();
+                }
+            }
             Feed::Line(Line::Ignored) => {}
             Feed::Note(n) => {
                 self.notes.push(n);

@@ -53,6 +53,7 @@ impl App {
                     self.save_settings();
                 }
             }
+            Message::ToggleDetails => self.details_open = !self.details_open,
             Message::ToggleDrawer { small } => {
                 if small {
                     self.drawer_small_open = !self.drawer_small_open;
