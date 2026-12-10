@@ -768,8 +768,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 - Deep checks (`.github/workflows/deep-checks.yml`, daily + manual): fuzz (~20 s/target),
   Miri over core's pure parser tests + the ipc hello (sysconf-backed tests are
   `cfg_attr(miri, ignore)`, `page_size`/`clk_tck` return None under Miri), ASan over
-  core+history with SQLite built `-fsanitize=address`, and a 30-min mock soak
-  (`tools/soak.sh 30 --mock`, fails on a dead process or RSS growth > `GPV_SOAK_MAX_GROWTH_PCT`).
+  core+history with SQLite built `-fsanitize=address`, and a 75-min mock soak
+  (`tools/soak.sh 75 --mock`, fails on a dead process or RSS growth > `GPV_SOAK_MAX_GROWTH_PCT`
+  measured from minute `GPV_SOAK_GROWTH_FROM`=62 — the live rings fill until then by design).
   What each covers is tabled in `docs/architecture.md`; real-hardware numbers in
   `docs/performance.md` (bench: `cargo test --release -p gpuviewer-tui --bin gpuviewer --
   --ignored bench_ --nocapture`; soak: `tools/soak.sh 75` was the published run;

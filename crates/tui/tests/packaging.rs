@@ -942,7 +942,7 @@ fn deep_checks_run_on_pull_requests_before_the_release_merges() {
     assert!(on.contains("\"crates/**\""), "paths cover the code: {on}");
     let checklist = read("docs/release-checklist.md");
     assert!(checklist.contains(
-        "`deep-checks.yml` (fuzz, Miri, ASan, the 30-minute soak) is green on\n  the release PR"
+        "`deep-checks.yml` (fuzz, Miri, ASan, the 75-minute soak) is green on\n  the release PR"
     ));
     assert!(!checklist.contains("ran once on it by `workflow_dispatch`"));
     // Grading cycle 3, row 16: the drafts carried an unfilled `<DEEP-CHECKS RUN URL — fill
