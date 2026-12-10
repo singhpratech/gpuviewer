@@ -150,6 +150,8 @@ impl App {
             Tier::OneMin
         };
         self.timeline.window = (from, end);
+        // A zoom or pan keeps the keyboard cursor inside the new window.
+        self.timeline.cursor = self.timeline.cursor.map(|c| c.clamp(from, end));
         self.timeline.strips = db
             .devices()
             .into_iter()

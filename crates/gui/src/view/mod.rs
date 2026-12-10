@@ -56,6 +56,9 @@ pub fn view(app: &App) -> El<'_> {
     if let Some(e) = &app.event_detail {
         layers = layers.push(modal(app, detail::event_box(app, e)));
     }
+    if let Some((title, lines)) = &app.env_view {
+        layers = layers.push(modal(app, detail::env_box(app, title, lines)));
+    }
     if let Some(a) = &app.kill {
         layers = layers.push(modal(app, procs::confirm(app, a)));
     } else if let Some(k) = &app.proc_menu {

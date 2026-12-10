@@ -38,6 +38,12 @@ impl App {
             }
             return Task::none();
         }
+        if self.env_view.is_some() {
+            if esc || ch == Some("e") {
+                self.env_view = None;
+            }
+            return Task::none();
+        }
         // The shortcut overlay is modal: Esc or `?` closes it, nothing else acts under it.
         if self.shortcuts_open {
             if esc || ch == Some("?") {
@@ -96,6 +102,29 @@ impl App {
                 "o" => return self.nav(Screen::Overview),
                 "t" => return self.nav(Screen::Timeline),
                 "r" if self.screen != Screen::Replay => return self.nav(Screen::Replay),
+                // As in the TUI: `r` in replay goes back to live.
+                "r" => return self.nav(Screen::Live),
+                // The TUI's timeline cursor: a/d one step, A/D ten, g/G the edges.
+                "a" | "d" if self.screen == Screen::Timeline => {
+                    return self.tl_cursor(if c == "d" { 1 } else { -1 });
+                }
+                "A" | "D" if self.screen == Screen::Timeline => {
+                    return self.tl_cursor(if c == "D" { 10 } else { -10 });
+                }
+                "g" | "G" if self.screen == Screen::Timeline => {
+                    return self.tl_edge(c == "G");
+                }
+                // Replay: A/D scrub 5 minutes, g/G the oldest / newest recorded moment.
+                "A" | "D" if self.screen == Screen::Replay => {
+                    return self.update(Message::ReplayStep(if c == "D" {
+                        REPLAY_PAGE_MS
+                    } else {
+                        -REPLAY_PAGE_MS
+                    }));
+                }
+                "g" | "G" if self.screen == Screen::Replay => return self.replay_edge(c == "G"),
+                // The process record: `e` its environment (the TUI's detail-popup `e`).
+                "e" if self.screen == Screen::Record => self.open_env(),
                 // A GPU by its index, as the TUI's tab chips count (from 0).
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
                     let i = usize::from(d.as_bytes()[0] - b'0');
@@ -198,6 +227,65 @@ impl App {
                 // Focus on a closed drawer would be invisible: open it.
                 self.open_drawer();
             }
+            // Replay: PgUp/PgDn scrub 5 minutes, Home/End the recording's edges.
+            Key::Named(Named::PageUp | Named::PageDown) if self.screen == Screen::Replay => {
+                let later = matches!(k, Key::Named(Named::PageDown));
+                return self.update(Message::ReplayStep(if later {
+                    REPLAY_PAGE_MS
+                } else {
+                    -REPLAY_PAGE_MS
+                }));
+            }
+            Key::Named(Named::Home | Named::End) if self.screen == Screen::Replay => {
+                return self.replay_edge(matches!(k, Key::Named(Named::End)));
+            }
+            // Timeline: the keyboard cursor and Enter to replay there (the TUI's drill).
+            Key::Named(Named::ArrowLeft | Named::ArrowRight)
+                if self.screen == Screen::Timeline && !m.shift() =>
+            {
+                return self.tl_cursor(if matches!(k, Key::Named(Named::ArrowRight)) {
+                    1
+                } else {
+                    -1
+                });
+            }
+            Key::Named(Named::PageUp | Named::PageDown) if self.screen == Screen::Timeline => {
+                return self.tl_cursor(if matches!(k, Key::Named(Named::PageDown)) {
+                    10
+                } else {
+                    -10
+                });
+            }
+            Key::Named(Named::Home | Named::End) if self.screen == Screen::Timeline => {
+                return self.tl_edge(matches!(k, Key::Named(Named::End)));
+            }
+            Key::Named(Named::Enter) if self.screen == Screen::Timeline => {
+                let (_, end) = self.timeline.window;
+                let at = self.timeline.cursor.unwrap_or(end);
+                return self.update(Message::Rewind(None, at));
+            }
+            // The process record: Enter = its "Rewind to …" button (the TUI detail's
+            // Enter: replay from when it was first seen).
+            Key::Named(Named::Enter) if self.screen == Screen::Record => {
+                let target = self
+                    .record
+                    .as_ref()
+                    .map(|r| (r.dev_id.clone(), r.rewind_ms, r.session_only));
+                match target {
+                    Some((dev, at, false)) if self.db.is_some() => {
+                        return self.update(Message::Rewind(dev, at));
+                    }
+                    Some(_) => {
+                        self.toast = Some((
+                            "No recording covers this run, so there is nothing to rewind to."
+                                .into(),
+                            false,
+                            self.now(),
+                        ))
+                    }
+                    None => {}
+                }
+            }
             // Space: iced names it rather than sending a " " character.
             Key::Named(Named::Space) if dash => {
                 if let Some(k) = self.sel_proc.clone() {
@@ -258,6 +346,74 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    /// Move the timeline's keyboard cursor `steps` of [`TL_CURSOR_STEPS`] (from the
+    /// window's right edge when it has none yet), clamped to the window.
+    fn tl_cursor(&mut self, steps: i64) -> Task<Message> {
+        let (a, b) = self.timeline.window;
+        let step = (b.saturating_sub(a) / TL_CURSOR_STEPS).max(1);
+        let from = self.timeline.cursor.unwrap_or(b);
+        let moved = from.saturating_add_signed(steps.saturating_mul(step as i64));
+        self.timeline.cursor = Some(moved.clamp(a, b));
+        Task::none()
+    }
+
+    /// Home/End (g/G) on the timeline: the cursor to the window's left / right edge.
+    fn tl_edge(&mut self, end: bool) -> Task<Message> {
+        let (a, b) = self.timeline.window;
+        self.timeline.cursor = Some(if end { b } else { a });
+        Task::none()
+    }
+
+    /// Home/End (g/G) in replay: the oldest / newest recorded moment.
+    fn replay_edge(&mut self, newest: bool) -> Task<Message> {
+        let span = self
+            .replay
+            .span
+            .or_else(|| self.db.as_ref().and_then(Db::span));
+        match span {
+            Some((a, b)) => self.update(Message::ReplayAt(if newest { b } else { a })),
+            None => Task::none(),
+        }
+    }
+
+    /// `e` on the process record: the process's environment, under the TUI's rules —
+    /// a running, real process of THIS user, re-identified by its start time
+    /// (`gpuviewer_core::proc_env`), read once, shown, never kept or recorded.
+    fn open_env(&mut self) {
+        let Some(r) = &self.record else { return };
+        let title = format!("Environment of {} (pid {})", r.name, r.pid);
+        let live = r
+            .key
+            .as_ref()
+            .and_then(|k| self.model.ledger.find(k).map(|(rec, gone)| (k, rec, gone)));
+        let lines = match live {
+            _ if !r.running => Err(format!(
+                "pid {} is not running — the environment is read live, never recorded",
+                r.pid
+            )),
+            None => Err(format!(
+                "pid {} is not in this session's live list — the environment is read live",
+                r.pid
+            )),
+            Some((_, _, Some(_))) => Err(format!("pid {} already exited", r.pid)),
+            Some((k, _, _))
+                if self
+                    .model
+                    .device(&k.dev)
+                    .is_some_and(crate::live::Device::is_simulated) =>
+            {
+                Err(format!(
+                    "pid {} is a simulated process (--mock) — no environment to read",
+                    r.pid
+                ))
+            }
+            Some((_, rec, None)) => {
+                gpuviewer_core::proc_env::environ_of(r.pid, rec.sample.start_ms)
+            }
+        };
+        self.env_view = Some((title, lines));
     }
 
     /// Open the "Processes & events" drawer (the keyboard acts on it).
@@ -366,6 +522,9 @@ impl App {
         }
     }
 }
+
+/// PgUp/PgDn and A/D in replay: five minutes, as in the TUI.
+pub const REPLAY_PAGE_MS: i64 = 5 * 60_000;
 
 /// A key that only modifies another (Shift before `K`, Ctrl, Alt, …) — never an answer
 /// to the end-process confirm, so it must not cancel it.

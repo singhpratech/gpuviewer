@@ -91,6 +91,14 @@ pub fn view(app: &App) -> El<'_> {
     if let Some(note) = app.young_history_note(tl.span) {
         body = body.push(young_note(app, note));
     }
+    // The keyboard cursor (←/→ moved it): where Enter will replay.
+    if let Some(c) = tl.cursor {
+        body = body.push(mono(
+            format!("cursor {} · Enter replays here", fmt::date_hm(c)),
+            12.0,
+            pal.text2,
+        ));
+    }
 
     // Event lane across all devices.
     let mut lane: TimeChart<Message> = TimeChart::new(t0, t1, pal, units);
@@ -110,6 +118,7 @@ pub fn view(app: &App) -> El<'_> {
         })
         .collect();
     lane.axis = true;
+    lane.cursor = tl.cursor;
     lane.on_click = Some(Box::new(|t| Message::Rewind(None, t)));
     lane.on_gesture = Some(Box::new(Message::TlGesture));
     let shown = lane.markers.len();
@@ -155,6 +164,7 @@ pub fn view(app: &App) -> El<'_> {
         ch.throttle = history::throttle_spans(rows, *tier);
         ch.holes = history::holes(rows, *tier, t0, t1);
         ch.axis = true;
+        ch.cursor = tl.cursor;
         ch.empty_note = Some("Nothing recorded for this GPU in this window".into());
         let id = dev.device_id.clone();
         ch.on_click = Some(Box::new(move |t| Message::Rewind(Some(id.clone()), t)));
