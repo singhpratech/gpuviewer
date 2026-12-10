@@ -17,7 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph};
 use ratatui::Frame;
 
-use super::gauges::{bucket_throttling, render_gauges, GaugeValues};
+use super::gauges::{bucket_throttling, render_gauges, GaugeThrottle, GaugeValues};
 use super::{fmt_span, GIB};
 use crate::app::{App, ChartPanel, ChartStyle, ReplayWindow, CHART_ZOOMS};
 use crate::collector::Shared;
@@ -118,7 +118,9 @@ pub(super) fn render_charts(
             temp_slowdown_c: info.temp_slowdown_c,
             // None = this source cannot observe throttling (§5.4) — rendered as an
             // explicit "throttle n/a", never as an implied "not throttling".
-            throttling: latest.and_then(|s| s.throttle).map(|t| t.any()),
+            throttle: latest
+                .and_then(|s| s.throttle)
+                .map(GaugeThrottle::from_reasons),
             fan_pct: latest.and_then(|s| s.fan_pct),
             sm_clock_mhz: latest.and_then(|s| s.sm_clock_mhz),
             pcie: latest.and_then(|s| s.pcie_gen.zip(s.pcie_width)),
@@ -182,8 +184,15 @@ pub(super) fn render_charts_replay(
             power_limit_mw: info.power_limit_mw,
             temp_c: at_rollup.and_then(|r| r.temp_max_c),
             temp_slowdown_c: info.temp_slowdown_c,
-            throttling: at_rollup
-                .and_then(|r| bucket_throttling(r.throttle_n, r.throttle_observed_n)),
+            throttle: at_rollup.and_then(|r| {
+                GaugeThrottle::from_bucket(
+                    r.throttle_n,
+                    r.throttle_observed_n,
+                    r.throttle_thermal_n,
+                    r.throttle_power_n,
+                    r.throttle_hw_n,
+                )
+            }),
             fan_pct: at_rollup.and_then(|r| r.fan_max_pct),
             sm_clock_mhz: at_rollup.and_then(|r| r.sm_clock_avg),
             // Not in the rollups: a link width or a P-state is a state, not a quantity

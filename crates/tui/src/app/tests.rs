@@ -1048,6 +1048,42 @@ fn viewer_timeline_keeps_final_minute_when_file_ends_at_minute_start() {
     cleanup(&path);
 }
 
+/// The "(N recorded)" footer counts only recorded time. A recording whose first frame
+/// lands mid-minute (10s key BASE+40s) is floored to BASE for the 1m-tier query; the
+/// span used to be measured from that floor and read "1m10s recorded" for 30 s of data
+/// (up to 50 s of never-recorded time counted as recorded).
+#[test]
+fn timeline_recorded_span_starts_at_the_first_recorded_bucket_not_the_tier_floor() {
+    let path = scratch_path();
+    let dev = DeviceId("0000:09:00.0".into());
+    {
+        let (store, _) = SqliteStore::open(&path).unwrap();
+        let mut rec = Recorder::new(store);
+        rec.store_mut()
+            .register_device(&dev, "Seeded GPU", Vendor::Unknown, Some(24 << 30))
+            .unwrap();
+        rec.observe(&dev, &full_sample(BASE + 41_000, 40.0), &[]);
+        rec.observe(&dev, &full_sample(BASE + 61_000, 70.0), &[]);
+        rec.flush();
+    }
+    let mut app = viewer_over(&path, &dev);
+    app.handle_key(KeyCode::Char('t'));
+    let w = app.timeline_window().expect("viewer builds a window");
+    assert_eq!(w.tier, Tier::OneMin);
+    assert_eq!(w.from_ms, BASE, "the query start is tier-aligned");
+    assert_eq!(
+        w.recorded_from_ms,
+        BASE + 40_000,
+        "the first recorded 10s bucket"
+    );
+    let screen = draw(&app);
+    assert!(
+        screen.contains("(30s recorded)") && !screen.contains("(1m10s recorded)"),
+        "40s..70s is 30s of recording, not the aligned 1m10s:\n{screen}"
+    );
+    cleanup(&path);
+}
+
 /// Events land in the store the moment they happen, while their bucket may never be
 /// flushed (the recording can end first) — an event past the last flushed bucket
 /// must stretch the viewer's window so it still appears in the event lane.

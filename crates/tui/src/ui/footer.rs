@@ -73,7 +73,7 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
                 .map(|w| {
                     format!(
                         " ({} recorded)",
-                        fmt_span(w.to_ms.saturating_sub(w.from_ms))
+                        fmt_span(w.to_ms.saturating_sub(w.recorded_from_ms))
                     )
                 })
                 .unwrap_or_default();

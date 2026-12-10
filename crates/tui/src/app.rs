@@ -293,6 +293,11 @@ pub struct TimelineWindow {
     /// True when `from_ms` was pulled in to the start of recorded history — the requested
     /// zoom is wider than the recording, and the UI must show the actual span.
     pub clamped: bool,
+    /// The earliest recorded bucket when `clamped` (else `from_ms`), BEFORE `from_ms` was
+    /// aligned down to the tier width. The "(N recorded)" footer measures from here: the
+    /// aligned start can sit up to 50 s before anything was recorded at the 1m tier, and
+    /// counting that slack as "recorded" overstated the coverage.
+    pub recorded_from_ms: u64,
     /// Rollups per device across `[from_ms, to_ms]`, oldest first; indexed like
     /// `Shared::infos`.
     pub samples: Vec<Vec<SampleRollup>>,
