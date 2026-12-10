@@ -189,12 +189,20 @@ impl Status {
         }
     }
 
-    /// Fold one stdout line. Unparseable lines, other contract versions, and unknown
-    /// `"type"`s are ignored (NDJSON v1 rule (c)).
-    /// Fold one stdout line; the returned kind tells the broadcast hub whether (and
-    /// how) to forward it — the line is parsed once, here.
+    /// Fold one stdout line ([`parse_line`] + [`Self::apply_parsed`]; tests).
+    #[cfg(test)]
     pub fn apply_line(&mut self, line: &str) -> Kind {
-        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+        self.apply_parsed(parse_line(line).as_ref())
+    }
+
+    /// Fold one stdout line already parsed by [`parse_line`]. Unparseable lines, other
+    /// contract versions, and unknown `"type"`s are ignored (NDJSON v1 rule (c)); the
+    /// returned kind tells the broadcast hub whether (and how) to forward the line.
+    /// (The supervisor parses OUTSIDE the
+    /// status lock: a 16-GPU × 5,000-process frame is tens of MB of JSON, and the tray's
+    /// UI thread reads the status meanwhile).
+    pub fn apply_parsed(&mut self, msg: Option<&Value>) -> Kind {
+        let Some(msg) = msg else {
             return Kind::NotV1;
         };
         if msg.get("v").and_then(Value::as_u64) != Some(1) {
@@ -202,11 +210,11 @@ impl Status {
         }
         match msg.get("type").and_then(Value::as_str) {
             Some("frame") => {
-                self.apply_frame(&msg);
+                self.apply_frame(msg);
                 Kind::Frame
             }
             Some("event") => {
-                self.apply_event(&msg);
+                self.apply_event(msg);
                 Kind::Other
             }
             _ => Kind::Other,
@@ -287,6 +295,175 @@ impl Status {
         !self.gpus.is_empty() && self.gpus.iter().all(|g| g.id.starts_with("mock:"))
     }
 }
+
+/// Parse one NDJSON line into the loose `Value` the fold reads — keeping only the keys
+/// the tray uses. Everything else, above all every device's `processes` array, is
+/// skipped by the tokenizer without building a `Value`: at the documented scale (16 GPUs
+/// × 5,000 processes) a frame is tens of MB, and materializing it as a
+/// `serde_json::Value` tree every tick cost the tray far more than the status it needs.
+/// Same looseness as a plain `Value` parse: unknown keys/types are ignored, a non-object
+/// device or a non-array `devices` becomes `null` (no row), a duplicated key keeps its
+/// last value. `None` = not a JSON object at all.
+pub fn parse_line(line: &str) -> Option<Value> {
+    serde_json::from_str::<Loose<Top>>(line).ok().map(|l| l.0)
+}
+
+mod loose {
+    use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use serde_json::{Map, Value};
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    /// Which keys of an object are kept, and what a non-object reads as.
+    pub trait Shape {
+        /// `Some(true)`: keep as a full `Value`; `Some(false)`: the nested device list;
+        /// `None`: skip without materializing.
+        fn keep(key: &str) -> Option<bool>;
+        /// A non-object reads as `null` (a device) instead of a parse error (the top
+        /// level: a JSON line that is not an object is not NDJSON v1).
+        const NON_OBJECT_IS_NULL: bool;
+    }
+
+    /// A line's top level: the frame/event keys the fold reads.
+    pub struct Top;
+    impl Shape for Top {
+        fn keep(key: &str) -> Option<bool> {
+            match key {
+                "devices" => Some(false),
+                "v" | "type" | "ts_ms" | "kind" | "device" | "severity" | "title" => Some(true),
+                _ => None,
+            }
+        }
+        const NON_OBJECT_IS_NULL: bool = false;
+    }
+
+    /// One `devices[]` element: identity, total memory, and the (small) sample — never
+    /// `processes` (large), `info`, or anything else.
+    pub struct Device;
+    impl Shape for Device {
+        fn keep(key: &str) -> Option<bool> {
+            matches!(key, "id" | "name" | "mem_total_bytes" | "sample").then_some(true)
+        }
+        const NON_OBJECT_IS_NULL: bool = true;
+    }
+
+    pub struct Loose<S>(pub Value, PhantomData<S>);
+
+    impl<'de, S: Shape> Deserialize<'de> for Loose<S> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(ObjectVisitor::<S>(PhantomData))
+                .map(|v| Loose(v, PhantomData))
+        }
+    }
+
+    struct ObjectVisitor<S>(PhantomData<S>);
+
+    impl<S: Shape> ObjectVisitor<S> {
+        fn non_object<E: serde::de::Error>() -> Result<Value, E> {
+            if S::NON_OBJECT_IS_NULL {
+                Ok(Value::Null)
+            } else {
+                Err(E::custom("not an object"))
+            }
+        }
+    }
+
+    impl<'de, S: Shape> Visitor<'de> for ObjectVisitor<S> {
+        type Value = Value;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Value, E> {
+            Self::non_object()
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Value, E> {
+            Self::non_object()
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Value, E> {
+            Self::non_object()
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Value, E> {
+            Self::non_object()
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Value, E> {
+            Self::non_object()
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
+            Self::non_object()
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Self::non_object()
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut out = Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                match S::keep(&key) {
+                    Some(true) => {
+                        let v = map.next_value::<Value>()?;
+                        out.insert(key, v);
+                    }
+                    Some(false) => {
+                        let v = map.next_value::<Devices>()?;
+                        out.insert(key, v.0);
+                    }
+                    None => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(Value::Object(out))
+        }
+    }
+
+    /// The `devices` value: an array of [`Device`]s, anything else `null`.
+    struct Devices(Value);
+
+    impl<'de> Deserialize<'de> for Devices {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(DevicesVisitor).map(Devices)
+        }
+    }
+
+    struct DevicesVisitor;
+
+    impl<'de> Visitor<'de> for DevicesVisitor {
+        type Value = Value;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a device list")
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Value::Null)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(d) = seq.next_element::<Loose<Device>>()? {
+                out.push(d.0);
+            }
+            Ok(Value::Array(out))
+        }
+    }
+}
+use loose::{Loose, Top};
 
 fn gpu_from_device(d: &Value, id: String, lost: bool) -> GpuStatus {
     let name = d
@@ -586,7 +763,7 @@ pub fn tooltip_text(s: &Status, now_ms: u64, max_chars: Option<usize>) -> String
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Seeded-fuzz iterations: the full run natively, a slice under Miri (an
@@ -984,6 +1161,7 @@ mod tests {
             "{",
             "\\u0000",
         ];
+        let mut reference = s.clone();
         let mut x: u64 = 0x7A5;
         let mut next = || {
             x ^= x << 13;
@@ -1013,11 +1191,131 @@ mod tests {
                 }
             }
             let line: String = line.into_iter().collect();
-            s.apply_line(&line);
+            let kind = s.apply_line(&line);
+            // Differential: the process-skipping parse folds exactly like a full
+            // `serde_json::Value` parse of the same line (the pre-cycle-3 path).
+            // One deliberate difference: a number out of f64/u64 range inside a key the
+            // tray never reads (`"x":1e400`) fails a `Value` parse but not the skip —
+            // the same leniency the GUI's typed decoder has, so the line is forwarded.
+            match serde_json::from_str::<Value>(&line) {
+                Ok(full) => {
+                    assert_eq!(reference.apply_parsed(Some(&full)), kind, "{line:?}");
+                    assert_eq!(s, reference, "fold diverged on {line:?}");
+                }
+                Err(_) => reference = s.clone(),
+            }
             let now = next();
             let _ = icon_state(&s, now);
             let tip = tooltip_text(&s, now, Some(127));
             assert!(tip.chars().count() <= 127, "{tip}");
+        }
+    }
+
+    /// A frame at the documented scale (16 GPUs × 5,000 processes, every process with a
+    /// full 240-char command line, a container and a user): what the tray must fold and
+    /// forward. Shared with the supervisor and broadcast tests.
+    pub(crate) fn documented_scale_frame(gpus: usize, procs: usize, ts_ms: u64) -> String {
+        let cmd: String = "python train.py --config configs/llama-70b.yaml --data /mnt/datasets/x "
+            .chars()
+            .cycle()
+            .take(240)
+            .collect();
+        let mut out = format!(r#"{{"v":1,"type":"frame","ts_ms":{ts_ms},"devices":["#);
+        for g in 0..gpus {
+            if g > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                r#"{{"id":"0000:{g:02x}:00.0","name":"NVIDIA H100 80GB HBM3","mem_total_bytes":85899345920,"sample":{{"ts_ms":{ts_ms},"util_pct":97.5,"mem_used_bytes":81604378624,"temp_c":71.0,"throttle":{{"thermal":false,"power_cap":true,"hw_slowdown":false,"sync_boost":false,"other":false}}}},"info":{{"vendor":"nvidia"}},"processes":["#
+            ));
+            for p in 0..procs {
+                if p > 0 {
+                    out.push(',');
+                }
+                let pid = 100_000 + g * procs + p;
+                out.push_str(&format!(
+                    r#"{{"pid":{pid},"name":"python3","kind":"compute","mem_bytes":16777216,"util_pct":1.0,"cpu_pct":12.5,"container":"docker:1a2b3c4d5e6f","cmdline":"{cmd}","user":"researcher","start_ms":1796873502657,"ppid":4400,"host_mem_bytes":1524210073,"enc_pct":0.0,"dec_pct":0.0,"gpu_sysmem_bytes":null}}"#
+                ));
+            }
+            out.push_str("]}");
+        }
+        out.push_str(r#"],"host":null}"#);
+        out
+    }
+
+    /// Cycle 3: the tray folds a documented-scale frame — and does it without
+    /// materializing the process lists (`parse_line` keeps only the keys it reads).
+    #[test]
+    fn a_documented_scale_frame_folds_without_its_processes() {
+        let line = documented_scale_frame(16, 5_000, 7);
+        assert!(
+            line.len() < crate::supervisor::MAX_LINE_BYTES,
+            "a {}-byte documented-scale frame must fit the line cap",
+            line.len()
+        );
+        let t = std::time::Instant::now();
+        let parsed = parse_line(&line).expect("an object");
+        let took = t.elapsed();
+        let devices = parsed["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 16);
+        assert!(devices.iter().all(|d| d.get("processes").is_none()
+            && d.get("info").is_none()
+            && d["sample"]["util_pct"] == 97.5));
+        let mut s = Status::default();
+        assert_eq!(s.apply_parsed(Some(&parsed)), Kind::Frame);
+        assert_eq!(s.frames, 1);
+        assert_eq!(s.gpus.len(), 16);
+        assert_eq!(s.gpus[3].util_pct, Some(97.5));
+        assert_eq!(
+            s.gpus[3].throttle,
+            Throttle::Active(vec!["power cap".into()])
+        );
+        eprintln!(
+            "documented-scale frame: {} bytes, tray parse {took:?}",
+            line.len()
+        );
+    }
+
+    /// The loose parse keeps a plain `Value` parse's looseness: wrong-typed `devices`
+    /// and non-object devices are no rows, not a lost frame; a non-object line is NotV1.
+    #[test]
+    fn the_loose_parse_tolerates_wrong_shapes_like_a_value_parse() {
+        for (line, gpus, kind) in [
+            (
+                r#"{"v":1,"type":"frame","ts_ms":1,"devices":7}"#,
+                0,
+                Kind::Frame,
+            ),
+            (
+                r#"{"v":1,"type":"frame","ts_ms":1,"devices":{"a":[1]}}"#,
+                0,
+                Kind::Frame,
+            ),
+            (
+                r#"{"v":1,"type":"frame","ts_ms":1,"devices":[3,"x",null,[1],{"id":"a","processes":{"deep":[[[]]]}}]}"#,
+                1,
+                Kind::Frame,
+            ),
+            (
+                r#"{"v":1,"v":2,"type":"frame","devices":[]}"#,
+                0,
+                Kind::NotV1,
+            ),
+            (r#"[1,2]"#, 0, Kind::NotV1),
+            (r#""frame""#, 0, Kind::NotV1),
+            (
+                r#"{"v":1,"type":"frame","devices":[{"id":"a","processes":[}]}"#,
+                0,
+                Kind::NotV1,
+            ),
+        ] {
+            let mut s = Status::default();
+            assert_eq!(s.apply_line(line), kind, "{line}");
+            assert_eq!(s.gpus.len(), gpus, "{line}");
+            let mut r = Status::default();
+            let full = serde_json::from_str::<Value>(line).ok();
+            assert_eq!(r.apply_parsed(full.as_ref()), kind, "{line}");
+            assert_eq!(s, r, "{line}");
         }
     }
 }
