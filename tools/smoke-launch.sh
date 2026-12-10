@@ -38,12 +38,15 @@ if [ -z "$found" ]; then
 fi
 xwininfo -id "$found" | grep -q "Map State: IsViewable" || { echo "FAIL: window not viewable" >&2; exit 1; }
 echo "gui: window $found mapped, title: $(xdotool getwindowname "$found")"
+# No network: the GUI and its own collector child hold no inet socket.
+"$3/assert-no-inet.sh" gpuviewer-gui "$gui" $(pgrep -P "$gui" || true) || { kill "$gui"; exit 1; }
 wait "$gui"
 code=$?
 [ "$code" = 0 ] || { echo "FAIL: gpuviewer-gui exited $code" >&2; cat "$2/gui.log" >&2; exit 1; }
 echo "gui: exited 0 after --smoke-exit-after"
 EOF
-xvfb-run -a -s "-screen 0 1440x900x24" bash "$scratch/gui.sh" "$bindir" "$scratch"
+tools="$(cd "$(dirname "$0")" && pwd)"
+xvfb-run -a -s "-screen 0 1440x900x24" bash "$scratch/gui.sh" "$bindir" "$scratch" "$tools"
 
 # --- tray: an SNI name on the session bus, a recording child, a clean exit -----------
 cat >"$scratch/tray.sh" <<'EOF'
@@ -61,12 +64,13 @@ done
 echo "tray: registered $name"
 pgrep -P "$tray" -x gpuviewer >/dev/null || { echo "FAIL: no recorder child" >&2; exit 1; }
 echo "tray: recorder child running"
+"$3/assert-no-inet.sh" gpuviewer-tray "$tray" $(pgrep -P "$tray" || true) || { kill "$tray"; exit 1; }
 wait "$tray"
 code=$?
 [ "$code" = 0 ] || { echo "FAIL: gpuviewer-tray exited $code" >&2; cat "$2/tray.log" >&2; exit 1; }
 echo "tray: exited 0 after --smoke-exit-after"
 EOF
-dbus-run-session -- bash "$scratch/tray.sh" "$bindir" "$scratch"
+dbus-run-session -- bash "$scratch/tray.sh" "$bindir" "$scratch" "$tools"
 
 # The tray's child recorded and stopped cleanly: the stop mark is in the db.
 db="$XDG_DATA_HOME/gpuviewer/history-mock.db"

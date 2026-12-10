@@ -1,0 +1,60 @@
+# cargo-deny policy. CI runs `cargo deny check bans` (ci.yml, job `deny`).
+#
+# The promise this enforces: gpuviewer makes NO network calls (docs/honesty.md,
+# SECURITY.md). Nothing in the dependency graph may be an HTTP/TLS/socket/remote-access
+# client — a transitive one sneaking in through a feature flag fails CI here, before any
+# code could call it. The runtime half of the promise is pinned by
+# crates/tui/tests/no_network.rs (Linux: the running collector and tray hold no inet
+# socket). `mio` stays allowed: crossterm uses it to poll the terminal; its `net` feature
+# compiles socket types nobody constructs, and the runtime test would catch one that did.
+
+[graph]
+all-features = false
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+  # HTTP clients and servers
+  { name = "reqwest" },
+  { name = "ureq" },
+  { name = "hyper" },
+  { name = "hyper-util" },
+  { name = "h2" },
+  { name = "h3" },
+  { name = "isahc" },
+  { name = "attohttpc" },
+  { name = "surf" },
+  { name = "minreq" },
+  { name = "curl" },
+  { name = "curl-sys" },
+  { name = "awc" },
+  { name = "actix-web" },
+  { name = "axum" },
+  { name = "warp" },
+  { name = "tiny_http" },
+  { name = "tonic" },
+  # TLS stacks (no TLS without a network peer)
+  { name = "rustls" },
+  { name = "native-tls" },
+  { name = "openssl" },
+  { name = "openssl-sys" },
+  # Sockets, async network runtimes, websockets, QUIC, DNS
+  { name = "socket2" },
+  { name = "tokio" },
+  { name = "async-std" },
+  { name = "tungstenite" },
+  { name = "tokio-tungstenite" },
+  { name = "websocket" },
+  { name = "quinn" },
+  { name = "trust-dns-resolver" },
+  { name = "hickory-resolver" },
+  # Remote access / mail / git transports
+  { name = "ssh2" },
+  { name = "libssh2-sys" },
+  { name = "lettre" },
+  { name = "git2" },
+  # Telemetry/crash reporters
+  { name = "sentry" },
+  { name = "opentelemetry" },
+]

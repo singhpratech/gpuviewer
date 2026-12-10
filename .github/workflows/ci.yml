@@ -229,6 +229,21 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo check --workspace --all-targets --locked
 
+  # "No network calls", dependency half: deny.toml bans every HTTP/TLS/socket/telemetry
+  # crate from the graph (the runtime half is crates/tui/tests/no_network.rs and
+  # tools/assert-no-inet.sh in launch-smoke). Bans only: licenses/advisories are not
+  # what this job promises.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo install --locked cargo-deny@0.19.6
+      - run: cargo deny --all-features check bans
+
   # Every crate must package for crates.io as committed: a missing `include`d file, a path
   # dependency without a version, or a README the manifest cannot find fails here instead
   # of at publish time. Verification is ON: each packaged crate is unpacked and BUILT on
