@@ -120,6 +120,10 @@ fn main() {
     if let Some(r) = renderer::choose() {
         eprintln!("gpuviewer-gui: no hardware GPU adapter to draw with; using the {r} renderer");
     }
+    // tiny-skia blends drop shadows unclipped, so on a partial redraw they pile up into
+    // black blocks over an open dialog (theme::SHADOWS says how): no shadows there.
+    let iced_backend = std::env::var("ICED_BACKEND").ok();
+    theme::set_shadows(!renderer::draws_with_tiny_skia(iced_backend.as_deref()));
     let mut fonts: Vec<std::borrow::Cow<'static, [u8]>> = Vec::new();
     for f in view::widgets::FONT_BYTES {
         fonts.push(std::borrow::Cow::Borrowed(f));

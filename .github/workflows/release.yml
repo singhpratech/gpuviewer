@@ -242,7 +242,7 @@ jobs:
       # target/release; this proves the packaged files.
       - name: Launch the shipped GUI and tray (archive, AppImage routes)
         run: |
-          sudo apt-get install -y -qq xvfb xdotool x11-utils dbus libxkbcommon-x11-0
+          sudo apt-get install -y -qq xvfb xdotool x11-utils x11-apps dbus libxkbcommon-x11-0
           v="${TAG#v}"
           x="$RUNNER_TEMP/launch"
           mkdir -p "$x"

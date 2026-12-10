@@ -7,7 +7,8 @@
 # the window closes.
 #
 # usage: tools/smoke-launch.sh [bindir=target/release]
-# Needs: xvfb-run, xdotool, xwininfo (x11-utils), dbus-run-session, dbus-send.
+# Needs: xvfb-run, xdotool, xwininfo (x11-utils), xwd (x11-apps), python3,
+# dbus-run-session, dbus-send.
 # Hermetic: XDG_DATA_HOME / XDG_RUNTIME_DIR / XDG_CONFIG_HOME point into a scratch dir.
 set -euo pipefail
 
@@ -51,6 +52,43 @@ echo "gui: exited 0 after --smoke-exit-after ($(grep -o 'smoke OK.*' "$2/gui.log
 EOF
 tools="$(cd "$(dirname "$0")" && pwd)"
 xvfb-run -a -s "-screen 0 1440x900x24" bash "$scratch/gui.sh" "$bindir" "$scratch" "$tools"
+
+# --- GUI dialogs on the CPU renderer: no black blocks over an open modal ---------------
+# tiny-skia (what renderer.rs picks on a machine with only a software adapter) once
+# re-blended drop shadows unclipped on every partial redraw, so within seconds the About
+# box and the shortcut list sat under black rectangles (theme::SHADOWS). iced_test
+# renders offscreen, one whole frame, and cannot see it: this dumps the REAL window after
+# several live ticks and fails when more than 1% of it is black (it was ~20%).
+cat >"$scratch/modal.sh" <<'EOF'
+set -u
+ICED_BACKEND=tiny-skia "$1/gpuviewer-gui" --mock --no-tray --about --smoke-exit-after 25 \
+  >"$2/gui-modal.log" 2>&1 &
+gui=$!
+w=""
+for _ in $(seq 100); do
+  w="$(xdotool search --onlyvisible --class gpuviewer-gui 2>/dev/null | head -1 || true)"
+  [ -n "$w" ] && break
+  sleep 0.1
+done
+[ -n "$w" ] || { echo "FAIL: no gpuviewer-gui window for the modal check" >&2; kill "$gui"; exit 1; }
+check() { # name: dump the window and judge its black share
+  xwd -id "$w" -silent >"$2/$1.xwd" || { echo "FAIL: xwd of the $1 dialog" >&2; exit 1; }
+  share="$(python3 "$3/xwd-dark-share.py" "$2/$1.xwd")"
+  echo "modal: $1 dialog on tiny-skia, black share $share"
+  python3 -c "import sys; sys.exit(float('$share') > 0.01)" \
+    || { echo "FAIL: the $1 dialog is drawn over with black blocks on tiny-skia" >&2; kill "$gui"; exit 1; }
+}
+sleep 6
+check about "$2" "$3"
+xdotool windowfocus --sync "$w"
+xdotool key Escape
+sleep 0.5
+xdotool key question
+sleep 6
+check shortcuts "$2" "$3"
+wait "$gui" || { echo "FAIL: gpuviewer-gui (modal check) exited non-zero" >&2; cat "$2/gui-modal.log" >&2; exit 1; }
+EOF
+xvfb-run -a -s "-screen 0 1440x900x24" bash "$scratch/modal.sh" "$bindir" "$scratch" "$tools"
 
 # --- tray: an SNI name on the session bus, a recording child, a clean exit -----------
 cat >"$scratch/tray.sh" <<'EOF'

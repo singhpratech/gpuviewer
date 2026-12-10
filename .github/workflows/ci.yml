@@ -181,7 +181,7 @@ jobs:
           floor   3     3    3  -p gpuviewer-tui --test code_quality
           floor  47    40   46  -p gpuviewer-ipc
           floor  64    48   64  -p gpuviewer-tray
-          floor 195   170  182  -p gpuviewer-gui --bin gpuviewer-gui
+          floor 197   170  182  -p gpuviewer-gui --bin gpuviewer-gui
           floor   4     -    -  -p gpuviewer-gui --test no_display
           floor   2     2    2  -p gpuviewer-gui --test closed_stdout
 
@@ -431,7 +431,9 @@ jobs:
   # stop mark. Then the DEFAULT path, no --no-tray: the window starts the tray, must
   # switch to its stream ("live via tray"), and the tray must still be running after the
   # window closed. Linux: Xvfb + xdotool/xwininfo prove the window is MAPPED and a
-  # private D-Bus session the StatusNotifierItem name (tools/smoke-launch.sh).
+  # private D-Bus session the StatusNotifierItem name (tools/smoke-launch.sh), and the
+  # About box + shortcut list, open over live ticks on ICED_BACKEND=tiny-skia, are
+  # dumped from the real window (xwd) and must not be drawn over in black (7.2/7.4).
   # Windows/macOS: the runner's own desktop session.
   #
   # RELEASE builds (grading cycle 3): the shipped Windows GUI and tray are
@@ -458,7 +460,7 @@ jobs:
         name: GUI window mapped + tray on D-Bus (Xvfb, dbus-run-session)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb xdotool x11-utils dbus libxkbcommon-x11-0 strace
+          sudo apt-get install -y -qq xvfb xdotool x11-utils x11-apps dbus libxkbcommon-x11-0 strace
           tools/smoke-launch.sh target/release
       - if: runner.os == 'Linux'
         name: No network, traced (strace -f over collector, doctor, GUI + child, tray + child)
