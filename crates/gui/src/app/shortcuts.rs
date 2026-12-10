@@ -3,6 +3,40 @@
 
 use super::*;
 
+/// The `K` entry in this OS's terms: the confirm's answers (`Sig::from_key`) and, off
+/// Windows, where the other signals are.
+#[cfg(not(windows))]
+pub const K_ENTRY: (&str, &str) = (
+    "K",
+    "end the selected process (i = SIGINT, y = SIGTERM, K = SIGKILL; right-click: more signals)",
+);
+#[cfg(windows)]
+pub const K_ENTRY: (&str, &str) = (
+    "K",
+    "end the selected process (y or K = TerminateProcess; Windows has no graceful stop)",
+);
+
+/// The TUI keys the window app does not bind, each with the reason — the parity test
+/// checks every TUI process/navigation key is either bound here or listed with one.
+pub const TUI_ONLY: &[(&str, &str)] = &[
+    (
+        "T",
+        "parent/child tree: the GUI's table is flat (sort by any column instead)",
+    ),
+    (
+        "m",
+        "multi-select for one K: the GUI acts on one process at a time",
+    ),
+    (
+        "c · v",
+        "chart style / panel set: the GUI's chart chips choose the series",
+    ),
+    (
+        "[ ] (zoom)",
+        "the GUI's [ ] switch GPU; +/− and the wheel zoom the chart",
+    ),
+];
+
 /// Every keyboard shortcut, as the `?` overlay lists them — keys first. Kept beside the
 /// handlers ([`App::on_key`], [`shortcut`]) so the list cannot drift from what is bound.
 pub const SHORTCUTS: &[(&str, &str)] = &[
@@ -10,7 +44,10 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
         "0 – 9  ·  [ ]",
         "select a GPU by its index · previous / next GPU",
     ),
-    ("← →", "previous / next GPU (Live) · step 10 s (Replay)"),
+    (
+        "← →  ·  a d",
+        "previous / next GPU (Live) · step 10 s (Replay)",
+    ),
     ("Tab", "focus processes ↔ events"),
     ("↑ ↓", "select in the focused pane"),
     (
@@ -18,7 +55,14 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
         "select a process · select an event (any focus)",
     ),
     ("Enter", "open the process record / rewind to the event"),
-    ("K", "end the selected process (y = SIGTERM, K = SIGKILL)"),
+    ("Space", "open the selected process's record"),
+    ("/", "filter the processes (Esc clears)"),
+    ("S  ·  R", "sort by the next column · reverse the order"),
+    ("x  ·  u", "exited processes · every GPU's processes (Live)"),
+    ("f", "event filter: all → warnings → facts"),
+    ("e  ·  i", "the selected event in full · the GPU's facts"),
+    ("p", "hold the live chart where it is · follow now"),
+    K_ENTRY,
     (
         "+ −  ·  Ctrl+0",
         "zoom the chart · reset (also: wheel, drag, double-click)",
@@ -27,6 +71,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+1 · 2 · 3 · 4", "Live · Timeline · Replay · Report"),
     ("Ctrl+,  (Cmd+, on macOS)", "Settings"),
     ("Esc", "close / back / clear the filter"),
+    ("q", "close the window, like its close button"),
     ("?", "this list"),
     (
         "F1  ·  click the logo",

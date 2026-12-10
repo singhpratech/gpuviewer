@@ -46,6 +46,9 @@ pub(super) fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
         .width(Length::Fill);
     if let Some(at) = d.replay_at {
         main = main.push(crate::view::replay_bar(app, at));
+        if let Some(note) = app.young_history_note(app.replay.span) {
+            main = main.push(crate::view::timeline::young_note(app, note));
+        }
     }
     let has_device = !d.readings.is_empty();
     if d.replay_at.is_none() && has_device {

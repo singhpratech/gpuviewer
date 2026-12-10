@@ -2,6 +2,7 @@
 //! the database: everything they draw was loaded into `App` by `update`.
 
 pub mod dashboard;
+pub mod detail;
 pub mod feed;
 pub mod overview;
 pub mod procs;
@@ -69,6 +70,12 @@ pub fn view(app: &App) -> El<'_> {
     }
     if app.about_open {
         layers = layers.push(modal(app, about_box(app)));
+    }
+    if app.info_open {
+        layers = layers.push(modal(app, detail::info_box(app)));
+    }
+    if let Some(e) = &app.event_detail {
+        layers = layers.push(modal(app, detail::event_box(app, e)));
     }
     if let Some(a) = &app.kill {
         layers = layers.push(modal(app, procs::confirm(app, a)));
@@ -140,13 +147,30 @@ fn shortcuts_overlay(app: &App) -> El<'_> {
             .align_y(Alignment::Center),
         );
     }
+    // The TUI keys this window does not bind, each with its reason (never silently).
+    rows = rows.push(semi("Terminal app (gpuviewer) only", 13.0, pal.text));
+    for (k, why) in crate::app::TUI_ONLY {
+        rows = rows.push(
+            row![
+                container(mono_b(*k, 12.0, pal.muted)).width(Length::Fixed(190.0)),
+                t(*why, 12.0, pal.muted),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
+    }
     rows = rows.push(t("Esc or ? closes this", 12.0, pal.muted));
-    container(container(rows).padding(20).style(pal.tooltip()))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
+    // Scrolls on a short window: the list is longer than a 640×480 screen.
+    container(
+        container(scrollable(rows).height(Length::Shrink))
+            .padding(20)
+            .style(pal.tooltip()),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .into()
 }
 
 /// The About box: the mark, version, tagline, author, license, links, the NVML note and

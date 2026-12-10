@@ -83,8 +83,29 @@ and its history behind it.
   pane says "+N more", never stops silently.
 - **Per-process lifetime record.** `Space` opens the detail for the selected row: full
   command line, user, container, start time and runtime, first seen and seen-for, VRAM and
-  util now and at peak with sparklines (their scale stated), and the **device energy
-  while it ran**. `Enter` there jumps to replay at the moment the process was first seen.
+  util now and at peak, CPU (100% = one core) and host memory now and at peak, encoder/
+  decoder share, parent pid, the signals you sent it from here — and four sparklines with
+  their scales stated: VRAM, util, CPU (whole cores) and host memory (0 to its peak) — and
+  the **device energy while it ran**. In replay what was never recorded (host memory,
+  video, parent) reads "— (not recorded)". `Enter` there jumps to replay at the moment the
+  process was first seen.
+- **Its environment, opt-in.** `e` in the live detail shows the process's environment
+  (nvitop's environment screen) under stricter rules: only YOUR processes — another
+  user's is refused even when run as root — only the process the row showed (its start
+  time is checked before and after the read), every value the command-line redactor
+  would hide replaced with `***` (secret-looking names such as `HF_TOKEN` or
+  `*_PASSWORD`, vendor tokens anywhere in a value, URL credentials, webhook paths), and
+  read only when you press `e`: it is never recorded, streamed or exported. It is the
+  environment the process started with (`/proc/<pid>/environ`), Linux only. The redaction
+  is pattern matching, like the command line's — look before you screenshot it.
+- **Signals and multi-select.** `K` asks before it sends anything: `i` SIGINT, `y`
+  SIGTERM, `K` SIGKILL, or `m` for more — SIGHUP, SIGUSR1, SIGUSR2, SIGSTOP (pause) and
+  SIGCONT (resume), all behind the same guards (your own process, still the same
+  process; Linux through a pidfd). `m` in the list marks rows (a `●` in the gutter); with
+  marks, one `K` signals every marked process, each checked on its own, and the notice
+  says how many were reached and why any were refused. A pause or resume is noted in
+  the process's detail; the "after you sent X" exit narration is kept for signals that
+  end a process. Windows offers `TerminateProcess` only.
 - **Multi-GPU overview.** `o` shows one card per GPU — util, VRAM, temperature,
   power/limit, fan, clock, process count, LOST/STALE status, and util + VRAM sparklines of
   the last 5 minutes (a collection gap is a blank, never a zero) — plus host CPU and RAM. `0`-`9`
@@ -93,7 +114,9 @@ and its history behind it.
   THROTTLE`, `POWER CAP`, `HW SLOWDOWN` (driver facts, shown plainly), or a recent
   inference whose premise still holds — `VRAM pressure (likely)`, `HANG suspected
   (likely)` — or `IDLE — low-power cadence`.
-- **Device info panel.** `i` lists everything the driver will say: PCIe link as
+- **Device info panel.** `i` lists everything the driver will say (`↑`/`↓` scroll it
+  while it has the focus — `Tab` moves the focus to it — and it says how many lines are
+  above and below): PCIe link as
   "Gen4 x8 of Gen4 x16" (width shown, never judged), power limit now vs at startup,
   clocks, P-state, memory-controller busy, ECC, edge/junction/memory temps, voltage, fan
   % and rpm. Every unreadable field is "—", with its per-source reason. When at least
@@ -111,6 +134,17 @@ and its history behind it.
   for whatever is selected; terminals down to 60×16 get a compact layout (smaller ones get
   a short "terminal too small" notice, not a squashed lie);
   `NO_COLOR`/`--color never` move every color's meaning onto bold/dim/reverse.
+  `S` only lands on columns the pane is showing; when a sort column is hidden by the
+  width (a narrower terminal after the sort was chosen), the title says "column
+  off-screen".
+- **A fresh install says so.** While the recording is under ten minutes old (or empty),
+  replay and the timeline carry a note — "Recorded since HH:MM:SS — history fills in as
+  gpuviewer records. Run `gpuviewer demo` to see 8 h of example history." The window app
+  shows the same note.
+- **About.** The end of the `?` overlay names the version, author, license and
+  repository; `gpuviewer about` prints the full credits — every open-source project
+  gpuviewer is built on, with its license (the window app's About box and the tray's
+  "About gpuviewer" show the same table).
 
 Process rows carry the command line (`python train.py --config big.yaml`), so three
 `python` processes are told apart. Values matching a documented set of secret patterns are
@@ -232,16 +266,23 @@ and an existing output file is never overwritten.
   with N processes", Rewind, Export .gpvr;
 - the report and settings.
 
-The keys follow the TUI where the two overlap: `0`–`9` pick a GPU and `[`/`]` (or ←/→
-on Live) step to the previous/next one, Tab moves focus between the processes and the
-events, ↑/↓ select in the focused pane while `j`/`k` always move the process selection and
-`w`/`s` the event selection, Enter opens (a process's record, or replay at an event), the
-range presets are their buttons, `t`/`r`/`o` open the timeline,
-replay and overview, and Ctrl+1–4 switch screens (`?` lists them all). The main chart
+The keys follow the TUI: `0`–`9` pick a GPU and `[`/`]` (or ←/→ and `a`/`d` on Live)
+step to the previous/next one (in replay ←/→ and `a`/`d` scrub 10 s), Tab moves focus
+between the processes and the events, ↑/↓ select in the focused pane while `j`/`k` always
+move the process selection and `w`/`s` the event selection, Enter opens (a process's
+record, or replay at an event) and so does Space for a process, `/` focuses the process
+filter, `S` sorts by the next column and `R` reverses, `x` shows exited processes, `u`
+every GPU's processes, `f` cycles the event filter, `e` shows the selected event in full
+(kind, FACT or LIKELY, evidence), `i` the GPU's static facts, `p` holds the live chart
+where it is (and says so) until `p` again, `q` closes the window, `t`/`r`/`o` open the
+timeline, replay and overview, and Ctrl+1–4 switch screens. `?` lists them all, plus the
+TUI keys the window does not bind and why (`T` tree, `m` marks, `c`/`v` chart style).
+`gpuviewer-gui --about` opens on the About box. The main chart
 zooms with the wheel (at the cursor) or `+`/`-`, drag selects a span, shift- or
 middle-drag pans, and a double-click or Ctrl+0 resets; a window older than this session
 reads the recording's rollups. A process row's right-click menu (or **Actions…**, or `K`)
-ends a process after a confirm — SIGTERM or SIGKILL on Linux and macOS,
+ends a process after a confirm — SIGINT, SIGTERM or SIGKILL on Linux and macOS (the menu
+also offers SIGHUP, SIGUSR1/2, pause and resume),
 TerminateProcess on Windows (it has no polite signal, and the confirm says so) — refused
 for a simulated, exited, recycled or foreign process. The confirm states exactly which
 guards that row gets: the start-time check only when the row knew its start time.
@@ -285,6 +326,9 @@ recording's tail and its stop mark are written).
 - The menu has Pause/Resume recording and a "Start at login" checkbox (Linux autostart
   entry, macOS LaunchAgent, Windows HKCU Run); `gpuviewer-tray --autostart on|off|status`
   does the same from a shell.
+- "About gpuviewer" opens the window app's About box (`gpuviewer-gui --about`); without
+  the window app, the tooltip names the version, author, license and repository and the
+  full credits go to the tray's log (`gpuviewer about` prints them too).
 
 It supervises `gpuviewer --json` as a child, so it is the same recorder, lock and
 clean-shutdown path as the TUI. While the tray records, a gpuviewer you start does not
@@ -377,7 +421,7 @@ instead of quitting.
 | `↑` `↓` | move the selection in the focused pane — the process list by default, like nvtop/htop and the GUI |
 | `0`–`9` | jump to GPU N (the number on its tab) |
 | `o` | multi-GPU overview (`↑` `↓` / `j` `k` select, `Enter` opens, `o` / `Esc` close) |
-| `i` | device info panel — opens focused; `↑↓` (or the wheel over it) scroll every reading and every "—" reason |
+| `i` | device info panel — opens focused; `↑↓` (or the wheel over it) scroll every reading and every "—" reason; `Tab` / `⇧Tab` cycle focus through it |
 | `p` | pause/resume collection |
 | `w` `s` (any focus), or `↑` `↓` with the story focused | select a story-feed event |
 | `Enter` | story focused: replay at the selected event; processes focused: the process detail |
@@ -398,9 +442,10 @@ instead of quitting.
 | `S` | sort: mem · util · cpu · host mem · enc · dec · pid · user · name · runtime · gpu |
 | `R` | reverse the sort direction (unknown values stay last) |
 | `T` | process tree by parent pid (live) |
-| `K` | end the selected live process — confirm with `y` (SIGTERM) or `K` (SIGKILL); only your own processes, and refused if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
+| `m` | mark / unmark the selected live process for one `K` (a `●` in the gutter; `Esc` clears the marks) |
+| `K` | end the selected (or every marked) live process — confirm with `i` (SIGINT), `y` (SIGTERM) or `K` (SIGKILL), or `m` for SIGHUP · SIGUSR1 · SIGUSR2 · SIGSTOP · SIGCONT; only your own processes, and refused if the pid now belongs to a different process. Linux signals through a pidfd, so a recycled pid can never be hit; Windows ends it with `TerminateProcess` (it has no SIGTERM); macOS checks the start time, then signals by pid (the notice says a tiny reuse window remained) |
 | `/` | filter (name, command line, user, container, pid); `Enter` keeps it, `Esc` clears it |
-| `Space` | process detail; `Enter` there rewinds to its first sighting, `Esc` closes |
+| `Space` | process detail; `Enter` there rewinds to its first sighting, `e` shows its environment (live, your own processes, redacted), `Esc` closes |
 | `x` | show/hide processes that left the GPU (live) |
 | `u` | all GPUs' processes in one list |
 | mouse wheel / click | move the selection / select the row under the pointer |

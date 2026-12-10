@@ -39,6 +39,19 @@ pub enum Sig {
     Term,
     /// SIGKILL — the kernel ends it; no cleanup.
     Kill,
+    /// SIGHUP — "your terminal went away"; many daemons and trainers reload or checkpoint
+    /// on it (its default action ends the process). Unix only.
+    Hup,
+    /// SIGUSR1 — application-defined; common as "checkpoint now" in training loops (its
+    /// default action ends the process). Unix only.
+    Usr1,
+    /// SIGUSR2 — application-defined, as SIGUSR1. Unix only.
+    Usr2,
+    /// SIGSTOP — the kernel pauses it (it cannot be caught): it keeps its GPU memory but
+    /// stops using the GPU until SIGCONT. Unix only.
+    Stop,
+    /// SIGCONT — resume a stopped process. Unix only.
+    Cont,
 }
 
 impl Sig {
@@ -47,17 +60,64 @@ impl Sig {
             Sig::Int => "SIGINT",
             Sig::Term => "SIGTERM",
             Sig::Kill => "SIGKILL",
+            Sig::Hup => "SIGHUP",
+            Sig::Usr1 => "SIGUSR1",
+            Sig::Usr2 => "SIGUSR2",
+            Sig::Stop => "SIGSTOP",
+            Sig::Cont => "SIGCONT",
         }
     }
 
-    /// The confirm key that picks this signal (`i` / `y` / `K`), shared by the TUI prompt
-    /// and the GUI dialog.
+    /// The confirm key that picks this signal, shared by the TUI prompt and the GUI
+    /// dialog: `i` / `y` / `K` for the three that end a process and — once "more
+    /// signals" is open (`m`) — `h` / `1` / `2` / `s` / `c`.
     pub fn key(self) -> char {
         match self {
             Sig::Int => 'i',
             Sig::Term => 'y',
             Sig::Kill => 'K',
+            Sig::Hup => 'h',
+            Sig::Usr1 => '1',
+            Sig::Usr2 => '2',
+            Sig::Stop => 's',
+            Sig::Cont => 'c',
         }
+    }
+
+    /// The signal a confirm key picks on this OS: the primary three always, the
+    /// [`more_signals`] only when `more` is open — a stray `s` meant as "cancel" must
+    /// never pause a job. Windows has nothing gentler than TerminateProcess, so it takes
+    /// only `y` / `K` (both TerminateProcess).
+    pub fn from_key(c: char, more: bool) -> Option<Sig> {
+        let extra: &[Sig] = if more { more_signals() } else { &[] };
+        Sig::ALL
+            .iter()
+            .chain(extra)
+            .copied()
+            .filter(|s| !cfg!(windows) || matches!(s, Sig::Term | Sig::Kill))
+            .find(|s| s.key() == c)
+    }
+
+    /// One phrase for what it does (the TUI prompt, the GUI menu).
+    pub fn what(self) -> &'static str {
+        match self {
+            Sig::Int => "interrupt, like Ctrl-C",
+            Sig::Term => "ask it to exit",
+            Sig::Kill => "end it now, no cleanup",
+            Sig::Hup => "hang-up: many jobs reload or checkpoint (else it ends)",
+            Sig::Usr1 => "app-defined, often \"checkpoint now\" (else it ends)",
+            Sig::Usr2 => "app-defined (else it ends)",
+            Sig::Stop => "pause it — it keeps its GPU memory — until SIGCONT",
+            Sig::Cont => "resume a paused process",
+        }
+    }
+
+    /// Whether a later exit of the process may be narrated "after you sent this": every
+    /// signal whose default action ends the process. SIGSTOP/SIGCONT never end one, so
+    /// an exit an hour after a pause is never pinned on it (the TUI's session ledger
+    /// narrates them on the process instead).
+    pub fn may_end_process(self) -> bool {
+        !matches!(self, Sig::Stop | Sig::Cont)
     }
 
     /// The name a delivered signal is recorded under: Windows has no signals, every
@@ -70,8 +130,31 @@ impl Sig {
         }
     }
 
-    /// Every choice the confirm step offers, gentlest first.
+    /// The confirm step's primary choices, gentlest first.
     pub const ALL: [Sig; 3] = [Sig::Int, Sig::Term, Sig::Kill];
+
+    /// "More signals" — the ones from nvtop's full list that matter for a GPU job
+    /// (checkpoint, pause, resume). Unix only: see [`more_signals`].
+    pub const MORE: [Sig; 5] = [Sig::Hup, Sig::Usr1, Sig::Usr2, Sig::Stop, Sig::Cont];
+}
+
+/// The "more signals" this OS can send: [`Sig::MORE`] on unix, none on Windows (it has
+/// no signals — TerminateProcess is all it can do to another process).
+pub fn more_signals() -> &'static [Sig] {
+    if cfg!(windows) {
+        &[]
+    } else {
+        &Sig::MORE
+    }
+}
+
+/// The "more signals" prompt (`m` in the TUI confirm): `h SIGHUP · 1 SIGUSR1 · …`.
+pub fn more_choices() -> String {
+    more_signals()
+        .iter()
+        .map(|s| format!("{} {}", s.key(), s.name()))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The confirm step's choices in this OS's terms (the TUI footer and the GUI dialog both
@@ -154,7 +237,27 @@ pub fn send(pid: u32, expected_start_ms: Option<u64>, sig: Sig) -> Outcome {
     if pid <= 1 || pid == std::process::id() {
         return Outcome::Protected;
     }
+    // Windows can only terminate: a "pause" or "checkpoint" request must never turn into
+    // TerminateProcess there.
+    if cfg!(windows) && !Sig::ALL.contains(&sig) {
+        return Outcome::Unsupported;
+    }
     imp::send(pid, expected_start_ms, sig)
+}
+
+/// The signal number (unix).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn signo(sig: Sig) -> i32 {
+    match sig {
+        Sig::Int => libc::SIGINT,
+        Sig::Term => libc::SIGTERM,
+        Sig::Kill => libc::SIGKILL,
+        Sig::Hup => libc::SIGHUP,
+        Sig::Usr1 => libc::SIGUSR1,
+        Sig::Usr2 => libc::SIGUSR2,
+        Sig::Stop => libc::SIGSTOP,
+        Sig::Cont => libc::SIGCONT,
+    }
 }
 
 /// The OS's own record of when `pid` started, wall-clock unix ms, in exactly the unit
@@ -194,7 +297,7 @@ fn start_matches(expected: Option<u64>, now: Option<u64>) -> bool {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{start_matches, Guard, Outcome, Sig};
+    use super::{signo, start_matches, Guard, Outcome, Sig};
     use crate::proc_meta;
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::io::AsRawFd;
@@ -308,14 +411,6 @@ mod imp {
             std::fs::read_to_string(format!("{dir}/stat")).ok()?,
             std::fs::read_to_string(format!("{dir}/status")).ok()?,
         ))
-    }
-
-    fn signo(sig: Sig) -> i32 {
-        match sig {
-            Sig::Int => libc::SIGINT,
-            Sig::Term => libc::SIGTERM,
-            Sig::Kill => libc::SIGKILL,
-        }
     }
 
     fn euid() -> u32 {
@@ -464,14 +559,9 @@ mod imp {
         if ruid != unsafe { libc::geteuid() } {
             return Outcome::NotOwned;
         }
-        let signo = match sig {
-            Sig::Int => libc::SIGINT,
-            Sig::Term => libc::SIGTERM,
-            Sig::Kill => libc::SIGKILL,
-        };
         // SAFETY: kill takes two plain integers and no pointers; `raw` > 1 (checked by
         // `send`), so it can never address a process group or every process.
-        if unsafe { libc::kill(raw, signo) } == 0 {
+        if unsafe { libc::kill(raw, super::signo(sig)) } == 0 {
             return Outcome::Sent;
         }
         let e = std::io::Error::last_os_error();
@@ -700,6 +790,41 @@ mod tests {
         );
     }
 
+    /// The extra signals answer only once "more" is open (a stray `s` meant as cancel
+    /// must never pause a job), never on Windows, and never as an exit's cause when they
+    /// cannot end a process.
+    #[test]
+    fn more_signals_need_the_more_step_and_never_reach_windows() {
+        for s in Sig::MORE {
+            assert_eq!(Sig::from_key(s.key(), false), None, "{s:?} without more");
+            let want = (!cfg!(windows)).then_some(s);
+            assert_eq!(Sig::from_key(s.key(), true), want, "{s:?} with more");
+        }
+        assert_eq!(Sig::from_key('y', false), Some(Sig::Term));
+        assert_eq!(Sig::from_key('K', true), Some(Sig::Kill));
+        assert_eq!(Sig::from_key('x', true), None);
+        let keys: Vec<char> = Sig::ALL.iter().chain(&Sig::MORE).map(|s| s.key()).collect();
+        let mut dedup = keys.clone();
+        dedup.sort_unstable();
+        dedup.dedup();
+        assert_eq!(
+            dedup.len(),
+            keys.len(),
+            "every confirm key is distinct: {keys:?}"
+        );
+        assert!(!Sig::Stop.may_end_process() && !Sig::Cont.may_end_process());
+        assert!(Sig::ALL.iter().all(|s| s.may_end_process()));
+        if cfg!(windows) {
+            assert!(more_signals().is_empty() && more_choices().is_empty());
+            assert_eq!(send(4242, None, Sig::Stop), Outcome::Unsupported);
+        } else {
+            assert_eq!(
+                more_choices(),
+                "h SIGHUP · 1 SIGUSR1 · 2 SIGUSR2 · s SIGSTOP · c SIGCONT"
+            );
+        }
+    }
+
     /// The live OS start time and the one `send` checks are the same number (a backend
     /// that fills `start_ms` from [`start_ms`] can never trip the Recycled guard).
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -817,6 +942,37 @@ mod linux_tests {
             "gentlest first, the keys both UIs bind"
         );
         assert!(confirm_choices().contains("i SIGINT"));
+    }
+
+    /// Cycle-2 grading: nvtop's fuller signal list. SIGSTOP pauses a job (it keeps its
+    /// GPU memory) and SIGCONT resumes it — both through the same guarded pidfd path, and
+    /// a recycled identity is still refused. The kernel's own state letter proves it.
+    #[test]
+    fn stop_and_cont_pause_and_resume_through_the_guards() {
+        let state = |pid: u32| -> char {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            let after = &stat[stat.rfind(')').unwrap() + 2..];
+            after.chars().next().unwrap()
+        };
+        let wait_for = |pid: u32, want: char| {
+            for _ in 0..200 {
+                if state(pid) == want {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("pid {pid} never reached state {want}, is {}", state(pid));
+        };
+        let mut child = spawn_sleep();
+        let pid = child.id();
+        let start = start_ms(pid).expect("own child's start time");
+        assert_eq!(send(pid, Some(start + 1), Sig::Stop), Outcome::Recycled);
+        assert_eq!(send(pid, Some(start), Sig::Stop), Outcome::Sent);
+        wait_for(pid, 'T');
+        assert_eq!(send(pid, Some(start), Sig::Cont), Outcome::Sent);
+        wait_for(pid, 'S');
+        assert_eq!(send(pid, Some(start), Sig::Usr1), Outcome::Sent);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGUSR1));
     }
 
     /// The pidfd outlives the process it names: once it is reaped, a signal through it

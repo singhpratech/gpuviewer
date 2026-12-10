@@ -31,10 +31,10 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("q / Esc", "quit (Esc closes panels first)"),
             ("←→ a/d [ ]", "switch GPU"),
             ("0-9", "jump to GPU N (the tab chip)"),
-            ("Tab ⇧Tab", "focus processes → story → info (▸)"),
+            ("Tab ⇧Tab", "focus processes ⇄ story ⇄ info (▸)"),
             ("↑↓", "move in the focused pane"),
             ("o", "multi-GPU overview"),
-            ("i", "device info panel (↑↓ scroll it)"),
+            ("i", "device info panel (↑↓ scrolls it)"),
             ("p", "pause / resume collection"),
             ("w / s", "select a story event (any focus)"),
             ("Enter", "story: replay there; procs: detail"),
@@ -95,10 +95,13 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("S", "cycle sort (11 columns, see title)"),
             ("R", "reverse sort (unknown stays last)"),
             ("T", "process tree by parent pid (live)"),
-            ("K", "end YOUR selected process (confirm)"),
+            ("K", "end YOUR selected/marked (confirm)"),
+            ("K then m", "more: HUP USR1 USR2 STOP CONT"),
+            ("m", "mark/unmark for one K (Esc clears)"),
             ("/", "filter; Enter keeps, Esc clears"),
             ("Space", "process detail (Esc closes)"),
             ("Enter (detail)", "replay from when it was first seen"),
+            ("e (detail)", "its environment (yours; redacted)"),
             ("x", "processes that left the GPU (live)"),
             ("u", "all-GPUs combined list"),
         ],
@@ -158,16 +161,59 @@ fn mouse_line(app: &App) -> Line<'static> {
     Line::styled(text, Style::default().fg(Color::DarkGray))
 }
 
+/// The About block at the end of the overlay: version, tagline, author, license and
+/// the repository, from the one table the window app and the tray share
+/// (`gpuviewer_ipc::about`); the full credits are one command away.
+pub(crate) fn about_lines() -> Vec<Line<'static>> {
+    use gpuviewer_ipc::about;
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut lines = vec![
+        Line::default(),
+        Line::from(Span::styled(
+            "About",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        )),
+        Line::from(Span::styled(
+            format!("  gpuviewer {}", env!("CARGO_PKG_VERSION")),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+    ];
+    // The tagline, word-wrapped to the column.
+    let mut cur = String::from(" ");
+    for w in gpuviewer_ipc::TAGLINE.split(' ') {
+        if cur.chars().count() + 1 + w.chars().count() > usize::from(COL_W) - 2 {
+            lines.push(Line::raw(std::mem::replace(&mut cur, " ".into())));
+        }
+        cur.push(' ');
+        cur.push_str(w);
+    }
+    lines.push(Line::raw(cur));
+    lines.push(Line::raw(format!(
+        "  by {} · {}",
+        about::AUTHOR,
+        about::LICENSE
+    )));
+    lines.push(Line::raw(format!("  {}", about::REPO_URL)));
+    lines.push(Line::styled(
+        "  credits: gpuviewer about (all we build on)",
+        dim,
+    ));
+    lines
+}
+
 /// All lines in one column, in section order.
 pub(crate) fn single_column(app: &App) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = SECTIONS.iter().flat_map(section_lines).collect();
     lines.push(mouse_line(app));
+    lines.extend(about_lines());
     lines
 }
 
 /// Total single-column line count — the key handler clamps the scroll offset to it.
 pub(crate) fn line_count() -> usize {
-    SECTIONS.iter().map(|s| s.rows.len() + 2).sum::<usize>() + 1
+    SECTIONS.iter().map(|s| s.rows.len() + 2).sum::<usize>() + 1 + about_lines().len()
 }
 
 /// Popup width for one column of help.
@@ -182,6 +228,7 @@ pub(crate) fn render_help(f: &mut Frame, app: &App) {
         let left: Vec<Line> = SECTIONS[..split].iter().flat_map(section_lines).collect();
         let mut right: Vec<Line> = SECTIONS[split..].iter().flat_map(section_lines).collect();
         right.push(mouse_line(app));
+        right.extend(about_lines());
         let h = left.len().max(right.len());
         (vec![left, right], h)
     } else {
@@ -247,7 +294,7 @@ mod tests {
         let has = |want: &str| keys.iter().any(|k| k.split([' ', '/']).any(|p| p == want));
         for want in [
             "0-9", "o", "i", "v", "[", "]", "j", "k", "S", "Space", "x", "u", "?", "c", "f", "t",
-            "r", "p", "+", "-", "e", "R", "T", "K", "Tab", "↑↓", "F2", "C",
+            "r", "p", "+", "-", "e", "R", "T", "K", "Tab", "↑↓", "F2", "C", "m",
         ] {
             assert!(has(want), "help is missing {want:?}: {keys:?}");
         }
@@ -256,6 +303,32 @@ mod tests {
             !keys.iter().any(|k| k.contains("1-9")),
             "digits are 0-9, not 1-9"
         );
+    }
+
+    /// The owner's request: `?` carries an About block — version, tagline, author,
+    /// license, the repository, and where the full credits are — from the shared table.
+    #[test]
+    fn help_ends_with_the_about_block() {
+        let text: String = super::about_lines()
+            .iter()
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        for want in [
+            concat!("gpuviewer ", env!("CARGO_PKG_VERSION")),
+            "the GPU task manager",
+            gpuviewer_ipc::about::AUTHOR,
+            gpuviewer_ipc::about::LICENSE,
+            gpuviewer_ipc::about::REPO_URL,
+            "credits: gpuviewer about",
+        ] {
+            assert!(text.contains(want), "{want:?} missing:\n{text}");
+        }
+        for l in super::about_lines() {
+            assert!(
+                l.width() <= usize::from(super::COL_W),
+                "about line wider than the column: {l}"
+            );
+        }
     }
 
     /// Every row fits its column whole: a key shorter than the key column (a 16-char key

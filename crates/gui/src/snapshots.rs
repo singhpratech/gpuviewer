@@ -860,3 +860,30 @@ fn the_url_opener_refuses_anything_but_https() {
     assert!(crate::procs::open_url("https://x \"; rm -rf ~").is_err());
     assert!(crate::procs::open_url("javascript:alert(1)").is_err());
 }
+
+/// Cycle-2 grading (row 7, first run): a recording younger than ten minutes (or empty)
+/// says so on the timeline and in replay — since when, and `gpuviewer demo` for example
+/// history — instead of an unexplained near-empty screen. An older recording shows no
+/// note (the fixture at its own clock).
+#[test]
+fn a_young_recording_says_so_on_the_timeline_and_in_replay() {
+    let mut app = app_on(Screen::Timeline, false);
+    assert!(
+        app.young_history_note(app.timeline.span).is_none(),
+        "hours of history: no note"
+    );
+    let (a, _) = app.timeline.span.expect("the fixture recorded");
+    app.fixed_now = Some(a + 90_000);
+    let _ = app.update(Message::Nav(Screen::Timeline));
+    let note = app.young_history_note(app.timeline.span).expect("young");
+    assert!(note.starts_with("Recorded since "), "{note}");
+    assert!(note.contains("Run `gpuviewer demo`"), "{note}");
+    render(&app, &["Timeline", "Recorded since", "gpuviewer demo"]);
+    // Replay, same recording, same clock.
+    let _ = app.update(Message::Nav(Screen::Replay));
+    render(&app, &["REPLAY", "Recorded since", "gpuviewer demo"]);
+    // Nothing recorded at all.
+    let mut app = app_on(Screen::Timeline, false);
+    app.timeline.span = None;
+    render(&app, &["Nothing recorded yet", "gpuviewer demo"]);
+}

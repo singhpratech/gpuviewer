@@ -34,6 +34,21 @@ pub enum ProcSort {
 }
 
 impl ProcSort {
+    /// Every sort key, in `S` order.
+    pub const ALL: [ProcSort; 11] = [
+        ProcSort::Mem,
+        ProcSort::Util,
+        ProcSort::Cpu,
+        ProcSort::HostMem,
+        ProcSort::Enc,
+        ProcSort::Dec,
+        ProcSort::Pid,
+        ProcSort::User,
+        ProcSort::Name,
+        ProcSort::Runtime,
+        ProcSort::Gpu,
+    ];
+
     pub fn next(self) -> Self {
         match self {
             ProcSort::Mem => ProcSort::Util,
@@ -122,6 +137,8 @@ pub struct ProcRow {
     pub dec: Option<f32>,
     /// Tree view: nesting depth under another listed GPU process (0 = a root).
     pub depth: u16,
+    /// `m` marked it for a multi-process `K` (live only).
+    pub marked: bool,
 }
 
 impl ProcRow {
@@ -148,6 +165,7 @@ impl ProcRow {
             enc: p.enc_pct,
             dec: p.dec_pct,
             depth: 0,
+            marked: false,
         }
     }
 
@@ -189,6 +207,7 @@ impl ProcRow {
             enc: None,
             dec: None,
             depth: 0,
+            marked: false,
         }
     }
 
@@ -252,6 +271,12 @@ pub struct ProcDetail {
     pub peak_mem: Option<u64>,
     pub mem_series: Vec<Option<u64>>,
     pub util_series: Vec<Option<f32>>,
+    /// CPU, % of one core, per point (replay: the bucket mean).
+    pub cpu_series: Vec<Option<f32>>,
+    /// HOST resident memory per point (live only — the recording never kept it).
+    pub host_series: Vec<Option<u64>>,
+    /// Signals this session delivered to it (`K`), oldest first — live only.
+    pub signals: Vec<crate::proc_ledger::SentSignal>,
     /// Wall time the sparklines span.
     pub series_span_ms: u64,
     pub energy: EnergyTally,
@@ -278,6 +303,9 @@ impl ProcDetail {
             before_session: false,
             mem_series: Vec::new(),
             util_series: Vec::new(),
+            cpu_series: Vec::new(),
+            host_series: Vec::new(),
+            signals: Vec::new(),
             series_span_ms: 0,
             energy: EnergyTally::default(),
             others: 0,
@@ -300,6 +328,9 @@ impl ProcDetail {
             peak_mem: rec.peak_mem,
             mem_series: rec.series.iter().map(|p| p.mem).collect(),
             util_series: rec.series.iter().map(|p| p.util).collect(),
+            cpu_series: rec.series.iter().map(|p| p.cpu).collect(),
+            host_series: rec.series.iter().map(|p| p.host_mem).collect(),
+            signals: rec.signals.clone(),
             series_span_ms: span,
             others: rec.energy.others.len(),
             energy: rec.energy.clone(),
@@ -317,6 +348,35 @@ impl ProcDetail {
 pub struct ProcPopup {
     pub key: ProcKey,
     pub replay: Option<ProcDetail>,
+    /// `e`: the process's environment (live only, your own processes, secrets redacted
+    /// — `gpuviewer_core::proc_env`), read once when opened; shown instead of the detail.
+    pub env: Option<EnvView>,
+}
+
+/// The popup's environment page: what was read (or why not) and how far it is scrolled.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnvView {
+    pub lines: Result<Vec<String>, String>,
+    pub scroll: u16,
+}
+
+/// A process `m` marked for a multi-process `K`: its identity as the row showed it (the
+/// start time is what the signal guards check, exactly as for a single row).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub key: ProcKey,
+    pub name: String,
+    pub start_ms: Option<u64>,
+}
+
+impl Mark {
+    pub fn of(r: &ProcRow) -> Self {
+        Self {
+            key: r.key,
+            name: r.name.clone(),
+            start_ms: r.start_ms,
+        }
+    }
 }
 
 /// The process pane's interactive state (lives on `App`).
@@ -336,6 +396,9 @@ pub struct ProcView {
     pub reverse: bool,
     /// `T`: nest GPU processes under a listed GPU-using parent (`ppid`).
     pub tree: bool,
+    /// `m`: processes marked for one `K` over all of them (nvitop's tagging). Live
+    /// processes only; Esc clears them.
+    pub marks: Vec<Mark>,
 }
 
 impl Default for ProcView {
@@ -350,6 +413,7 @@ impl Default for ProcView {
             popup: None,
             reverse: false,
             tree: false,
+            marks: Vec::new(),
         }
     }
 }
@@ -458,6 +522,28 @@ pub fn tree_order(rows: Vec<ProcRow>) -> Vec<ProcRow> {
 }
 
 impl ProcView {
+    /// Whether the live process `key` is marked (`m`).
+    pub fn is_marked(&self, key: ProcKey) -> bool {
+        self.marks
+            .iter()
+            .any(|m| m.key.dev == key.dev && m.key.pid == key.pid)
+    }
+
+    /// `m` on `row`: mark it, or unmark it when marked. Exited rows have nothing left to
+    /// signal and are never marked (`false`).
+    pub fn toggle_mark(&mut self, row: &ProcRow) -> bool {
+        if row.exit.is_some() {
+            return false;
+        }
+        if self.is_marked(row.key) {
+            self.marks
+                .retain(|m| !(m.key.dev == row.key.dev && m.key.pid == row.key.pid));
+        } else {
+            self.marks.push(Mark::of(row));
+        }
+        true
+    }
+
     fn needle(&self) -> String {
         self.filter.to_lowercase()
     }
@@ -489,6 +575,11 @@ impl ProcView {
         sort_rows(&mut live, self.sort, self.reverse);
         if self.tree {
             live = tree_order(live);
+        }
+        if !self.marks.is_empty() {
+            for r in &mut live {
+                r.marked = self.is_marked(r.key);
+            }
         }
 
         let exited: Vec<ProcRow> = shared
@@ -636,6 +727,7 @@ pub fn replay_detail(
     d.peak_mem = run.iter().filter_map(|b| b.mem_max).max();
     d.mem_series = run.iter().map(|b| b.mem_max).collect();
     d.util_series = run.iter().map(|b| b.util_avg).collect();
+    d.cpu_series = run.iter().map(|b| b.cpu_avg).collect();
     d.series_span_ms = last.bucket_ms + width - first.bucket_ms;
     for b in run {
         let power = samples
@@ -680,6 +772,7 @@ mod tests {
             enc: None,
             dec: None,
             depth: 0,
+            marked: false,
         }
     }
 

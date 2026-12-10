@@ -98,13 +98,30 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
         unknown = d.processes.is_none() && d.latest().is_some();
         hint = d.info.process_hint.clone();
         let led = &app.model.ledger;
-        let real = !d.is_simulated();
-        running = led.running(&d.id).count();
-        exited = led.exited().filter(|e| e.rec.dev == d.id).count();
+        // `u`: every GPU's processes in one list, each row naming its GPU (the TUI's
+        // all-GPUs toggle); otherwise the selected GPU's.
+        let devs: Vec<(usize, &crate::live::Device)> = if app.all_gpus {
+            app.model.devices.iter().enumerate().collect()
+        } else {
+            vec![(app.sel, d)]
+        };
+        let on = |dev: &gpuviewer_core::DeviceId| devs.iter().any(|(_, x)| x.id == *dev);
+        let gpu_tag = |dev: &gpuviewer_core::DeviceId| {
+            devs.iter()
+                .find(|(_, x)| x.id == *dev)
+                .filter(|_| app.all_gpus)
+                .map(|(i, _)| format!("GPU{i} · "))
+                .unwrap_or_default()
+        };
+        running = devs.iter().map(|(_, x)| led.running(&x.id).count()).sum();
+        exited = led.exited().filter(|e| on(&e.rec.dev)).count();
         dropped = led.exited_dropped();
         match app.proc_tab {
             ProcTab::Running => {
-                for r in led.running(&d.id) {
+                for (r, real) in devs
+                    .iter()
+                    .flat_map(|(_, x)| led.running(&x.id).map(|r| (r, !x.is_simulated())))
+                {
                     let p = &r.sample;
                     let mut tag = tag_of(p.kind, p.container.as_deref());
                     // An integrated GPU's buffers live in system RAM: named as such,
@@ -121,7 +138,7 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
                         open: Some(Message::OpenProc(r.key())),
                         pid: p.pid,
                         cmd: p.cmdline.clone().unwrap_or_else(|| p.name.clone()),
-                        tag,
+                        tag: gpu_tag(&r.dev) + &tag,
                         user: p.user.clone(),
                         vram: p.mem_bytes,
                         gpu: p.util_pct,
@@ -137,7 +154,7 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
                 }
             }
             ProcTab::Exited => {
-                for e in led.exited().filter(|e| e.rec.dev == d.id) {
+                for e in led.exited().filter(|e| on(&e.rec.dev)) {
                     let p = &e.rec.sample;
                     rows.push(Row {
                         key: Some(e.rec.key()),
@@ -146,7 +163,8 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
                         pid: p.pid,
                         cmd: p.cmdline.clone().unwrap_or_else(|| p.name.clone()),
                         tag: format!(
-                            "{} · left the GPU by {}{}",
+                            "{}{} · left the GPU by {}{}",
+                            gpu_tag(&e.rec.dev),
                             tag_of(p.kind, p.container.as_deref()),
                             fmt::clock(e.gone_ms),
                             crate::ledger::fate_label(e.still_running)
@@ -227,6 +245,9 @@ pub fn sort(rows: &mut [Row], col: Col, desc: bool) {
 }
 
 /// Row keys in display order (keyboard navigation), on the screen being shown.
+/// The process filter's widget id: `/` focuses it, as in the TUI.
+pub const FILTER_ID: &str = "proc-filter";
+
 pub fn visible_keys(app: &App) -> Vec<ProcKey> {
     let replay_at = (app.screen == Screen::Replay).then_some(app.replay.at);
     table(app, replay_at)
@@ -306,7 +327,8 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
             ),
         }
     });
-    let filter = text_input("Filter name, user, container…", &app.filter)
+    let filter = text_input("Filter name, user, container…  (/)", &app.filter)
+        .id(FILTER_ID)
         .on_input(Message::Filter)
         .size(13)
         .padding([8, 10])
@@ -608,6 +630,27 @@ pub fn menu<'a>(app: &'a App, k: &ProcKey) -> El<'a> {
             unsupported,
         ));
     }
+    // More signals (unix): checkpoint, pause, resume — each through the same confirm and
+    // guards. Compact, so the menu stays short on a small window.
+    let more = gpuviewer_core::proc_signal::more_signals();
+    if !more.is_empty() {
+        items = items.push(t("More signals", 11.0, pal.muted)).push(
+            row(more.iter().map(|&sig| {
+                let b = button(t(signal_words(sig).2, 12.0, pal.text))
+                    .padding([5, 9])
+                    .style(pal.ghost());
+                let b: El<'a> = if can_signal {
+                    b.on_press(Message::AskKill(k.clone(), sig)).into()
+                } else {
+                    b.into()
+                };
+                tip(b, sig.what().into(), pal)
+            }))
+            .spacing(4)
+            .wrap()
+            .vertical_spacing(4),
+        );
+    }
     items
         .push(item("Cancel", Some(Message::CloseOverlay), ""))
         .into()
@@ -651,6 +694,35 @@ pub fn signal_words(sig: Sig) -> (&'static str, &'static str, &'static str) {
             "Force kill this process?",
             "SIGKILL ends it at once: no cleanup, unsaved work is lost.",
             "Force kill (SIGKILL)",
+        ),
+        Sig::Hup => (
+            "Send SIGHUP?",
+            "Many jobs reload or save a checkpoint on SIGHUP; a process that does not \
+             handle it ends.",
+            "Send SIGHUP",
+        ),
+        Sig::Usr1 => (
+            "Send SIGUSR1?",
+            "SIGUSR1 means whatever the program defines — training loops often save a \
+             checkpoint; a process that does not handle it ends.",
+            "Send SIGUSR1",
+        ),
+        Sig::Usr2 => (
+            "Send SIGUSR2?",
+            "SIGUSR2 means whatever the program defines; a process that does not handle \
+             it ends.",
+            "Send SIGUSR2",
+        ),
+        Sig::Stop => (
+            "Pause this process?",
+            "SIGSTOP pauses it: it stops using the GPU but keeps its GPU memory until it \
+             gets SIGCONT.",
+            "Pause (SIGSTOP)",
+        ),
+        Sig::Cont => (
+            "Resume this process?",
+            "SIGCONT resumes a paused process.",
+            "Resume (SIGCONT)",
         ),
     }
 }
@@ -699,18 +771,22 @@ pub fn confirm<'a>(app: &'a App, a: &crate::app::KillAsk) -> El<'a> {
             Space::new().width(Length::Fill),
         ]
         .extend(
-            signal_items()
+            confirm_sigs(a.sig)
                 .into_iter()
-                .map(|(_, sig)| btn(signal_words(sig).2, sig))
+                .map(|sig| btn(signal_words(sig).2, sig))
         )
         .spacing(8)
         .wrap()
         .vertical_spacing(8),
         t(
-            format!(
-                "{} · Esc cancels",
-                gpuviewer_core::proc_signal::confirm_choices()
-            ),
+            if Sig::ALL.contains(&a.sig) {
+                format!(
+                    "{} · Esc cancels",
+                    gpuviewer_core::proc_signal::confirm_choices()
+                )
+            } else {
+                "Enter sends · Esc cancels".to_string()
+            },
             11.0,
             pal.muted
         ),
@@ -718,6 +794,17 @@ pub fn confirm<'a>(app: &'a App, a: &crate::app::KillAsk) -> El<'a> {
     .spacing(12)
     .max_width(520)
     .into()
+}
+
+/// The confirm dialog's send buttons for a dialog opened on `sig`: the ending signals for
+/// an ending choice; a "more signals" choice (pause, resume, checkpoint) offers only
+/// itself — a pause dialog must not put "Force kill" one click away.
+pub fn confirm_sigs(sig: Sig) -> Vec<Sig> {
+    if Sig::ALL.contains(&sig) {
+        signal_items().into_iter().map(|(_, s)| s).collect()
+    } else {
+        vec![sig]
+    }
 }
 
 /// What runs before anything is sent, stated for THIS row and OS: the start-time check

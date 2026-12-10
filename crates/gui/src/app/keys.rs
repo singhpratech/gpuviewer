@@ -25,6 +25,19 @@ impl App {
             }
             return Task::none();
         }
+        // The `i` and `e` dialogs: modal, closed by Esc or their own key.
+        if self.info_open {
+            if esc || ch == Some("i") {
+                self.info_open = false;
+            }
+            return Task::none();
+        }
+        if self.event_detail.is_some() {
+            if esc || ch == Some("e") {
+                self.event_detail = None;
+            }
+            return Task::none();
+        }
         // The shortcut overlay is modal: Esc or `?` closes it, nothing else acts under it.
         if self.shortcuts_open {
             if esc || ch == Some("?") {
@@ -36,11 +49,16 @@ impl App {
         // (unix), `y` SIGTERM, `K` SIGKILL, Enter the menu's choice — and, as in the
         // TUI, ANY other key cancels (a bare modifier does not: Shift comes before `K`).
         if let Some(ask) = &self.kill {
-            let sig = match (&k, ch) {
-                (_, Some("i")) if !cfg!(windows) => Some(Sig::Int),
-                (_, Some("y")) => Some(Sig::Term),
-                (_, Some("K")) => Some(Sig::Kill),
+            // A "more signals" dialog (pause, resume, checkpoint) answers only to its own
+            // key and Enter: its buttons offer nothing else, so neither does the keyboard.
+            let more = !Sig::ALL.contains(&ask.sig);
+            let one = ch.and_then(|c| {
+                let mut it = c.chars();
+                it.next().filter(|_| it.next().is_none())
+            });
+            let sig = match (&k, one) {
                 (Key::Named(Named::Enter), _) => Some(ask.sig),
+                (_, Some(c)) => Sig::from_key(c, more).filter(|s| !more || *s == ask.sig),
                 _ => None,
             };
             return match sig {
@@ -112,6 +130,44 @@ impl App {
                     self.sel_event = step_sel(&keys, self.sel_event.as_ref(), c == "s");
                     self.focus = Focus::Events;
                 }
+                // The TUI's process keys: `/` filter, `S` sort column, `R` reverse,
+                // `x` exited, `u` every GPU, Space the selected process's record.
+                "/" if dash => {
+                    self.open_drawer();
+                    return iced::widget::operation::focus(crate::view::procs::FILTER_ID);
+                }
+                "S" if dash => return self.update(Message::Sort(self.sort.0.next())),
+                "R" if dash => self.sort.1 = !self.sort.1,
+                "x" if self.screen == Screen::Live => {
+                    self.proc_tab = match self.proc_tab {
+                        ProcTab::Running => ProcTab::Exited,
+                        ProcTab::Exited => ProcTab::Running,
+                    };
+                }
+                "u" if self.screen == Screen::Live => self.all_gpus = !self.all_gpus,
+                " " if dash => {
+                    if let Some(k) = self.sel_proc.clone() {
+                        self.open_record(k);
+                    }
+                }
+                // `a`/`d`: previous/next GPU live, scrub 10 s in replay (as in the TUI).
+                "a" | "d" if self.screen == Screen::Replay => {
+                    return self.update(Message::ReplayStep(if c == "d" {
+                        10_000
+                    } else {
+                        -10_000
+                    }));
+                }
+                "a" | "d" if self.screen == Screen::Live => {
+                    return self.step_device(if c == "d" { 1 } else { -1 });
+                }
+                "f" if dash => self.feed_filter = self.feed_filter.next(),
+                "p" if self.screen == Screen::Live => self.toggle_live_pause(),
+                "e" if dash => self.open_event_detail(),
+                "i" if matches!(self.screen, Screen::Live | Screen::Replay) => {
+                    self.info_open = true
+                }
+                "q" => return iced::exit(),
                 "K" if self.screen == Screen::Live => match self.sel_proc.clone() {
                     Some(key) => self.ask_kill(key, Sig::Term),
                     None => {
@@ -140,10 +196,12 @@ impl App {
                     Focus::Events => Focus::Procs,
                 };
                 // Focus on a closed drawer would be invisible: open it.
-                self.drawer_small_open = true;
-                if !self.settings.drawer_open {
-                    self.settings.drawer_open = true;
-                    self.save_settings();
+                self.open_drawer();
+            }
+            // Space: iced names it rather than sending a " " character.
+            Key::Named(Named::Space) if dash => {
+                if let Some(k) = self.sel_proc.clone() {
+                    self.open_record(k);
                 }
             }
             Key::Named(Named::Enter) if dash => match self.focus {
@@ -191,6 +249,47 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    /// Open the "Processes & events" drawer (the keyboard acts on it).
+    fn open_drawer(&mut self) {
+        self.drawer_small_open = true;
+        if !self.settings.drawer_open {
+            self.settings.drawer_open = true;
+            self.save_settings();
+        }
+    }
+
+    /// `p`: freeze the live chart's window where it is, or follow now again — the TUI's
+    /// pause. Frames keep arriving (and recording); only the picture stops moving, and
+    /// the chart caption says so.
+    pub(super) fn toggle_live_pause(&mut self) {
+        let (span, end) = self.live_key();
+        self.live_zoom = match end {
+            Some(_) => (span != self.range.ms()).then_some(LiveZoom {
+                span_ms: span,
+                end: None,
+            }),
+            None => Some(LiveZoom {
+                span_ms: span,
+                end: Some(self.live_edge()),
+            }),
+        };
+        self.refresh_range(false);
+    }
+
+    /// `e`: the selected event (else the newest shown) in full.
+    fn open_event_detail(&mut self) {
+        let replay_at = (self.screen == Screen::Replay).then_some(self.replay.at);
+        let evs = crate::view::feed::events(self, replay_at);
+        let pick = match &self.sel_event {
+            Some(k) => evs.iter().find(|e| EvKey::of(e) == *k),
+            None => evs.first(),
+        };
+        match pick {
+            Some(e) => self.event_detail = Some(e.clone()),
+            None => self.toast = Some(("No event to show here".into(), false, self.now())),
+        }
     }
 
     /// `+`/`-`: zoom the main chart around the middle of its window.

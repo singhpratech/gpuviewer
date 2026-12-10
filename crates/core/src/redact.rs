@@ -245,7 +245,7 @@ const WEBHOOK_HOSTS: &[&str] = &[
     "api.telegram.org",
 ];
 
-fn looks_secret(name: &str) -> bool {
+pub(crate) fn looks_secret(name: &str) -> bool {
     let n = name
         .trim_start_matches('-')
         .trim_end_matches(':')
@@ -282,7 +282,7 @@ const SECRET_WORDS: &[&str] = &[
 /// A bare identifier word (letters, digits, `_`, `-`; no `.` or `/`, so `key_points.py`
 /// and `models/keyframes` stay paths) with a [`SECRET_WORDS`] segment: `aws_secret_access_key`,
 /// `password`, `GITHUB_TOKEN`.
-fn is_secret_identifier(word: &str) -> bool {
+pub(crate) fn is_secret_identifier(word: &str) -> bool {
     !word.is_empty()
         && !word.starts_with('-')
         && word
@@ -689,6 +689,23 @@ fn redact_args(args: &mut [String]) {
             }
         }
     }
+}
+
+/// One VALUE word (an environment variable's value, `proc_env`) through the same
+/// shape-based passes as a command-line word: URL credentials/webhook paths, secret
+/// `key=value` pairs and DSN userinfo inside it, then bare vendor tokens.
+pub(crate) fn redact_value_word(word: &str) -> String {
+    let mut w = redact_url(word).unwrap_or_else(|| word.to_string());
+    for pass in [
+        redact_inner_assignments,
+        redact_userinfo,
+        redact_vendor_tokens,
+    ] {
+        if let Some(r) = pass(&w) {
+            w = r;
+        }
+    }
+    w
 }
 
 /// Fixed-seed corpus + fuzz suite: every documented leak shape is redacted, ordinary

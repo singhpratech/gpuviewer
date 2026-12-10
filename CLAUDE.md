@@ -421,8 +421,12 @@ overview (live-only; its own ↑↓/`w``s`/`j``k`, Enter opens, `o`/Esc close �
 there) · `i` info panel (opens focused, ↑↓ scroll it; Tab cycles procs → story → info; Esc
 closes it before quitting) · `p` pause · `r` replay · `t`
 timeline · `c` chart style · `v` chart panel set (the shown ones) · `F2`/`C` setup screen (columns + panels, modal, saves on close) · `+`/`-` live zoom 1m/5m/15m/1h · `f` story
-filter · `?` help. Processes (live+replay, never timeline): `S` sort · `/` filter input ·
-`Space` detail popup (Enter = replay at first sighting) · `x` exited section · `u` all GPUs;
+filter · `?` help. Processes (live+replay, never timeline): `S` sort (skips columns the
+width hides) · `/` filter input · `Space` detail popup (Enter = replay at first sighting,
+`e` = its environment: live, own uid, redacted via `core::proc_env`) · `x` exited section ·
+`u` all GPUs · `m` mark (live; one `K` signals every mark) · `K` confirm (`m` there = more
+signals: HUP/USR1/USR2/STOP/CONT); the `i` panel joins the Tab focus cycle and scrolls with
+↑↓; `gpuviewer about` prints the credits (also the end of `?`);
 Esc with an active filter clears it before quitting/leaving replay. Replay: ←→ scrub, adds
 `A`/`D`/`g`/`G`, Tab focus, `[``]`/`0`-`9` GPU, `i`, `v`; timeline `+`/`-`, Tab/`[``]`/`0`-`9`
 GPU (no panes to focus). **Overlay precedence** (top of

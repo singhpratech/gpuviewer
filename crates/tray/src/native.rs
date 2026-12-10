@@ -32,6 +32,7 @@ fn tray_icon_image(state: crate::status::IconState) -> Option<Icon> {
 struct Items {
     header: MenuItem,
     open: MenuItem,
+    about: MenuItem,
     pause: MenuItem,
     autostart: CheckMenuItem,
     quit: MenuItem,
@@ -42,6 +43,7 @@ impl Items {
         Self {
             header: MenuItem::new(&snap.headline, false, None),
             open: MenuItem::new("Open gpuviewer", true, None),
+            about: MenuItem::new("About gpuviewer", true, None),
             pause: MenuItem::new(pause_label(snap.paused), true, None),
             autostart: CheckMenuItem::new("Start at login", true, snap.autostart, None),
             quit: MenuItem::new("Quit (stop recording)", true, None),
@@ -58,6 +60,7 @@ impl Items {
             &self.open,
             &self.pause,
             &self.autostart,
+            &self.about,
             &sep2,
             &self.quit,
         ]);
@@ -140,6 +143,8 @@ pub fn run(ctl: Arc<Controller>, term: Arc<AtomicBool>) -> Result<(), String> {
             Event::UserEvent(UserEvent::Menu(e)) => {
                 if e.id == *items.open.id() {
                     ctl.open_viewer();
+                } else if e.id == *items.about.id() {
+                    ctl.show_about();
                 } else if e.id == *items.pause.id() {
                     ctl.toggle_pause();
                 } else if e.id == *items.autostart.id() {

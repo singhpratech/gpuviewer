@@ -40,6 +40,9 @@ const FALLBACK_SIZE: (u16, u16) = (80, 24);
 
 /// Half-width of the replay window queried around the cursor: ±5 min of 10s rollups.
 const REPLAY_HALF_WINDOW_MS: u64 = 300_000;
+/// Replay and the timeline show the first-run note while the recording is younger than
+/// this ([`App::young_history_note`]).
+pub const YOUNG_HISTORY_MS: u64 = 10 * 60_000;
 /// Left/Right scrub step in replay.
 const SCRUB_STEP_MS: u64 = 10_000;
 /// PgUp/PgDn scrub step in replay.
@@ -280,6 +283,9 @@ pub struct ReplayWindow {
     pub processes: Vec<Vec<ProcessRollup>>,
     /// Events in the window, oldest first (the store's order).
     pub events: Vec<Event>,
+    /// The oldest recorded bucket when the window was queried (`None` = nothing
+    /// recorded yet) — what the young-history note states.
+    pub recorded_since: Option<u64>,
 }
 
 /// One queried timeline-overview window, cached like [`ReplayWindow`] so rendering never
@@ -304,6 +310,8 @@ pub struct TimelineWindow {
     /// Events in the window, oldest first — all devices, like the story feed (event
     /// titles name their GPU).
     pub events: Vec<Event>,
+    /// The oldest recorded bucket when the window was queried (`None` = nothing yet).
+    pub recorded_since: Option<u64>,
 }
 
 /// What a key press asks the event loop to do. Returned instead of acted on inline so the
@@ -330,22 +338,28 @@ pub enum Focus {
 }
 
 impl Focus {
-    /// The next pane for Tab: processes → story → (info, while open) → processes.
-    pub fn next(self, info_open: bool) -> Self {
-        match self {
-            Focus::Procs => Focus::Story,
-            Focus::Story if info_open => Focus::Info,
-            Focus::Story | Focus::Info => Focus::Procs,
-        }
+    /// Tab (`back` = ⇧Tab): processes → story → info panel (when open) → processes.
+    pub fn cycled(self, info_open: bool, back: bool) -> Self {
+        let ring: &[Focus] = if info_open {
+            &[Focus::Procs, Focus::Story, Focus::Info]
+        } else {
+            &[Focus::Procs, Focus::Story]
+        };
+        let i = ring.iter().position(|&f| f == self).unwrap_or(0);
+        let n = ring.len();
+        ring[if back { (i + n - 1) % n } else { (i + 1) % n }]
     }
 }
 
-/// The process `K` armed: what will be signalled if the next key confirms.
+/// The process `K` armed: what will be signalled if the next key confirms — the
+/// selected row, or every `m`-marked process — each with the identity its row showed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignalConfirm {
-    pub pid: u32,
-    pub name: String,
-    pub start_ms: Option<u64>,
+    pub targets: Vec<crate::proc_view::Mark>,
+    /// The targets are the `m` marks (the prompt counts them).
+    pub marked: bool,
+    /// `m` opened "more signals" (HUP/USR1/USR2/STOP/CONT): only then do their keys act.
+    pub more: bool,
 }
 
 pub struct App {
@@ -397,6 +411,11 @@ pub struct App {
     pub overview: bool,
     /// The 'i' device info panel is open (live and replay).
     pub info_open: bool,
+    /// Replay/timeline may show the first-run note ([`Self::young_history_note`]);
+    /// off in the file viewer — a recording is what it is.
+    pub(crate) history_hint: bool,
+    /// Pins "now" for the first-run note (golden snapshots); `None` = the wall clock.
+    pub(crate) fixed_now: Option<u64>,
     /// The recording file this session is pinned to (`gpuviewer view`); `Some` means there
     /// is no live source behind the UI, so the app never leaves replay.
     view_file: Option<String>,
@@ -491,6 +510,8 @@ impl App {
             procs: ProcView::default(),
             overview: false,
             info_open: false,
+            history_hint: true,
+            fixed_now: None,
             view_file: None,
             replay: None,
             timeline: None,
@@ -524,6 +545,7 @@ impl App {
         let anchor = store.latest_event_ms(None).ok().flatten();
         app.store = Some(store);
         app.view_file = Some(file);
+        app.history_hint = false;
         app.enter_replay(anchor);
         app
     }
@@ -621,29 +643,23 @@ impl App {
         if self.setup.is_some() {
             return self.handle_key_setup(code);
         }
-        // The signal confirm step consumes the very next key: only `i`/`y`/`K` act (`i`
-        // = SIGINT, unix only — Windows has nothing gentler than TerminateProcess).
-        if let Some(c) = self.signal_confirm.take() {
+        // The signal confirm step consumes the very next key: `i`/`y`/`K` act (`i` =
+        // SIGINT, unix only — Windows has nothing gentler than TerminateProcess), `m`
+        // opens "more signals" whose keys act only once it is open; anything else
+        // cancels.
+        if let Some(mut c) = self.signal_confirm.take() {
+            let more = gpuviewer_core::proc_signal::more_signals();
+            if code == KeyCode::Char('m') && !c.more && !more.is_empty() {
+                c.more = true;
+                self.signal_confirm = Some(c);
+                return KeyOutcome::Continue;
+            }
             let sig = match code {
-                KeyCode::Char('i') if !cfg!(windows) => Some(gpuviewer_core::proc_signal::Sig::Int),
-                KeyCode::Char('y') => Some(gpuviewer_core::proc_signal::Sig::Term),
-                KeyCode::Char('K') => Some(gpuviewer_core::proc_signal::Sig::Kill),
+                KeyCode::Char(ch) => gpuviewer_core::proc_signal::Sig::from_key(ch, c.more),
                 _ => None,
             };
             self.notice = Some(match sig {
-                Some(sig) => {
-                    let out = gpuviewer_core::proc_signal::send(c.pid, c.start_ms, sig);
-                    if out == gpuviewer_core::proc_signal::Outcome::Sent {
-                        // The collector (this one, or the tray's) narrates the exit
-                        // with it — the why survives into the recording.
-                        gpuviewer_ipc::signals::record_sent(
-                            c.pid,
-                            c.start_ms,
-                            sig.delivered_name(),
-                        );
-                    }
-                    out.notice(sig, c.pid, &c.name)
-                }
+                Some(sig) => self.deliver_signal(&c.targets, sig),
                 None => "cancelled — nothing sent".into(),
             });
             return KeyOutcome::Continue;
@@ -765,6 +781,18 @@ impl App {
         self.selected = (self.selected + n).saturating_add_signed(delta) % n;
     }
 
+    /// `i`: open the info panel focused (↑↓ scroll it at once), or close it and hand
+    /// the keys back to the processes.
+    pub(crate) fn toggle_info(&mut self) {
+        self.info_open = !self.info_open;
+        self.info_scroll = 0;
+        if self.info_open {
+            self.focus = Focus::Info;
+        } else if self.focus == Focus::Info {
+            self.focus = Focus::Procs;
+        }
+    }
+
     /// ↑↓ in live and replay: move the selection of the FOCUSED pane (Tab cycles focus).
     fn move_focused(&mut self, delta: i64) {
         match self.focus {
@@ -781,18 +809,6 @@ impl App {
             .info_scroll
             .saturating_add_signed(delta.clamp(-1000, 1000) as i16)
             .min(max);
-    }
-
-    /// `i`: open the info panel focused (↑↓ scroll it at once), or close it and hand
-    /// focus back to the processes.
-    fn toggle_info(&mut self) {
-        self.info_open = !self.info_open;
-        self.info_scroll = 0;
-        if self.info_open {
-            self.focus = Focus::Info;
-        } else if self.focus == Focus::Info {
-            self.focus = Focus::Procs;
-        }
     }
 
     /// Keys while the event popup is open: Enter jumps (live → replay at the event,
@@ -958,7 +974,8 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => return KeyOutcome::Quit,
             KeyCode::Right | KeyCode::Char('d' | ']') => self.step_gpu(1),
             KeyCode::Left | KeyCode::Char('a' | '[') => self.step_gpu(-1),
-            KeyCode::Tab | KeyCode::BackTab => self.focus = self.focus.next(self.info_open),
+            KeyCode::Tab => self.focus = self.focus.cycled(self.info_open, false),
+            KeyCode::BackTab => self.focus = self.focus.cycled(self.info_open, true),
             KeyCode::Char('p') => {
                 let p = &self.collector.paused;
                 p.store(!p.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1073,6 +1090,8 @@ impl App {
         match code {
             // q always quits; Esc must NOT — in replay it returns to the live view.
             KeyCode::Char('q') => return KeyOutcome::Quit,
+            // An open info panel is closed by Esc first, exactly as in live.
+            KeyCode::Esc if self.info_open => self.toggle_info(),
             KeyCode::Esc | KeyCode::Char('r') => {
                 // Inert in the file viewer: there is no live view behind a recording to
                 // return to, and swapping in an empty "live" pane would be a lie.
@@ -1097,7 +1116,8 @@ impl App {
             }
             KeyCode::Char(']') => self.step_gpu(1),
             KeyCode::Char('[') => self.step_gpu(-1),
-            KeyCode::Tab | KeyCode::BackTab => self.focus = self.focus.next(self.info_open),
+            KeyCode::Tab => self.focus = self.focus.cycled(self.info_open, false),
+            KeyCode::BackTab => self.focus = self.focus.cycled(self.info_open, true),
             KeyCode::Up => self.move_focused(-1),
             KeyCode::Down => self.move_focused(1),
             KeyCode::Char('w') => self.move_story_selection(-1),

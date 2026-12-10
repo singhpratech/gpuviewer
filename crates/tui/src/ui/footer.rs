@@ -121,13 +121,7 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
         }
     };
     if let Some(c) = &app.signal_confirm {
-        let line = Line::from(format!(
-            " end {} (pid {})?  {} · any other key cancels",
-            c.name,
-            c.pid,
-            gpuviewer_core::proc_signal::confirm_choices()
-        ))
-        .style(
+        let line = Line::from(signal_prompt(c)).style(
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -149,6 +143,41 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
 
 /// `text` plus as many WHOLE `" · "`-separated hint segments as fit in `width` columns:
 /// a hint is either shown entire or not at all ("Tab → st" read as a broken key).
+/// The `K` confirm line: who, then the keys that act — the primary three, `m` for more
+/// signals, and once that is open the extra ones by key.
+pub(super) fn signal_prompt(c: &crate::app::SignalConfirm) -> String {
+    use gpuviewer_core::proc_signal::{confirm_choices, more_choices, more_signals};
+    let who = match c.targets.as_slice() {
+        [one] if !c.marked => format!("end {} (pid {})?", one.name, one.key.pid),
+        ts => {
+            let names: Vec<String> = ts
+                .iter()
+                .take(3)
+                .map(|t| format!("{} ({})", t.name, t.key.pid))
+                .collect();
+            let more = if ts.len() > 3 {
+                format!(" +{} more", ts.len() - 3)
+            } else {
+                String::new()
+            };
+            format!(
+                "signal {} marked process{}: {}{more}?",
+                ts.len(),
+                if ts.len() == 1 { "" } else { "es" },
+                names.join(", ")
+            )
+        }
+    };
+    let keys = if c.more {
+        format!("{} · {}", confirm_choices(), more_choices())
+    } else if more_signals().is_empty() {
+        confirm_choices().to_string()
+    } else {
+        format!("{} · m more signals", confirm_choices())
+    };
+    format!(" {who}  {keys} · any other key cancels")
+}
+
 fn with_hints(text: &str, hints: &str, width: usize) -> String {
     let mut out = text.to_string();
     let mut used = out.chars().count();
@@ -172,6 +201,8 @@ pub(super) fn context_hint(app: &App) -> &'static str {
     }
     // The arrows act on the focused pane (Tab cycles), so the hint names that pane.
     match app.focus {
+        Focus::Info => " · ↑↓ scroll the info panel · i close · Tab → processes",
+        Focus::Story if app.info_open => " · ↑↓ select an event · Tab → info panel",
         Focus::Story if app.story_selected.is_some() => {
             " · ↑↓ events · Enter jump · e detail · Tab → processes"
         }
@@ -180,7 +211,6 @@ pub(super) fn context_hint(app: &App) -> &'static str {
             " · ↑↓ move · Enter detail · S/R sort · / filter · K end · Tab → story"
         }
         Focus::Procs => " · ↑↓ select a process · Tab → story",
-        Focus::Info => " · ↑↓ scroll info · Tab → processes · i close",
     }
 }
 

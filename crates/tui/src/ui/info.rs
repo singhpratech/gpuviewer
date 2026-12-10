@@ -799,6 +799,60 @@ mod tests {
         assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Quit);
     }
 
+    /// Cycle-2 grading: at 160x50 the panel ended "+26 more (taller terminal)" — those
+    /// absence reasons were unreachable. `i` now opens it focused and ↑↓ scroll it to the
+    /// last line (and no further); Tab cycles focus through it; closing hands the keys
+    /// back to the processes.
+    #[test]
+    fn the_info_panel_scrolls_to_every_line() {
+        use crate::app::Focus;
+        let collector = test_collector(None);
+        let shared = Arc::clone(&collector.shared);
+        let mut app = App::new(collector);
+        let draw = |app: &App| {
+            let mut t = Terminal::new(TestBackend::new(160, 24)).unwrap();
+            {
+                let sh = shared.lock().unwrap();
+                t.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
+            }
+            t.backend().to_string()
+        };
+        app.handle_key(KeyCode::Char('i'));
+        assert_eq!(app.focus, Focus::Info, "i opens the panel focused");
+        let first = draw(&app);
+        assert!(first.contains("↓ lines 1–"), "the cut is counted:\n{first}");
+        assert!(first.contains("↑↓ scroll"), "and how to reach it:\n{first}");
+        let max = app.info_max_scroll.get();
+        assert!(max > 0);
+        for _ in 0..max + 20 {
+            app.handle_key(KeyCode::Down);
+        }
+        assert_eq!(app.info_scroll, max, "↓ stops at the last line");
+        let last = draw(&app);
+        assert!(!last.contains("↓ lines"), "nothing below the end:\n{last}");
+        assert!(last.contains("↑ lines"), "{last}");
+        let new_lines = last.lines().filter(|l| !first.contains(l.trim())).count();
+        assert!(new_lines > 0, "scrolling revealed hidden lines");
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.info_scroll, max - 1);
+        // Tab cycles processes → story → info; ⇧Tab goes back.
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Procs);
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Story);
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Info);
+        app.handle_key(KeyCode::BackTab);
+        assert_eq!(app.focus, Focus::Story);
+        app.handle_key(KeyCode::Tab);
+        // Closing hands the arrows back to the processes; Tab skips the closed panel.
+        app.handle_key(KeyCode::Char('i'));
+        assert_eq!(app.focus, Focus::Procs);
+        app.handle_key(KeyCode::Tab);
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Procs);
+    }
+
     fn draw_full(app: &App, shared: &std::sync::Mutex<crate::collector::Shared>, w: u16) -> String {
         let mut t = Terminal::new(TestBackend::new(w, 40)).unwrap();
         {

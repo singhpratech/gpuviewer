@@ -102,6 +102,16 @@ impl ksni::Tray for SniTray {
                 ..Default::default()
             }
             .into(),
+            StandardItem {
+                label: "About gpuviewer".into(),
+                icon_name: "help-about".into(),
+                activate: Box::new(|t: &mut Self| {
+                    t.ctl.show_about();
+                    t.refresh();
+                }),
+                ..Default::default()
+            }
+            .into(),
             MenuItem::Separator,
             StandardItem {
                 label: "Quit (stop recording)".into(),

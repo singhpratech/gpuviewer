@@ -36,12 +36,30 @@ pub const OTHERS_CAP: usize = 256;
 /// Millijoules per watt-hour.
 pub const MJ_PER_WH: f64 = 3_600_000.0;
 
-/// One observation of a process: the popup's sparkline points.
+/// One observation of a process: the popup's sparkline points (nvitop's process
+/// metrics: GPU memory, GPU util, CPU and host memory).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProcPoint {
     pub ts_ms: u64,
     pub mem: Option<u64>,
     pub util: Option<f32>,
+    /// CPU, % of ONE core (can exceed 100).
+    pub cpu: Option<f32>,
+    /// HOST resident memory — CPU-side, never GPU memory.
+    pub host_mem: Option<u64>,
+}
+
+impl ProcPoint {
+    /// The point for `p` observed in the frame at `ts_ms`.
+    pub fn of(ts_ms: u64, p: &crate::model::ProcessSample) -> Self {
+        Self {
+            ts_ms,
+            mem: p.mem_bytes,
+            util: p.util_pct,
+            cpu: p.cpu_pct,
+            host_mem: p.host_mem_bytes,
+        }
+    }
 }
 
 /// The device's power state at one frame — all the energy integration needs.
