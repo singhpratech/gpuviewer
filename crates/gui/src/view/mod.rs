@@ -161,19 +161,24 @@ fn about_box(app: &App) -> El<'_> {
             .style(pal.link_btn())
             .on_press(Message::OpenUrl(url))
     };
-    let mut credits = column![].spacing(8);
+    // A two-column table: the project (a link) in a fixed-width column, its license
+    // left-aligned right beside it, and what gpuviewer uses it for under the name.
+    const NAME_W: f32 = 250.0;
+    let mut credits = column![].spacing(9);
     for c in CREDITS {
         credits = credits.push(
             column![
                 row![
-                    button(semi(c.name, 13.0, pal.link))
-                        .padding(0)
-                        .style(pal.link_btn())
-                        .on_press(Message::OpenUrl(c.url)),
-                    Space::new().width(Length::Fill),
+                    container(
+                        button(semi(c.name, 13.0, pal.link))
+                            .padding(0)
+                            .style(pal.link_btn())
+                            .on_press(Message::OpenUrl(c.url)),
+                    )
+                    .width(Length::Fixed(NAME_W)),
                     mono(c.license, 11.0, pal.muted),
                 ]
-                .spacing(10)
+                .spacing(12)
                 .align_y(Alignment::Center),
                 t(c.what, 12.0, pal.muted),
             ]
@@ -196,11 +201,13 @@ fn about_box(app: &App) -> El<'_> {
         ]
         .spacing(16)
         .align_y(Alignment::Center),
-        t(
-            format!("Made by {} · license {}", about::AUTHOR, about::LICENSE),
-            13.0,
-            pal.text
-        ),
+        row![
+            t("Made by", 13.0, pal.text),
+            link(about::AUTHOR, about::AUTHOR_URL),
+            t(format!("· license {}", about::LICENSE), 13.0, pal.text),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
         row![
             link("Source & releases", about::REPO_URL),
             t("·", 13.0, pal.muted),

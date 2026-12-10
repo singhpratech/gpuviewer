@@ -809,6 +809,7 @@ fn the_about_box_credits_everyone() {
     for needle in [
         "gpuviewer",
         gpuviewer_ipc::about::AUTHOR,
+        "Made by",
         "Built on these open-source projects — thank you",
         "iced",
         "SQLite",

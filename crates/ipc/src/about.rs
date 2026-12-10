@@ -3,8 +3,10 @@
 //! the tray, so the three can never disagree. A test pins [`CREDITS`] against every
 //! workspace crate's direct dependencies, so a new dependency cannot ship uncredited.
 
-/// The author, as published on crates.io and GitHub.
-pub const AUTHOR: &str = "singhpratech";
+/// The author, as the About box and `gpuviewer about` credit him.
+pub const AUTHOR: &str = "Prateek Singh";
+/// The author's page (the About box links his name here).
+pub const AUTHOR_URL: &str = "https://theaivibe.org/about";
 /// gpuviewer's own license (every crate in the workspace).
 pub const LICENSE: &str = "MIT OR Apache-2.0";
 /// Source, issues and releases.
@@ -181,7 +183,7 @@ pub const NVML_NOTE: &str = "NVIDIA readings come from NVML, the library inside 
 /// The plain-text About + credits (`gpuviewer about`, the tray), for `version`.
 pub fn about_text(version: &str) -> String {
     let mut s = format!(
-        "gpuviewer {version} — {}\n\nMade by {AUTHOR} · license {LICENSE}\n{REPO_URL}\n{SITE_URL}\n\
+        "gpuviewer {version} — {}\n\nMade by {AUTHOR} ({AUTHOR_URL}) · license {LICENSE}\n{REPO_URL}\n{SITE_URL}\n\
          Report how it runs on your hardware: {HARDWARE_REPORT_URL}\n\n{NVML_NOTE}\n\n\
          Built on these open-source projects — thank you:\n",
         crate::TAGLINE
@@ -256,6 +258,7 @@ mod tests {
         for needle in [
             "gpuviewer 9.9.9",
             AUTHOR,
+            AUTHOR_URL,
             LICENSE,
             REPO_URL,
             "iced",
