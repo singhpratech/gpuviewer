@@ -40,7 +40,11 @@ pub fn full_redraw_background(base: Color, n: u64) -> Color {
         c.b = nudge(b);
     } else {
         // Pure white: the only nudge left is just under 1.0 (rounds to 255).
-        c.r = if n.is_multiple_of(2) { 1.0 } else { 1.0 - 0.3 / 255.0 };
+        c.r = if n.is_multiple_of(2) {
+            1.0
+        } else {
+            1.0 - 0.3 / 255.0
+        };
     }
     c
 }

@@ -1417,6 +1417,8 @@ fn every_crate_tarball_holds_only_allowlisted_files() {
                 "fonts/OFL.txt",
                 "tests/*.rs",
                 "tests/goldens/*.sha256",
+                // The platform-independent golden fingerprints (goldens.rs).
+                "tests/goldens/*.fingerprint",
             ],
         ),
     ];
