@@ -44,8 +44,28 @@ const SECRET_NAMES: &[&str] = &[
 const SECRET_OPTIONS: &[&str] = &["rtmp_conn"];
 
 /// HTTP auth schemes: the word AFTER one of these is a credential (`Bearer eyJ…`,
-/// `-H "Authorization: Basic dXNlcjpwYXNz"`, `Token abc`).
-const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "token", "digest", "apikey"];
+/// `-H "Authorization: Basic dXNlcjpwYXNz"`, `Token abc`). The IANA-registered schemes
+/// plus the vendor ones seen in the wild (`OAuth` — Twitch/streamlink, `Splunk` — HEC,
+/// `SSWS` — Okta). A scheme NOT listed here still loses its credential after an
+/// `Authorization` header name ([`auth_header_tail`]).
+const AUTH_SCHEMES: &[&str] = &[
+    "bearer",
+    "basic",
+    "token",
+    "digest",
+    "apikey",
+    "oauth",
+    "splunk",
+    "ssws",
+    "negotiate",
+    "ntlm",
+    "hoba",
+    "mutual",
+    "vapid",
+    "dpop",
+    "gnap",
+    "privatetoken",
+];
 
 /// Programs whose short password flag takes an ATTACHED value (`mysql -pHUNTER2`,
 /// `sshpass -pHUNTER2`) or a separate one (`redis-cli -a HUNTER2`). `(program, flag,
@@ -339,6 +359,72 @@ fn is_auth_scheme(word: &str) -> bool {
     AUTH_SCHEMES.contains(&word.to_ascii_lowercase().as_str())
 }
 
+/// What follows an `Authorization`/`Proxy-Authorization` header name that ENDS `word`
+/// with `:` or `=` — `Some("")` for the header word itself (`Authorization:`),
+/// `Some("OAuth")` for a glued value (`Authorization:OAuth`,
+/// `--twitch-api-header=Authorization=OAuth`), `None` when the word names no such header.
+fn auth_header_tail(word: &str) -> Option<&str> {
+    const NAME: &str = "authorization";
+    if word.contains("://") {
+        return None; // a URL's `?authorization=…` is the URL pass's business
+    }
+    let lower = word.to_ascii_lowercase();
+    let at = lower.rfind(NAME)?;
+    let rest = &word[at + NAME.len()..];
+    let tail = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))?;
+    (!tail.contains([':', '='])).then_some(tail)
+}
+
+/// A word that could be an auth SCHEME (`GoogleLogin`, `AWS4-HMAC-SHA256`): a short
+/// token of letters, digits and `-`, starting with a letter. A credential can look the
+/// same, which is why an unlisted one is redacted together with the word after it.
+fn scheme_shaped(word: &str) -> bool {
+    (2..=32).contains(&word.len())
+        && word.starts_with(|c: char| c.is_ascii_alphabetic())
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// A word that can be an `Authorization` header's credential: not a flag, not a URL.
+fn value_shaped(word: &str) -> bool {
+    !word.is_empty() && !word.starts_with('-') && !word.contains("://")
+}
+
+/// Indices of the credential words an `Authorization` header leaves AFTER a scheme the
+/// word-by-word pass cannot recognize as one: `Authorization: GoogleLogin <cred>`,
+/// `Authorization:Custom <cred>`, `…header=Authorization=OAuth <cred>` (the inner
+/// `name=value` pass redacts the glued scheme, never the next word). Without this the
+/// SCHEME was redacted and the credential kept (`Authorization: *** LEAK`).
+fn auth_credential_words(args: &[String]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for i in 0..args.len() {
+        let Some(tail) = auth_header_tail(&args[i]) else {
+            continue;
+        };
+        // The scheme's index: glued into this word, or the next word.
+        let (scheme, cred_at) = if tail.is_empty() {
+            match args.get(i + 1) {
+                Some(next) => (next.as_str(), i + 2),
+                None => continue,
+            }
+        } else {
+            (tail, i + 1)
+        };
+        // A listed scheme glued with `:` is handled in the main pass; everything else
+        // that looks like a scheme owns the next value-shaped word as its credential.
+        let glued_colon_listed = !tail.is_empty()
+            && args[i][..args[i].len() - tail.len()].ends_with(':')
+            && is_auth_scheme(tail);
+        let spaced_listed = tail.is_empty() && is_auth_scheme(scheme);
+        if glued_colon_listed || spaced_listed || !scheme_shaped(scheme) {
+            continue;
+        }
+        if args.get(cred_at).is_some_and(|w| value_shaped(w)) {
+            out.push(cred_at);
+        }
+    }
+    out
+}
+
 /// Redact a URL's secrets: `user:pass@` userinfo, the whole path on a webhook host, and
 /// the value of any secret-looking query parameter (`?token=…`, `&sig=…`,
 /// `X-Amz-Signature=…`). Returns `None` when the word is not a URL.
@@ -369,6 +455,18 @@ fn redact_url(word: &str) -> Option<String> {
         } else {
             p.to_string()
         };
+        // RTMP keys can also sit INSIDE the query, past a `/`: YouTube's backup ingest
+        // is `rtmp://b.rtmp.youtube.com/live2?backup=1` and OBS/ffmpeg append
+        // `/<key>` to it, so the key lands in `backup`'s value.
+        let (query, query_key) = match query {
+            Some(q) if stream && scheme.to_ascii_lowercase().starts_with("rtmp") => {
+                match q.rfind('/') {
+                    Some(j) if j + 1 < q.len() => (Some(&q[..j]), "/***"),
+                    _ => (Some(q), ""),
+                }
+            }
+            q => (q, ""),
+        };
         match query {
             Some(query) => {
                 let q: Vec<String> = query
@@ -385,7 +483,7 @@ fn redact_url(word: &str) -> Option<String> {
                         _ => kv.to_string(),
                     })
                     .collect();
-                format!("{p}?{}", q.join("&"))
+                format!("{p}?{}{query_key}", q.join("&"))
             }
             None => p,
         }
@@ -743,10 +841,16 @@ fn redact_args(args: &mut [String]) {
         .contains(&prog.as_str())
         .then_some(login_at)
         .flatten();
+    let auth_credentials = auth_credential_words(args);
     let mut redact_next = false;
     // The program word is checked too: a secret-shaped `KEY=value` is redacted wherever
     // it sits (a real program is never named `token=…`).
     for i in 0..args.len() {
+        if auth_credentials.contains(&i) {
+            args[i] = "***".into();
+            redact_next = false;
+            continue;
+        }
         let a = args[i].clone();
         if redact_next {
             // `Authorization: Bearer xyz` — the header name armed the redaction, but the

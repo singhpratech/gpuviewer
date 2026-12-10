@@ -182,14 +182,19 @@ there is missing here):
   `apikey`, `key` and similar names (`aws configure set aws_secret_access_key X`,
   `gh secret set TOKEN X`).
 - **Auth headers and URLs.** The word after an auth scheme (`Bearer`, `Basic`, `Token`,
-  `Digest`, `ApiKey`), URL userinfo (`https://user:pw@host`), secret query parameters,
+  `Digest`, `ApiKey`, `OAuth`, `Splunk`, `SSWS`, `Negotiate`, `NTLM`, `HOBA`, `Mutual`,
+  `vapid`, `DPoP`, `GNAP`, `PrivateToken`); after an `Authorization:` /
+  `Proxy-Authorization:` / `Authorization=` header name, a scheme NOT in that list is
+  redacted together with the word after it (`Authorization: *** ***` — a scheme and a
+  credential look alike), URL userinfo (`https://user:pw@host`), secret query parameters,
   and the whole path of a webhook URL on `hooks.slack.com`, `discord.com`,
   `discordapp.com`, `canary.discord.com`, `ptb.discord.com`, `outlook.office.com`,
   `webhook.office.com`, `hooks.zapier.com`, `maker.ifttt.com` or `api.telegram.org`.
 - **Streaming keys.** The stream key of a live-streaming URL: the last path segment of
   `rtmp`, `rtmps`, `rtmpe`, `rtmpt`, `rtmpte` and `rtmpts` URLs
   (`ffmpeg … -f flv rtmp://a.rtmp.youtube.com/live2/***`; an application name alone,
-  `rtmp://host/live`, stays), the `streamid` (and any secret-named) query value of `srt`
+  `rtmp://host/live`, stays; a key appended inside the query, as in YouTube's backup
+  ingest `rtmp://b.rtmp.youtube.com/live2?backup=1/***`, goes too), the `streamid` (and any secret-named) query value of `srt`
   and `rist` URLs, and bare Twitch keys (`live_` + channel id + key → `live_***`). A URL
   is found wherever it sits in a word: as the value of a `name=value` word (GStreamer's
   `rtmpsink location=rtmp://…/***`, `srtsink uri=srt://…?streamid=***`,

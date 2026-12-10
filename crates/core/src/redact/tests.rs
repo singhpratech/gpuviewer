@@ -359,6 +359,8 @@ fn every_redaction_pattern_is_documented_in_the_guide() {
     for (shape, what) in [
         ("location=rtmp://", "a stream URL as a name=value value"),
         ("|[f=flv]rtmp://", "the tee muxer's outputs"),
+        ("?backup=1/***", "a stream key inside an RTMP query"),
+        ("Proxy-Authorization:", "an unlisted scheme after an Authorization header"),
     ] {
         if !guide.contains(shape) {
             missing.push(what.into());
@@ -473,6 +475,25 @@ fn streaming_keys_are_redacted() {
             "curl https://h/x?a=1|b&token=LEAKTOKEN",
             "curl https://h/x?a=1|b&token=***",
         ),
+        // Checklist cycle 2: YouTube's official BACKUP ingest is `…/live2?backup=1`, and
+        // OBS/ffmpeg append the key after it — inside the query, past a `/`.
+        (
+            "ffmpeg -f flv rtmp://b.rtmp.youtube.com/live2?backup=1/LEAKBK01",
+            "ffmpeg -f flv rtmp://b.rtmp.youtube.com/live2?backup=1/***",
+        ),
+        (
+            "ffmpeg -f flv rtmps://b.rtmps.youtube.com/live2?backup=1/LEAKBK02",
+            "ffmpeg -f flv rtmps://b.rtmps.youtube.com/live2?backup=1/***",
+        ),
+        (
+            "gst-launch-1.0 flvmux ! rtmpsink location=RTMP://b.rtmp.youtube.com/live2?backup=1/LEAKBK03",
+            "gst-launch-1.0 flvmux ! rtmpsink location=RTMP://b.rtmp.youtube.com/live2?backup=1/***",
+        ),
+        // The backup server alone (no key yet) stays readable.
+        (
+            "ffplay rtmp://b.rtmp.youtube.com/live2?backup=1",
+            "ffplay rtmp://b.rtmp.youtube.com/live2?backup=1",
+        ),
         // Readability: a `name=value` URL with no key in it is left as written.
         (
             "gst-launch-1.0 rtmpsrc location=rtmp://localhost/live ! fakesink",
@@ -488,5 +509,68 @@ fn streaming_keys_are_redacted() {
             !name.contains("LEAK") && !name.contains("AbCdEf"),
             "{name:?}"
         );
+    }
+}
+
+/// Checklist cycle 2: an `Authorization` header whose scheme is not a listed one had its
+/// SCHEME redacted and the credential after it kept verbatim (`Authorization: *** LEAK`).
+/// Every registered/vendor scheme keeps its name and loses the credential; an unknown
+/// scheme-shaped word after the header name takes the word after it down too.
+#[test]
+fn authorization_headers_lose_the_credential_whatever_the_scheme() {
+    for (raw, want) in [
+        (
+            "curl -H Authorization: OAuth LEAKA1 https://api.example.com/KEEPA1",
+            "curl -H Authorization: OAuth *** https://api.example.com/KEEPA1",
+        ),
+        (
+            "curl -H Authorization: Splunk LEAKA2 https://hec.example:8088/services/collector",
+            "curl -H Authorization: Splunk *** https://hec.example:8088/services/collector",
+        ),
+        (
+            "curl -H Authorization: SSWS LEAKA3 https://acme.okta.com/api/v1/users",
+            "curl -H Authorization: SSWS *** https://acme.okta.com/api/v1/users",
+        ),
+        (
+            "curl -H Authorization:Negotiate LEAKA4 https://h",
+            "curl -H Authorization:Negotiate *** https://h",
+        ),
+        // A scheme nobody listed: both words go (a credential and a scheme look alike).
+        (
+            "curl -H Authorization: GoogleLogin LEAKA5 -X POST https://h",
+            "curl -H Authorization: *** *** -X POST https://h",
+        ),
+        (
+            "curl -H Proxy-Authorization: Custom LEAKA6 https://h",
+            "curl -H Proxy-Authorization: *** *** https://h",
+        ),
+        (
+            "curl -H Authorization:Custom LEAKA7 https://h",
+            "curl -H Authorization:*** *** https://h",
+        ),
+        // streamlink's glued `=` form.
+        (
+            "streamlink --twitch-api-header=Authorization=OAuth LEAKA8 twitch.tv/x best",
+            "streamlink --twitch-api-header=Authorization=*** *** twitch.tv/x best",
+        ),
+        (
+            "tool --header=Authorization=Bearer LEAKA9",
+            "tool --header=Authorization=*** ***",
+        ),
+        // A bare credential (no scheme) followed by a URL or a flag: only it goes.
+        (
+            "curl -H Authorization: LEAKAA https://h/KEEPAA",
+            "curl -H Authorization: *** https://h/KEEPAA",
+        ),
+        (
+            "curl -H Authorization: LEAKAB -d KEEPAB",
+            "curl -H Authorization: *** -d KEEPAB",
+        ),
+    ] {
+        let got = parse_cmdline(raw.replace(' ', "\0").as_bytes()).unwrap();
+        assert_eq!(got, want, "{raw:?}");
+        assert!(!got.contains("LEAK"), "{got:?}");
+        let name = redact_process_name(raw);
+        assert!(!name.contains("LEAK"), "{name:?}");
     }
 }
