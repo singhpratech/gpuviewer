@@ -1,10 +1,12 @@
 //! "All GPUs": one card per device with its why-badge and a 5-minute util sparkline.
 //! Click a card to open that device's dashboard.
 
+use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, grid, row, scrollable, Space};
 use iced::{Alignment, Length};
 
 use super::dashboard;
+use super::dashboard::na_why;
 use super::widgets::*;
 use crate::app::App;
 use crate::app::Message;
@@ -58,7 +60,9 @@ pub fn view(app: &App) -> El<'_> {
     let d = dashboard::live(app);
     let t1 = app.model.last_frame_ms.unwrap_or_else(|| app.now());
     let t0 = t1.saturating_sub(SPARK_MS);
+    let inner_w = card_inner_width(app.layout_width());
     let cards = d.cards.iter().map(|c| {
+        let why = |metric: &str, key: &str| card_why(app, c.idx, metric, key);
         let dimc = |col| if c.lost { pal.dim(col) } else { col };
         let mut ch: TimeChart<Message> = TimeChart::new(t0, t1, pal, units);
         let rows = app.overview_rows.as_ref().map(|(_, all)| {
@@ -69,13 +73,29 @@ pub fn view(app: &App) -> El<'_> {
                 .map_or(&[][..], |(_, r)| r.as_slice())
         });
         let (pts, holes, gap) = spark_series(&c.spark, rows, t0, t1);
+        let in_window = |p: &&Pt| p.t >= t0 && p.t <= t1;
+        // Samples in the window but no util among them: the device does not report it,
+        // and the caption under the chart names the observed cause. No samples at all is
+        // a different statement: nothing was recorded.
+        let sampled = pts.iter().any(|p| in_window(&p));
+        let unreported = sampled && !pts.iter().filter(in_window).any(|p| p.v.is_some());
         ch.series.push(
             Series::line("util", dimc(pal.util), pts, 0.0, 100.0, Fmt::Pct)
                 .filled()
                 .gap(gap),
         );
         ch.holes = holes;
-        ch.empty_note = Some("utilization not reported".into());
+        ch.empty_note = Some(if sampled {
+            "utilization not reported".into()
+        } else {
+            "Nothing recorded in the last 5 min".into()
+        });
+        let util_why = why("utilization", "util");
+        let caption = if unreported {
+            util_why.clone()
+        } else {
+            "utilization, last 5 min".to_string()
+        };
         let frac = c
             .mem_used
             .zip(c.mem_total)
@@ -111,8 +131,12 @@ pub fn view(app: &App) -> El<'_> {
                 // The name takes what the badge leaves, on one line (clipped, never
                 // pushing the badge onto two lines).
                 container(
-                    semi(fmt::ellipsize(&c.name, 34), 15.0, dimc(pal.text))
-                        .wrapping(iced::widget::text::Wrapping::None)
+                    semi(
+                        fmt::ellipsize(&c.name, name_chars(inner_w, &badge_label(c))),
+                        15.0,
+                        dimc(pal.text)
+                    )
+                    .wrapping(iced::widget::text::Wrapping::None)
                 )
                 .width(Length::Fill)
                 .clip(true),
@@ -120,21 +144,44 @@ pub fn view(app: &App) -> El<'_> {
             ]
             .spacing(10)
             .align_y(Alignment::Center),
+            // A reading never breaks inside itself ("320 / W"): each is one line, and
+            // on a narrow card the row reflows whole readings onto the next line.
             row![
-                big("util", fmt::pct_opt(c.util), pal.util, pal),
+                big(
+                    "util",
+                    fmt::pct_opt(c.util),
+                    pal.util,
+                    c.util.is_none().then_some(util_why),
+                    pal
+                ),
                 big(
                     "VRAM",
                     units.used_of(c.mem_used, c.mem_total),
                     pal.vram,
+                    c.mem_used.is_none().then(|| why("memory use", "vram used")),
                     pal
                 ),
-                big("temp", units.temp_opt(c.temp), pal.text, pal),
-                big("power", fmt::watts_opt(c.power), pal.text, pal),
+                big(
+                    "temp",
+                    units.temp_opt(c.temp),
+                    pal.text,
+                    c.temp.is_none().then(|| why("temperature", "temp")),
+                    pal
+                ),
+                big(
+                    "power",
+                    fmt::watts_opt(c.power),
+                    pal.text,
+                    c.power.is_none().then(|| why("board power", "power")),
+                    pal
+                ),
             ]
-            .spacing(18),
+            .spacing(18)
+            .wrap()
+            .vertical_spacing(8),
             bar(frac, dimc(pal.vram), pal),
             ch.view(Length::Fill, 70),
-            t("utilization, last 5 min", 11.0, pal.muted),
+            t(caption, 11.0, pal.muted),
         ]
         .spacing(10);
         button(body)
@@ -153,8 +200,8 @@ pub fn view(app: &App) -> El<'_> {
             ]
             .align_y(Alignment::Center),
             grid(cards)
-                .fluid(460)
-                .spacing(14)
+                .fluid(CARD_MAX_W)
+                .spacing(CARD_GAP)
                 .height(grid::Sizing::EvenlyDistribute(Length::Shrink)),
         ]
         .spacing(16)
@@ -164,10 +211,76 @@ pub fn view(app: &App) -> El<'_> {
     .into()
 }
 
-fn big<'a>(label: &'static str, v: String, c: iced::Color, pal: Pal) -> El<'a> {
-    column![t(label, 11.0, pal.muted), mono_b(v, 16.0, c)]
-        .spacing(2)
-        .into()
+/// One card reading: its label over its value, the value on ONE line; a "—" carries its
+/// reason on hover.
+fn big<'a>(
+    label: &'static str,
+    v: String,
+    c: iced::Color,
+    why: Option<String>,
+    pal: Pal,
+) -> El<'a> {
+    let el: El<'a> = column![
+        t(label, 11.0, pal.muted).wrapping(Wrapping::None),
+        mono_b(v, 16.0, c).wrapping(Wrapping::None)
+    ]
+    .spacing(2)
+    .into();
+    match why {
+        Some(w) => tip(el, w, pal),
+        None => el,
+    }
+}
+
+/// Why device `idx`'s `metric` is "—" on its card: the cause the backend OBSERVED on
+/// the newest sample, else the source's structural reason — the same text as the
+/// dashboard's legend chips (`na_why`). `key` is the absence table's name.
+pub fn card_why(app: &App, idx: usize, metric: &str, key: &str) -> String {
+    let dev = app.model.devices.get(idx);
+    na_why(
+        dev.and_then(|d| d.info.backend.as_deref()),
+        metric,
+        key,
+        dev.and_then(|d| d.info.source_caveat.as_deref()),
+        dev.and_then(|d| d.latest()),
+    )
+}
+
+/// The text of a card's badge (as drawn), for the room it leaves the name.
+pub(crate) fn badge_label(c: &dashboard::Card) -> String {
+    match &c.badge {
+        Some((b, _)) => b.clone(),
+        None if c.clear => "OK".into(),
+        None => no_verdict(c).into(),
+    }
+}
+
+/// The inside width of one overview card on a window `layout_w` layout px wide: the
+/// grid's own arithmetic (`fluid(CARD_MAX_W)`, spacing [`CARD_GAP`], the page's 20 px
+/// side padding) minus the card's 14 px padding.
+pub fn card_inner_width(layout_w: f32) -> f32 {
+    let avail = (layout_w - 40.0).max(1.0);
+    let cols = ((avail + CARD_GAP) / (CARD_MAX_W + CARD_GAP))
+        .ceil()
+        .max(1.0);
+    let cell = (avail - CARD_GAP * (cols - 1.0)) / cols;
+    (cell - 28.0).max(1.0)
+}
+
+/// The grid's widest card.
+pub const CARD_MAX_W: f32 = 460.0;
+/// The grid's spacing.
+pub const CARD_GAP: f32 = 14.0;
+
+/// How many characters of a GPU name fit beside the index chip and a `badge` in a card
+/// `inner_w` px wide (15 px semibold measures ~7.5 px a character on "GeForce RTX 4090
+/// (mock)"; 8 leaves room for wider capitals; the badge's 11 px mono is 6.6 px plus its
+/// padding): cut by the room it has, with an ellipsis — never mid-glyph.
+pub fn name_chars(inner_w: f32, badge: &str) -> usize {
+    let badge_w = badge.chars().count() as f32 * 6.6 + 22.0;
+    ((inner_w - 24.0 - 20.0 - badge_w) / 8.0)
+        .floor()
+        .clamp(6.0, 60.0) as usize
 }
 
 /// The neutral badge of a card with no observed all-clear.
