@@ -346,11 +346,14 @@ fn real_app(pid: u32, start_ms: Option<u64>) -> App {
 /// happened. Exited and simulated processes are refused before any dialog.
 #[test]
 fn ending_a_process_goes_through_a_confirm() {
+    // Long-lived: the simulators below serialize on one renderer lock, and under a full
+    // `cargo test --workspace` this test once outlived a 30 s sleeper ("cancel sends
+    // nothing" then saw it exit on its own). The test ends it with SIGTERM itself.
     let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
         .args(if cfg!(windows) {
-            vec!["/C", "ping -n 30 127.0.0.1 >NUL"]
+            vec!["/C", "ping -n 600 127.0.0.1 >NUL"]
         } else {
-            vec!["30"]
+            vec!["600"]
         })
         .spawn()
         .expect("spawn a sleeper");
@@ -708,33 +711,183 @@ fn send_without_a_start_time_checks_only_existence_and_owner() {
     let _ = child.wait();
 }
 
-/// Cycle-2 grading (row 7): every key of the TUI's live/replay/process model is either
-/// bound in the window app (and listed in `?`) or named TUI-only with its reason. The
-/// TUI's keys are listed here by hand from `crates/tui/src/ui/help.rs` SECTIONS (the
-/// GUI cannot link the TUI crate); a key added there without a GUI answer fails here.
+/// The keys of one TUI key-map row, as the window app's `?` list spells them: "a/d" →
+/// a, d · "0-9" → 0, 9 · "←→" → ←, → · "PgUp/PgDn" → PgUp, PgDn. A row whose keys are
+/// qualified ("e (detail)", "K then m") is one key — it means something else than the
+/// bare key, so it needs its own answer. `None` for pointer rows ("click a tab",
+/// "wheel"): the parity is about the keyboard.
+fn tui_row_keys(keys: &'static str) -> Option<Vec<String>> {
+    if keys.starts_with("click") || keys == "wheel" {
+        return None;
+    }
+    if keys.contains('(') || keys.contains(" then ") {
+        // The TUI's process "detail" popup is the GUI's process "record".
+        return Some(vec![keys.replace("(detail)", "(record)")]);
+    }
+    let mut out = Vec::new();
+    for part in keys.split([' ', '/']).filter(|p| !p.is_empty()) {
+        match part {
+            "0-9" => out.extend(["0".to_string(), "9".to_string()]),
+            "←→" => out.extend(["←".to_string(), "→".to_string()]),
+            "↑↓" => out.extend(["↑".to_string(), "↓".to_string()]),
+            p => out.push(p.to_string()),
+        }
+    }
+    Some(out)
+}
+
+/// Cycle-2/3 grading (row 7): every key of the TUI is either bound in the window app
+/// (and listed in `?`) or named TUI-only with its reason. The TUI's keys are DERIVED
+/// from its own key map (`gpuviewer_ipc::tui_keys::SECTIONS`, which the TUI's `?`
+/// renders) — the hand-copied list missed the timeline cursor, replay's Home/End and
+/// PgUp/PgDn, column setup and the record's environment view, and kept a stale
+/// "[ ] (zoom)" entry. A key added to the TUI without a GUI answer fails here.
 #[test]
 fn every_tui_key_is_bound_or_named_tui_only() {
-    const TUI_KEYS: &[&str] = &[
-        "q", "Esc", "←", "→", "a", "d", "[", "]", "0", "9", "o", "i", "p", "↑", "↓", "w", "s",
-        "Enter", "r", "t", "c", "v", "f", "?", "j", "k", "S", "R", "T", "/", "Space", "x", "u",
-        "K", "m", "e", "Tab",
-    ];
+    // The `?` list sets the minus key typographically ("−"); the key is '-'.
     let parts = |table: &[(&'static str, &'static str)]| -> Vec<&'static str> {
         table
             .iter()
             .flat_map(|(k, _)| k.split_whitespace())
+            .map(|p| if p == "−" { "-" } else { p })
             .collect()
     };
     let bound = parts(crate::app::SHORTCUTS);
     let tui_only = parts(crate::app::TUI_ONLY);
-    for k in TUI_KEYS {
-        assert!(
-            bound.contains(k) || tui_only.contains(k),
-            "TUI key {k:?} is neither bound in the GUI's `?` list nor named TUI-only"
-        );
+    let whole = |k: &str| {
+        crate::app::SHORTCUTS
+            .iter()
+            .chain(crate::app::TUI_ONLY)
+            .any(|(t, _)| t.contains(k))
+    };
+    let mut checked = 0;
+    for s in gpuviewer_ipc::tui_keys::SECTIONS {
+        for (keys, _) in s.rows {
+            let Some(ks) = tui_row_keys(keys) else {
+                continue;
+            };
+            for k in ks {
+                let ok = if k.contains(' ') {
+                    whole(&k)
+                } else {
+                    bound.contains(&k.as_str()) || tui_only.contains(&k.as_str())
+                };
+                assert!(
+                    ok,
+                    "TUI key {k:?} ({}: {keys:?}) is neither bound in the GUI's `?` list nor \
+                     named TUI-only",
+                    s.title
+                );
+                checked += 1;
+            }
+        }
     }
+    assert!(checked > 80, "the derivation read the whole map: {checked}");
+    // Every TUI-only entry names a key the TUI actually has, with a reason — a stale
+    // entry (the old "[ ] (zoom)") is a false statement about the TUI.
+    let tui_keys: Vec<String> = gpuviewer_ipc::tui_keys::SECTIONS
+        .iter()
+        .flat_map(|s| s.rows.iter())
+        .filter_map(|(k, _)| tui_row_keys(k))
+        .flatten()
+        .collect();
     for (k, why) in crate::app::TUI_ONLY {
         assert!(!why.is_empty() && !k.is_empty());
+        let named_ok = tui_keys.iter().any(|t| t == k)
+            || k.split(" · ").all(|p| tui_keys.iter().any(|t| t == p));
+        assert!(
+            named_ok,
+            "TUI_ONLY names {k:?}, which the TUI does not bind"
+        );
+    }
+}
+
+/// Cycle-3 grading (row 7): the GUI's timeline had no keyboard cursor or Enter-drill,
+/// replay had no oldest/newest or 5-minute scrub, and the record had no environment
+/// view — all TUI keys. They act now: ←/→ a/d step the timeline cursor, PgUp/PgDn A/D
+/// ten steps, Home/End g/G pin it to the window edges, Enter replays at it; replay
+/// takes PgUp/PgDn A/D (5 min) and Home/End g/G (the recording's edges), and `r` goes
+/// back to live; `e` on a record shows (or explains) the environment.
+#[test]
+fn timeline_cursor_replay_edges_and_record_env_keys_act() {
+    let mut app = app_on(Screen::Timeline, false);
+    let (a, b) = app.timeline.window;
+    assert!(b > a, "the seeded timeline has a window");
+    let step = (b - a) / crate::app::TL_CURSOR_STEPS;
+    let _ = app.update(named(Named::ArrowLeft));
+    assert_eq!(
+        app.timeline.cursor,
+        Some(b - step),
+        "first ← starts at the right edge"
+    );
+    let _ = app.update(ch("a"));
+    assert_eq!(app.timeline.cursor, Some(b - 2 * step));
+    let _ = app.update(named(Named::PageUp));
+    assert_eq!(app.timeline.cursor, Some(b - 12 * step));
+    let _ = app.update(ch("D"));
+    assert_eq!(app.timeline.cursor, Some(b - 2 * step));
+    let _ = app.update(named(Named::Home));
+    assert_eq!(app.timeline.cursor, Some(a));
+    let _ = app.update(named(Named::ArrowLeft));
+    assert_eq!(app.timeline.cursor, Some(a), "clamped to the window");
+    let _ = app.update(ch("G"));
+    assert_eq!(app.timeline.cursor, Some(b));
+    let _ = app.update(ch("g"));
+    let _ = app.update(named(Named::ArrowRight));
+    let at = app.timeline.cursor.unwrap();
+    let _ = app.update(named(Named::Enter));
+    assert_eq!(app.screen, Screen::Replay, "Enter drills into replay");
+    let span = app.replay.span.expect("the seeded recording has a span");
+    assert_eq!(
+        app.replay.at,
+        at.clamp(span.0, span.1),
+        "replay opens at the cursor"
+    );
+
+    // Replay: the recording's edges and the 5-minute scrub.
+    let _ = app.update(named(Named::End));
+    assert_eq!(app.replay.at, span.1);
+    let _ = app.update(named(Named::PageUp));
+    assert_eq!(app.replay.at, span.1 - 5 * 60_000);
+    let _ = app.update(ch("D"));
+    assert_eq!(app.replay.at, span.1);
+    let _ = app.update(ch("g"));
+    assert_eq!(app.replay.at, span.0);
+    let _ = app.update(ch("G"));
+    assert_eq!(app.replay.at, span.1);
+    let _ = app.update(ch("r"));
+    assert_eq!(app.screen, Screen::Live, "r in replay goes back to live");
+
+    // `e` on a record: the environment dialog, or why it cannot be shown — here the
+    // simulated process (mock data) is refused with that reason; Esc closes it.
+    let mut app = app_on(Screen::Live, false);
+    let key = view::procs::visible_keys(&app)
+        .first()
+        .cloned()
+        .expect("a live process");
+    app.open_record(key);
+    assert_eq!(app.screen, Screen::Record);
+    let _ = app.update(ch("e"));
+    let (title, lines) = app.env_view.clone().expect("e opens the environment view");
+    assert!(title.contains("Environment of"), "{title}");
+    let why = lines.expect_err("a simulated process has no environment to read");
+    assert!(why.contains("simulated"), "{why}");
+    let _ = app.update(named(Named::Escape));
+    assert!(app.env_view.is_none(), "Esc closes it first");
+    assert_eq!(app.screen, Screen::Record, "…without leaving the record");
+    // Enter on the record = its "Rewind to …" button (the TUI detail's Enter).
+    let (rewind_ms, session_only) = {
+        let r = app.record.as_ref().unwrap();
+        (r.rewind_ms, r.session_only)
+    };
+    let _ = app.update(named(Named::Enter));
+    if session_only {
+        assert_eq!(app.screen, Screen::Record);
+        assert!(app.toast.as_ref().unwrap().0.contains("nothing to rewind"));
+    } else {
+        assert_eq!(app.screen, Screen::Replay);
+        let (a, b) = app.replay.span.unwrap();
+        assert_eq!(app.replay.at, rewind_ms.clamp(a, b));
     }
 }
 

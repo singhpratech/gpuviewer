@@ -207,6 +207,9 @@ fn main() -> Result<()> {
         on_event: args.on_event.clone(),
         replay_db_path,
         preflight_reset,
+        // The TUI under --no-persist still rewinds history already on disk; `--json`
+        // has no replay to offer, so it never opens the file.
+        replay_existing: !args.json,
     };
     let engine = Engine::new(config);
 

@@ -439,7 +439,7 @@ fn process_columns(backend: &str, p: &[ProcessSample]) -> String {
         ("enc", count(|x| x.enc_pct.is_some()), applies("enc_pct")),
         ("dec", count(|x| x.dec_pct.is_some()), applies("dec_pct")),
         (
-            "mem busy",
+            "mem bw",
             count(|x| x.mem_bw_util_pct.is_some()),
             applies("mem_bw_util_pct"),
         ),

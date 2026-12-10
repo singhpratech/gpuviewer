@@ -1082,8 +1082,7 @@ impl GpuBackend for NvidiaBackend {
                             // The same sample carries the video engines: nvtop's ENC/DEC.
                             p.enc_pct = Some(s.enc_util as f32);
                             p.dec_pct = Some(s.dec_util as f32);
-                            // …and the memory controller: this process's share of the
-                            // device's memory-busy duty-cycle.
+                            // …and the memory controller's share (nvitop's %GMBW).
                             p.mem_bw_util_pct = Some(s.mem_util as f32);
                         }
                     }

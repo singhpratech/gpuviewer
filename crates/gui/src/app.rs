@@ -448,7 +448,15 @@ pub struct Timeline {
     pub strips: Vec<(DeviceRow, Tier, Vec<SampleRollup>)>,
     pub events: Vec<Event>,
     pub window: (u64, u64),
+    /// The keyboard cursor (the TUI's timeline cursor): ←/→ step it one of
+    /// [`TL_CURSOR_STEPS`] across the window, PgUp/PgDn ten, Home/End the edges, Enter
+    /// replays there. `None` until a key moves it; always inside `window` once set.
+    pub cursor: Option<u64>,
 }
+
+/// The timeline cursor's step: the window divided into this many columns (the TUI
+/// steps by rendered column; a window has no columns, so a fixed fraction).
+pub const TL_CURSOR_STEPS: u64 = 120;
 
 #[derive(Clone, Debug, Default)]
 pub struct ReportState {
@@ -513,6 +521,10 @@ pub struct App {
     pub info_open: bool,
     /// `e`: the selected event in full (a copy, so a feed scrolling on cannot swap it).
     pub event_detail: Option<Event>,
+    /// `e` on a process record: that process's environment (title, lines or why not) —
+    /// the TUI's detail-popup `e`, through the same `gpuviewer_core::proc_env` rules
+    /// (your own running process, start time re-checked, secrets redacted, never kept).
+    pub env_view: Option<(String, Result<Vec<String>, String>)>,
     /// `u`: the live process list shows every GPU's processes.
     pub all_gpus: bool,
     /// The window's logical width (resize events), which the header's layout follows.
@@ -664,6 +676,7 @@ impl App {
             about_open,
             info_open: false,
             event_detail: None,
+            env_view: None,
             all_gpus: false,
             win_w: crate::WINDOW_SIZE.0,
             fixed_now: None,
@@ -1052,6 +1065,7 @@ impl App {
                 self.about_open = false;
                 self.info_open = false;
                 self.event_detail = None;
+                self.env_view = None;
             }
             Message::SetAutoDpi(on) => {
                 self.settings.auto_dpi = on;

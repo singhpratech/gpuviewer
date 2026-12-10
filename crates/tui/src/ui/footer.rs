@@ -90,7 +90,7 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
             // database would assert a flag the user never passed.
             let hint = match app.replay_hint {
                 Some(ReplayBlock::NoPersistence) => {
-                    " · replay needs persistence (--no-persist is set)"
+                    " · no recording to replay (this session records nothing)"
                 }
                 Some(ReplayBlock::Unreadable) => " · replay unavailable (history db unreadable)",
                 None => "",
@@ -159,7 +159,12 @@ pub(crate) fn span_note(w: &crate::app::TimelineWindow) -> String {
 pub(super) fn signal_prompt(c: &crate::app::SignalConfirm) -> String {
     use gpuviewer_core::proc_signal::{confirm_choices, more_choices, more_signals};
     let who = match c.targets.as_slice() {
-        [one] if !c.marked => format!("end {} (pid {})?", one.name, one.key.pid),
+        // "end" only while the keys on offer all end the process: once `m` opens the
+        // more-signals set (SIGSTOP/SIGCONT/SIGUSR1 end nothing) the question is "signal".
+        [one] if !c.marked => {
+            let verb = if c.more { "signal" } else { "end" };
+            format!("{verb} {} (pid {})?", one.name, one.key.pid)
+        }
         ts => {
             let names: Vec<String> = ts
                 .iter()
@@ -227,7 +232,33 @@ pub(super) fn context_hint(app: &App) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::with_hints;
+    use super::{signal_prompt, with_hints};
+    use crate::app::SignalConfirm;
+    use crate::proc_view::{Mark, ProcKey};
+
+    /// Cycle-3 grading: SIGSTOP, SIGCONT and SIGUSR1 do not END a process, so once `m`
+    /// opens the more-signals set the prompt asks "signal …?", never "end …?".
+    #[test]
+    fn more_signals_prompt_says_signal_not_end() {
+        let mut c = SignalConfirm {
+            targets: vec![Mark {
+                key: ProcKey {
+                    dev: 0,
+                    pid: 783_815,
+                    gone_ms: None,
+                },
+                name: "glxgears".into(),
+                start_ms: None,
+            }],
+            marked: false,
+            more: false,
+        };
+        assert!(signal_prompt(&c).contains("end glxgears (pid 783815)?"));
+        c.more = true;
+        let p = signal_prompt(&c);
+        assert!(p.contains("signal glxgears (pid 783815)?"), "{p}");
+        assert!(!p.contains("end glxgears"), "{p}");
+    }
 
     /// A hint that does not fit is dropped whole — never cut mid-word ("Tab → st").
     #[test]

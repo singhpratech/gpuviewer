@@ -27,13 +27,15 @@ pub enum ProcCol {
     Cpu,
     Enc,
     Dec,
+    /// Memory-bandwidth share (NVML per-process memUtil — nvitop's %GMBW).
+    MemBw,
     Host,
     Runtime,
 }
 
 impl ProcCol {
     /// Default order = the 0.2 table's display order.
-    pub const ALL: [ProcCol; 13] = [
+    pub const ALL: [ProcCol; 14] = [
         ProcCol::Pid,
         ProcCol::Gpu,
         ProcCol::Name,
@@ -45,6 +47,7 @@ impl ProcCol {
         ProcCol::Cpu,
         ProcCol::Enc,
         ProcCol::Dec,
+        ProcCol::MemBw,
         ProcCol::Host,
         ProcCol::Runtime,
     ];
@@ -63,6 +66,7 @@ impl ProcCol {
             ProcCol::Cpu => "cpu",
             ProcCol::Enc => "enc",
             ProcCol::Dec => "dec",
+            ProcCol::MemBw => "mem_bw",
             ProcCol::Host => "host_mem",
             ProcCol::Runtime => "runtime",
         }
@@ -86,6 +90,7 @@ impl ProcCol {
             ProcCol::Cpu => "CPU, % of one core",
             ProcCol::Enc => "video encoder (live, when reported)",
             ProcCol::Dec => "video decoder (live, when reported)",
+            ProcCol::MemBw => "memory-bandwidth share (live, when reported)",
             ProcCol::Host => "host RAM (live, when reported)",
             ProcCol::Runtime => "time since start (live only)",
         }

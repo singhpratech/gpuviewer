@@ -641,10 +641,12 @@ pub struct ProcessSample {
     /// Video DECODER share, percent — same source and caveats as `enc_pct`.
     #[serde(default)]
     pub dec_pct: Option<f32>,
-    /// This process's share of the memory controller, percent (NVML per-process
-    /// utilization samples' `memUtil`, Linux) — the per-process half of the device's
-    /// `mem_bw_util_pct`. Same weak semantics under concurrency as `util_pct`. `None`
-    /// where no source attributes it (every backend but NVIDIA on Linux). (0.3.2.)
+    /// This process's share of the GPU's MEMORY BANDWIDTH (the memory controller's busy
+    /// time), percent — NVML's per-process utilization samples' `memUtil` (Linux),
+    /// nvitop's %GMBW: the per-process half of the device's `mem_bw_util_pct`. Same
+    /// weak-under-concurrency caveats as `util_pct`; not memory USED (that is
+    /// `mem_bytes`). `None` where no source attributes it (every backend but NVIDIA on
+    /// Linux). `serde(default)` for older streams. (0.3.2.)
     #[serde(default)]
     pub mem_bw_util_pct: Option<f32>,
     /// GPU buffers this process has resident in SYSTEM RAM, bytes — Intel fdinfo

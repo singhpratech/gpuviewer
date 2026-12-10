@@ -14,7 +14,8 @@ pub(super) struct Args {
     /// Opt-in NVML PCIe throughput (`--pcie-throughput` / `pcie_throughput = true`):
     /// each read blocks ~20 ms per direction per NVIDIA GPU, so it is off by default.
     pub(super) pcie_throughput: bool,
-    /// Persistence on (default); `--no-persist` turns it off (and with it, replay/report).
+    /// Persistence on (default); `--no-persist` turns recording off — replay still reads
+    /// history already on disk, read-only.
     pub(super) persist: bool,
     /// Override history database path (else the per-OS default).
     pub(super) db: Option<PathBuf>,
@@ -156,7 +157,7 @@ pub(super) fn help_text() -> String {
                       slower so polling does not keep them awake)\n  \
       --pcie-throughput  sample NVIDIA PCIe TX/RX throughput (off by default: NVML blocks\n                  \
                       ~20 ms per direction per GPU per tick to measure it)\n  \
-      --no-persist    do not record history (the replay view and `report` need the recording)\n  \
+      --no-persist    do not record history (replay still reads what is already recorded)\n  \
       --db <path>     history database path (default: {DB_DEFAULT_HELP}).\n                  \
                       A database is stamped real or mock on first recording; recording the\n                  \
                       other kind into it is refused so simulations never pollute real history.\n                  \

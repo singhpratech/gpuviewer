@@ -143,13 +143,23 @@ impl SqliteStore {
     /// mode their name encodes, so routing through [`Self::open_recording`] also
     /// retro-stamps pre-marker default databases correctly.
     pub fn open_default(mock: bool) -> Result<(Self, bool), StoreError> {
-        let dir = default_data_dir()?;
-        let (file, source) = if mock {
-            ("history-mock.db", DataSource::Mock)
+        let source = if mock {
+            DataSource::Mock
         } else {
-            ("history.db", DataSource::Real)
+            DataSource::Real
         };
-        Self::open_recording(dir.join(file), source)
+        Self::open_recording(Self::default_path(mock)?, source)
+    }
+
+    /// The default recording file for the flavor: `history.db`, or `history-mock.db` for
+    /// simulated sessions, in [`default_data_dir`]. Resolves only — opens nothing.
+    pub fn default_path(mock: bool) -> Result<PathBuf, StoreError> {
+        let file = if mock {
+            "history-mock.db"
+        } else {
+            "history.db"
+        };
+        Ok(default_data_dir()?.join(file))
     }
 
     /// A second, read-only connection to an existing database. WAL mode lets this reader run

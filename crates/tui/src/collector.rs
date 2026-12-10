@@ -1,7 +1,7 @@
 //! Collection engine shared by the TUI thread and `--json` mode.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,9 @@ pub use sink::*;
 
 mod narrate;
 pub use narrate::*;
+
+mod recording;
+pub use recording::*;
 
 /// One collection tick's output for one device.
 #[derive(Serialize)]
@@ -55,27 +58,6 @@ pub struct Frame {
     /// the host reading observed nothing at all ([`observed_host`]) — an object of nulls
     /// is not emitted as if it were a reading.
     pub host: Option<HostSample>,
-}
-
-/// The holder label of whoever holds the recording lock on `db` (its note, else plain
-/// "gpuviewer" — a holder that predates the note is still some gpuviewer).
-pub fn recorder_label(db: &Path) -> String {
-    gpuviewer_history::store::lock_holder(db).unwrap_or_else(|| "gpuviewer".into())
-}
-
-/// The clean tray handoff, said out loud: when the lock on `db` belongs to
-/// gpuviewer-tray's recorder, this session does not compete for it — it runs live-only
-/// and replays the tray's recording. `None` when the holder is anyone else.
-pub fn tray_handoff_note(db: &Path) -> Option<String> {
-    (gpuviewer_history::store::lock_holder(db).as_deref()
-        == Some(gpuviewer_history::store::TRAY_RECORDER))
-    .then(|| {
-        format!(
-            "recording is handled by gpuviewer-tray (it holds {}) — this session runs \
-             live-only and its replay reads the tray's recording",
-            db.display()
-        )
-    })
 }
 
 /// A host reading as the frame carries it: stamped with the frame's timestamp (one
@@ -209,6 +191,11 @@ pub struct EngineConfig {
     /// fresh, healthy file and would report no reset — silently starting history over.
     /// Set, it narrates the `history_reset` fact exactly as an engine-side reset does.
     pub preflight_reset: bool,
+    /// A session that does not record (`--no-persist`) still replays history already on
+    /// disk: `db_path` (else the default file for its flavor), read-only and lock-free,
+    /// when it exists and holds this session's kind of data ([`existing_history`]).
+    /// Off by default — only the interactive TUI has a replay to offer.
+    pub replay_existing: bool,
 }
 
 impl Default for EngineConfig {
@@ -221,6 +208,7 @@ impl Default for EngineConfig {
             on_event: None,
             replay_db_path: None,
             preflight_reset: false,
+            replay_existing: false,
         }
     }
 }
@@ -491,6 +479,11 @@ impl Engine {
                 recorded_by = Some(recorder_label(p));
             }
             db_path = config.replay_db_path;
+        }
+        // --no-persist records nothing, but history already on disk is still history:
+        // replay and the timeline read it read-only and lock-free, as a lock loser does.
+        if db_path.is_none() && !config.persist && config.replay_existing {
+            db_path = existing_history(config.db_path.as_deref(), mock_in_use);
         }
 
         let sink = config.on_event.map(EventSink::new);

@@ -785,12 +785,12 @@ pub const PROC_COLUMNS: [(&str, &str); 11] = [
     ("cpu", "cpu_pct"),
     ("enc", "enc_pct"),
     ("dec", "dec_pct"),
+    ("mem bw", "mem_bw_util_pct"),
     ("user", "user"),
     ("start time", "start_ms"),
     ("cmdline", "cmdline"),
     ("host mem", "host_mem_bytes"),
     ("gpu mem (system RAM)", "gpu_sysmem_bytes"),
-    ("mem busy", "mem_bw_util_pct"),
 ];
 
 /// Whether `p` carries the per-process column `field`.

@@ -1,6 +1,7 @@
-//! The two keyboard detail dialogs the TUI has too: `i` — the selected GPU's static
-//! facts, each absent one with its reason — and `e` — the selected event in full: kind,
-//! FACT or LIKELY, and the raw evidence the narration was built from.
+//! The keyboard detail dialogs the TUI has too: `i` — the selected GPU's static facts,
+//! each absent one with its reason — `e` — the selected event in full: kind, FACT or
+//! LIKELY, and the raw evidence the narration was built from — and, on a process
+//! record, `e` — that process's environment (the TUI detail popup's `e`).
 
 use gpuviewer_core::{Confidence, Event};
 use iced::widget::{column, container, row, scrollable};
@@ -173,4 +174,29 @@ pub fn info_box(app: &App) -> El<'_> {
 pub fn event_box<'a>(app: &'a App, e: &Event) -> El<'a> {
     let (title, rows) = event_rows(app, e);
     dialog(app, title, rows, "Esc or e closes this")
+}
+
+/// The process record's `e` dialog: the environment it STARTED with (a later `setenv`
+/// inside it is invisible), secrets redacted — or why it cannot be shown.
+pub fn env_box<'a>(app: &'a App, title: &'a str, lines: &'a Result<Vec<String>, String>) -> El<'a> {
+    let pal = app.pal();
+    let mut body = column![semi(title, 16.0, pal.text)].spacing(6);
+    match lines {
+        Ok(v) => {
+            body = body.push(t(
+                "As the process started (later changes inside it are not visible) · \
+                 secret-looking values shown as ***",
+                12.0,
+                pal.muted,
+            ));
+            for l in v {
+                body = body.push(mono(l.clone(), 12.0, pal.text));
+            }
+        }
+        Err(why) => body = body.push(t(why.clone(), 13.0, pal.text)),
+    }
+    body = body.push(t("Esc or e closes this", 12.0, pal.muted));
+    container(scrollable(body).height(Length::Shrink))
+        .max_width(760.0)
+        .into()
 }

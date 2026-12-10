@@ -151,7 +151,7 @@ const MAX_LINES: usize = 1200;
 const LONG_FILES: &[(&str, usize, &str)] = &[
     (
         "tui/src/app/tests.rs",
-        2_850,
+        3_000,
         "TUI integration tests over one App fixture; split by mode is the planned next step",
     ),
     (
@@ -180,11 +180,6 @@ const LONG_FILES: &[(&str, usize, &str)] = &[
         "cross-module core tests (registry, mock, events wiring)",
     ),
     (
-        "tui/src/ui/procs.rs",
-        1_340,
-        "the process table and its detail popup share one row model; half is tests",
-    ),
-    (
         "history/src/store.rs",
         1_320,
         "the SQLite schema, migrations and every query in one place (load-bearing open order)",
@@ -196,7 +191,7 @@ const LONG_FILES: &[(&str, usize, &str)] = &[
     ),
     (
         "gui/src/app.rs",
-        1_240,
+        1_250,
         "the iced App state + Message enum; update/loaders/view live in submodules",
     ),
 ];

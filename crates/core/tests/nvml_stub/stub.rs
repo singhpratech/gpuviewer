@@ -531,7 +531,8 @@ pub struct ProcessUtilizationSample {
     pub dec_util: c_uint,
 }
 
-/// geforce only: one sample for `STUB_PID` — SM 55%, memory controller 23%, enc/dec 0.
+/// geforce only: one sample for `STUB_PID` — SM 55%, memory controller 23%, encoder 4%,
+/// decoder 2%: four distinct values, so a field read from the wrong slot shows.
 ///
 /// # Safety
 /// `count` must be a valid pointer or null; `samples` null or room for `*count`.
@@ -556,8 +557,8 @@ pub unsafe extern "C" fn nvmlDeviceGetProcessUtilization(
             timestamp: 1_000,
             sm_util: 55,
             mem_util: 23,
-            enc_util: 0,
-            dec_util: 0,
+            enc_util: 4,
+            dec_util: 2,
         };
         *count = 1;
     }

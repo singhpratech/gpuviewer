@@ -16,8 +16,9 @@ pub const K_ENTRY: (&str, &str) = (
     "end the selected process (y or K = TerminateProcess; Windows has no graceful stop)",
 );
 
-/// The TUI keys the window app does not bind, each with the reason — the parity test
-/// checks every TUI process/navigation key is either bound here or listed with one.
+/// The TUI keys the window app does not bind, each with the reason. The parity test
+/// derives every TUI key from the TUI's own key map (`gpuviewer_ipc::tui_keys`) and
+/// checks each is bound in [`SHORTCUTS`] or named here.
 pub const TUI_ONLY: &[(&str, &str)] = &[
     (
         "T",
@@ -28,12 +29,24 @@ pub const TUI_ONLY: &[(&str, &str)] = &[
         "multi-select for one K: the GUI acts on one process at a time",
     ),
     (
+        "K then m",
+        "more signals: the GUI offers them on a process's right-click menu",
+    ),
+    (
         "c · v",
         "chart style / panel set: the GUI's chart chips choose the series",
     ),
     (
-        "[ ] (zoom)",
-        "the GUI's [ ] switch GPU; +/− and the wheel zoom the chart",
+        "F2 · C",
+        "column setup: the GUI's process table has fixed columns that fit its width",
+    ),
+    (
+        "z",
+        "full-width table: the GUI table keeps every column, stacking over the events when narrow",
+    ),
+    (
+        "Ctrl-C",
+        "quit from anywhere: in the GUI, q or the window's close button",
     ),
 ];
 
@@ -46,20 +59,39 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ),
     (
         "← →  ·  a d",
-        "previous / next GPU (Live) · step 10 s (Replay)",
+        "previous / next GPU (Live) · step 10 s (Replay) · move the cursor (Timeline)",
+    ),
+    (
+        "PgUp PgDn  ·  A D",
+        "step 5 min (Replay) · move the cursor ten steps (Timeline)",
+    ),
+    (
+        "Home End  ·  g G",
+        "oldest / newest recorded (Replay) · window edges (Timeline)",
     ),
     (
         "Shift+← →",
         "pan the chart earlier / later (also the timeline)",
     ),
-    ("Tab", "focus processes ↔ events"),
+    ("Tab  ·  ⇧Tab", "focus processes ↔ events"),
     ("↑ ↓", "select in the focused pane"),
     (
         "j k  ·  w s",
         "select a process · select an event (any focus)",
     ),
-    ("Enter", "open the process record / rewind to the event"),
+    (
+        "Enter",
+        "open the process record / rewind to the event · replay at the cursor (Timeline)",
+    ),
     ("Space", "open the selected process's record"),
+    (
+        "Enter (record)",
+        "rewind to when the process was first seen",
+    ),
+    (
+        "e (record)",
+        "the process's environment (yours, running; secrets shown as ***)",
+    ),
     ("/", "filter the processes (Esc clears)"),
     ("S  ·  R", "sort by the next column · reverse the order"),
     ("x  ·  u", "exited processes · every GPU's processes (Live)"),
@@ -71,7 +103,10 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
         "+ −  ·  Ctrl+0",
         "zoom the chart · reset (also: wheel, drag, double-click)",
     ),
-    ("t · r · o", "timeline · replay · all-GPUs overview"),
+    (
+        "t · r · o",
+        "timeline · replay (r again: back to live) · all-GPUs overview",
+    ),
     ("Ctrl+1 · 2 · 3 · 4", "Live · Timeline · Replay · Report"),
     ("Ctrl+,  (Cmd+, on macOS)", "Settings"),
     ("Esc", "close / back / clear the filter"),

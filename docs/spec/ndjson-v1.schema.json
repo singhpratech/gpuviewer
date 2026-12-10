@@ -662,7 +662,8 @@
         "ppid",
         "host_mem_bytes",
         "enc_pct",
-        "dec_pct"
+        "dec_pct",
+        "mem_bw_util_pct"
       ],
       "properties": {
         "pid": {
@@ -769,7 +770,7 @@
           ],
           "minimum": 0,
           "maximum": 100,
-          "description": "This process's share of the memory controller's busy time, percent (NVML per-process memUtil, Linux only). Same weak semantics under concurrency as util_pct. Additive (0.3.2)."
+          "description": "This process's share of the GPU's memory bandwidth (memory-controller busy time), percent: NVML per-process memUtil (Linux), nvitop's %GMBW. Not memory used. Same weak semantics under concurrency as util_pct. Additive (0.3.2)."
         },
         "gpu_sysmem_bytes": {
           "type": [

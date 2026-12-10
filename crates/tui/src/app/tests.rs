@@ -754,9 +754,15 @@ fn replay_without_store_shows_footer_hint() {
     assert_eq!(app.replay_hint, Some(ReplayBlock::NoPersistence));
     let screen = draw(&app);
     assert!(
-        screen.contains("replay needs persistence"),
+        screen.contains("no recording to replay (this session records nothing)"),
         "footer must explain the dead key:\n{screen}"
     );
+    // Cycle-3 grading: the empty story feed promised "(r replays the recording)" with
+    // nothing to replay. It promises it only where a recording exists.
+    assert!(!screen.contains("r replays the recording"), "{screen}");
+    let (app, path) = seeded_app();
+    assert!(draw(&app).contains("r replays the recording"));
+    cleanup(&path);
 }
 
 /// 't' opens the timeline overview at the 6h rung with the window ending at "now"
@@ -1489,7 +1495,7 @@ fn mouse_clicks_tabs_and_scrolls_panes() {
     app.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 33));
     assert_eq!(app.story_selected, Some(0));
 
-    // Process pane (right 38%): the hook is a no-op today; it must not disturb state.
+    // Process pane (the right-hand column): the hook is a no-op today; it must not disturb state.
     app.handle_mouse(mouse(MouseEventKind::ScrollDown, 190, 10));
     assert_eq!(app.story_selected, Some(0));
     assert_eq!(app.mode, Mode::Replay);
@@ -2212,6 +2218,62 @@ fn filter_input_consumes_keys_and_esc_clears_before_quitting() {
     assert!(!app.procs.filter_editing && app.procs.filter.is_empty());
 }
 
+/// Cycle-3 grading: filtering down to one row selected nothing (`K` then answered
+/// "select a process first"), and re-opening `/` APPENDED to the old needle ("glx" +
+/// "Xorg" = "glxXorg"). Enter now selects the first match when the selection is not
+/// among the matches, and a re-opened needle is selected: typing replaces it,
+/// Backspace clears it, → keeps it.
+#[test]
+fn filter_selects_its_first_match_and_reopening_replaces_the_needle() {
+    let mut app = App::new(test_collector(None));
+    set_procs(
+        &app,
+        0,
+        vec![
+            gpu_proc(10, "Xorg", 4, 5.0),
+            gpu_proc(20, "glxgears", 1, 9.0),
+        ],
+    );
+    // Select Xorg, then filter it away: the selection moves to the only match.
+    app.handle_key(KeyCode::Char('j'));
+    assert_eq!(selected_pid(&app), Some(10));
+    app.handle_key(KeyCode::Char('/'));
+    for c in "glx".chars() {
+        app.handle_key(KeyCode::Char(c));
+    }
+    app.handle_key(KeyCode::Enter);
+    assert_eq!(selected_pid(&app), Some(20), "the one match is selected");
+    // Re-open: the old needle shows as selected, and typing replaces it.
+    app.handle_key(KeyCode::Char('/'));
+    let screen = draw_sized(&app, 200, 40);
+    assert!(screen.contains("/[glx]▏ typing replaces"), "{screen}");
+    for c in "Xorg".chars() {
+        app.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(app.procs.filter, "Xorg", "never \"glxXorg\"");
+    app.handle_key(KeyCode::Enter);
+    assert_eq!(selected_pid(&app), Some(10));
+    // A selection already among the matches is kept.
+    app.handle_key(KeyCode::Char('/'));
+    app.handle_key(KeyCode::Backspace);
+    assert_eq!(
+        app.procs.filter, "",
+        "Backspace on the selected needle clears it"
+    );
+    app.handle_key(KeyCode::Enter);
+    assert_eq!(selected_pid(&app), Some(10));
+    // → keeps the old needle and appends.
+    app.handle_key(KeyCode::Char('/'));
+    app.handle_key(KeyCode::Char('g'));
+    app.handle_key(KeyCode::Enter);
+    app.handle_key(KeyCode::Char('/'));
+    app.handle_key(KeyCode::Right);
+    app.handle_key(KeyCode::Char('l'));
+    assert_eq!(app.procs.filter, "gl");
+    app.handle_key(KeyCode::Enter);
+    assert_eq!(selected_pid(&app), Some(20));
+}
+
 /// More processes than rows: the pane says "+N more", and scrolling with j keeps
 /// the selection visible.
 #[test]
@@ -2281,6 +2343,84 @@ fn narrow_pane_drops_columns() {
         !narrow.contains("runtime") && !narrow.contains("user"),
         "{narrow}"
     );
+}
+
+/// Cycle-3 grading (rows 1 and 7): the process pane was a fixed 38%, so at 200 columns
+/// user, type and dec (all on by default) vanished — enc showed without dec — and at
+/// 120 columns the table was pid/name/mem/util/cpu, with no word about the rest.
+/// Now: 200 columns show every default column; a narrower pane counts what it dropped
+/// in the title and names the key; `z` gives the table the charts' width too (also
+/// where the compact layout would hide it), and clicks land on the rows drawn there.
+#[test]
+fn process_table_shows_or_counts_every_enabled_column_and_z_widens_it() {
+    use super::{MouseButton, MouseEventKind};
+    let mut app = App::new(test_collector(None));
+    let mut p = gpu_proc(4242, "trainer", 4, 50.0);
+    p.user = Some("papapratlinux".into());
+    p.enc_pct = Some(3.0);
+    p.dec_pct = Some(1.0);
+    p.host_mem_bytes = Some(2 << 30);
+    p.start_ms = Some(gpuviewer_core::now_ms() - 60_000);
+    set_procs(&app, 0, vec![p]);
+    let header = |screen: &str| -> String {
+        screen
+            .lines()
+            .find(|l| l.contains("pid") && l.contains("name"))
+            .unwrap_or_else(|| panic!("no header:\n{screen}"))
+            .to_string()
+    };
+    let wide = draw_sized(&app, 200, 55);
+    let h = header(&wide);
+    for col in [
+        "user", "type", "mem", "util", "cpu", "enc", "dec", "host mem", "runtime",
+    ] {
+        assert!(h.contains(col), "{col} missing at 200 cols: {h}");
+    }
+    assert!(
+        wide.contains("papapratlinux"),
+        "the user is not cut:\n{wide}"
+    );
+    assert!(!wide.contains("hidden (z"), "{wide}");
+
+    let mid = draw_sized(&app, 120, 40);
+    let h = header(&mid);
+    assert_eq!(
+        h.contains("enc"),
+        h.contains("dec"),
+        "enc and dec join together: {h}"
+    );
+    assert!(mid.contains("cols hidden (z widens)"), "{mid}");
+
+    // z: the table takes the full width; every column shows and the title says so.
+    app.handle_key(KeyCode::Char('z'));
+    let full = draw_sized(&app, 120, 40);
+    let h = header(&full);
+    for col in ["user", "type", "enc", "dec", "host mem", "runtime"] {
+        assert!(h.contains(col), "{col} missing after z: {h}");
+    }
+    assert!(full.contains("full width (z)"), "{full}");
+    // The pointer agrees with the maximized layout: a click left of the old split
+    // (where the charts were) lands on the row.
+    let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+    app.last_area = area;
+    let row_y = full
+        .lines()
+        .position(|l| l.contains("4242"))
+        .expect("row drawn") as u16;
+    app.procs.selected = None;
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, row_y));
+    assert_eq!(selected_pid(&app), Some(4242));
+
+    // Where the compact layout hides the pane, z still shows it.
+    let tiny = draw_sized(&app, 60, 16);
+    assert!(
+        tiny.contains("trainer") && !tiny.contains("processes hidden"),
+        "{tiny}"
+    );
+    app.handle_key(KeyCode::Char('z'));
+    let tiny = draw_sized(&app, 60, 16);
+    assert!(tiny.contains("processes hidden at this size"), "{tiny}");
+    assert!(tiny.contains("z shows them (or ≥80 cols)"), "{tiny}");
 }
 
 /// u lists every GPU's processes with a GPU column.
@@ -2526,6 +2666,38 @@ fn s_skips_sort_columns_the_pane_does_not_show() {
     app.procs.sort = ProcSort::Gpu;
     let screen = draw_sized(&app, w, h);
     assert!(screen.contains("gpu↑ (column off-screen · S)"), "{screen}");
+}
+
+/// Cycle-3 grading (row 1): nvitop's %GMBW. The per-process memory-bandwidth share
+/// shows as its own column (only when a source reports it) and in the detail popup,
+/// worded as bandwidth — never as memory used.
+#[test]
+fn memory_bandwidth_share_is_a_column_and_a_popup_line() {
+    let mut app = App::new(test_collector(None));
+    let mut p = gpu_proc(77, "trainer", 4, 61.0);
+    p.mem_bw_util_pct = Some(37.0);
+    set_procs(&app, 0, vec![p]);
+    app.handle_key(KeyCode::Char('z'));
+    let screen = draw_sized(&app, 160, 40);
+    let header = screen
+        .lines()
+        .find(|l| l.contains("pid") && l.contains("name"))
+        .expect("the table header");
+    assert!(header.contains("mem bw"), "{header}");
+    let row = screen.lines().find(|l| l.contains("trainer")).unwrap();
+    assert!(row.contains("37%"), "{row}");
+    app.handle_key(KeyCode::Char('j'));
+    app.handle_key(KeyCode::Char(' '));
+    let popup = draw_sized(&app, 160, 50);
+    assert!(
+        popup.contains("now 37% of the memory bandwidth (not memory used)"),
+        "{popup}"
+    );
+    // A source that never reports it grows no column of dashes.
+    app.handle_key(KeyCode::Esc);
+    set_procs(&app, 0, vec![gpu_proc(78, "other", 1, 5.0)]);
+    let screen = draw_sized(&app, 160, 40);
+    assert!(!screen.contains("mem bw"), "{screen}");
 }
 
 /// Feed the ledger one frame of `procs` on device 0 (what the collector does).

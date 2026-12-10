@@ -64,7 +64,8 @@ cargo build --release --workspace           # all three binaries (what every rel
 ```
 
 Flags: `--json`, `--once`, `--mock`, `--interval <ms>` (default 1000, clamped to min 100 with
-a stderr warning), `--db <path>`, `--no-persist` (disable recording — replay and `report` need
+a stderr warning), `--db <path>`, `--no-persist` (disable recording; the TUI still replays an existing default/`--db` file
+read-only when its data-source stamp matches — `EngineConfig::replay_existing`; `report` needs
 it), `--no-backoff` (disable the adaptive idle cadence), `--pcie-throughput` (opt-in NVML
 PCIe TX/RX: each read blocks ~20 ms per direction per GPU per tick, so it is off by default;
 `gpuviewer_core::set_pcie_throughput`), `--on-event 'CMD'` (per event, with
@@ -381,7 +382,8 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   with ‹N/N› markers; `tab_at` hit-tests the SAME plan), `charts` (panel sets, live zoom +
   rollup backfill, throttle strip, `GAP_BRIDGE_S`), `gauges`, `procs` (table + detail popup),
   `story`, `timeline`, `footer`, `overview` ('o' cards + `why_badge`), `info` ('i' panel),
-  `help` ('?' overlay; `SECTIONS` must list exactly the bound keys — pinned by a test).
+  `help` ('?' overlay; renders `gpuviewer_ipc::tui_keys::SECTIONS`, which must list exactly
+  the bound keys — pinned by a test; the GUI's parity test derives the TUI keys from it).
   A TUI that loses the recording lock still replays the holder's db read-only
   (`EngineConfig::replay_db_path`) — that is how a TUI opened beside the tray replays.
 
@@ -440,7 +442,8 @@ timeline · `c` chart style · `v` chart panel set (the shown ones) · `F2`/`C` 
 filter · `?` help. Processes (live+replay, never timeline): `S` sort (skips columns the
 width hides) · `/` filter input · `Space` detail popup (Enter = replay at first sighting,
 `e` = its environment: live, own uid, redacted via `core::proc_env`) · `x` exited section ·
-`u` all GPUs · `m` mark (live; one `K` signals every mark) · `K` confirm (`m` there = more
+`u` all GPUs · `z` table full width (charts' column too; an enabled column the width drops
+is counted in the title) · `m` mark (live; one `K` signals every mark) · `K` confirm (`m` there = more
 signals: HUP/USR1/USR2/STOP/CONT); `gpuviewer about` prints the credits (also the end of
 `?`);
 Esc with an active filter clears it before quitting/leaving replay. Replay: ←→ scrub, adds

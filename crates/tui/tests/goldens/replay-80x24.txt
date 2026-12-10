@@ -1,6 +1,6 @@
 # style-digest: 40fb86c38eff4e0b
   0  GeForce RTX 409…  │  1  Radeon RX 7900 …  │  2  Intel Arc A770 …
-┌ util 94% REPLAY ────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ ──────────┐
+┌ util 94% REPLAY ────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ · +3 cols ┐
 │100│⠈⠉⠉⠙⡆⢸⠉⠉⠉⠙⡆⣸⠉⠉⠉⠉⢳ ⡏⠉⠉⠉⢳                   ││pid     name         mem      │
 │50 │    ⣿⠉    ⣇⡇    ⢸⡏⠁   ⢸⣀                  ││4521    python train 19.6 GiB │
 │   └──────────────────────────────────────────││1203    Xorg         420 MiB  │

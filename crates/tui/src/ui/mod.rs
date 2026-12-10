@@ -9,8 +9,9 @@
 //! step/wave segment builders), `gauges` (power · temp · fan/clock row), `procs` (process
 //! tables), `story` (event feeds), `timeline` (the overview mode), `footer` (key hints and
 //! banners), `overview` (the 'o' multi-GPU screen and the inline "why" badge), `info`
-//! (the 'i' device info panel), `help` (the `?` overlay). Shared formatting helpers live
-//! here, plus the screen-size policy (too-small notice, compact layout), mouse
+//! (the 'i' device info panel), `help` (the `?` overlay), `layout` (the screen-size
+//! policy: too-small floor, full/compact layouts, the process pane's width, the `z` and
+//! `i` splits). Shared formatting helpers live here, plus the too-small notice, mouse
 //! hit-testing, and the no-color pass.
 
 mod charts;
@@ -18,6 +19,7 @@ mod footer;
 mod gauges;
 pub(crate) mod help;
 mod info;
+mod layout;
 mod overview;
 mod procs;
 mod setup;
@@ -29,7 +31,7 @@ use chrono::{Local, TimeZone};
 use gpuviewer_core::{Severity, Vendor};
 use gpuviewer_history::Tier;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph};
@@ -39,6 +41,7 @@ use crate::app::{App, Focus};
 use crate::collector::Shared;
 use charts::{render_charts, render_charts_replay};
 use footer::render_footer;
+pub(crate) use layout::*;
 pub(crate) use procs::shown_proc_sorts;
 use procs::{render_processes, render_processes_replay};
 use story::{render_story, render_story_replay};
@@ -79,91 +82,6 @@ fn vendor_color(v: Vendor) -> Color {
         Vendor::Intel => Color::Blue,
         Vendor::Apple => Color::White,
         Vendor::Unknown => Color::Gray,
-    }
-}
-
-/// Below this size nothing renders but a "terminal too small" notice. 60 columns is the
-/// narrowest the gauge row (three gauges of ~20 cells: "power 312/450 W") and the
-/// footer's essential keys stay legible; 16 rows is tabs + footer + a 4-row story pane +
-/// the 10 rows the chart column needs to plot anything at all (two bordered charts with
-/// at least one data row each, plus the 3-row gauge strip). Below that the panes
-/// collapse into bare borders that would read as "no data", which is a lie.
-pub const MIN_W: u16 = 60;
-pub const MIN_H: u16 = 16;
-/// At or above this size the full dashboard layout applies; between [`MIN_W`]×[`MIN_H`]
-/// and this, the compact layout (shorter story pane; side-by-side processes from 80
-/// columns, stacked or hidden-with-a-note below that).
-pub const FULL_W: u16 = 100;
-pub const FULL_H: u16 = 30;
-/// Narrowest width that keeps the process pane beside the charts in the compact layout.
-const SIDE_BY_SIDE_W: u16 = 80;
-/// Main-area height from which a narrow terminal stacks the process pane under the charts
-/// instead of hiding it.
-const STACK_MIN_H: u16 = 20;
-
-/// Where the dashboard's panes go at a given frame size. `procs` is `None` when the
-/// terminal is too narrow and short for a process pane; `note` is then the one-row strip
-/// that says so (a hidden list must never pass for an empty one).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DashLayout {
-    pub tabs: Rect,
-    pub charts: Rect,
-    pub procs: Option<Rect>,
-    pub note: Option<Rect>,
-    pub story: Rect,
-    pub footer: Rect,
-}
-
-pub(crate) fn dashboard_layout(area: Rect) -> DashLayout {
-    if area.width >= FULL_W && area.height >= FULL_H {
-        // The full layout — unchanged from 0.2 so every existing size keeps its panes.
-        let [tabs, main, story, footer] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(12),
-            Constraint::Length(9),
-            Constraint::Length(1),
-        ])
-        .areas(area);
-        let [charts, procs] =
-            Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
-                .areas(main);
-        return DashLayout {
-            tabs,
-            charts,
-            procs: Some(procs),
-            note: None,
-            story,
-            footer,
-        };
-    }
-    // Compact: the story pane gives rows back first (2..7 visible events).
-    let story_h = (area.height / 4).clamp(4, 9);
-    let [tabs, main, story, footer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(10),
-        Constraint::Length(story_h),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-    let (charts, procs, note) = if area.width >= SIDE_BY_SIDE_W {
-        let [c, p] = Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)])
-            .areas(main);
-        (c, Some(p), None)
-    } else if main.height >= STACK_MIN_H {
-        let [c, p] =
-            Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(main);
-        (c, Some(p), None)
-    } else {
-        let [c, n] = Layout::vertical([Constraint::Min(9), Constraint::Length(1)]).areas(main);
-        (c, None, Some(n))
-    };
-    DashLayout {
-        tabs,
-        charts,
-        procs,
-        note,
-        story,
-        footer,
     }
 }
 
@@ -225,10 +143,11 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
         return;
     }
 
-    let lay = dashboard_layout(f.area());
+    let lay = app_layout(app, f.area());
     render_tabs(f, lay.tabs, app, shared);
-    // The 'i' panel sits beside the charts, or takes their column when it is narrow.
-    let (charts_a, info_a) = info::split_for_info(lay.charts, app.info_open);
+    // The 'i' panel sits beside the charts, or takes their column when it is narrow
+    // (beside / over the process table when `z` maximized it).
+    let (charts_a, procs_a, info_a) = pane_areas(app, f.area());
 
     // `replay_window()` is `Some` only in replay mode, so a stale cache can never shadow
     // the live panes.
@@ -236,15 +155,19 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
     if let Some(info) = shared.infos.get(app.selected) {
         match replay {
             Some(w) => {
-                render_charts_replay(f, charts_a, app, w, info);
+                if charts_a.width > 0 {
+                    render_charts_replay(f, charts_a, app, w, info);
+                }
                 young_history(f, charts_a, app, w.recorded_since);
-                if let Some(p) = lay.procs {
+                if let Some(p) = procs_a {
                     render_processes_replay(f, p, app, w, info);
                 }
             }
             None => {
-                render_charts(f, charts_a, app, shared, info);
-                if let Some(p) = lay.procs {
+                if charts_a.width > 0 {
+                    render_charts(f, charts_a, app, shared, info);
+                }
+                if let Some(p) = procs_a {
                     render_processes(f, p, app, shared, info);
                 }
             }
@@ -279,7 +202,7 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
     }
     if let Some(n) = lay.note {
         f.render_widget(
-            Line::from(" processes hidden at this size (need ≥80 cols or ≥29 rows)")
+            Line::from(" processes hidden at this size · z shows them (or ≥80 cols)")
                 .style(Style::default().fg(Color::DarkGray)),
             n,
         );
@@ -340,8 +263,9 @@ pub(crate) fn hit_test(app: &App, shared: &Shared, area: Rect, x: u16, y: u16) -
     if app.overview_active() {
         return Hit::Nothing;
     }
-    let lay = dashboard_layout(area);
-    if let (_, Some(info_a)) = info::split_for_info(lay.charts, app.info_open) {
+    let lay = app_layout(app, area);
+    let (_, procs_a, info_a) = pane_areas(app, area);
+    if let Some(info_a) = info_a {
         if inside(info_a) {
             return Hit::Info;
         }
@@ -371,7 +295,7 @@ pub(crate) fn hit_test(app: &App, shared: &Shared, area: Rect, x: u16, y: u16) -
         });
         return Hit::Story(idx);
     }
-    if let Some(p) = lay.procs.filter(|&p| inside(p)) {
+    if let Some(p) = procs_a.filter(|&p| inside(p)) {
         let rows = match app.replay_window() {
             Some(w) => app.procs.replay_rows(w, app.selected),
             None => app.procs.live_rows(shared, app.selected),
@@ -848,7 +772,27 @@ mod tests {
         use super::{dashboard_layout, Rect};
         let full = dashboard_layout(Rect::new(0, 0, 200, 40));
         assert_eq!(full.story.height, 9);
-        assert_eq!(full.charts.width, 124, "62% of 200 — unchanged from 0.2");
+        // Cycle-3 grading: 38% of 200 (76 cols) dropped user, type and dec; the pane now
+        // takes the ~100 cols its default columns need, never more than half.
+        assert_eq!(
+            full.procs.unwrap().width,
+            100,
+            "every default column at 200"
+        );
+        assert_eq!(full.charts.width, 100);
+        assert_eq!(super::full_procs_width(160), 80, "at most half");
+        assert_eq!(
+            super::full_procs_width(120),
+            58,
+            "the charts keep 62 columns"
+        );
+        assert_eq!(
+            super::full_procs_width(100),
+            38,
+            "the 0.2 share at the smallest"
+        );
+        assert_eq!(super::full_procs_width(300), 114, "never below 38%");
+        assert_eq!(super::full_procs_width(263), 100);
         assert!(full.procs.is_some() && full.note.is_none());
         assert_eq!(
             dashboard_layout(Rect::new(0, 0, 144, 32)).story.height,
