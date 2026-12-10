@@ -14,12 +14,14 @@ use ratatui::Frame;
 use super::{fmt_clock, fmt_span};
 use crate::app::{App, Focus, ReplayWindow};
 use crate::collector::Shared;
-use crate::proc_view::{live_detail, ProcDetail, ProcRow, ProcRows, ProcView};
+use crate::proc_view::{live_detail, ProcDetail, ProcRow, ProcRows, ProcSort, ProcView};
 use crate::setup::{ProcCol, ViewLayout};
 
 /// A process-table column. Declaration order is display order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Col {
+    /// The `m` mark gutter (only while something is marked).
+    Mark,
     Pid,
     Gpu,
     Name,
@@ -40,6 +42,7 @@ pub(super) enum Col {
 impl Col {
     fn header(self) -> &'static str {
         match self {
+            Col::Mark => " ",
             Col::Pid => "pid",
             Col::Gpu => "gpu",
             Col::Name => "name",
@@ -111,7 +114,7 @@ fn proc_col(c: Col) -> Option<ProcCol> {
         Col::Dec => ProcCol::Dec,
         Col::Host => ProcCol::Host,
         Col::Runtime => ProcCol::Runtime,
-        Col::Gone | Col::SeenFor | Col::Peak => return None,
+        Col::Mark | Col::Gone | Col::SeenFor | Col::Peak => return None,
     })
 }
 
@@ -124,15 +127,21 @@ fn layout_columns(avail: u16, cols: &[(Col, u16, u16)], layout: &ViewLayout) -> 
         .copied()
         .filter(|&(c, _, _)| proc_col(c).is_none_or(|p| layout.col_shown(p)))
         .collect();
-    fit_columns_ordered(avail, &shown, |c| {
-        proc_col(c).map_or(usize::MAX, |p| layout.col_pos(p))
+    fit_columns_ordered(avail, &shown, |c| match c {
+        // The mark gutter leads the row, whatever the user's order.
+        Col::Mark => 0,
+        _ => proc_col(c).map_or(usize::MAX, |p| layout.col_pos(p) + 1),
     })
 }
 
 /// Live/replay table columns in priority order. Replay has no user/runtime: the
 /// recording never stored them, and a column of guaranteed dashes is noise.
 fn table_columns(rows: &[ProcRow], all_gpus: bool, replay: bool) -> Vec<(Col, u16, u16)> {
-    let mut v = vec![(Col::Pid, 7, NAME_MIN), (Col::Mem, 9, NAME_MIN)];
+    let mut v = Vec::new();
+    if rows.iter().any(|r| r.marked) {
+        v.push((Col::Mark, 1, NAME_MIN));
+    }
+    v.extend([(Col::Pid, 7, NAME_MIN), (Col::Mem, 9, NAME_MIN)]);
     if all_gpus {
         v.push((Col::Gpu, 3, NAME_MIN));
     }
@@ -200,6 +209,7 @@ fn fmt_opt_bytes(v: Option<u64>) -> String {
 
 fn cell(c: Col, r: &ProcRow, now: u64) -> String {
     match c {
+        Col::Mark => if r.marked { "●" } else { "" }.to_string(),
         Col::Pid => r.key.pid.to_string(),
         Col::Gpu => r.key.dev.to_string(),
         Col::Name => {
@@ -305,9 +315,17 @@ fn render_table(
     f.render_widget(Table::new(body, widths).header(header).block(block), area);
 }
 
-/// " processes · mem↓ · all GPUs · /filter▏ "
-fn proc_title(v: &ProcView, mark: &str) -> String {
+/// " processes · mem↓ · all GPUs · /filter▏ " — `sort_shown` = the sorted column is on
+/// screen; when it is not (the pane shrank, or setup hid it) the title says so instead of
+/// ordering rows by an invisible value without a word.
+fn proc_title(v: &ProcView, mark: &str, sort_shown: bool) -> String {
     let mut t = format!(" {mark}processes · {}", v.sort.label(v.reverse));
+    if !sort_shown {
+        t.push_str(" (column off-screen · S)");
+    }
+    if !v.marks.is_empty() {
+        t.push_str(&format!(" · {} marked", v.marks.len()));
+    }
     if v.tree {
         t.push_str(" · tree");
     }
@@ -326,9 +344,12 @@ fn proc_title(v: &ProcView, mark: &str) -> String {
 /// The process pane's block, with the `process_hint` (WSL2 driver limitation, privilege
 /// wall) surfaced right where the user is looking for the missing rows. The hint applies
 /// in replay too: the recording only ever held what the collector could see.
-fn proc_block(info: &StaticInfo, app: &App) -> Block<'static> {
-    let mut block = super::pane_block(app, Focus::Procs)
-        .title(proc_title(&app.procs, super::focus_mark(app, Focus::Procs)));
+fn proc_block(info: &StaticInfo, app: &App, sort_shown: bool) -> Block<'static> {
+    let mut block = super::pane_block(app, Focus::Procs).title(proc_title(
+        &app.procs,
+        super::focus_mark(app, Focus::Procs),
+        sort_shown,
+    ));
     if let Some(hint) = &info.process_hint {
         block = block.title_bottom(Line::styled(
             format!(" {hint} "),
@@ -336,6 +357,54 @@ fn proc_block(info: &StaticInfo, app: &App) -> Block<'static> {
         ));
     }
     block
+}
+
+/// The column a sort key orders by (`None` = always shown: the name).
+fn sort_col(s: ProcSort) -> Option<Col> {
+    Some(match s {
+        ProcSort::Mem => Col::Mem,
+        ProcSort::Util => Col::Util,
+        ProcSort::Cpu => Col::Cpu,
+        ProcSort::HostMem => Col::Host,
+        ProcSort::Enc => Col::Enc,
+        ProcSort::Dec => Col::Dec,
+        ProcSort::Pid => Col::Pid,
+        ProcSort::User => Col::User,
+        ProcSort::Name => return None,
+        ProcSort::Runtime => Col::Runtime,
+        ProcSort::Gpu => Col::Gpu,
+    })
+}
+
+/// The live/replay table columns a pane `pane_w` wide shows for `rows` — the renderer's
+/// own width policy and setup choices.
+fn shown_cols(app: &App, rows: &ProcRows, pane_w: u16, replay: bool) -> Vec<Col> {
+    layout_columns(
+        pane_w.saturating_sub(2),
+        &table_columns(&rows.live, app.procs.all_gpus, replay),
+        &app.layout,
+    )
+    .into_iter()
+    .map(|(c, _)| c)
+    .collect()
+}
+
+/// Whether the active sort's column is on screen.
+fn sort_on_screen(app: &App, rows: &ProcRows, pane_w: u16, replay: bool) -> bool {
+    sort_col(app.procs.sort).is_none_or(|c| shown_cols(app, rows, pane_w, replay).contains(&c))
+}
+
+/// The sort keys whose column the process pane shows at the last drawn size (`S` cycles
+/// through only these). A layout with no process pane offers every key.
+pub(crate) fn shown_proc_sorts(app: &App, rows: &ProcRows, replay: bool) -> Vec<ProcSort> {
+    let Some(pane) = super::dashboard_layout(app.last_area).procs else {
+        return ProcSort::ALL.to_vec();
+    };
+    let cols = shown_cols(app, rows, pane.width, replay);
+    ProcSort::ALL
+        .into_iter()
+        .filter(|&s| sort_col(s).is_none_or(|c| cols.contains(&c)))
+        .collect()
 }
 
 pub(super) fn render_processes(
@@ -346,7 +415,8 @@ pub(super) fn render_processes(
     info: &StaticInfo,
 ) {
     let rows = app.procs.live_rows(shared, app.selected);
-    let mut block = proc_block(info, app);
+    let sort_shown = sort_on_screen(app, &rows, area.width, false);
+    let mut block = proc_block(info, app, sort_shown);
     if shared.stopped.is_some() {
         // The list is the last one collected, not the present process set — say so where
         // the user is looking, like the charts' STALE tag.
@@ -485,7 +555,8 @@ pub(super) fn render_processes_replay(
     info: &StaticInfo,
 ) {
     let rows = app.procs.replay_rows(w, app.selected);
-    let block = proc_block(info, app);
+    let sort_shown = sort_on_screen(app, &rows, area.width, true);
+    let block = proc_block(info, app, sort_shown);
     render_live_and_exited(f, area, app, block, &rows, true);
 }
 
@@ -670,15 +741,57 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
     lines.push(Line::from(vec![
         label("util"),
         Span::raw(format!(
-            "{now_word} {} · cpu {now_word} {}",
+            "{now_word} {} · cpu {now_word} {} (100% = one core)",
             fmt_opt_pct(r.util),
             fmt_opt_pct(r.cpu)
         )),
     ]));
+    // Host memory, the video engines and the parent are live-only: the recording never
+    // kept them, and a replayed row says so instead of showing a dash that reads as
+    // "unreadable".
+    let unrecorded = || "— (not recorded)".to_string();
+    let host = if d.replay {
+        unrecorded()
+    } else {
+        let peak = d.host_series.iter().flatten().max().copied();
+        format!(
+            "{now_word} {} · peak {} (CPU-side RAM, not VRAM)",
+            fmt_opt_bytes(r.host_mem),
+            fmt_opt_bytes(peak.or(r.host_mem))
+        )
+    };
+    lines.push(Line::from(vec![label("host mem"), Span::raw(host)]));
+    let video = if d.replay {
+        unrecorded()
+    } else {
+        format!(
+            "encoder {} · decoder {}",
+            fmt_opt_pct(r.enc),
+            fmt_opt_pct(r.dec)
+        )
+    };
+    lines.push(Line::from(vec![label("video"), Span::raw(video)]));
+    let parent = match r.ppid {
+        Some(p) => format!("pid {p}"),
+        None if d.replay => unrecorded(),
+        None => "— (unreadable)".into(),
+    };
+    lines.push(Line::from(vec![label("parent"), Span::raw(parent)]));
+    if !d.signals.is_empty() {
+        let sent: Vec<String> = d
+            .signals
+            .iter()
+            .map(|s| format!("{} {}", s.name, fmt_clock(s.ts_ms)))
+            .collect();
+        lines.push(Line::from(vec![
+            label("signals"),
+            Span::raw(format!("{} (sent from here)", sent.join(" · "))),
+        ]));
+    }
 
     // Sparklines: the scale is always stated — the device total when known, else the
     // process's own observed peak (named as such).
-    let spark_w = inner_w.saturating_sub(9 + 18) as usize;
+    let spark_w = inner_w.saturating_sub(9 + 26) as usize;
     if d.mem_series.is_empty() {
         lines.push(Line::from(vec![
             label("history"),
@@ -694,22 +807,53 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
         };
         let mem: Vec<Option<f64>> = d.mem_series.iter().map(|m| m.map(|v| v as f64)).collect();
         let util: Vec<Option<f64>> = d.util_series.iter().map(|u| u.map(f64::from)).collect();
-        lines.push(Line::from(vec![
-            label("VRAM"),
-            Span::styled(
-                sparkline(&mem, spark_w, max),
-                Style::default().fg(Color::Magenta),
-            ),
-            Span::styled(format!(" {scale}"), dim),
-        ]));
-        lines.push(Line::from(vec![
-            label("util"),
-            Span::styled(
-                sparkline(&util, spark_w, 100.0),
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled(" 0–100%", dim),
-        ]));
+        let spark = |name: &str, vals: &[Option<f64>], max: f64, color: Color, scale: String| {
+            Line::from(vec![
+                label(name),
+                Span::styled(sparkline(vals, spark_w, max), Style::default().fg(color)),
+                Span::styled(format!(" {scale}"), dim),
+            ])
+        };
+        lines.push(spark("VRAM", &mem, max, Color::Magenta, scale));
+        lines.push(spark("util", &util, 100.0, Color::Cyan, "0–100%".into()));
+        // CPU can exceed 100% (one core = 100%): the scale is whole cores, at least one,
+        // up to the observed peak — stated, so a short bar is never misread.
+        let cpu: Vec<Option<f64>> = d.cpu_series.iter().map(|c| c.map(f64::from)).collect();
+        match cpu_scale(&cpu) {
+            Some(top) => lines.push(spark(
+                "cpu",
+                &cpu,
+                top,
+                Color::Green,
+                format!("0–{top:.0}% (100% = one core)"),
+            )),
+            None => lines.push(Line::from(vec![
+                label("cpu"),
+                Span::styled("— (not observed)", dim),
+            ])),
+        }
+        let host: Vec<Option<f64>> = d.host_series.iter().map(|m| m.map(|v| v as f64)).collect();
+        let host_peak = d.host_series.iter().flatten().max().copied();
+        match host_peak {
+            Some(pk) if pk > 0 => lines.push(spark(
+                "host mem",
+                &host,
+                pk as f64,
+                Color::Yellow,
+                format!("0–peak {}", fmt_bytes(pk)),
+            )),
+            _ => lines.push(Line::from(vec![
+                label("host mem"),
+                Span::styled(
+                    if d.replay {
+                        "— (not recorded)"
+                    } else {
+                        "— (not observed)"
+                    },
+                    dim,
+                ),
+            ])),
+        }
         lines.push(Line::from(vec![
             label(""),
             Span::styled(format!("last {} observed", fmt_span(d.series_span_ms)), dim),
@@ -719,10 +863,73 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
     lines
 }
 
+/// The CPU sparkline's top: whole cores (100% each), at least one, covering the observed
+/// peak. `None` when no point was observed.
+pub(super) fn cpu_scale(cpu: &[Option<f64>]) -> Option<f64> {
+    let peak = cpu
+        .iter()
+        .flatten()
+        .copied()
+        .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))?;
+    Some(((peak / 100.0).ceil() * 100.0).max(100.0))
+}
+
+/// The popup's environment page (`e`): what was read — your own process only, secrets
+/// redacted, the start environment — or why nothing is shown; scrolls with ↑↓.
+fn render_env_page(f: &mut Frame, pid: u32, env: &crate::proc_view::EnvView) {
+    let full = f.area();
+    let width = popup_width(full);
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut lines = vec![Line::styled(
+        "as the process started · secret-looking values *** · read now, never recorded",
+        dim,
+    )];
+    let body = match &env.lines {
+        Ok(v) if v.is_empty() => vec![Line::raw("— (empty environment)")],
+        Ok(v) => v
+            .iter()
+            .skip(usize::from(env.scroll))
+            .map(|l| Line::raw(gpuviewer_core::printable(l).into_owned()))
+            .collect(),
+        Err(why) => vec![Line::raw(format!("— {why}"))],
+    };
+    let total = env.lines.as_ref().map_or(0, Vec::len);
+    // The page is as tall as the frame allows; what does not fit is counted.
+    let room = usize::from(full.height.saturating_sub(3)).saturating_sub(lines.len());
+    let shown = body.len().min(room);
+    let below = body.len() - shown;
+    lines.extend(body.into_iter().take(shown));
+    let mut bottom = String::from(" ↑↓ scroll · e/Esc back to detail ");
+    if below > 0 || env.scroll > 0 {
+        bottom = format!(
+            " {}–{} of {total} · ↑↓ scroll · e/Esc back ",
+            usize::from(env.scroll) + 1,
+            usize::from(env.scroll) + shown
+        );
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(format!(" pid {pid} · environment "))
+        .title_bottom(Line::styled(bottom, dim));
+    let h = (lines.len() as u16 + 2).min(full.height);
+    let area = Rect {
+        x: full.x + (full.width - width) / 2,
+        y: full.y + (full.height - h) / 2,
+        width,
+        height: h,
+    };
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 /// The process detail popup (`Space`), drawn over everything. Live popups are rebuilt
 /// from the ledger each frame; replay popups show what was queried at open.
 pub(super) fn render_proc_popup(f: &mut Frame, app: &App, shared: &Shared) {
     let Some(p) = &app.procs.popup else { return };
+    if let Some(env) = &p.env {
+        return render_env_page(f, p.key.pid, env);
+    }
     let detail = match &p.replay {
         Some(d) => Some(d.clone()),
         None => live_detail(shared, p.key),
@@ -733,7 +940,11 @@ pub(super) fn render_proc_popup(f: &mut Frame, app: &App, shared: &Shared) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .title_bottom(Line::styled(
-            " Enter replay from first seen · Esc close ",
+            if p.replay.is_some() {
+                " Enter replay from first seen · Esc close "
+            } else {
+                " Enter replay from first seen · e environment · Esc close "
+            },
             Style::default().fg(Color::DarkGray),
         ));
     let Some(d) = detail else {
@@ -799,6 +1010,7 @@ mod tests {
             enc: None,
             dec: None,
             depth: 0,
+            marked: false,
         }
     }
 
@@ -905,6 +1117,63 @@ mod tests {
             energy_text(&r),
             "device energy while it ran: ~12.5 Wh (from 10s power averages)"
         );
+    }
+
+    /// Cycle-2 grading (nvitop's process metrics screen): the popup charts CPU and host
+    /// memory beside VRAM and util, and states host memory, the video engines and the
+    /// parent — each scale named, CPU in whole cores.
+    #[test]
+    fn detail_charts_cpu_and_host_memory_with_stated_scales() {
+        let mut d = detail();
+        d.row.host_mem = Some(3 << 30);
+        d.row.enc = Some(7.0);
+        d.row.ppid = Some(4242);
+        d.row.cpu = Some(250.0);
+        d.mem_series = vec![Some(1 << 30), Some(2 << 30)];
+        d.util_series = vec![Some(10.0), Some(90.0)];
+        d.cpu_series = vec![Some(90.0), Some(250.0)];
+        d.host_series = vec![Some(1 << 30), Some(3 << 30)];
+        d.peak_mem = Some(2 << 30);
+        d.signals = vec![crate::proc_ledger::SentSignal {
+            ts_ms: 0,
+            name: "SIGSTOP",
+        }];
+        let text: String = detail_lines(&d, 100, 0)
+            .iter()
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        for want in [
+            "host mem now 3.0 GiB · peak 3.0 GiB (CPU-side RAM, not VRAM)",
+            "video    encoder 7% · decoder —",
+            "parent   pid 4242",
+            "0–300% (100% = one core)",
+            "0–peak 3.0 GiB",
+            "signals  SIGSTOP",
+        ] {
+            assert!(text.contains(want), "missing {want:?}:\n{text}");
+        }
+        let sparks = text
+            .lines()
+            .filter(|l| l.chars().any(|c| BARS.contains(&c)))
+            .count();
+        assert_eq!(sparks, 4, "VRAM, util, cpu, host mem:\n{text}");
+        assert_eq!(cpu_scale(&[Some(40.0)]), Some(100.0), "at least one core");
+        assert_eq!(cpu_scale(&[None]), None);
+
+        // Replay: the recording kept CPU (bucket means) but never host memory, the
+        // video engines or the parent — each says "not recorded", none is a dash alone.
+        let mut r = detail();
+        r.replay = true;
+        r.mem_series = vec![Some(1 << 30)];
+        r.util_series = vec![Some(5.0)];
+        r.cpu_series = vec![Some(50.0)];
+        let text: String = detail_lines(&r, 100, 0)
+            .iter()
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        // started, host mem (line + chart), video, parent.
+        assert_eq!(text.matches("— (not recorded)").count(), 5, "{text}");
+        assert!(text.contains("0–100% (100% = one core)"), "{text}");
     }
 
     #[test]

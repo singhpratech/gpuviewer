@@ -607,9 +607,49 @@ fn help_documents_the_launch_artifacts() {
         "--pcie-throughput",
         "pcie_throughput",
         "press ? for every key",
+        "gpuviewer about",
     ] {
         assert!(stdout.contains(needle), "--help must mention {needle:?}");
     }
+}
+
+/// `gpuviewer about` prints the version, author, license, links and the full credits —
+/// the same shared table (`gpuviewer_ipc::about`) the window app's About box and the tray
+/// show — exits 0 without a tty, and refuses stray arguments.
+#[test]
+fn about_prints_version_author_license_and_every_credit() {
+    let out = bin().arg("about").output().expect("spawn");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout,
+        gpuviewer_ipc::about::about_text(env!("CARGO_PKG_VERSION")),
+        "the subcommand prints exactly the shared text"
+    );
+    for needle in [
+        env!("CARGO_PKG_VERSION"),
+        gpuviewer_ipc::about::AUTHOR,
+        gpuviewer_ipc::about::LICENSE,
+        gpuviewer_ipc::about::REPO_URL,
+    ] {
+        assert!(
+            stdout.contains(needle),
+            "about must show {needle:?}:\n{stdout}"
+        );
+    }
+    for credit in gpuviewer_ipc::about::CREDITS {
+        assert!(
+            stdout.contains(credit.name),
+            "about must credit {}:\n{stdout}",
+            credit.name
+        );
+    }
+    let bad = bin().args(["about", "--json"]).output().expect("spawn");
+    assert!(!bad.status.success(), "stray arguments are refused");
 }
 
 /// `--once` without `--json` prints a human snapshot (no tty needed): every device with

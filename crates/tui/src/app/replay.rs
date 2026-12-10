@@ -99,7 +99,8 @@ impl App {
         };
         let mut from_ms = to_ms.saturating_sub(zoom.span_ms);
         let mut clamped = false;
-        if let Some((earliest, _)) = self.recorded_range() {
+        let range = self.recorded_range();
+        if let Some((earliest, _)) = range {
             // `earliest <= to_ms`: a recording that starts after "now" (the clock
             // stepped back) must not drag the window start past its end.
             if earliest > from_ms && earliest <= to_ms {
@@ -134,6 +135,7 @@ impl App {
             clamped,
             samples,
             events,
+            recorded_since: range.map(|(earliest, _)| earliest),
         });
     }
 
@@ -210,6 +212,7 @@ impl App {
             .map(|id| store.processes_at(id, cursor_ms).unwrap_or_default())
             .collect();
         let events = store.events_between(from_ms, to_ms).unwrap_or_default();
+        let recorded_since = store.earliest_bucket_ms().ok().flatten();
         // The story selection is an index into the window's events, and the window was
         // just re-queried: carry it over by identity (the store's dedupe key), so a scrub
         // never leaves it on a different event — or past the end of the new list. An
@@ -230,6 +233,7 @@ impl App {
             samples,
             processes,
             events,
+            recorded_since,
         });
     }
 
@@ -247,6 +251,32 @@ impl App {
             None => target,
         };
         self.seek(clamped);
+    }
+
+    /// The first-run note for replay/timeline: while the recording is younger than
+    /// [`YOUNG_HISTORY_MS`] (or empty), say when history starts and point at `gpuviewer
+    /// demo` — a new user otherwise meets an empty replay with no word on why. Never in
+    /// the file viewer (a recording is what it is). Returns the full sentence and a
+    /// compact form for a narrow pane.
+    pub fn young_history_note(&self, recorded_since: Option<u64>) -> Option<(String, String)> {
+        if !self.history_hint {
+            return None;
+        }
+        let now = self.fixed_now.unwrap_or_else(now_ms);
+        let start = match recorded_since {
+            None => "Nothing recorded yet".to_string(),
+            Some(t) if now.saturating_sub(t) < YOUNG_HISTORY_MS => {
+                format!("Recorded since {}", crate::ui::fmt_clock(t))
+            }
+            Some(_) => return None,
+        };
+        Some((
+            format!(
+                "{start} — it fills in as gpuviewer records. Run `gpuviewer demo` to see \
+                 8 h of example history."
+            ),
+            format!("{start} · `gpuviewer demo`: 8 h of example history"),
+        ))
     }
 
     /// `(earliest, latest)` recorded bucket across both tiers, when the store holds any.

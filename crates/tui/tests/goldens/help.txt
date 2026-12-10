@@ -1,41 +1,41 @@
-# style-digest: 36dba692285763d8
+# style-digest: 5a75278b75dde0e1
   0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
-┌ info — REPLAY: s┌ gpuviewer help — keys by mode ──────────────────────────────────────────────────────────────────────────┐──────────────────┐
-│live readings are│Live                                                 Replay (10s rollups, 48h retention)                 │      util  cpu   │
-│backend       fil│  q / Esc        quit (Esc closes panels first)        Esc / r        back to live (inert in `view`)     │ GiB  96%   180%  │
-│driver        —  │  ←→ a/d [ ]     switch GPU                            ←→ a/d         scrub 10s                          │MiB   2%    6%    │
-│id            moc│  0-9            jump to GPU N (the tab chip)          PgUp/PgDn A/D  scrub 5m                           │                  │
-│PCIe link     —  │  Tab ⇧Tab       focus processes ⇄ story (▸)           Home/End g/G   oldest / newest recorded           │                  │
-│power limit   —  │  ↑↓             move in the focused pane              [ ] 0-9        switch GPU                         │                  │
-│memory        24.│  o              multi-GPU overview                    Tab ⇧Tab       focus processes ⇄ story (▸)        │                  │
-│mem clock     —  │  i              device info panel                     ↑↓ w/s         focused pane / story; Enter acts   │                  │
-│sm clock      — (│  p              pause / resume collection             e              event detail + raw evidence        │                  │
-│enc / dec     — /│  w / s          select a story event (any focus)      t              timeline overview                  │                  │
-│pstate        —  │  Enter          story: replay there; procs: detail    i / v          info panel / chart panels          │                  │
-│mem busy      —  │  e              event detail + raw evidence           F2 / C         setup: columns & chart panels      │                  │
-│temps         GPU│  r              replay at the newest recording        c / f          chart style / story filter         │                  │
-│slowdown at   —  │  t              timeline overview                     q              quit                               │                  │
-│voltage       —  │  c              chart style (braille / solid)                                                           │                  │
-│fan           — ·│  v              cycle chart panels                  Timeline                                            │                  │
-│caveat        —  │  F2 / C         setup: columns & chart panels         t / Esc        back (live; replay in `view`)      │                  │
-│procs note    —  │  + / -          chart window narrower / wider         + / -          zoom in / out (1h … 7d)            │                  │
-│recorded at the c│  f              story filter: all/warnings+/facts     ←→ a/d         cursor one column                  │                  │
-│BAR1 peak     41 │                                                       PgUp/PgDn A/D  cursor ten columns                 │                  │
-│                 │Overview (o)                                           Home/End g/G   window edges                       │                  │
-│                 │  ↑↓ w/s j/k     select a GPU                          Enter          drill into replay at the cursor    │                  │
-│                 │  Enter          open it on the dashboard              Tab [ ] 0-9    switch GPU (⇧Tab back; no panes)   │                  │
-│                 │  o / Esc        close (never quits)                   q              quit                               │                  │
-│                 │  0-9            jump to GPU N                                                                           │                  │
-│                 │                                                     Processes (live & replay)                           │                  │
-│                 │                                                       ↑↓ j/k         select a process row (↑↓: focused) │                  │
-└─────────────────│                                                       S              cycle sort (11 columns, see title) │──────────────────┘
+┌ util 94% REPLAY ┌ gpuviewer help — keys by mode ──────────────────────────────────────────────────────────────────────────┐──────────────────┐
+│100│ ⠒⠒⠒⠒⠒⢲   ⢰⠒⠒│Live                                                 Replay (10s rollups, 48h retention)                 │      util  cpu   │
+│   │      ⠈⠉⡇ ⢸  │  q / Esc        quit (Esc closes panels first)        Esc / r        back to live (inert in `view`)     │ GiB  96%   180%  │
+│   │        ⡇ ⢸  │  ←→ a/d [ ]     switch GPU                            ←→ a/d         scrub 10s                          │MiB   2%    6%    │
+│   │        ⡇ ⢸  │  0-9            jump to GPU N (the tab chip)          PgUp/PgDn A/D  scrub 5m                           │                  │
+│50 │        ⡇⢸⠉  │  Tab ⇧Tab       focus processes ⇄ story ⇄ info (▸)    Home/End g/G   oldest / newest recorded           │                  │
+│   │        ⡇⢸   │  ↑↓             move in the focused pane              [ ] 0-9        switch GPU                         │                  │
+│   │        ⡇⢸   │  o              multi-GPU overview                    Tab ⇧Tab       focus processes ⇄ story (▸)        │                  │
+│0  │        ⠧⠼   │  i              device info panel (↑↓ scrolls it)     ↑↓ w/s         focused pane / story; Enter acts   │                  │
+│   └─────────────│  p              pause / resume collection             e              event detail + raw evidence        │                  │
+│ -5m             │  w / s          select a story event (any focus)      t              timeline overview                  │                  │
+│thr  █████████···│  Enter          story: replay there; procs: detail    i / v          info panel / chart panels          │                  │
+└ duty-cycle: time│  e              event detail + raw evidence           F2 / C         setup: columns & chart panels      │                  │
+┌ vram 20.3 GiB / │  r              replay at the newest recording        c / f          chart style / story filter         │                  │
+│24G│             │  t              timeline overview                     q              quit                               │                  │
+│   │             │  c              chart style (braille / solid)                                                           │                  │
+│   │ ⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉│  v              cycle chart panels                  Timeline                                            │                  │
+│   │             │  F2 / C         setup: columns & chart panels         t / Esc        back (live; replay in `view`)      │                  │
+│   │             │  + / -          chart window narrower / wider         + / -          zoom in / out (1h … 7d)            │                  │
+│   │             │  f              story filter: all/warnings+/facts     ←→ a/d         cursor one column                  │                  │
+│   │             │                                                       PgUp/PgDn A/D  cursor ten columns                 │                  │
+│   │             │Overview (o)                                           Home/End g/G   window edges                       │                  │
+│   │             │  ↑↓ w/s j/k     select a GPU                          Enter          drill into replay at the cursor    │                  │
+│0  │             │  Enter          open it on the dashboard              Tab [ ] 0-9    switch GPU (⇧Tab back; no panes)   │                  │
+└─────────────────│  o / Esc        close (never quits)                   q              quit                               │                  │
+┌ power ──────────│  0-9            jump to GPU N                                                                           │                  │
+│            313W │                                                     Processes (live & replay)                           │                  │
+└─────────────────│                                                       ↑↓ j/k         select a process row (↑↓: focused) │                  │
+                  │                                                       S              cycle sort (11 columns, see title) │──────────────────┘
 ┌ story — events 1│                                                       R              reverse sort (unknown stays last)  │──────────────────┐
 │19:57:14 · likely│                                                       T              process tree by parent pid (live)  │                  │
-│19:57:49 ⚠ GPU0 b│                                                       K              end YOUR selected process (confirm)│                  │
-│19:58:26 · ollama│                                                       /              filter; Enter keeps, Esc clears    │                  │
-│19:58:32 · GPU0 s│                                                       Space          process detail (Esc closes)        │                  │
-│19:58:46 · likely│                                                       Enter (detail) replay from when it was first seen │                  │
-│19:59:23 ⚠ GPU0 b│                                                       x              recently exited (live)             │                  │
-│19:59:32 · ollama│                                                       u              all-GPUs combined list             │                  │
-└─────────────────└ ↓ +16 more lines · ↑↓ scroll · ?/esc close ─────────────────────────────────────────────────────────────┘──────────────────┘
+│19:57:49 ⚠ GPU0 b│                                                       K              end YOUR selected/marked (confirm) │                  │
+│19:58:26 · ollama│                                                       K then m       more: HUP USR1 USR2 STOP CONT      │                  │
+│19:58:32 · GPU0 s│                                                       m              mark/unmark for one K (Esc clears) │                  │
+│19:58:46 · likely│                                                       /              filter; Enter keeps, Esc clears    │                  │
+│19:59:23 ⚠ GPU0 b│                                                       Space          process detail (Esc closes)        │                  │
+│19:59:32 · ollama│                                                       Enter (detail) replay from when it was first seen │                  │
+└─────────────────└ ↓ +27 more lines · ↑↓ scroll · ?/esc close ─────────────────────────────────────────────────────────────┘──────────────────┘
  REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub · ↑↓ move · Enter detail · S/R sort · / filter · K end

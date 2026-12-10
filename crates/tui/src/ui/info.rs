@@ -365,6 +365,10 @@ pub(super) fn recorded_lines(x: &SampleExtras) -> Vec<Line<'static>> {
 /// Draw the panel. [`Freshness::Replay`] hides the live readings (they are not recorded)
 /// and says so, showing instead what the recording kept at the cursor (`recorded`); a
 /// frozen freshness (paused/lost/stopped) tags the title and dims them.
+/// `scroll` = lines scrolled off the top (↑↓ while the panel has focus — Tab, or `i`
+/// opens it focused); the most it can scroll is written back to `scroll_max`, so the key
+/// handler stops at the last line.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_info(
     f: &mut Frame,
     area: Rect,
@@ -372,11 +376,27 @@ pub(super) fn render_info(
     sample: Option<&DynamicSample>,
     recorded: Option<&SampleExtras>,
     fresh: Freshness,
+    focused: bool,
+    scroll: u16,
+    scroll_max: &std::cell::Cell<u16>,
 ) {
     let replay = fresh == Freshness::Replay;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Line::styled(fresh.title(), fresh.title_style()));
+    let mut block = Block::default().borders(Borders::ALL).title(Line::styled(
+        // The same "▸" focus mark the process and story panes carry.
+        if focused {
+            format!(" ▸{}", fresh.title())
+        } else {
+            fresh.title()
+        },
+        fresh.title_style(),
+    ));
+    if focused {
+        block = block.border_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -419,15 +439,32 @@ pub(super) fn render_info(
     if let Some(x) = recorded.filter(|_| replay) {
         lines.extend(recorded_lines(x));
     }
-    // A clipped list says how much it hides.
+    // A clipped list says how much it hides, and how to reach it: the panel scrolls
+    // (↑↓ once it has focus). One row is kept for that note whenever anything is hidden.
     let h = inner.height as usize;
+    let max = lines.len().saturating_sub(h.saturating_sub(1));
+    let max = if lines.len() > h { max } else { 0 };
+    scroll_max.set(u16::try_from(max).unwrap_or(u16::MAX));
+    let top = usize::from(scroll).min(max);
     if lines.len() > h && h > 0 {
-        let hidden = lines.len() - (h - 1);
-        lines.truncate(h - 1);
-        lines.push(Line::styled(
-            format!("+{hidden} more (taller terminal)"),
-            Style::default().fg(Color::DarkGray),
-        ));
+        let shown: Vec<Line> = lines.drain(top..).take(h - 1).collect();
+        let below = max - top;
+        let how = if focused {
+            "↑↓ scroll"
+        } else {
+            "Tab here, ↑↓ scroll"
+        };
+        let mut parts = Vec::new();
+        if below > 0 {
+            parts.push(format!("+{below} more ↓"));
+        }
+        if top > 0 {
+            parts.push(format!("{top} above ↑"));
+        }
+        parts.push(how.to_string());
+        let note = parts.join(" · ");
+        lines = shown;
+        lines.push(Line::styled(note, Style::default().fg(Color::DarkGray)));
     }
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -467,8 +504,21 @@ mod tests {
 
     fn render_panel(info: &StaticInfo, s: Option<&DynamicSample>, w: u16, h: u16) -> String {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render_info(f, f.area(), info, s, None, Freshness::Current))
-            .unwrap();
+        let max = std::cell::Cell::new(0);
+        t.draw(|f| {
+            render_info(
+                f,
+                f.area(),
+                info,
+                s,
+                None,
+                Freshness::Current,
+                false,
+                0,
+                &max,
+            )
+        })
+        .unwrap();
         t.backend().to_string()
     }
 
@@ -614,9 +664,10 @@ mod tests {
         // An observed zero is a real zero (and the unread half stays a dash).
         assert!(screen.contains("ECC           uncorr 0 · —"), "{screen}");
 
-        // Too short: the cut is counted.
+        // Too short: the cut is counted, and the way to reach it is named.
         let short = render_panel(&info, Some(&s), 46, 8);
-        assert!(short.contains("more (taller terminal)"), "{short}");
+        assert!(short.contains("more ↓"), "{short}");
+        assert!(short.contains("↑↓ scroll"), "{short}");
     }
 
     #[test]
@@ -664,6 +715,60 @@ mod tests {
         assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Continue);
         assert!(!app.info_open);
         assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Quit);
+    }
+
+    /// Cycle-2 grading: at 160x50 the panel ended "+26 more (taller terminal)" — those
+    /// absence reasons were unreachable. `i` now opens it focused and ↑↓ scroll it to the
+    /// last line (and no further); Tab cycles focus through it; closing hands the keys
+    /// back to the processes.
+    #[test]
+    fn the_info_panel_scrolls_to_every_line() {
+        use crate::app::Focus;
+        let collector = test_collector(None);
+        let shared = Arc::clone(&collector.shared);
+        let mut app = App::new(collector);
+        let draw = |app: &App| {
+            let mut t = Terminal::new(TestBackend::new(160, 24)).unwrap();
+            {
+                let sh = shared.lock().unwrap();
+                t.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
+            }
+            t.backend().to_string()
+        };
+        app.handle_key(KeyCode::Char('i'));
+        assert_eq!(app.focus, Focus::Info, "i opens the panel focused");
+        let first = draw(&app);
+        assert!(first.contains("more ↓"), "the cut is counted:\n{first}");
+        assert!(first.contains("↑↓ scroll"), "and how to reach it:\n{first}");
+        let max = app.info_scroll_max.get();
+        assert!(max > 0);
+        for _ in 0..max + 20 {
+            app.handle_key(KeyCode::Down);
+        }
+        assert_eq!(app.info_scroll, max, "↓ stops at the last line");
+        let last = draw(&app);
+        assert!(!last.contains("more ↓"), "nothing below the end:\n{last}");
+        assert!(last.contains("above ↑"), "{last}");
+        let new_lines = last.lines().filter(|l| !first.contains(l.trim())).count();
+        assert!(new_lines > 0, "scrolling revealed hidden lines");
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.info_scroll, max - 1);
+        // Tab cycles processes → story → info; ⇧Tab goes back.
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Procs);
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Story);
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Info);
+        app.handle_key(KeyCode::BackTab);
+        assert_eq!(app.focus, Focus::Story);
+        app.handle_key(KeyCode::Tab);
+        // Closing hands the arrows back to the processes; Tab skips the closed panel.
+        app.handle_key(KeyCode::Char('i'));
+        assert_eq!(app.focus, Focus::Procs);
+        app.handle_key(KeyCode::Tab);
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Procs);
     }
 
     fn draw_full(app: &App, shared: &std::sync::Mutex<crate::collector::Shared>, w: u16) -> String {
@@ -778,8 +883,21 @@ mod tests {
         let info = bare_info();
         let draw = |x: Option<&SampleExtras>| {
             let mut t = Terminal::new(TestBackend::new(60, 40)).unwrap();
-            t.draw(|f| render_info(f, f.area(), &info, None, x, Freshness::Replay))
-                .unwrap();
+            let max = std::cell::Cell::new(0);
+            t.draw(|f| {
+                render_info(
+                    f,
+                    f.area(),
+                    &info,
+                    None,
+                    x,
+                    Freshness::Replay,
+                    false,
+                    0,
+                    &max,
+                )
+            })
+            .unwrap();
             t.backend().to_string()
         };
         let x = SampleExtras {
@@ -812,7 +930,8 @@ mod tests {
         };
         let dimmed = |fresh: Freshness| {
             let mut t = Terminal::new(TestBackend::new(46, 30)).unwrap();
-            t.draw(|f| render_info(f, f.area(), &info, Some(&s), None, fresh))
+            let max = std::cell::Cell::new(0);
+            t.draw(|f| render_info(f, f.area(), &info, Some(&s), None, fresh, false, 0, &max))
                 .unwrap();
             let buf = t.backend().buffer().clone();
             let (x, y) = (0..buf.area.height)

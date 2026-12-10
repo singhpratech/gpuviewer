@@ -42,7 +42,21 @@ pub struct ProcRecord {
     /// Last [`SERIES_WINDOW_MS`] of observations, oldest first.
     pub series: VecDeque<ProcPoint>,
     pub energy: EnergyTally,
+    /// Signals THIS session delivered to it (`K`), oldest first, at most
+    /// [`SIGNALS_KEPT`]: what was sent and when — never what the process did with it (a
+    /// SIGSTOP someone else answered with SIGCONT is not tracked as "paused").
+    pub signals: Vec<SentSignal>,
 }
+
+/// One signal this session delivered to a process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SentSignal {
+    pub ts_ms: u64,
+    pub name: &'static str,
+}
+
+/// Signals remembered per process (the oldest fall off).
+pub const SIGNALS_KEPT: usize = 8;
 
 impl ProcRecord {
     /// How long the process was SEEN on the GPU — first to last observation. Not its
@@ -144,6 +158,7 @@ impl ProcLedger {
                     peak_mem: None,
                     series: VecDeque::new(),
                     energy: EnergyTally::default(),
+                    signals: Vec::new(),
                 }
             });
             if rec.last_seen_ms < ts {
@@ -161,11 +176,7 @@ impl ProcLedger {
             }
             // One point per frame even if a backend lists a pid twice in one frame.
             if rec.series.back().is_none_or(|b| b.ts_ms != ts) {
-                rec.series.push_back(ProcPoint {
-                    ts_ms: ts,
-                    mem: p.mem_bytes,
-                    util: p.util_pct,
-                });
+                rec.series.push_back(ProcPoint::of(ts, p));
             }
             // Older than the window — or AHEAD of this frame: after the wall clock steps
             // back, `ts - front` saturated to 0 and the pre-step points were never aged
@@ -220,6 +231,21 @@ impl ProcLedger {
     /// The process currently attached to `dev` under `pid`.
     pub fn live(&self, dev: usize, pid: u32) -> Option<&ProcRecord> {
         self.live.get(dev)?.get(&pid)
+    }
+
+    /// Narrate a signal this session delivered to the live process `pid` on `dev` (the
+    /// detail popup lists them — SIGSTOP/SIGCONT included, which never end a process and
+    /// so never reach the recording's exit narration). `false` when the ledger does not
+    /// hold that process (it left before the signal was noted).
+    pub fn note_signal(&mut self, dev: usize, pid: u32, ts_ms: u64, name: &'static str) -> bool {
+        let Some(rec) = self.live.get_mut(dev).and_then(|m| m.get_mut(&pid)) else {
+            return false;
+        };
+        rec.signals.push(SentSignal { ts_ms, name });
+        if rec.signals.len() > SIGNALS_KEPT {
+            rec.signals.remove(0);
+        }
+        true
     }
 
     /// Exited processes, newest first (all devices).

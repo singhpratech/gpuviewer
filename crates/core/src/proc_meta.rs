@@ -320,7 +320,7 @@ fn vendor_token_at(rest: &str) -> Option<(usize, usize)> {
 /// Redact every [`VENDOR_TOKENS`] token inside `word`, keeping its prefix. A prefix only
 /// counts at a token boundary — word start or after a non-token char (`=`, `:`, `/`,
 /// `@`) — so the `sk-` inside `task-…` is not a token. `None` when nothing changed.
-fn redact_vendor_tokens(word: &str) -> Option<String> {
+pub(crate) fn redact_vendor_tokens(word: &str) -> Option<String> {
     let mut out = String::with_capacity(word.len());
     let mut changed = false;
     let mut prev_is_token_char = false;
@@ -365,7 +365,7 @@ const WEBHOOK_HOSTS: &[&str] = &[
     "api.telegram.org",
 ];
 
-fn looks_secret(name: &str) -> bool {
+pub(crate) fn looks_secret(name: &str) -> bool {
     let n = name
         .trim_start_matches('-')
         .trim_end_matches(':')
@@ -402,7 +402,7 @@ const SECRET_WORDS: &[&str] = &[
 /// A bare identifier word (letters, digits, `_`, `-`; no `.` or `/`, so `key_points.py`
 /// and `models/keyframes` stay paths) with a [`SECRET_WORDS`] segment: `aws_secret_access_key`,
 /// `password`, `GITHUB_TOKEN`.
-fn is_secret_identifier(word: &str) -> bool {
+pub(crate) fn is_secret_identifier(word: &str) -> bool {
     !word.is_empty()
         && !word.starts_with('-')
         && word
@@ -420,7 +420,7 @@ fn is_auth_scheme(word: &str) -> bool {
 /// Redact a URL's secrets: `user:pass@` userinfo, the whole path on a webhook host, and
 /// the value of any secret-looking query parameter (`?token=…`, `&sig=…`,
 /// `X-Amz-Signature=…`). Returns `None` when the word is not a URL.
-fn redact_url(word: &str) -> Option<String> {
+pub(crate) fn redact_url(word: &str) -> Option<String> {
     let (scheme, rest) = word.split_once("://")?;
     let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(i) => rest.split_at(i),

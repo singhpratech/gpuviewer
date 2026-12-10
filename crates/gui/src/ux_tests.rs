@@ -705,3 +705,156 @@ fn send_without_a_start_time_checks_only_existence_and_owner() {
     assert_eq!(send(child.id(), None, Sig::Kill), Outcome::Sent);
     let _ = child.wait();
 }
+
+/// Cycle-2 grading (row 7): every key of the TUI's live/replay/process model is either
+/// bound in the window app (and listed in `?`) or named TUI-only with its reason. The
+/// TUI's keys are listed here by hand from `crates/tui/src/ui/help.rs` SECTIONS (the
+/// GUI cannot link the TUI crate); a key added there without a GUI answer fails here.
+#[test]
+fn every_tui_key_is_bound_or_named_tui_only() {
+    const TUI_KEYS: &[&str] = &[
+        "q", "Esc", "←", "→", "a", "d", "[", "]", "0", "9", "o", "i", "p", "↑", "↓", "w", "s",
+        "Enter", "r", "t", "c", "v", "f", "?", "j", "k", "S", "R", "T", "/", "Space", "x", "u",
+        "K", "m", "e", "Tab",
+    ];
+    let parts = |table: &[(&'static str, &'static str)]| -> Vec<&'static str> {
+        table
+            .iter()
+            .flat_map(|(k, _)| k.split_whitespace())
+            .collect()
+    };
+    let bound = parts(crate::app::SHORTCUTS);
+    let tui_only = parts(crate::app::TUI_ONLY);
+    for k in TUI_KEYS {
+        assert!(
+            bound.contains(k) || tui_only.contains(k),
+            "TUI key {k:?} is neither bound in the GUI's `?` list nor named TUI-only"
+        );
+    }
+    for (k, why) in crate::app::TUI_ONLY {
+        assert!(!why.is_empty() && !k.is_empty());
+    }
+}
+
+/// The `?` list's K entry names this OS's confirm answers (owner request): unix
+/// "(i = SIGINT, y = SIGTERM, K = SIGKILL…" with the more-signals menu; Windows the
+/// TerminateProcess wording — never a SIGTERM it cannot send.
+#[test]
+fn the_k_entry_names_this_oses_answers() {
+    let (_, k) = crate::app::SHORTCUTS
+        .iter()
+        .find(|(k, _)| *k == "K")
+        .expect("K listed");
+    #[cfg(not(windows))]
+    {
+        assert!(k.contains("(i = SIGINT, y = SIGTERM, K = SIGKILL"), "{k}");
+        assert!(k.contains("more signals"), "{k}");
+    }
+    #[cfg(windows)]
+    {
+        assert!(
+            k.contains("TerminateProcess") && !k.contains("SIGTERM"),
+            "{k}"
+        );
+    }
+}
+
+/// The keys behind that list act: `/` opens the drawer for the filter, `S`/`R` sort,
+/// `x` exited, `u` every GPU, `f` the event filter, `e`/`i` their dialogs (Esc or the
+/// same key closes), `p` holds and releases the live chart, `a`/`d` switch GPU (live)
+/// and scrub (replay), Space opens the record, `q` quits.
+#[test]
+fn the_tui_keys_act_in_the_window() {
+    use crate::app::{Col, FeedFilter, ProcTab};
+    let mut app = app_on(Screen::Live, false);
+    // S cycles the column (left to right, wrapping), R reverses.
+    let before = app.sort;
+    let _ = app.update(ch("S"));
+    assert_eq!(app.sort.0, before.0.next());
+    let dir = app.sort.1;
+    let _ = app.update(ch("R"));
+    assert_eq!(app.sort.1, !dir);
+    for _ in 0..Col::ALL.len() {
+        let _ = app.update(ch("S"));
+    }
+    assert_eq!(app.sort.0, before.0.next(), "S wraps");
+    // x / u.
+    let _ = app.update(ch("x"));
+    assert_eq!(app.proc_tab, ProcTab::Exited);
+    let _ = app.update(ch("x"));
+    assert_eq!(app.proc_tab, ProcTab::Running);
+    let one = crate::view::procs::table(&app, None).rows.len();
+    let _ = app.update(ch("u"));
+    assert!(app.all_gpus);
+    let all = crate::view::procs::table(&app, None);
+    assert!(
+        all.rows.len() > one,
+        "every GPU's processes: {} vs {one}",
+        all.rows.len()
+    );
+    assert!(all.rows.iter().any(|r| r.tag.starts_with("GPU1 · ")));
+    let _ = app.update(ch("u"));
+    assert!(!app.all_gpus);
+    // f.
+    let _ = app.update(ch("f"));
+    assert_eq!(app.feed_filter, FeedFilter::Warnings);
+    let _ = app.update(ch("f"));
+    let _ = app.update(ch("f"));
+    assert_eq!(app.feed_filter, FeedFilter::All);
+    // e: the selected (else newest) event in full, with its evidence.
+    let _ = app.update(ch("e"));
+    let e = app.event_detail.clone().expect("e opens the event");
+    {
+        let mut sim = simulator(SNAP_SIZE, view::view(&app));
+        assert!(has_text(&mut sim, "evidence"));
+        assert!(has_text(&mut sim, "Esc or e closes this"));
+    }
+    let (_, rows) = crate::view::detail::event_rows(&app, &e);
+    assert!(rows
+        .iter()
+        .any(|(l, v)| *l == "evidence" && *v == e.evidence));
+    let _ = app.update(ch("j")); // modal: nothing under it acts
+    assert!(app.sel_proc.is_none());
+    let _ = app.update(named(Named::Escape));
+    assert!(app.event_detail.is_none());
+    // i: the GPU's static facts, an absent one with its reason.
+    let _ = app.update(ch("i"));
+    assert!(app.info_open);
+    {
+        let mut sim = simulator(SNAP_SIZE, view::view(&app));
+        assert!(has_text(&mut sim, "driver"));
+        assert!(has_text(&mut sim, "Esc or i closes this"));
+    }
+    let _ = app.update(ch("i"));
+    assert!(!app.info_open);
+    // p holds the live window (the caption says so), p again follows now.
+    let _ = app.update(ch("p"));
+    assert!(app.live_key().1.is_some());
+    assert!(crate::view::dashboard::live(&app)
+        .source_note
+        .contains("held at"));
+    let _ = app.update(ch("p"));
+    assert_eq!(app.live_key().1, None);
+    // a/d switch GPU live.
+    let _ = app.update(ch("d"));
+    assert_eq!(app.sel, 1);
+    let _ = app.update(ch("a"));
+    assert_eq!(app.sel, 0);
+    // `/` opens the drawer the filter lives in (and focuses it — an iced operation).
+    app.settings.drawer_open = false;
+    let task = app.update(ch("/"));
+    assert!(app.settings.drawer_open);
+    assert!(task.units() > 0, "/ issues the focus operation");
+    // Space opens the selected process's record.
+    let _ = app.update(ch("j"));
+    let _ = app.update(named(Named::Space));
+    assert_eq!(app.screen, Screen::Record);
+    // q quits.
+    let mut app = app_on(Screen::Live, false);
+    assert!(app.update(ch("q")).units() > 0, "q exits");
+    // Replay: a/d scrub 10 s.
+    let mut app = app_on(Screen::Replay, false);
+    let at = app.replay.at;
+    let _ = app.update(ch("a"));
+    assert_eq!(app.replay.at, at - 10_000);
+}

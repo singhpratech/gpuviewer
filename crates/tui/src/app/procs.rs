@@ -2,6 +2,8 @@
 //! (live ledger or replayed rows) and the `K` end-process confirm.
 
 use super::*;
+use crate::proc_view::{EnvView, Mark};
+use gpuviewer_core::proc_signal::{self, Sig};
 
 /// The process pane: its keys, overlays, and popup data.
 impl App {
@@ -20,10 +22,25 @@ impl App {
         if self.mode == Mode::Timeline || self.overview_active() {
             return None;
         }
-        if self.procs.popup.is_some() {
+        if let Some(p) = &mut self.procs.popup {
+            if let Some(env) = &mut p.env {
+                // The environment page: ↑↓ j/k scroll, `e`/Esc back to the detail.
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => env.scroll = env.scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let n = env.lines.as_ref().map_or(0, Vec::len);
+                        env.scroll = (env.scroll + 1).min(u16::try_from(n).unwrap_or(u16::MAX));
+                    }
+                    KeyCode::Esc | KeyCode::Char('e') => p.env = None,
+                    KeyCode::Char(' ') | KeyCode::Char('q') => self.procs.popup = None,
+                    _ => {}
+                }
+                return Some(KeyOutcome::Continue);
+            }
             match code {
                 KeyCode::Esc | KeyCode::Char(' ') | KeyCode::Char('q') => self.procs.popup = None,
                 KeyCode::Enter => self.proc_popup_jump(),
+                KeyCode::Char('e') => self.open_proc_env(),
                 _ => {}
             }
             return Some(KeyOutcome::Continue);
@@ -46,27 +63,72 @@ impl App {
         match code {
             KeyCode::Char('j') => self.move_proc_selection(1),
             KeyCode::Char('k') => self.move_proc_selection(-1),
-            KeyCode::Char('S') => self.procs.sort = self.procs.sort.next(),
+            KeyCode::Char('S') => self.cycle_sort(),
             KeyCode::Char('R') => self.procs.reverse = !self.procs.reverse,
             KeyCode::Char('K') if self.mode == Mode::Live => self.open_signal_confirm(),
+            KeyCode::Char('m') if self.mode == Mode::Live => self.toggle_mark(),
             KeyCode::Char('T') if self.mode != Mode::Replay => self.procs.tree = !self.procs.tree,
             KeyCode::Char('/') => self.procs.filter_editing = true,
             KeyCode::Char(' ') => self.open_proc_popup(),
             KeyCode::Char('x') => self.procs.show_exited = !self.procs.show_exited,
             KeyCode::Char('u') => self.procs.all_gpus = !self.procs.all_gpus,
             KeyCode::Esc if !self.procs.filter.is_empty() => self.procs.filter.clear(),
+            // Marks are cleared before Esc may quit or leave the view (like the filter).
+            KeyCode::Esc if !self.procs.marks.is_empty() && self.mode == Mode::Live => {
+                self.procs.marks.clear()
+            }
             _ => return None,
         }
         Some(KeyOutcome::Continue)
     }
 
-    /// `K`: arm the confirm step for the selected LIVE row (exited rows and replay have
-    /// nothing left to signal). The row's identity — pid and start time — is captured
-    /// now, so the confirm acts on the process the user saw, or refuses.
-    pub(super) fn open_signal_confirm(&mut self) {
+    /// `S`: the next sort key whose column is ON SCREEN — at this width and with the
+    /// setup screen's choices, a sort by a dropped column reordered rows by a value the
+    /// user could not see. Stays put when no other column qualifies.
+    pub(super) fn cycle_sort(&mut self) {
+        let rows = self.proc_rows();
+        let replay = self.mode == Mode::Replay;
+        let shown = crate::ui::shown_proc_sorts(self, &rows, replay);
+        let mut next = self.procs.sort.next();
+        while next != self.procs.sort {
+            if shown.contains(&next) {
+                self.procs.sort = next;
+                return;
+            }
+            next = next.next();
+        }
+    }
+
+    /// `m`: mark / unmark the selected live process for a multi-process `K`.
+    pub(super) fn toggle_mark(&mut self) {
         let rows = self.proc_rows();
         let Some(row) = rows.position(self.procs.selected).and_then(|i| rows.get(i)) else {
-            self.notice = Some("select a process first (↑↓ or j/k)".into());
+            self.notice = Some("select a process first (↑↓ or j/k), then m marks it".into());
+            return;
+        };
+        let row = row.clone();
+        if !self.procs.toggle_mark(&row) {
+            self.notice = Some(format!(
+                "pid {} already exited — nothing to mark",
+                row.key.pid
+            ));
+            return;
+        }
+        // Step down so repeated `m` marks a run of rows, as in nvitop.
+        self.move_proc_selection(1);
+    }
+
+    /// `K`: arm the confirm step for every `m`-marked process, else the selected LIVE
+    /// row (exited rows and replay have nothing left to signal). Each identity — pid and
+    /// start time — was captured when the row was marked or is captured now, so the
+    /// confirm acts on the processes the user saw, or refuses them one by one.
+    pub(super) fn open_signal_confirm(&mut self) {
+        if !self.procs.marks.is_empty() {
+            return self.open_marked_confirm();
+        }
+        let rows = self.proc_rows();
+        let Some(row) = rows.position(self.procs.selected).and_then(|i| rows.get(i)) else {
+            self.notice = Some("select a process first (↑↓ or j/k), or mark some with m".into());
             return;
         };
         if row.exit.is_some() {
@@ -76,13 +138,7 @@ impl App {
         // A simulated row's pid is invented: arming a confirm would aim a REAL signal at
         // whatever real process owns that number (it was stopped only by the start-time
         // check, which then told the user the false "pid N is now a different process").
-        let simulated = {
-            let sh = self.collector.shared.lock().unwrap();
-            sh.infos
-                .get(row.key.dev)
-                .is_some_and(|i| i.id.0.starts_with("mock:") || i.backend == "mock")
-        };
-        if simulated {
+        if self.simulated_dev(row.key.dev) {
             self.notice = Some(format!(
                 "pid {} is a simulated process (--mock) — nothing to end",
                 row.key.pid
@@ -90,10 +146,109 @@ impl App {
             return;
         }
         self.signal_confirm = Some(SignalConfirm {
-            pid: row.key.pid,
-            name: row.name.clone(),
-            start_ms: row.start_ms,
+            targets: vec![Mark::of(row)],
+            marked: false,
+            more: false,
         });
+    }
+
+    /// Whether device `dev` is simulated (its pids are invented).
+    fn simulated_dev(&self, dev: usize) -> bool {
+        let sh = self.collector.shared.lock().unwrap();
+        sh.infos
+            .get(dev)
+            .is_some_and(|i| i.id.0.starts_with("mock:") || i.backend == "mock")
+    }
+
+    /// `K` with marks: marks whose process has left the GPU are dropped (and counted),
+    /// simulated ones refused; the rest are armed together.
+    fn open_marked_confirm(&mut self) {
+        let live = |m: &Mark| {
+            let sh = self.collector.shared.lock().unwrap();
+            sh.processes
+                .get(m.key.dev)
+                .is_some_and(|ps| ps.iter().any(|p| p.pid == m.key.pid))
+        };
+        let before = self.procs.marks.len();
+        let marks: Vec<Mark> = self
+            .procs
+            .marks
+            .iter()
+            .filter(|m| live(m))
+            .cloned()
+            .collect();
+        let gone = before - marks.len();
+        self.procs.marks = marks;
+        let (sim, real): (Vec<Mark>, Vec<Mark>) = self
+            .procs
+            .marks
+            .iter()
+            .cloned()
+            .partition(|m| self.simulated_dev(m.key.dev));
+        let mut why = Vec::new();
+        if gone > 0 {
+            why.push(format!("{gone} marked process(es) already exited"));
+        }
+        if !sim.is_empty() {
+            why.push(format!("{} simulated (--mock) — nothing to end", sim.len()));
+        }
+        if real.is_empty() {
+            why.push("no marked process left to signal".into());
+            self.notice = Some(why.join(" · "));
+            return;
+        }
+        // The prompt names exactly the targets; marks that left are already dropped.
+        self.signal_confirm = Some(SignalConfirm {
+            targets: real,
+            marked: true,
+            more: false,
+        });
+    }
+
+    /// Send `sig` to each target through `gpuviewer_core::proc_signal` (every guard, per
+    /// process), note each delivery for the recording's exit narration (when the signal
+    /// can end a process) and in the session ledger (always — SIGSTOP/SIGCONT included),
+    /// and return the notice: the single outcome, or a per-outcome summary.
+    pub(super) fn deliver_signal(&mut self, targets: &[Mark], sig: Sig) -> String {
+        let mut sent = 0usize;
+        let mut refusals = Vec::new();
+        for t in targets {
+            let out = proc_signal::send(t.key.pid, t.start_ms, sig);
+            if out == proc_signal::Outcome::Sent {
+                sent += 1;
+                if sig.may_end_process() {
+                    // The collector (this one, or the tray's) narrates the exit with it
+                    // — the why survives into the recording.
+                    gpuviewer_ipc::signals::record_sent(
+                        t.key.pid,
+                        t.start_ms,
+                        sig.delivered_name(),
+                    );
+                }
+                self.collector.shared.lock().unwrap().ledger.note_signal(
+                    t.key.dev,
+                    t.key.pid,
+                    now_ms(),
+                    sig.delivered_name(),
+                );
+            }
+            if targets.len() == 1 {
+                return out.notice(sig, t.key.pid, &t.name);
+            }
+            if out != proc_signal::Outcome::Sent {
+                refusals.push(out.notice(sig, t.key.pid, &t.name));
+            }
+        }
+        let mut s = format!(
+            "{} sent to {sent} of {} marked processes",
+            sig.delivered_name(),
+            targets.len()
+        );
+        if !refusals.is_empty() {
+            s.push_str(" · ");
+            s.push_str(&refusals.join(" · "));
+        }
+        s
     }
 
     /// The process rows exactly as the pane renders them (live or the replay bucket).
@@ -137,7 +292,42 @@ impl App {
         self.procs.popup = Some(ProcPopup {
             key: row.key,
             replay,
+            env: None,
         });
+    }
+
+    /// `e` in the detail popup: read the process's environment once (live rows only —
+    /// a recording never held it), through `gpuviewer_core::proc_env`'s rules: your own
+    /// process, the same identity the row showed, secrets redacted, never stored.
+    pub(super) fn open_proc_env(&mut self) {
+        let Some(key) = self.procs.popup.as_ref().map(|p| p.key) else {
+            return;
+        };
+        let lines = if self.mode != Mode::Live {
+            Err("the environment is live-only — a recording never holds it".to_string())
+        } else if key.gone_ms.is_some() {
+            Err(format!("pid {} already exited", key.pid))
+        } else if self.simulated_dev(key.dev) {
+            Err(format!(
+                "pid {} is a simulated process (--mock) — no environment to read",
+                key.pid
+            ))
+        } else {
+            let start = {
+                let sh = self.collector.shared.lock().unwrap();
+                sh.processes
+                    .get(key.dev)
+                    .and_then(|ps| ps.iter().find(|p| p.pid == key.pid))
+                    .map(|p| p.start_ms)
+            };
+            match start {
+                Some(start) => gpuviewer_core::proc_env::environ_of(key.pid, start),
+                None => Err(format!("pid {} has left the GPU", key.pid)),
+            }
+        };
+        if let Some(p) = &mut self.procs.popup {
+            p.env = Some(EnvView { lines, scroll: 0 });
+        }
     }
 
     /// The replay popup's detail: the pid's contiguous recorded run around the cursor,

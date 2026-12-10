@@ -1,6 +1,6 @@
-# style-digest: c5cd89481e64948b
+# style-digest: d1d247e09e688295
   0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
-┌ info — REPLAY: static facts + recorded (i close) ─────────────────────────────────────┐┌ ▸ processes · mem↓ ─────────────────────────────────┐
+┌ ▸ info — REPLAY: static facts + recorded (i close) ───────────────────────────────────┐┌ processes · mem↓ ───────────────────────────────────┐
 │live readings are not recorded                                                         ││pid     name                   mem       util  cpu   │
 │backend       file                                                                     ││4521    python train.py --conf 19.6 GiB  96%   180%  │
 │driver        —                                                                        ││1203    Xorg                   420 MiB   2%    6%    │
@@ -19,7 +19,7 @@
 │fan           — · —                                                                    ││                                                     │
 │caveat        —                                                                        ││                                                     │
 │procs note    —                                                                        ││                                                     │
-│+2 more (taller terminal)                                                              ││                                                     │
+│+2 more ↓ · ↑↓ scroll                                                                  ││                                                     │
 └───────────────────────────────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────┘
 ┌ story — events 19:54:32–20:04:32 ────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │19:57:14 · likely GPU0 sat idle 15s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall                         │
@@ -30,4 +30,4 @@
 │19:59:23 ⚠ GPU0 began throttling (thermal) — clocks 2507→1759 MHz                                                                             │
 │19:59:32 · ollama (pid 7777) attached to GPU1, using 11.3 GiB                                                                                 │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub · ↑↓ move · Enter detail · S/R sort · / filter · K end
+ REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub · ↑↓ scroll the info panel · i close · Tab → processes

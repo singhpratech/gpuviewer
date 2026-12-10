@@ -141,7 +141,8 @@ pub(super) fn help_text() -> String {
                        [--mock] <out.gpvr>\n  \
       gpuviewer view <file.gpvr>\n  \
       gpuviewer doctor [--db <path>] [--mock] [--json]\n  \
-      gpuviewer config\n\n\
+      gpuviewer config\n  \
+      gpuviewer about\n\n\
     LIVE OPTIONS:\n  \
       --json          stream one NDJSON frame per tick to stdout\n  \
       --once          with --json: print a single frame and exit. Without --json: print a\n                  \
@@ -216,6 +217,8 @@ pub(super) fn help_text() -> String {
     view — replay a .gpvr file read-only: no backends, no recording, no live mode.\n    \
     q quits; ←→ or a/d scrub (A/D pages, g/G ends); Tab hands ↑↓ to the story, where\n    \
     enter jumps to the selected event\n\n\
+    about — print the version, author, license, links and the credits: every open-source\n    \
+    project gpuviewer is built on, with its license\n\n\
     GENERAL:\n  \
       --version, -V   print version and exit\n  \
       --help, -h      show this help",

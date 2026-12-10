@@ -12,6 +12,16 @@ use crate::chart::{auto_range, Fmt, Marker, Series, TimeChart};
 use crate::fmt;
 use crate::history;
 
+/// The first-run note ([`App::young_history_note`]) as a highlighted strip.
+pub fn young_note(app: &App, note: String) -> El<'_> {
+    let pal = app.pal();
+    container(t(note, 13.0, pal.text))
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(pal.tooltip())
+        .into()
+}
+
 pub fn view(app: &App) -> El<'_> {
     let pal = app.pal();
     let units = app.settings.units;
@@ -76,6 +86,10 @@ pub fn view(app: &App) -> El<'_> {
         return scrollable(body.padding([16, 20]))
             .height(Length::Fill)
             .into();
+    }
+
+    if let Some(note) = app.young_history_note(tl.span) {
+        body = body.push(young_note(app, note));
     }
 
     // Event lane across all devices.

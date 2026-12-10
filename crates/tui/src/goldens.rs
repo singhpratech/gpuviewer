@@ -114,6 +114,17 @@ fn screens() -> Vec<(&'static str, String)> {
     app.handle_key(KeyCode::Esc);
     app.handle_key(KeyCode::Char('t'));
     out.push(("timeline", render(&mut app, 144, 32)));
+
+    // A brand-new recording (90 s old): replay and the timeline say when history starts
+    // and point at `gpuviewer demo` — the first-run note, pinned at a fixed "now".
+    let young = dir.join("young.db");
+    crate::seed_demo(&young, T0, T0 + 90_000).unwrap();
+    let mut app = viewer(&young);
+    app.history_hint = true;
+    app.fixed_now = Some(T0 + 90_000);
+    out.push(("replay-young", render(&mut app, 144, 32)));
+    app.handle_key(KeyCode::Char('t'));
+    out.push(("timeline-young", render(&mut app, 144, 32)));
     let _ = std::fs::remove_dir_all(&dir);
     out
 }

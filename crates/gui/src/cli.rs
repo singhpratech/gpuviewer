@@ -20,6 +20,9 @@ pub struct Options {
     /// `--smoke-exit-after <secs>`: close the window cleanly after about this long (CI
     /// launch smoke tests on real desktops). Never forwarded to a child or the tray.
     pub smoke_exit_after_s: Option<u64>,
+    /// `--about`: open on the About box (the tray's "About gpuviewer" menu item). Never
+    /// forwarded to a child or the tray.
+    pub about: bool,
 }
 
 /// Time since this process started (first call happens in `main`).
@@ -51,6 +54,7 @@ pub fn help_text() -> String {
          \x20 --interval <ms>     collector tick interval (default: Settings, else 1000)\n\
          \x20 --gpuviewer <path>  the gpuviewer binary (default: $GPUVIEWER_BIN, then the one\n\
          \x20                     next to this executable, then PATH)\n\
+         \x20 --about             open on the About box (version, author, credits)\n\
          \x20 --smoke-exit-after <secs>\n\
          \x20                     close cleanly after about <secs> (launch smoke tests)\n\
          \x20 --version, -V       print version and exit\n\
@@ -68,6 +72,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         match a.as_str() {
             "--mock" => o.mock = true,
             "--no-tray" => o.no_tray = true,
+            "--about" => o.about = true,
             "--db" => o.db = Some(PathBuf::from(value("--db")?)),
             "--gpuviewer" => o.gpuviewer = Some(PathBuf::from(value("--gpuviewer")?)),
             "--interval" => {
@@ -298,6 +303,27 @@ mod tests {
         assert!(parse(["--smoke-exit-after".to_string(), "x".into()]).is_err());
         assert!(parse(["--smoke-exit-after".to_string()]).is_err());
         assert!(help_text().contains("--smoke-exit-after"));
+    }
+
+    /// The tray's "About gpuviewer" item runs `gpuviewer-gui --about` (plus the source
+    /// flags): the flag opens the About box at boot and never reaches a child.
+    #[test]
+    fn about_flag_opens_the_about_box_and_is_never_forwarded() {
+        let o = opts(&["--about", "--mock"]);
+        assert!(o.about && o.mock);
+        assert!(help_text().contains("--about"));
+        for args in [
+            o.source_args(),
+            o.child_args(1000, false),
+            o.tray_args(None),
+            o.report_args("24h"),
+        ] {
+            assert!(!args.iter().any(|a| a == "--about"), "{args:?}");
+        }
+        let app = crate::app::App::with(o, crate::settings::Settings::default());
+        assert!(app.about_open, "--about opens the About box");
+        let plain = crate::app::App::with(opts(&["--mock"]), crate::settings::Settings::default());
+        assert!(!plain.about_open);
     }
 
     #[test]

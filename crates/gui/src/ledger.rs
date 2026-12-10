@@ -128,11 +128,7 @@ impl Ledger {
                 }
             }
             if rec.series.back().is_none_or(|b| b.ts_ms != ts) {
-                rec.series.push_back(ProcPoint {
-                    ts_ms: ts,
-                    mem: p.mem_bytes,
-                    util: p.util_pct,
-                });
+                rec.series.push_back(ProcPoint::of(ts, p));
             }
             // Older than the window — or AHEAD of this frame (a wall clock stepped back):
             // `saturating_sub` read a future point as 0 ms old, so one frame from a

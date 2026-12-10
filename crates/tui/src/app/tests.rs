@@ -1706,7 +1706,10 @@ fn k_confirms_before_ending_the_selected_process() {
     assert!(app.notice.is_some());
     app.handle_key(KeyCode::Char('j'));
     app.handle_key(KeyCode::Char('K'));
-    assert_eq!(app.signal_confirm.as_ref().map(|c| c.pid), Some(pid));
+    assert_eq!(
+        app.signal_confirm.as_ref().map(|c| c.targets[0].key.pid),
+        Some(pid)
+    );
     let screen = draw_sized(&app, 140, 40);
     assert!(screen.contains("y SIGTERM"), "{screen}");
     app.handle_key(KeyCode::Char('n'));
@@ -2066,6 +2069,8 @@ fn process_selection_is_stable_by_pid_across_ticks() {
 #[test]
 fn sort_key_cycles_and_shows_in_the_title() {
     let mut app = App::new(test_collector(None));
+    // `S` skips columns the pane does not show: size the app as the draw below.
+    app.last_area = ratatui::layout::Rect::new(0, 0, 200, 40);
     set_procs(
         &app,
         0,
@@ -2389,4 +2394,325 @@ fn collector_thread_feeds_the_process_ledger() {
     }
     collector.shutdown();
     assert!(fed, "the mock never produced a process list");
+}
+
+/// Cycle-2 grading: at 160 columns the pane showed pid/name/mem/util/cpu/runtime, yet
+/// `S` moved the sort to `enc↓` — rows reordered by a value nobody could see. `S` now
+/// only lands on columns the pane draws, and a sort whose column fell off (a resize, the
+/// setup screen) is named as off-screen instead of silently ordering the rows.
+#[test]
+fn s_skips_sort_columns_the_pane_does_not_show() {
+    use crate::proc_view::ProcSort;
+    let mut app = App::new(test_collector(None));
+    let (w, h) = (160, 50);
+    app.last_area = ratatui::layout::Rect::new(0, 0, w, h);
+    let mut a = gpu_proc(10, "a", 8, 5.0);
+    let mut b = gpu_proc(20, "b", 1, 95.0);
+    for (p, v) in [(&mut a, 3.0), (&mut b, 9.0)] {
+        p.enc_pct = Some(v);
+        p.dec_pct = Some(v);
+        p.host_mem_bytes = Some(1 << 30);
+        p.user = Some("me".into());
+        p.start_ms = Some(1);
+    }
+    set_procs(&app, 0, vec![a, b]);
+    let screen = draw_sized(&app, w, h);
+    let header = screen
+        .lines()
+        .find(|l| l.contains("pid") && l.contains("name"))
+        .expect("the table header")
+        .to_string();
+    // The grading scenario: at this width the enc/dec columns are dropped.
+    assert!(!header.contains(" enc"), "{header}");
+    let mut seen = Vec::new();
+    for _ in 0..ProcSort::ALL.len() {
+        app.handle_key(KeyCode::Char('S'));
+        seen.push(app.procs.sort);
+        let screen = draw_sized(&app, w, h);
+        assert!(
+            !screen.contains("off-screen"),
+            "{:?}:\n{screen}",
+            app.procs.sort
+        );
+    }
+    for (s, col) in [
+        (ProcSort::Enc, " enc"),
+        (ProcSort::Dec, " dec"),
+        (ProcSort::User, " user"),
+        (ProcSort::Gpu, " gpu"),
+    ] {
+        if !header.contains(col) {
+            assert!(
+                !seen.contains(&s),
+                "S landed on hidden {s:?}; header {header:?}"
+            );
+        }
+    }
+    assert!(seen.contains(&ProcSort::Name) && seen.contains(&ProcSort::Mem));
+    // A sort whose column is not drawn says so (the gpu column needs `u`).
+    app.procs.sort = ProcSort::Gpu;
+    let screen = draw_sized(&app, w, h);
+    assert!(screen.contains("gpu↑ (column off-screen · S)"), "{screen}");
+}
+
+/// Feed the ledger one frame of `procs` on device 0 (what the collector does).
+#[cfg(target_os = "linux")]
+fn ledger_frame(app: &App, procs: Vec<ProcessSample>) {
+    let mut sh = app.collector.shared.lock().unwrap();
+    let s = DynamicSample {
+        ts_ms: gpuviewer_core::now_ms(),
+        ..Default::default()
+    };
+    sh.ledger.observe(0, &s, &procs);
+    sh.processes[0] = procs;
+}
+
+#[cfg(target_os = "linux")]
+fn own_sleeper(name: &str) -> (std::process::Child, ProcessSample) {
+    let child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut p = gpu_proc(child.id(), name, 1, 5.0);
+    p.start_ms = gpuviewer_core::proc_signal::start_ms(child.id());
+    (child, p)
+}
+
+/// Cycle-2 grading (nvitop's tagging): `m` marks processes, the gutter and the title
+/// show it, and one `K` + confirm signals every marked process through the per-row
+/// guards. Esc clears the marks before it may quit.
+#[cfg(target_os = "linux")]
+#[test]
+fn m_marks_processes_and_one_k_signals_them_all() {
+    use std::os::unix::process::ExitStatusExt;
+    let (c1, p1) = own_sleeper("one");
+    let (c2, p2) = own_sleeper("two");
+    let (c3, p3) = own_sleeper("three");
+    let mut app = App::new(test_collector(None));
+    make_device_real(&app);
+    ledger_frame(&app, vec![p1, p2, p3]);
+    app.handle_key(KeyCode::Char('j'));
+    let first = app.procs.selected.unwrap().pid;
+    app.handle_key(KeyCode::Char('m'));
+    let second = app.procs.selected.unwrap().pid;
+    assert_ne!(first, second, "m steps down to the next row");
+    app.handle_key(KeyCode::Char('m'));
+    assert_eq!(app.procs.marks.len(), 2);
+    let screen = draw_sized(&app, 200, 40);
+    assert!(screen.contains("2 marked"), "{screen}");
+    assert_eq!(screen.matches('●').count(), 2, "{screen}");
+    // m on a marked row unmarks it; marking it again restores the pair.
+    let select = |app: &mut App, pid: u32| {
+        app.procs.selected = app
+            .proc_rows()
+            .live
+            .iter()
+            .find(|r| r.key.pid == pid)
+            .map(|r| r.key);
+    };
+    select(&mut app, second);
+    app.handle_key(KeyCode::Char('m'));
+    assert_eq!(app.procs.marks.len(), 1);
+    select(&mut app, second);
+    app.handle_key(KeyCode::Char('m'));
+    app.handle_key(KeyCode::Char('K'));
+    let screen = draw_sized(&app, 200, 40);
+    assert!(screen.contains("signal 2 marked processes"), "{screen}");
+    app.handle_key(KeyCode::Char('y'));
+    let notice = app.notice.clone().unwrap();
+    assert!(
+        notice.contains("SIGTERM sent to 2 of 2 marked processes"),
+        "{notice}"
+    );
+    for mut c in [c1, c2, c3] {
+        if c.id() == first || c.id() == second {
+            assert_eq!(c.wait().unwrap().signal(), Some(libc::SIGTERM));
+        } else {
+            assert!(c.try_wait().unwrap().is_none(), "the unmarked one lives");
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+    // Esc clears the marks first, then quits.
+    assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Continue);
+    assert!(app.procs.marks.is_empty());
+    assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Quit);
+}
+
+/// Cycle-2 grading (nvtop's F9 list): `m` in the confirm opens more signals. Their keys
+/// act ONLY once it is open — a stray `s` meant as cancel never pauses a job. SIGSTOP
+/// and SIGCONT go through the same guards, are narrated on the process in the session
+/// ledger (the popup lists them), and never become an exit's recorded cause.
+#[cfg(target_os = "linux")]
+#[test]
+fn more_signals_pause_and_resume_and_are_narrated() {
+    let state = |pid: u32| -> char {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        stat[stat.rfind(')').unwrap() + 2..].chars().next().unwrap()
+    };
+    let wait_state = |pid: u32, want: char| {
+        for _ in 0..200 {
+            if state(pid) == want {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("pid {pid} is {} not {want}", state(pid));
+    };
+    let (mut child, p) = own_sleeper("trainer");
+    let pid = child.id();
+    let mut app = App::new(test_collector(None));
+    make_device_real(&app);
+    ledger_frame(&app, vec![p]);
+    app.handle_key(KeyCode::Char('j'));
+    app.handle_key(KeyCode::Char('K'));
+    let screen = draw_sized(&app, 200, 40);
+    assert!(screen.contains("m more signals"), "{screen}");
+    // Without `m`, `s` cancels.
+    app.handle_key(KeyCode::Char('s'));
+    assert!(app.notice.as_deref().unwrap().contains("cancelled"));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_ne!(state(pid), 'T', "a stray s paused nothing");
+    app.handle_key(KeyCode::Char('K'));
+    app.handle_key(KeyCode::Char('m'));
+    let screen = draw_sized(&app, 220, 40);
+    assert!(screen.contains("s SIGSTOP"), "{screen}");
+    assert!(screen.contains("c SIGCONT"), "{screen}");
+    app.handle_key(KeyCode::Char('s'));
+    assert!(app.notice.as_deref().unwrap().contains("sent SIGSTOP"));
+    wait_state(pid, 'T');
+    app.handle_key(KeyCode::Char('K'));
+    app.handle_key(KeyCode::Char('m'));
+    app.handle_key(KeyCode::Char('c'));
+    wait_state(pid, 'S');
+    {
+        let sh = app.collector.shared.lock().unwrap();
+        let names: Vec<&str> = sh
+            .ledger
+            .live(0, pid)
+            .unwrap()
+            .signals
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["SIGSTOP", "SIGCONT"]);
+    }
+    app.handle_key(KeyCode::Char(' '));
+    let screen = draw_sized(&app, 200, 50);
+    assert!(screen.contains("SIGSTOP"), "{screen}");
+    assert!(screen.contains("(sent from here)"), "{screen}");
+    // Never a recorded exit cause.
+    let notes = gpuviewer_ipc::signals::read(&gpuviewer_ipc::state_dir(), gpuviewer_core::now_ms());
+    assert!(
+        !notes.iter().any(|n| n.pid == pid),
+        "STOP/CONT left an exit note: {notes:?}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Cycle-2 grading (usability): a new user met an empty replay and timeline with no word
+/// on why. While the recording is young (or empty) both say when history starts and
+/// point at `gpuviewer demo`; an established recording and the file viewer never do.
+#[test]
+fn a_young_recording_says_so_and_points_at_the_demo() {
+    let path = scratch_path();
+    let collector = test_collector(Some(path.clone()));
+    let dev = collector.shared.lock().unwrap().infos[0].id.clone();
+    {
+        let (store, _) = SqliteStore::open(&path).unwrap();
+        drop(store);
+    }
+    let mut app = App::new(collector);
+    app.handle_key(KeyCode::Char('r'));
+    assert_eq!(app.mode, Mode::Replay);
+    let screen = draw(&app);
+    assert!(screen.contains("Nothing recorded yet"), "{screen}");
+    assert!(screen.contains("gpuviewer demo"), "{screen}");
+    app.handle_key(KeyCode::Esc);
+
+    // One minute of history: the note names when it starts.
+    let now = gpuviewer_core::now_ms();
+    {
+        let (store, _) = SqliteStore::open(&path).unwrap();
+        let mut rec = Recorder::new(store);
+        rec.store_mut()
+            .register_device(&dev, "Seeded GPU", Vendor::Unknown, Some(24 << 30))
+            .unwrap();
+        rec.observe(&dev, &full_sample(now - 60_000, 40.0), &[]);
+        rec.observe(&dev, &full_sample(now - 30_000, 60.0), &[]);
+        rec.flush();
+    }
+    app.handle_key(KeyCode::Char('r'));
+    let screen = draw(&app);
+    assert!(screen.contains("Recorded since"), "{screen}");
+    assert!(screen.contains("8 h of example history"), "{screen}");
+    app.handle_key(KeyCode::Char('t'));
+    assert_eq!(app.mode, Mode::Timeline);
+    let screen = draw(&app);
+    assert!(screen.contains("Recorded since"), "timeline too:\n{screen}");
+    cleanup(&path);
+
+    // An established recording (hours old) and the file viewer: no note.
+    let (mut old, old_path) = seeded_app();
+    old.handle_key(KeyCode::Char('r'));
+    assert!(!draw(&old).contains("gpuviewer demo"));
+    cleanup(&old_path);
+    let (viewer, vpath, _) = seeded_viewer();
+    assert!(viewer.young_history_note(None).is_none());
+    cleanup(&vpath);
+}
+
+/// Cycle-2 grading (nvitop's environment screen): `e` in the process detail shows the
+/// process's environment — your own process only, secrets redacted, read on demand —
+/// and goes back to the detail on `e`/Esc. A simulated row has none to show.
+#[cfg(target_os = "linux")]
+#[test]
+fn e_in_the_detail_shows_the_redacted_environment() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .env("GPV_ENV_SHOWN", "visible-value")
+        .env("GPV_ENV_TOKEN", "do-not-show")
+        .spawn()
+        .unwrap();
+    // `spawn` can return before the new image's environ is readable (it reads empty).
+    for _ in 0..200 {
+        if std::fs::read(format!("/proc/{}/environ", child.id())).is_ok_and(|b| !b.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut p = gpu_proc(child.id(), "trainer", 1, 5.0);
+    p.start_ms = gpuviewer_core::proc_signal::start_ms(child.id());
+    let mut app = App::new(test_collector(None));
+    make_device_real(&app);
+    ledger_frame(&app, vec![p]);
+    app.handle_key(KeyCode::Char('j'));
+    app.handle_key(KeyCode::Char(' '));
+    assert!(draw_sized(&app, 160, 50).contains("e environment"));
+    app.handle_key(KeyCode::Char('e'));
+    let screen = draw_sized(&app, 160, 60);
+    assert!(screen.contains("environment"), "{screen}");
+    assert!(screen.contains("never recorded"), "{screen}");
+    let env = app.procs.popup.as_ref().unwrap().env.clone().unwrap();
+    let lines = env.lines.expect("own process");
+    assert!(lines.iter().any(|l| l == "GPV_ENV_SHOWN=visible-value"));
+    assert!(lines.iter().any(|l| l == "GPV_ENV_TOKEN=***"));
+    assert!(!screen.contains("do-not-show"), "{screen}");
+    // Esc goes back to the detail; a second Esc closes the popup.
+    app.handle_key(KeyCode::Esc);
+    assert!(app.procs.popup.as_ref().is_some_and(|p| p.env.is_none()));
+    app.handle_key(KeyCode::Esc);
+    assert!(app.procs.popup.is_none());
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // A simulated row: refused with the reason, nothing read.
+    let mut sim = App::new(test_collector(None));
+    set_procs(&sim, 0, vec![gpu_proc(std::process::id(), "sim", 1, 5.0)]);
+    sim.handle_key(KeyCode::Char('j'));
+    sim.handle_key(KeyCode::Char(' '));
+    sim.handle_key(KeyCode::Char('e'));
+    let env = sim.procs.popup.as_ref().unwrap().env.clone().unwrap();
+    assert!(env.lines.unwrap_err().contains("simulated"));
 }

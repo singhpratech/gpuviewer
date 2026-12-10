@@ -359,6 +359,13 @@ pub fn live(app: &App) -> Dash {
         // The pacer is holding quiet frames: say the picture refreshes less often.
         source_note.push_str(" · quiet: redrawn every few seconds");
     }
+    if let (_, Some(end)) = app.live_key() {
+        // Paused (`p`) or panned back: the window no longer follows now.
+        source_note.push_str(&format!(
+            " · held at {} (p or Ctrl+0 follows now)",
+            crate::fmt::clock(end)
+        ));
+    }
     Dash {
         replay_at: None,
         cards,

@@ -26,7 +26,7 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, 
 use ratatui::layout::Rect;
 use ratatui::Terminal;
 
-use crate::app::{App, KeyOutcome, Mode};
+use crate::app::{App, Focus, KeyOutcome, Mode};
 use crate::collector::{Collector, CollectorStop};
 
 /// xorshift64* — a tiny deterministic PRNG (no dev-dependency for one test).
@@ -328,6 +328,10 @@ fn reset(app: &mut App) {
     app.procs.filter_editing = false;
     app.procs.filter.clear();
     app.info_open = false;
+    if app.focus == Focus::Info {
+        app.focus = Focus::Procs;
+    }
+    app.procs.marks.clear();
     app.overview = false;
     app.mode = Mode::Live;
 }
@@ -463,6 +467,11 @@ fn random_mouse(rng: &mut Rng, area: Rect) -> MouseEvent {
 
 /// The invariants that must hold after every event.
 fn check_invariants(app: &App, n_before: usize, ctx: &str) {
+    // The info panel takes focus only while it is open.
+    assert!(
+        app.focus != Focus::Info || app.info_open,
+        "{ctx}: focus on a closed info panel"
+    );
     let shared = app.collector_shared();
     let sh = shared.lock().unwrap();
     let n = sh.infos.len();
@@ -588,6 +597,8 @@ fn mash_with(seed: u64, n: usize, events: usize, viewer: bool) {
             app.mode,
             app.procs.filter.is_empty(),
         );
+        // The popup's environment page (`e`): Esc steps back to the detail first.
+        let env_page = app.procs.popup.as_ref().is_some_and(|p| p.env.is_some());
         if rng.below(4) == 0 {
             let m = random_mouse(&mut rng, app.last_area);
             app.handle_mouse(m);
@@ -606,6 +617,11 @@ fn mash_with(seed: u64, n: usize, events: usize, viewer: bool) {
                 }
                 if help {
                     assert!(!app.help_open, "{ctx}: Esc must close help first");
+                } else if popup && env_page {
+                    assert!(
+                        app.procs.popup.as_ref().is_some_and(|p| p.env.is_none()),
+                        "{ctx}: Esc must step back from the environment page"
+                    );
                 } else if popup && mode != Mode::Timeline {
                     assert!(app.procs.popup.is_none(), "{ctx}: Esc must close the popup");
                 }

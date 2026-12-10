@@ -156,6 +156,24 @@ pub enum Col {
     Runtime,
 }
 
+impl Col {
+    /// The table's columns left to right — the order `S` cycles through, as in the TUI.
+    pub const ALL: [Col; 7] = [
+        Col::Pid,
+        Col::Process,
+        Col::User,
+        Col::Vram,
+        Col::Gpu,
+        Col::Cpu,
+        Col::Runtime,
+    ];
+
+    pub fn next(self) -> Col {
+        let i = Col::ALL.iter().position(|c| *c == self).unwrap_or(0);
+        Col::ALL[(i + 1) % Col::ALL.len()]
+    }
+}
+
 /// Which drawer pane the arrow keys and Enter act on (Tab switches), as in the TUI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Focus {
@@ -221,6 +239,15 @@ pub enum FeedFilter {
 }
 
 impl FeedFilter {
+    /// `f` cycles all → warnings → facts, as the TUI's story filter.
+    pub fn next(self) -> FeedFilter {
+        match self {
+            FeedFilter::All => FeedFilter::Warnings,
+            FeedFilter::Warnings => FeedFilter::Facts,
+            FeedFilter::Facts => FeedFilter::All,
+        }
+    }
+
     pub fn keeps(self, e: &Event) -> bool {
         match self {
             FeedFilter::All => true,
@@ -390,6 +417,8 @@ pub struct Replay {
 
 #[derive(Clone, Debug, Default)]
 pub struct Timeline {
+    /// The recording's (earliest, latest) bucket at the last load (`None` = empty).
+    pub span: Option<(u64, u64)>,
     pub zoom: usize,
     /// Right edge; `None` follows now.
     pub end: Option<u64>,
@@ -408,6 +437,10 @@ pub struct ReportState {
     /// cannot sit next to a live-updating timeline and silently disagree.
     pub loaded_ms: u64,
 }
+
+/// A recording younger than this gets the first-run note on the timeline and replay
+/// (the TUI uses the same 10 minutes).
+pub const YOUNG_HISTORY_MS: u64 = 10 * 60_000;
 
 /// A report on screen older than this is rebuilt on the next heartbeat.
 pub const REPORT_MAX_AGE_MS: u64 = 60_000;
@@ -450,6 +483,12 @@ pub struct App {
     pub shortcuts_open: bool,
     /// The About box (logo, version, author, license, links, credits) is open.
     pub about_open: bool,
+    /// `i`: the selected GPU's static facts dialog is open.
+    pub info_open: bool,
+    /// `e`: the selected event in full (a copy, so a feed scrolling on cannot swap it).
+    pub event_detail: Option<Event>,
+    /// `u`: the live process list shows every GPU's processes.
+    pub all_gpus: bool,
     /// The window's logical width (resize events), which the header's layout follows.
     /// Starts at the opening size main.rs requests.
     pub win_w: f32,
@@ -555,6 +594,7 @@ impl App {
     /// A bare app (tests and screenshots): no child, no tray, nothing spawned.
     pub fn with(opts: Options, settings: Settings) -> App {
         let db_path = opts.db_path();
+        let about_open = opts.about;
         App {
             opts,
             settings,
@@ -590,7 +630,10 @@ impl App {
             record: None,
             toast: None,
             shortcuts_open: false,
-            about_open: false,
+            about_open,
+            info_open: false,
+            event_detail: None,
+            all_gpus: false,
             win_w: crate::WINDOW_SIZE.0,
             fixed_now: None,
             last_db_poll: 0,
@@ -682,6 +725,25 @@ impl App {
                     interval_ms: self.interval_ms(),
                 }),
         }
+    }
+
+    /// The first-run note for the timeline and replay: while the recording is younger
+    /// than [`YOUNG_HISTORY_MS`] (or empty), say since when it holds history and point
+    /// at `gpuviewer demo` — a new user otherwise meets an empty screen with no word on
+    /// why. `span` = the screen's last-loaded (earliest, latest); `None` = nothing.
+    pub fn young_history_note(&self, span: Option<(u64, u64)>) -> Option<String> {
+        self.db.as_ref()?;
+        let start = match span {
+            None => "Nothing recorded yet".to_string(),
+            Some((a, _)) if self.now().saturating_sub(a) < YOUNG_HISTORY_MS => {
+                format!("Recorded since {}", crate::fmt::clock(a))
+            }
+            Some(_) => return None,
+        };
+        Some(format!(
+            "{start} — history fills in as gpuviewer records. Run `gpuviewer demo` to see \
+             8 h of example history."
+        ))
     }
 
     pub fn open_db(&mut self) {
@@ -899,8 +961,9 @@ impl App {
                 };
                 let out = proc_signal::send(a.pid, a.start_ms, sig);
                 let err = out != proc_signal::Outcome::Sent;
-                if !err {
-                    // The recording collector narrates the exit with it.
+                if !err && sig.may_end_process() {
+                    // The recording collector narrates the exit with it (never a pause or
+                    // resume: those do not end a process).
                     gpuviewer_ipc::signals::record_sent(a.pid, a.start_ms, sig.delivered_name());
                 }
                 self.toast = Some((
@@ -913,6 +976,8 @@ impl App {
                 self.proc_menu = None;
                 self.kill = None;
                 self.about_open = false;
+                self.info_open = false;
+                self.event_detail = None;
             }
             Message::SetAutoDpi(on) => {
                 self.settings.auto_dpi = on;

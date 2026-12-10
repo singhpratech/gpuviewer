@@ -136,6 +136,29 @@ impl Controller {
         self.note(r);
     }
 
+    /// "About gpuviewer": the window app's About box (`gpuviewer-gui --about`, same
+    /// source flags as "Open gpuviewer"); without the GUI, the full credits go to the
+    /// tray's log and the tooltip names the version, author, license and where the
+    /// credits are — the one shared table, `gpuviewer_ipc::about`.
+    pub fn show_about(&self) {
+        let gui = opts::resolve_gui(
+            std::env::current_exe().ok().as_deref(),
+            std::env::var_os("PATH"),
+            opts::is_executable,
+        );
+        if let Some(gui) = gui {
+            match terminal::spawn(&terminal::gui_plan(&gui, &about_args(self.opts.tui_args()))) {
+                Ok(()) => return self.note(Ok(())),
+                Err(e) => log!("gpuviewer-tray: {e} — printing the credits instead"),
+            }
+        }
+        log!(
+            "{}",
+            gpuviewer_ipc::about::about_text(env!("CARGO_PKG_VERSION"))
+        );
+        self.with_status(|s| s.notice = Some(about_notice()));
+    }
+
     fn open_tui_in_terminal(&self) -> Result<(), String> {
         match resolve_gpuviewer(&self.opts) {
             None => Err("the gpuviewer binary was not found".to_string()),
@@ -188,6 +211,23 @@ impl Controller {
             ep.stop();
         }
     }
+}
+
+/// The GUI's arguments for "About gpuviewer": `--about` plus the source flags, so the
+/// window it opens reads what this tray records.
+pub fn about_args(source: Vec<OsString>) -> Vec<OsString> {
+    let mut v = vec![OsString::from("--about")];
+    v.extend(source);
+    v
+}
+
+/// The one-line About the tooltip carries when no GUI is installed.
+pub fn about_notice() -> String {
+    use gpuviewer_ipc::about::{AUTHOR, LICENSE, REPO_URL};
+    format!(
+        "gpuviewer {} by {AUTHOR} · {LICENSE} · {REPO_URL} — full credits: `gpuviewer about`",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// What "Open gpuviewer" launches.
@@ -327,6 +367,32 @@ mod tests {
         );
         assert_eq!(exe, PathBuf::from("/opt/gv/gpuviewer-tray"));
         assert!(args.is_empty());
+    }
+
+    /// "About gpuviewer" opens the GUI on its About box with the tray's source flags;
+    /// without a GUI the tooltip line names version, author, license, repo and where the
+    /// full credits are (the shared `gpuviewer_ipc::about` table).
+    #[test]
+    fn about_opens_the_gui_about_box_or_names_the_credits() {
+        let o = Options {
+            mock: true,
+            ..Default::default()
+        };
+        let args = about_args(o.tui_args());
+        assert_eq!(args, [OsString::from("--about"), OsString::from("--mock")]);
+        let plan = terminal::gui_plan(std::path::Path::new("/b/gpuviewer-gui"), &args);
+        assert_eq!(plan.program, OsString::from("/b/gpuviewer-gui"));
+        assert_eq!(plan.args, args);
+        let n = about_notice();
+        for want in [
+            env!("CARGO_PKG_VERSION"),
+            gpuviewer_ipc::about::AUTHOR,
+            gpuviewer_ipc::about::LICENSE,
+            gpuviewer_ipc::about::REPO_URL,
+            "gpuviewer about",
+        ] {
+            assert!(n.contains(want), "{want:?} missing from {n:?}");
+        }
     }
 
     /// "Open gpuviewer" prefers the desktop GUI and falls back to the terminal TUI.

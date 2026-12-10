@@ -98,6 +98,16 @@ fn main() -> Result<()> {
             let _ = raw.next();
             return run_config(raw);
         }
+        Some("about") => {
+            let _ = raw.next();
+            if let Some(extra) = raw.next() {
+                anyhow::bail!("about takes no arguments (got {extra:?})");
+            }
+            // Version, author, license, links and every credited project — the same
+            // table the window app's About box and the tray show.
+            emit(&gpuviewer_ipc::about::about_text(env!("CARGO_PKG_VERSION")));
+            return Ok(());
+        }
         _ => {}
     }
 

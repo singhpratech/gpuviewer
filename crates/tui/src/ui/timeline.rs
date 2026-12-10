@@ -147,6 +147,7 @@ pub(super) fn render_timeline(f: &mut Frame, app: &App, shared: &Shared, w: &Tim
         info.and_then(|i| i.source_caveat.as_deref()),
     );
 
+    super::young_history(f, util_a, app, w.recorded_since);
     render_timeline_lane(f, lane_a, w, ncols, cursor_col);
     render_timeline_status(f, status_a, app, w, &util_cols, &vram_cols, cursor_col);
     render_footer(f, footer_a, app, shared);

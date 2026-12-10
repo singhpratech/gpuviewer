@@ -32,13 +32,14 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, Focus};
 use crate::collector::Shared;
 use charts::{render_charts, render_charts_replay};
 use footer::render_footer;
+pub(crate) use procs::shown_proc_sorts;
 use procs::{render_processes, render_processes_replay};
 use story::{render_story, render_story_replay};
 use tabs::render_tabs;
@@ -236,6 +237,7 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
         match replay {
             Some(w) => {
                 render_charts_replay(f, charts_a, app, w, info);
+                young_history(f, charts_a, app, w.recorded_since);
                 if let Some(p) = lay.procs {
                     render_processes_replay(f, p, app, w, info);
                 }
@@ -260,7 +262,17 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
                 let key = app.cursor_ms - app.cursor_ms % Tier::TenSec.width_ms();
                 rows.iter().find(|r| r.bucket_ms == key).map(|r| r.extra)
             });
-            info::render_info(f, a, info, sample, recorded.as_ref(), fresh);
+            info::render_info(
+                f,
+                a,
+                info,
+                sample,
+                recorded.as_ref(),
+                fresh,
+                app.focus == Focus::Info,
+                app.info_scroll,
+                &app.info_scroll_max,
+            );
         }
     }
     if let Some(n) = lay.note {
@@ -444,7 +456,30 @@ fn fmt_datetime(ms: u64) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn fmt_clock(ms: u64) -> String {
+/// The first-run note ([`App::young_history_note`]) over the first row inside `area`'s
+/// border — one line, so the chart under it stays readable.
+pub(super) fn young_history(f: &mut Frame, area: Rect, app: &App, since: Option<u64>) {
+    let Some((full, compact)) = app.young_history_note(since) else {
+        return;
+    };
+    if area.width < 4 || area.height < 3 {
+        return;
+    }
+    let row = Rect::new(area.x + 1, area.y + 1, area.width - 2, 1);
+    let fits = |s: &str| s.chars().count() < usize::from(row.width);
+    let note = if fits(&full) { full } else { compact };
+    f.render_widget(Clear, row);
+    f.render_widget(
+        Paragraph::new(Line::from(format!(" {note}"))).style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        row,
+    );
+}
+
+pub(crate) fn fmt_clock(ms: u64) -> String {
     Local
         .timestamp_millis_opt(ms as i64)
         .single()

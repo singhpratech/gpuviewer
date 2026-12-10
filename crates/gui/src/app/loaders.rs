@@ -133,6 +133,7 @@ impl App {
             self.open_db();
         }
         let Some(db) = &self.db else { return };
+        self.timeline.span = db.span();
         let now = self.now();
         let span = ZOOMS[self.timeline.zoom].0;
         let end = self.timeline.end.unwrap_or(now);
