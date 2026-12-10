@@ -130,7 +130,7 @@ pub(crate) fn overflowing_texts(sim: &mut iced_test::Simulator<'_, Message>) -> 
                 continue;
             }
             for font in FACES {
-                for wrapping in [Wrapping::Word, Wrapping::None] {
+                for wrapping in [Wrapping::Word, Wrapping::None, Wrapping::WordOrGlyph] {
                     let (w, h) = measure(&content, font, size, b.width, wrapping);
                     if (h - b.height).abs() <= 0.05 {
                         reproduced = true;
@@ -409,4 +409,22 @@ fn no_text_overflows_its_box_at_any_width() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// CI windows-latest: Settings' file paths ran past a 320 px window's edge — a Windows
+/// path has no space and no break opportunity after `\`, so word wrapping cannot fold it.
+/// The path rows wrap by word-or-glyph; this pins both halves at the 280 px box they get.
+#[test]
+fn a_windows_path_wraps_inside_a_narrow_settings_box() {
+    use iced::widget::text::Wrapping;
+    let path = r"Settings file: C:\Users\runneradmin\AppData\Roaming\gpuviewer\config.toml";
+    for font in FACES {
+        let (word, _) = measure(path, font, 12.0, 280.0, Wrapping::Word);
+        assert!(
+            word > 280.5,
+            "the test must bite: word wrapping overflows ({word} px)"
+        );
+        let (w, _) = measure(path, font, 12.0, 280.0, view::settings::PATH_WRAP);
+        assert!(w <= 280.5, "{font:?}: a path row is {w} px in a 280 px box");
+    }
 }

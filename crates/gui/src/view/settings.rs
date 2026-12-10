@@ -9,6 +9,12 @@ use crate::fmt::{MemUnits, TempUnits};
 use crate::settings::INTERVALS;
 use crate::theme::ThemePref;
 
+/// File paths wrap anywhere: a Windows path (`C:\Users\…\config.toml`) has no space and
+/// no break opportunity after `\`, so word wrapping ran it past a 320 px window's edge
+/// (CI windows-latest, layout_tests). Words still break at spaces first.
+pub(crate) const PATH_WRAP: iced::widget::text::Wrapping =
+    iced::widget::text::Wrapping::WordOrGlyph;
+
 fn scale_label(p: u16) -> &'static str {
     match p {
         80 => "80%",
@@ -265,7 +271,8 @@ pub fn view(app: &App) -> El<'_> {
             ),
             12.0,
             pal.muted
-        ),
+        )
+        .wrapping(PATH_WRAP),
         t(
             format!(
                 "History database (read-only here): {}{}",
@@ -280,7 +287,8 @@ pub fn view(app: &App) -> El<'_> {
             ),
             12.0,
             pal.muted
-        ),
+        )
+        .wrapping(PATH_WRAP),
         t(
             format!(
                 "gpuviewer: {} · gpuviewer-tray: {}",
@@ -293,7 +301,8 @@ pub fn view(app: &App) -> El<'_> {
             ),
             12.0,
             pal.muted
-        ),
+        )
+        .wrapping(PATH_WRAP),
     ]
     .spacing(4);
     scrollable(
