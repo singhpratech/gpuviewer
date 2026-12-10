@@ -7,9 +7,10 @@
 //! unreported time is a hole, never a zero, never an interpolation.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use iced::widget::canvas::{self, Event, Frame, Geometry, LineDash, Path, Stroke, Text};
-use iced::{alignment, Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::{alignment, Color, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
 use iced::{keyboard, mouse};
 
 use crate::fmt::{self, Units};
@@ -154,6 +155,68 @@ pub fn segments(pts: &[Pt], gap_ms: u64) -> Vec<Vec<(u64, f64)>> {
         out.push(cur);
     }
     out
+}
+
+/// The most event lines a hover tooltip lists (the rest are counted).
+pub const TOOLTIP_EVENTS: usize = 5;
+
+/// Event dots within this many px of a cluster's first merge into one counted dot —
+/// wider than the widest count pill ("99+"), so pills never touch.
+pub const MARKER_CLUSTER_PX: f32 = 28.0;
+
+/// One column of a dense path: its x, the highest (`top`) and lowest (`bottom`) y in
+/// it, and the mean y.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Column {
+    pub x: f32,
+    pub top: f32,
+    pub bottom: f32,
+    pub mean: f32,
+}
+
+/// More than one sample per pixel of the path's width.
+pub fn dense(raw: &[Point]) -> bool {
+    match (raw.first(), raw.last()) {
+        (Some(a), Some(b)) if raw.len() > 2 => raw.len() as f32 > (b.x - a.x).abs().max(1.0),
+        _ => false,
+    }
+}
+
+/// A dense pixel path (sorted by x) folded into columns about [`COLUMN_PX`] wide, each
+/// holding the SAME number of consecutive samples — so the mean line does not zigzag
+/// with how many samples happened to land in a pixel (2 vs 3 of an alternating series
+/// read 33 % / 67 %, a solid block again).
+pub fn pixel_columns(raw: &[Point]) -> Vec<Column> {
+    let (Some(a), Some(b)) = (raw.first(), raw.last()) else {
+        return Vec::new();
+    };
+    let cols = ((b.x - a.x).abs() / COLUMN_PX).max(1.0);
+    let per = (raw.len() as f32 / cols).ceil().max(1.0) as usize;
+    raw.chunks(per)
+        .map(|c| {
+            let n = c.len() as f32;
+            Column {
+                x: c.iter().map(|p| p.x).sum::<f32>() / n,
+                top: c.iter().map(|p| p.y).fold(f32::INFINITY, f32::min),
+                bottom: c.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max),
+                mean: c.iter().map(|p| p.y).sum::<f32>() / n,
+            }
+        })
+        .collect()
+}
+
+/// A dense path's column width (px).
+pub const COLUMN_PX: f32 = 2.0;
+
+/// A marker colour's rank: red (critical) over amber (warning) over the rest.
+fn severity_rank(c: Color, p: &Pal) -> u8 {
+    if c == p.red || c == p.red_text {
+        2
+    } else if c == p.amber {
+        1
+    } else {
+        0
+    }
 }
 
 /// Spans with no data inside `[t0, t1]`: before the first point, after the last, and
@@ -615,7 +678,7 @@ impl<Message> TimeChart<Message> {
         (a.fmt != b.fmt || a.lo != b.lo || a.hi != b.hi).then_some(b)
     }
 
-    fn layout(&self, size: Size) -> Map {
+    pub(crate) fn layout(&self, size: Size) -> Map {
         let left = if self.y_labels { 34.0 } else { 0.0 };
         let right = if self.right_axis().is_some() {
             40.0
@@ -635,6 +698,29 @@ impl<Message> TimeChart<Message> {
                 height: (size.height - lane - axis - top).max(1.0),
             },
         }
+    }
+
+    /// The in-window markers grouped left to right: a new cluster starts when a dot is
+    /// more than [`MARKER_CLUSTER_PX`] from the cluster's first. `(centre x, indices)`.
+    pub fn marker_clusters(&self, map: &Map) -> Vec<(f32, Vec<usize>)> {
+        let mut idx: Vec<usize> = (0..self.markers.len())
+            .filter(|&i| (self.t0..=self.t1).contains(&self.markers[i].t))
+            .collect();
+        idx.sort_by_key(|&i| self.markers[i].t);
+        let mut out: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+        for i in idx {
+            let x = map.x(self.markers[i].t);
+            match out.last_mut() {
+                Some((x0, _, m)) if x - *x0 <= MARKER_CLUSTER_PX => m.push(i),
+                _ => out.push((x, x, vec![i])),
+            }
+            if let Some(last) = out.last_mut() {
+                last.1 = x;
+            }
+        }
+        out.into_iter()
+            .map(|(a, b, m)| ((a + b) / 2.0, m))
+            .collect()
     }
 
     /// The event marker within [`MARKER_HIT_PX`] of `x` (the nearest), inside the window.
@@ -731,6 +817,31 @@ impl<Message> TimeChart<Message> {
                     // A stroke reaches half its width past its path on a steep segment:
                     // lines are cut that much inside the plot, areas at its edge.
                     let inset = if pass { 0.0 } else { s.width / 2.0 };
+                    // More samples than pixels (8 h of 10 s rollups in 1000 px): one
+                    // column per pixel — its mean as the line/area, its min–max as a
+                    // translucent band. Every sample still counts; none is invented.
+                    let cols = dense(&raw).then(|| pixel_columns(&raw));
+                    let raw = match &cols {
+                        Some(c) => c.iter().map(|c| Point::new(c.x, c.mean)).collect(),
+                        None => raw,
+                    };
+                    if let (Some(cols), false) = (&cols, pass) {
+                        let band: Vec<&Column> =
+                            cols.iter().filter(|c| c.x >= x_lo && c.x <= x_hi).collect();
+                        if band.len() > 1 {
+                            let path = Path::new(|b| {
+                                b.move_to(Point::new(band[0].x, band[0].top));
+                                for c in &band[1..] {
+                                    b.line_to(Point::new(c.x, c.top));
+                                }
+                                for c in band.iter().rev() {
+                                    b.line_to(Point::new(c.x, c.bottom));
+                                }
+                                b.close();
+                            });
+                            frame.fill(&path, Pal::alpha(s.color, 0.28));
+                        }
+                    }
                     let pts = clip_x(&raw, x_lo + inset, x_hi - inset);
                     if pts.is_empty() {
                         continue;
@@ -830,14 +941,48 @@ impl<Message> TimeChart<Message> {
                 Stroke::default().with_color(p.text).with_width(1.5),
             );
         }
-        // Event lane.
+        // Event lane: dots closer than a dot's width merge into one with its count
+        // (1,090 events over 8 h were one continuous band); a cluster takes the most
+        // severe colour in it.
         if !self.markers.is_empty() {
             let y = base + 9.0;
-            for m in &self.markers {
-                if m.t < self.t0 || m.t > self.t1 {
+            for (x, members) in self.marker_clusters(map) {
+                let color = members
+                    .iter()
+                    .map(|&i| self.markers[i].color)
+                    .max_by_key(|c| severity_rank(*c, p))
+                    .unwrap_or(p.muted);
+                if members.len() == 1 {
+                    frame.fill(&Path::circle(Point::new(x, y), 4.5), color);
                     continue;
                 }
-                frame.fill(&Path::circle(Point::new(map.x(m.t), y), 4.5), m.color);
+                let label = if members.len() > 99 {
+                    "99+".to_string()
+                } else {
+                    members.len().to_string()
+                };
+                let w = (label.len() as f32 * 5.6 + 6.0).max(13.0);
+                // Kept inside the plot: an edge cluster was cut in half.
+                let right = (plot.x + plot.width - w / 2.0).max(plot.x + w / 2.0);
+                let x = x.clamp(plot.x + w / 2.0, right);
+                frame.fill(
+                    &Path::rounded_rectangle(
+                        Point::new(x - w / 2.0, y - 6.5),
+                        Size::new(w, 13.0),
+                        6.5.into(),
+                    ),
+                    color,
+                );
+                frame.fill_text(Text {
+                    content: label,
+                    position: Point::new(x, y),
+                    color: if p.dark { Color::BLACK } else { Color::WHITE },
+                    size: Pixels(9.0),
+                    font: crate::view::widgets::MONO,
+                    align_x: iced::alignment::Horizontal::Center.into(),
+                    align_y: alignment::Vertical::Center,
+                    ..Text::default()
+                });
             }
         }
         // Y labels: the first series' scale on the left; a second, differently scaled
@@ -983,13 +1128,25 @@ impl<Message> TimeChart<Message> {
             lines.push(("throttling (observed)".into(), p.red_text));
         }
         if let Some((x, map)) = marker_px {
-            for m in &self.markers {
-                if (map.x(m.t) - x).abs() <= 6.0 {
-                    lines.push((
-                        format!("{}  {}", fmt::clock(m.t), fmt::ellipsize(&m.label, 70)),
-                        m.color,
-                    ));
-                }
+            let near: Vec<&Marker> = self
+                .markers
+                .iter()
+                .filter(|m| (map.x(m.t) - x).abs() <= 6.0)
+                .collect();
+            for m in near.iter().take(TOOLTIP_EVENTS) {
+                lines.push((
+                    format!("{}  {}", fmt::clock(m.t), fmt::ellipsize(&m.label, 70)),
+                    m.color,
+                ));
+            }
+            if near.len() > TOOLTIP_EVENTS {
+                lines.push((
+                    format!(
+                        "+{} more events here — zoom in to see them",
+                        near.len() - TOOLTIP_EVENTS
+                    ),
+                    p.muted,
+                ));
             }
         }
         lines

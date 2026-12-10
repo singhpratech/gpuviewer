@@ -345,6 +345,15 @@ fn mouse_gestures_publish_zoom_select_pan_and_reset() {
     let wheel = Event::Mouse(mouse::Event::WheelScrolled {
         delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
     });
+    // Ctrl/Cmd+wheel zooms (a plain wheel is the page's: see wheel_scrolls_the_page…).
+    let _ = c.handle(
+        &mut s,
+        &Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::COMMAND,
+        )),
+        B,
+        at(50.0),
+    );
     assert_eq!(
         msg(c.handle(&mut s, &wheel, B, at(50.0))),
         Some(M::G(Gesture::Zoom {
@@ -353,6 +362,14 @@ fn mouse_gestures_publish_zoom_select_pan_and_reset() {
         }))
     );
     assert_eq!(msg(c.handle(&mut s, &wheel, B, at(500.0))), None, "outside");
+    let _ = c.handle(
+        &mut s,
+        &Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::empty(),
+        )),
+        B,
+        at(50.0),
+    );
     // Drag-select 20 → 60 px.
     assert!(msg(c.handle(&mut s, &PRESS, B, at(20.0))).is_none());
     let _ = c.handle(&mut s, &moved(40.0), B, at(40.0));
@@ -486,10 +503,7 @@ fn series_never_draw_outside_the_plot() {
         c.series
             .push(Series::line("power", CYAN, pts, 0.0, 400_000.0, Fmt::Watts));
         let map = c.layout(size);
-        let el: iced::Element<'_, Message> = iced::widget::canvas(c)
-            .width(iced::Length::Fill)
-            .height(iced::Length::Fill)
-            .into();
+        let el: iced::Element<'_, Message> = c.view(iced::Length::Fill, iced::Length::Fill);
         let mut sim = crate::snapshots::simulator(size, el);
         let snap = sim.snapshot(&Pal::DARK.iced_theme()).unwrap();
         (map, crate::snapshots::pixels(&snap))
@@ -527,10 +541,7 @@ fn series_never_draw_outside_the_plot() {
 /// Render one chart alone and return its layout plus its RGBA pixels.
 fn render_chart(c: TimeChart<crate::app::Message>, size: Size) -> (Map, (u32, u32, Vec<u8>)) {
     let map = c.layout(size);
-    let el: iced::Element<'_, crate::app::Message> = iced::widget::canvas(c)
-        .width(iced::Length::Fill)
-        .height(iced::Length::Fill)
-        .into();
+    let el: iced::Element<'_, crate::app::Message> = c.view(iced::Length::Fill, iced::Length::Fill);
     let mut sim = crate::snapshots::simulator(size, el);
     let snap = sim.snapshot(&Pal::DARK.iced_theme()).unwrap();
     (map, crate::snapshots::pixels(&snap))
@@ -832,4 +843,143 @@ fn an_empty_note_stays_inside_a_small_plot() {
         })
         .count();
     assert!(inside > 50, "the note's glyphs are in the plot: {inside}");
+}
+
+/// Cycle-3 grading: rolling the wheel to scroll the dashboard zoomed the hero the moment
+/// it passed under the pointer (and silently held Live on a past window). A plain wheel
+/// over a chart is now the page's — not captured, no gesture, a "Ctrl+wheel zooms" hint —
+/// until the chart is clicked; Ctrl/Cmd+wheel always zooms. Leaving the chart (or a wheel
+/// elsewhere) disengages it again.
+#[test]
+fn a_plain_wheel_scrolls_the_page_until_the_chart_is_clicked() {
+    use iced::event::Status;
+    let c = gesture_chart();
+    let mut s = ChartState::default();
+    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+    });
+    let parts = |a: Option<canvas::Action<M>>| a.map(|a| a.into_inner());
+    // Plain wheel, chart not engaged: nothing published, NOT captured (the scrollable
+    // gets it), the hint is up.
+    let (m, _, st) = parts(c.handle(&mut s, &wheel, B, at(50.0))).expect("a redraw for the hint");
+    assert!(m.is_none() && st == Status::Ignored);
+    assert!(s.hint_until.is_some());
+    // The hint clears itself on the redraw it scheduled.
+    let later = std::time::Instant::now() + WHEEL_HINT + std::time::Duration::from_millis(1);
+    let _ = c.handle(
+        &mut s,
+        &Event::Window(iced::window::Event::RedrawRequested(later)),
+        B,
+        at(50.0),
+    );
+    assert!(s.hint_until.is_none());
+    // A click engages it: the plain wheel zooms, captured.
+    let _ = c.handle(&mut s, &PRESS, B, at(50.0));
+    let _ = c.handle(&mut s, &RELEASE, B, at(50.0));
+    let (m, _, st) = parts(c.handle(&mut s, &wheel, B, at(50.0))).unwrap();
+    assert!(matches!(m, Some(M::G(Gesture::Zoom { .. }))) && st == Status::Captured);
+    // Leaving the chart disengages.
+    let _ = c.handle(&mut s, &moved(500.0), B, at(500.0));
+    assert!(msg(c.handle(&mut s, &wheel, B, at(50.0))).is_none());
+    // The page scrolling (a wheel elsewhere) disengages too.
+    let _ = c.handle(&mut s, &PRESS, B, at(50.0));
+    let _ = c.handle(&mut s, &RELEASE, B, at(50.0));
+    let _ = c.handle(&mut s, &wheel, B, at(500.0));
+    assert!(msg(c.handle(&mut s, &wheel, B, at(50.0))).is_none());
+    // Ctrl/Cmd+wheel always zooms.
+    let _ = c.handle(
+        &mut s,
+        &Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::COMMAND,
+        )),
+        B,
+        at(50.0),
+    );
+    assert!(matches!(
+        msg(c.handle(&mut s, &wheel, B, at(50.0))),
+        Some(M::G(Gesture::Zoom { .. }))
+    ));
+}
+
+/// A resize moves the chart under a pointer that did not move: the hover (crosshair and
+/// tooltip) is dropped instead of staying frozen at its old position.
+#[test]
+fn a_resize_clears_the_hover() {
+    let c = gesture_chart();
+    let mut s = ChartState::default();
+    let _ = c.handle(&mut s, &moved(40.0), B, at(40.0));
+    assert!(s.at.is_some());
+    let r = c.handle(
+        &mut s,
+        &Event::Window(iced::window::Event::Resized(Size::new(900.0, 600.0))),
+        B,
+        at(40.0),
+    );
+    assert!(r.is_some(), "redraws without the tooltip");
+    assert!(s.at.is_none());
+}
+
+/// Cycle-3 grading: canvas text (x-axis labels, the empty-state note) was drawn over the
+/// hover tooltip ("fan — not rec00:19ded"): a renderer draws a layer's text after all
+/// its shapes. The tooltip is in its own layer now. Differential: the tooltip's box must
+/// be pixel-identical whether or not the chart under it draws axis labels / a note.
+#[test]
+fn nothing_the_chart_draws_shows_through_the_tooltip() {
+    use crate::app::Message;
+    let size = Size::new(420.0, 160.0);
+    let render = |axis: bool, note: bool, hover: Point| {
+        let mut c: TimeChart<Message> = TimeChart::new(0, 300_000, Pal::DARK, Units::default());
+        c.axis = axis;
+        c.on_gesture = Some(Box::new(Message::Chart));
+        if note {
+            c.empty_note = Some("Nothing recorded in this window — a long note".into());
+        }
+        c.series.push(Series::line(
+            "util",
+            Pal::DARK.util,
+            Vec::new(),
+            0.0,
+            100.0,
+            Fmt::Pct,
+        ));
+        let lines = c.tooltip_lines(c.layout(size).t_at(hover.x), None);
+        let bx = tooltip_box(&lines, hover, size);
+        let el: iced::Element<'_, Message> = c.view(iced::Length::Fill, iced::Length::Fill);
+        let mut sim = crate::snapshots::simulator(size, el);
+        sim.point_at(hover);
+        let _ = sim.simulate([iced::Event::Mouse(mouse::Event::CursorMoved {
+            position: hover,
+        })]);
+        let snap = sim.snapshot(&Pal::DARK.iced_theme()).unwrap();
+        (bx, crate::snapshots::pixels(&snap))
+    };
+    let region = |(bx, by, w, h): (f32, f32, f32, f32), px: &(u32, u32, Vec<u8>)| {
+        let scale = px.0 as f32 / size.width;
+        let mut out = Vec::new();
+        // 2 px inside the border (its anti-aliasing is shared with what is under it).
+        for y in ((by + 2.0) * scale) as u32..((by + h - 2.0) * scale) as u32 {
+            for x in ((bx + 2.0) * scale) as u32..((bx + w - 2.0) * scale) as u32 {
+                let i = ((y * px.0 + x) * 4) as usize;
+                out.extend_from_slice(&px.2[i..i + 4]);
+            }
+        }
+        out
+    };
+    // Near the bottom: the box covers the x-axis labels.
+    let low = Point::new(30.0, 150.0);
+    let (b1, with_axis) = render(true, false, low);
+    let (b2, without) = render(false, false, low);
+    assert_eq!(b1, b2);
+    assert!(
+        region(b1, &with_axis) == region(b2, &without),
+        "axis labels show through the tooltip"
+    );
+    // In the middle: the box covers the centred empty note.
+    let mid = Point::new(150.0, 70.0);
+    let (b1, with_note) = render(false, true, mid);
+    let (b2, without) = render(false, false, mid);
+    assert!(
+        region(b1, &with_note) == region(b2, &without),
+        "the empty note shows through the tooltip"
+    );
 }

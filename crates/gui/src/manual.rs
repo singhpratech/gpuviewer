@@ -759,20 +759,21 @@ fn reel_zoom() {
     let mid = Point::new(c.x + c.width * 0.7, c.y + c.height * 0.5);
     r.cursor = Some(mid);
     r.shot(
-        "The last hour. Scroll the wheel over the chart to zoom",
+        "The last hour. Hold Ctrl and scroll the wheel over the chart to zoom",
         1500,
     );
     let wheel = Event::Mouse(mouse::Event::WheelScrolled {
         delta: mouse::ScrollDelta::Lines { x: 0.0, y: 2.0 },
     });
+    let ctrl = Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::COMMAND));
     for _ in 0..3 {
-        let m = r.gesture(vec![wheel.clone()], mid);
+        let m = r.gesture(vec![ctrl.clone(), wheel.clone()], mid);
         assert!(has(&m, |m| matches!(
             m,
             Message::Chart(Gesture::Zoom { .. })
         )));
         r.frame(
-            "Wheel up: zoom in, centred on the pointer",
+            "Ctrl+wheel up: zoom in, centred on the pointer",
             700,
             false,
             None,

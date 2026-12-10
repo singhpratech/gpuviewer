@@ -373,7 +373,8 @@ fn ending_a_process_goes_through_a_confirm() {
     // The row offers its actions on right-click.
     {
         let _ = app.update(Message::SelectProc(key.clone()));
-        let mut sim = simulator(SNAP_SIZE, view::view(&app));
+        // Tall enough that the table is on screen under the (big) hero chart.
+        let mut sim = simulator((SNAP_SIZE.0, 1800.0), view::view(&app));
         let pid_text = pid.to_string();
         let b = sim
             .find(move |c: Candidate<'_>| match c {
@@ -1012,4 +1013,133 @@ fn the_tui_keys_act_in_the_window() {
     let at = app.replay.at;
     let _ = app.update(ch("a"));
     assert_eq!(app.replay.at, at - 10_000);
+}
+
+/// A key press as iced_winit builds it on a real keyboard: `key` is winit's
+/// `key_without_modifiers` (Shift+/ arrives as `/`, Shift+S as `s`), `modified_key` the
+/// symbol actually typed. The synthetic `Key::Character("?")` messages above could never
+/// catch that every shifted binding was dead on real hardware.
+fn press(plain: &str, typed: &str, modifiers: Modifiers) -> Message {
+    crate::app::key_message(iced::keyboard::Event::KeyPressed {
+        key: Key::Character(plain.into()),
+        modified_key: Key::Character(typed.into()),
+        physical_key: iced::keyboard::key::Physical::Unidentified(
+            iced::keyboard::key::NativeCode::Unidentified,
+        ),
+        location: iced::keyboard::Location::Standard,
+        modifiers,
+        text: Some(typed.into()),
+        repeat: false,
+    })
+    .expect("a press is a message")
+}
+
+fn shifted(plain: &str, typed: &str) -> Message {
+    press(plain, typed, Modifiers::SHIFT)
+}
+
+#[test]
+fn shifted_keys_act_as_typed_on_a_real_keyboard() {
+    // Shift+/ = `?`: the shortcut list, never the process filter.
+    let mut app = app_on(Screen::Live, false);
+    app.settings.drawer_open = false;
+    let task = app.update(shifted("/", "?"));
+    assert!(app.shortcuts_open, "Shift+/ opens the shortcut list");
+    assert!(
+        !app.settings.drawer_open && task.units() == 0,
+        "not the filter"
+    );
+    let _ = app.update(shifted("/", "?"));
+    assert!(!app.shortcuts_open, "? again closes it");
+    // Shift+S sorts (not the event selection), Shift+R reverses (not Replay).
+    let before = app.sort;
+    let _ = app.update(shifted("s", "S"));
+    assert_eq!(app.sort.0, before.0.next(), "Shift+S cycles the sort");
+    assert!(app.sel_event.is_none(), "Shift+S is not `s`");
+    let _ = app.update(shifted("r", "R"));
+    assert_eq!(app.screen, Screen::Live, "Shift+R is not Replay");
+    assert_eq!(app.sort.1, !before.1, "Shift+R reverses");
+    // Unshifted keys still act as themselves.
+    let _ = app.update(press("s", "s", Modifiers::empty()));
+    assert!(
+        app.sel_event.is_some(),
+        "plain s moves the events selection"
+    );
+    // Ctrl/Cmd shortcuts match the plain key (Ctrl+2 = Timeline).
+    let _ = app.update(press("2", "2", Modifiers::COMMAND));
+    assert_eq!(app.screen, Screen::Timeline);
+    // Named keys are untouched by Shift (Shift+→ pans; it is not a character).
+    assert_eq!(
+        crate::app::typed_key(
+            Key::Named(Named::ArrowRight),
+            Key::Named(Named::ArrowRight),
+            Modifiers::SHIFT
+        ),
+        Key::Named(Named::ArrowRight)
+    );
+
+    // Shift+K opens the end-process confirm, and inside it Shift+K answers SIGKILL
+    // (it used to arrive as `k`, which matched nothing and CANCELLED the dialog).
+    let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
+        .args(if cfg!(windows) {
+            vec!["/C", "ping -n 30 127.0.0.1 >NUL"]
+        } else {
+            vec!["30"]
+        })
+        .spawn()
+        .expect("spawn a sleeper");
+    let pid = child.id();
+    let mut app = real_app(pid, gpuviewer_core::proc_signal::start_ms(pid));
+    let _ = app.update(press("j", "j", Modifiers::empty()));
+    assert!(app.sel_proc.is_some());
+    let _ = app.update(shifted("k", "K"));
+    let ask = app.kill.clone().expect("Shift+K opens the confirm");
+    assert_eq!((ask.pid, ask.sig), (pid, Sig::Term));
+    // A bare Shift press first (as a real keyboard sends) does not cancel it.
+    let _ = app.update(Message::KeyWith(Key::Named(Named::Shift), Modifiers::SHIFT));
+    assert!(app.kill.is_some(), "Shift alone keeps the dialog");
+    let _ = app.update(shifted("k", "K"));
+    assert!(app.kill.is_none(), "answered");
+    let (notice, err, _) = app.toast.clone().expect("the outcome is told");
+    if gpuviewer_core::proc_signal::guard() != gpuviewer_core::proc_signal::Guard::Unavailable {
+        assert!(!err, "our own sleeper is force-killed: {notice}");
+        assert!(
+            notice.contains(if cfg!(windows) {
+                "TerminateProcess"
+            } else {
+                "SIGKILL"
+            }),
+            "{notice}"
+        );
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The shortcut list is reachable by mouse: the header's `?` button opens it, its Close
+/// button closes it.
+#[test]
+fn the_shortcut_list_has_a_header_button() {
+    for w in [320.0, 900.0, 1440.0] {
+        let mut app = app_on(Screen::Live, false);
+        app.win_w = w;
+        let mut sim = simulator((w, 700.0), view::view(&app));
+        sim.click(crate::view::SHORTCUTS_BTN)
+            .unwrap_or_else(|_| panic!("{w}: the header's ? button"));
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter().any(|m| matches!(m, Message::Shortcuts(true))),
+            "{w}: {msgs:?}"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+        assert!(app.shortcuts_open);
+        let mut sim = simulator((w, 700.0), view::view(&app));
+        sim.click("Close").expect("the list's Close button");
+        for m in sim.into_messages() {
+            let _ = app.update(m);
+        }
+        assert!(!app.shortcuts_open);
+    }
 }

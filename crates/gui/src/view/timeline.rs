@@ -1,9 +1,11 @@
 //! Timeline overview: one strip per recorded device, the event lane, the 1h–7d zoom
 //! ladder; a click drills into replay at that moment.
 
+use gpuviewer_core::DeviceId;
 use gpuviewer_core::EventKind;
+use gpuviewer_history::SampleRollup;
 use gpuviewer_history::Tier;
-use iced::widget::{button, canvas, column, container, row, scrollable, Space};
+use iced::widget::{button, column, container, row, scrollable, Space};
 use iced::{Alignment, Length};
 
 use super::widgets::*;
@@ -20,6 +22,32 @@ pub fn young_note(app: &App, note: String) -> El<'_> {
         .width(Length::Fill)
         .style(pal.tooltip())
         .into()
+}
+
+/// What an empty strip says. "Nothing recorded" only when the window holds no row for
+/// the GPU; rows whose utilization and memory use are all unreported (a real i915 iGPU
+/// without fdinfo access) were recorded — the strip is unhatched — so it says that, with
+/// the cause the live backend observes when the GPU is present now (the legend's text).
+pub(crate) fn strip_note(app: &App, dev: &DeviceId, rows: &[SampleRollup]) -> String {
+    if rows.is_empty() {
+        return "Nothing recorded for this GPU in this window".into();
+    }
+    let mut lines =
+        vec!["Recorded, but this GPU reported no utilization or memory use here".to_string()];
+    if let Some(d) = app.model.devices.iter().find(|d| d.id == *dev) {
+        use crate::view::dashboard::na_why;
+        let backend = d.info.backend.as_deref();
+        let caveat = d.info.source_caveat.as_deref();
+        lines.push(na_why(backend, "utilization", "util", caveat, d.latest()));
+        lines.push(na_why(
+            backend,
+            "memory use",
+            "vram used",
+            caveat,
+            d.latest(),
+        ));
+    }
+    lines.join("\n")
 }
 
 pub fn view(app: &App) -> El<'_> {
@@ -134,7 +162,7 @@ pub fn view(app: &App) -> El<'_> {
                         pal.muted
                     )
                 ],
-                canvas(lane).width(Length::Fill).height(54),
+                lane.view(Length::Fill, 54),
             ]
             .spacing(6),
         )
@@ -165,7 +193,7 @@ pub fn view(app: &App) -> El<'_> {
         ch.holes = history::holes(rows, *tier, t0, t1);
         ch.axis = true;
         ch.cursor = tl.cursor;
-        ch.empty_note = Some("Nothing recorded for this GPU in this window".into());
+        ch.empty_note = Some(strip_note(app, &dev.device_id, rows));
         let id = dev.device_id.clone();
         ch.on_click = Some(Box::new(move |t| Message::Rewind(Some(id.clone()), t)));
         ch.on_gesture = Some(Box::new(Message::TlGesture));
@@ -200,7 +228,7 @@ pub fn view(app: &App) -> El<'_> {
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    canvas(ch).width(Length::Fill).height(120),
+                    ch.view(Length::Fill, 120),
                 ]
                 .spacing(8),
             )
@@ -211,7 +239,7 @@ pub fn view(app: &App) -> El<'_> {
     body = body.push(t(
         "Blue = utilization, orange = VRAM, red bands = observed throttling, hatching = not recorded \
          (gpuviewer off or the host asleep — not an idle GPU). Click anywhere to replay that moment; \
-         the wheel zooms, a drag selects, shift- or middle-drag pans, a double-click returns to now.",
+         Ctrl+wheel zooms (the plain wheel scrolls the page), a drag selects, shift- or middle-drag pans, a double-click returns to now.",
         12.0,
         pal.muted,
     ));

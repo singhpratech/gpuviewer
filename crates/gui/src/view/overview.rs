@@ -1,38 +1,80 @@
 //! "All GPUs": one card per device with its why-badge and a 5-minute util sparkline.
 //! Click a card to open that device's dashboard.
 
-use iced::widget::{button, canvas, column, container, grid, row, scrollable, Space};
+use iced::widget::{button, column, container, grid, row, scrollable, Space};
 use iced::{Alignment, Length};
 
 use super::dashboard;
 use super::widgets::*;
 use crate::app::App;
 use crate::app::Message;
-use crate::chart::{Fmt, Series, TimeChart};
+use crate::chart::{Fmt, Pt, Series, TimeChart};
 use crate::fmt;
+use crate::history;
 use crate::theme::Pal;
 use crate::why::Level;
+use gpuviewer_history::{SampleRollup, Tier};
+
+/// The overview sparklines' window.
+pub const SPARK_MS: u64 = 5 * 60_000;
+
+/// A card's sparkline points and unrecorded spans over `[t0, t1]`: the recorded 10 s
+/// rows (`rows`, `None` = no readable recording) before this window's first live
+/// sample, then the live samples. With a recording, time covered by neither is hatched
+/// (not recorded); without one, only gaps inside the live session are — the window
+/// cannot know what happened before it opened.
+pub fn spark_series(
+    live: &[Pt],
+    rows: Option<&[SampleRollup]>,
+    t0: u64,
+    t1: u64,
+) -> (Vec<Pt>, Vec<(u64, u64)>, u64) {
+    let first_live = live.first().map_or(u64::MAX, |p| p.t);
+    let mut pts: Vec<Pt> = rows
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.bucket_ms + 10_000 < first_live)
+        .map(|r| Pt::new(history::mid(r, Tier::TenSec), r.util_avg.map(f64::from)))
+        .collect();
+    pts.extend(live.iter().copied());
+    let gap = if rows.is_some_and(|r| !r.is_empty()) {
+        history::bucket_gap(Tier::TenSec)
+    } else {
+        crate::chart::GAP_BRIDGE_MS
+    };
+    let times: Vec<u64> = pts.iter().map(|p| p.t).collect();
+    let from = if rows.is_some() {
+        t0
+    } else {
+        first_live.clamp(t0, t1)
+    };
+    let holes = crate::chart::holes(&times, from, t1, gap);
+    (pts, holes, gap)
+}
 
 pub fn view(app: &App) -> El<'_> {
     let pal = app.pal();
     let units = app.settings.units;
     let d = dashboard::live(app);
     let t1 = app.model.last_frame_ms.unwrap_or_else(|| app.now());
-    let t0 = t1.saturating_sub(5 * 60_000);
+    let t0 = t1.saturating_sub(SPARK_MS);
     let cards = d.cards.iter().map(|c| {
         let dimc = |col| if c.lost { pal.dim(col) } else { col };
         let mut ch: TimeChart<Message> = TimeChart::new(t0, t1, pal, units);
+        let rows = app.overview_rows.as_ref().map(|(_, all)| {
+            app.model
+                .devices
+                .get(c.idx)
+                .and_then(|dev| all.iter().find(|(id, _)| *id == dev.id))
+                .map_or(&[][..], |(_, r)| r.as_slice())
+        });
+        let (pts, holes, gap) = spark_series(&c.spark, rows, t0, t1);
         ch.series.push(
-            Series::line(
-                "util",
-                dimc(pal.util),
-                c.spark.clone(),
-                0.0,
-                100.0,
-                Fmt::Pct,
-            )
-            .filled(),
+            Series::line("util", dimc(pal.util), pts, 0.0, 100.0, Fmt::Pct)
+                .filled()
+                .gap(gap),
         );
+        ch.holes = holes;
         ch.empty_note = Some("utilization not reported".into());
         let frac = c
             .mem_used
@@ -91,7 +133,7 @@ pub fn view(app: &App) -> El<'_> {
             ]
             .spacing(18),
             bar(frac, dimc(pal.vram), pal),
-            canvas(ch).width(Length::Fill).height(70),
+            ch.view(Length::Fill, 70),
             t("utilization, last 5 min", 11.0, pal.muted),
         ]
         .spacing(10);

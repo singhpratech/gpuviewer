@@ -101,7 +101,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     K_ENTRY,
     (
         "+ −  ·  Ctrl+0",
-        "zoom the chart · reset (also: wheel, drag, double-click)",
+        "zoom the chart · reset (also: Ctrl+wheel, drag, double-click)",
     ),
     (
         "t · r · o",
@@ -139,6 +139,34 @@ pub(super) fn capitalize(s: &str) -> String {
     match c.next() {
         Some(f) => f.to_uppercase().chain(c).collect(),
         None => String::new(),
+    }
+}
+
+/// A raw keyboard event → its message (the `keyboard::listen` filter). Only presses act.
+pub(crate) fn key_message(e: keyboard::Event) -> Option<Message> {
+    match e {
+        keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            modifiers,
+            ..
+        } => Some(shortcut(typed_key(key, modified_key, modifiers), modifiers)),
+        _ => None,
+    }
+}
+
+/// The key a binding matches. iced (via winit's `key_without_modifiers`) reports `key`
+/// WITHOUT Shift: Shift+/ arrives as `/`, Shift+S as `s`. Characters are therefore
+/// matched on `modified_key` — the symbol the user typed (`?`, `S`, `K`, `R`) — while
+/// Ctrl/Cmd shortcuts keep the plain key (Ctrl+1, Ctrl+,) and named keys (arrows, Enter,
+/// Esc) never change.
+pub(crate) fn typed_key(key: Key, modified_key: Key, modifiers: keyboard::Modifiers) -> Key {
+    if modifiers.command() {
+        return key;
+    }
+    match (&key, modified_key) {
+        (Key::Character(_), typed @ Key::Character(_)) => typed,
+        _ => key,
     }
 }
 

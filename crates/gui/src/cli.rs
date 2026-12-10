@@ -177,6 +177,20 @@ impl Options {
             .clone()
             .or_else(|| crate::history::default_path(self.mock))
     }
+
+    /// The `--db` this window was given when it is NOT its flavor's default database,
+    /// made absolute (and canonical where it exists) — the single-window lock is per
+    /// database, so `--db history-demo.db` and the default mock database are two windows.
+    pub fn non_default_db(&self) -> Option<PathBuf> {
+        let canon = |p: &std::path::Path| {
+            std::fs::canonicalize(p)
+                .or_else(|_| std::path::absolute(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        let given = canon(self.db.as_deref()?);
+        let default = crate::history::default_path(self.mock).map(|p| canon(&p));
+        (default.as_ref() != Some(&given)).then_some(given)
+    }
 }
 
 pub const GPUVIEWER_EXE: &str = if cfg!(windows) {

@@ -7,7 +7,7 @@
 
 use gpuviewer_core::{DynamicSample, Event, EventKind, Vendor};
 use gpuviewer_history::{SampleRollup, Tier};
-use iced::widget::{button, canvas, container, responsive, scrollable, text, Space};
+use iced::widget::{button, container, responsive, scrollable, text, Space};
 use iced::{Alignment, Color, Length, Size};
 
 use super::widgets::*;

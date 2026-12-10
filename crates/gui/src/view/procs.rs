@@ -2,7 +2,7 @@
 //! selection (click), the process record (double-click or Enter).
 
 use gpuviewer_core::proc_signal::{Guard, Sig};
-use iced::widget::{button, canvas, column, container, mouse_area, row, text_input, Space};
+use iced::widget::{button, column, container, mouse_area, row, text_input, Space};
 use iced::{Alignment, Length};
 
 use super::widgets::*;
@@ -315,6 +315,36 @@ const W_SPARK: f32 = 104.0;
 const W_USER_TYPICAL: f32 = 9.0 * 13.0 * 0.6 + 14.0;
 pub const TABLE_MIN_W: f32 = W_PID + W_USER_TYPICAL + 4.0 * W_NUM + W_SPARK + 160.0 + 40.0;
 
+/// The processes pane's width in layout px for a window `window_w` wide: the body (less
+/// the rail and its padding), all of it when the drawer stacks its panes, else the
+/// pane's 2/3 share beside the events.
+pub fn pane_width(window_w: f32, rail_collapsed: bool) -> f32 {
+    use crate::view::dashboard::{drawer_stacks, RAIL_W, RAIL_W_COLLAPSED};
+    let rail = if rail_collapsed {
+        RAIL_W_COLLAPSED
+    } else {
+        RAIL_W
+    };
+    // The body's padding and scrollbar.
+    let body = window_w - rail - 32.0 - 10.0;
+    if drawer_stacks(window_w, rail_collapsed) {
+        body
+    } else {
+        (body - 12.0) * 2.0 / 3.0
+    }
+}
+
+/// How many Fira Mono 13 px characters of a command line fit the Process column of a
+/// pane `pane_w` wide whose User column is `w_user`: a longer command is ellipsized to
+/// ONE line (full text on hover). Wrapped, `python3 -I /tmp/…/s/…` took four lines and
+/// every row had its own height.
+pub fn cmd_chars(pane_w: f32, w_user: f32) -> usize {
+    let fixed = W_PID + w_user + 2.0 * W_NUM + 2.0 * 56.0 + W_SPARK;
+    // The pane's padding (16 each side) and the cell's (6 each side).
+    let col = pane_w - fixed - 32.0 - 12.0;
+    ((col / (13.0 * 0.6)).floor()).clamp(6.0, 200.0) as usize
+}
+
 pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
     let pal = app.pal();
     let units = app.settings.units;
@@ -408,6 +438,18 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
             .filter_map(|r| r.user.as_deref()),
     );
     let w_user = user_width(user_n);
+    let win_w = app.layout_width();
+    let cmd_n = cmd_chars(
+        pane_width(
+            win_w,
+            crate::settings::rail_collapsed(
+                app.settings.rail_collapsed,
+                win_w,
+                app.rail_narrow_open,
+            ),
+        ),
+        w_user,
+    );
     let header = row![
         head_cell("PID", Col::Pid, Some(W_PID)),
         head_cell("Process", Col::Process, None),
@@ -466,7 +508,7 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         spark.series[0].width = 1.5;
         spark.hover = false;
         let spark_el: El<'a> = if r.spark.iter().any(|p| p.v.is_some()) {
-            canvas(spark).width(100).height(24).into()
+            spark.view(100, 24)
         } else {
             tip(
                 mono(NA, 12.0, pal.muted),
@@ -482,14 +524,24 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
             container(mono(r.pid.to_string(), 13.0, pal.muted))
                 .width(W_PID)
                 .padding([0, 6]),
-            container(
+            container({
+                // One line each, whatever the width: an over-long command is cut with
+                // "…" and shown whole on hover.
+                let cmd = mono(fmt::ellipsize(&r.cmd, cmd_n), 13.0, pal.text)
+                    .wrapping(iced::widget::text::Wrapping::None);
+                let cmd: El<'a> = if r.cmd.chars().count() > cmd_n {
+                    tip(cmd, r.cmd.clone(), pal)
+                } else {
+                    cmd.into()
+                };
                 column![
-                    mono(fmt::ellipsize(&r.cmd, 60), 13.0, pal.text),
-                    t(r.tag.clone(), 11.0, pal.muted)
+                    cmd,
+                    t(r.tag.clone(), 11.0, pal.muted).wrapping(iced::widget::text::Wrapping::None)
                 ]
                 .spacing(1)
-            )
+            })
             .width(Length::Fill)
+            .clip(true)
             .padding([0, 6]),
             match r.user.as_deref() {
                 Some(u) if u.chars().count() > user_n => container(tip(

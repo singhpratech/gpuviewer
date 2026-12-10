@@ -83,7 +83,24 @@ pub struct ChartState {
     pub(super) modifiers: keyboard::Modifiers,
     pub(super) cache: canvas::Cache,
     pub(super) key: Cell<Option<u64>>,
+    /// The chart was clicked and the pointer has not left it since: a plain wheel then
+    /// zooms. Otherwise only Ctrl/Cmd+wheel does — a page scrolled under a resting
+    /// pointer must scroll, never zoom whichever chart passes under it.
+    pub(super) engaged: bool,
+    /// A plain wheel over a chart that is not engaged: show "Ctrl+wheel zooms" until
+    /// this instant (cleared on the redraw it schedules).
+    pub(super) hint_until: Option<std::time::Instant>,
 }
+
+/// How long the "Ctrl+wheel zooms" hint stays up after a plain wheel over a chart.
+pub(super) const WHEEL_HINT: std::time::Duration = std::time::Duration::from_millis(1600);
+
+/// The hint a plain wheel over a chart shows (the platform's command key).
+pub const WHEEL_HINT_TEXT: &str = if cfg!(target_os = "macos") {
+    "\u{2318}+wheel zooms (or click the chart first)"
+} else {
+    "Ctrl+wheel zooms (or click the chart first)"
+};
 
 impl<Message> TimeChart<Message> {
     pub(super) fn local(cursor: mouse::Cursor, bounds: Rectangle) -> Option<Point> {
@@ -136,6 +153,9 @@ impl<Message> TimeChart<Message> {
                         out = Some(canvas::Action::request_redraw().and_capture());
                     }
                 }
+                if state.press.is_none() && cursor.position_in(bounds).is_none() {
+                    state.engaged = false;
+                }
                 if self.hover {
                     let at = cursor.position_in(bounds);
                     if at != state.at {
@@ -146,13 +166,32 @@ impl<Message> TimeChart<Message> {
                 out
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
+                state.engaged = false;
                 state.at.take().map(|_| canvas::Action::request_redraw())
+            }
+            // A resize moves the chart under a pointer that did not move: the old hover
+            // (crosshair + tooltip) would stay frozen where it was.
+            Event::Window(iced::window::Event::Resized(_)) => {
+                state.engaged = false;
+                let had = state.at.take().is_some() | state.press.take().is_some();
+                had.then(canvas::Action::request_redraw)
+            }
+            Event::Window(iced::window::Event::RedrawRequested(now)) => {
+                let until = state.hint_until?;
+                if *now >= until {
+                    state.hint_until = None;
+                    Some(canvas::Action::request_redraw())
+                } else {
+                    Some(canvas::Action::request_redraw_at(until))
+                }
             }
             Event::Mouse(mouse::Event::ButtonPressed(
                 b @ (mouse::Button::Left | mouse::Button::Middle),
             )) => {
                 let pos = cursor.position_in(bounds)?;
                 let gestures = self.on_gesture.is_some();
+                state.engaged = gestures;
+                state.hint_until = None;
                 if *b == mouse::Button::Middle {
                     if !gestures {
                         return None;
@@ -211,7 +250,18 @@ impl<Message> TimeChart<Message> {
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 let f = self.on_gesture.as_ref()?;
-                let pos = cursor.position_in(bounds)?;
+                let Some(pos) = cursor.position_in(bounds) else {
+                    // The wheel turned elsewhere (the page scrolling): a later wheel
+                    // that finds this chart under the pointer is still the page's.
+                    state.engaged = false;
+                    return None;
+                };
+                if !state.modifiers.command() && !state.engaged {
+                    // Not captured: the page scrolls. Say how to zoom instead.
+                    let shown = state.hint_until.is_some();
+                    state.hint_until = Some(std::time::Instant::now() + WHEEL_HINT);
+                    return (!shown).then(canvas::Action::request_redraw);
+                }
                 let lines = match delta {
                     mouse::ScrollDelta::Lines { y, .. } => *y,
                     mouse::ScrollDelta::Pixels { y, .. } => *y / 40.0,
@@ -234,36 +284,96 @@ impl<Message> TimeChart<Message> {
     }
 }
 
-impl<Message> canvas::Program<Message> for TimeChart<Message> {
-    type State = ChartState;
+/// Which part of a chart one canvas draws (see [`TimeChart::view`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The cached static layer only (grid, holes, series, axes, notes); no input.
+    Base,
+    /// The interactive layer only: input, the selection band, the crosshair and the
+    /// hover tooltip.
+    Top,
+    /// Both in one canvas (a chart with no hover and no gestures: a sparkline).
+    Whole,
+}
 
-    fn update(
-        &self,
-        state: &mut ChartState,
-        event: &Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        self.handle(state, event, bounds, cursor)
+/// A canvas over a shared [`TimeChart`]: the base and top of one chart hold the same
+/// `Rc`, so the data is built once per view.
+pub struct Layer<Message> {
+    pub chart: Rc<TimeChart<Message>>,
+    pub part: Part,
+}
+
+impl<Message: 'static> TimeChart<Message> {
+    /// The chart as an element. With hover or gestures it is TWO canvases in a stack: a
+    /// renderer draws every text of a layer after all of its shapes, so the axis labels
+    /// and the empty-state note of a single canvas were painted OVER the tooltip's box
+    /// ("fan — not rec00:19ded"). The stack puts the interactive layer in a layer of its
+    /// own, above everything the static one draws.
+    pub fn view<'a>(
+        self,
+        width: impl Into<Length>,
+        height: impl Into<Length>,
+    ) -> iced::Element<'a, Message> {
+        let (w, h) = (width.into(), height.into());
+        let interactive = self.hover
+            || self.on_gesture.is_some()
+            || self.on_click.is_some()
+            || self.on_marker.is_some();
+        let chart = Rc::new(self);
+        if !interactive {
+            return iced::widget::canvas(Layer {
+                chart,
+                part: Part::Whole,
+            })
+            .width(w)
+            .height(h)
+            .into();
+        }
+        iced::widget::stack![
+            iced::widget::canvas(Layer {
+                chart: chart.clone(),
+                part: Part::Base,
+            })
+            .width(w)
+            .height(h),
+            iced::widget::canvas(Layer {
+                chart,
+                part: Part::Top,
+            })
+            .width(w)
+            .height(h),
+        ]
+        .into()
     }
+}
 
-    fn draw(
+impl<Message> TimeChart<Message> {
+    /// The static layer, from the cache unless its content changed.
+    pub(super) fn draw_base(
         &self,
         state: &ChartState,
         renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let map = self.layout(bounds.size());
-        // The static layer (grid, holes, series, axes) is rebuilt only when what it
-        // draws changed; hover and drags redraw just the overlay.
-        if self.stale_cache(state, bounds.size()) {
+        size: Size,
+    ) -> Geometry {
+        let map = self.layout(size);
+        // Rebuilt only when what it draws changed; hover and drags redraw just the top.
+        if self.stale_cache(state, size) {
             state.cache.clear();
         }
-        let base = state.cache.draw(renderer, bounds.size(), |frame| {
-            self.draw_static(frame, &map)
-        });
+        state
+            .cache
+            .draw(renderer, size, |frame| self.draw_static(frame, &map))
+    }
+
+    /// The interactive layer: the selection band, the crosshair with its dots, the hover
+    /// tooltip and the wheel hint — drawn last, so nothing the base draws lands on them.
+    pub(super) fn draw_top(
+        &self,
+        state: &ChartState,
+        renderer: &Renderer,
+        bounds: Rectangle,
+    ) -> Geometry {
+        let map = self.layout(bounds.size());
         let mut frame = Frame::new(renderer, bounds.size());
         let p = &self.pal;
         // A selection drag in progress: the range it will zoom to.
@@ -281,6 +391,11 @@ impl<Message> canvas::Program<Message> for TimeChart<Message> {
                 );
             }
         }
+        let bg_color = if p.dark {
+            Color::from_rgb8(0x1c, 0x21, 0x28)
+        } else {
+            Color::WHITE
+        };
         if let Some(at) = state
             .at
             .filter(|a| a.x >= map.plot.x && state.press.is_none())
@@ -305,26 +420,9 @@ impl<Message> canvas::Program<Message> for TimeChart<Message> {
                 }
             }
             let lines = self.tooltip_lines(t, Some((at.x, &map)));
-            let w = lines
-                .iter()
-                .map(|(l, _)| l.chars().count() as f32 * 6.6)
-                .fold(0.0, f32::max)
-                + 16.0;
-            let h = lines.len() as f32 * 15.0 + 10.0;
-            let mut bx = at.x + 12.0;
-            if bx + w > bounds.width {
-                bx = (at.x - 12.0 - w).max(0.0);
-            }
-            let by = (at.y - h / 2.0).clamp(0.0, (bounds.height - h).max(0.0));
+            let (bx, by, w, h) = tooltip_box(&lines, at, bounds.size());
             let bg = Path::rounded_rectangle(Point::new(bx, by), Size::new(w, h), 6.0.into());
-            frame.fill(
-                &bg,
-                if p.dark {
-                    Color::from_rgb8(0x1c, 0x21, 0x28)
-                } else {
-                    Color::WHITE
-                },
-            );
+            frame.fill(&bg, bg_color);
             frame.stroke(&bg, Stroke::default().with_color(p.border).with_width(1.0));
             for (i, (l, c)) in lines.into_iter().enumerate() {
                 frame.fill_text(Text {
@@ -336,11 +434,29 @@ impl<Message> canvas::Program<Message> for TimeChart<Message> {
                     ..Text::default()
                 });
             }
+        } else if state.hint_until.is_some() {
+            // Centered in the plot, over everything (this is the top layer).
+            let w = WHEEL_HINT_TEXT.chars().count() as f32 * 6.6 + 20.0;
+            let h = 24.0;
+            let bx = map.plot.x + ((map.plot.width - w) / 2.0).max(0.0);
+            let by = map.plot.y + ((map.plot.height - h) / 2.0).max(0.0);
+            let bg = Path::rounded_rectangle(Point::new(bx, by), Size::new(w, h), 6.0.into());
+            frame.fill(&bg, bg_color);
+            frame.stroke(&bg, Stroke::default().with_color(p.border).with_width(1.0));
+            frame.fill_text(Text {
+                content: WHEEL_HINT_TEXT.into(),
+                position: Point::new(bx + w / 2.0, by + h / 2.0),
+                color: p.text,
+                size: Pixels(12.0),
+                align_x: alignment::Horizontal::Center.into(),
+                align_y: alignment::Vertical::Center,
+                ..Text::default()
+            });
         }
-        vec![base, frame.into_geometry()]
+        frame.into_geometry()
     }
 
-    fn mouse_interaction(
+    pub(super) fn interaction(
         &self,
         state: &ChartState,
         bounds: Rectangle,
@@ -365,6 +481,74 @@ impl<Message> canvas::Program<Message> for TimeChart<Message> {
             mouse::Interaction::Crosshair
         } else {
             mouse::Interaction::default()
+        }
+    }
+}
+
+/// The hover tooltip's box `(x, y, w, h)` for `lines` at the pointer `at`: right of the
+/// pointer, else left of it, vertically centred on it, always inside `size`.
+pub(crate) fn tooltip_box(
+    lines: &[(String, Color)],
+    at: Point,
+    size: Size,
+) -> (f32, f32, f32, f32) {
+    let w = lines
+        .iter()
+        .map(|(l, _)| l.chars().count() as f32 * 6.6)
+        .fold(0.0, f32::max)
+        + 16.0;
+    let h = lines.len() as f32 * 15.0 + 10.0;
+    let mut bx = at.x + 12.0;
+    if bx + w > size.width {
+        bx = (at.x - 12.0 - w).max(0.0);
+    }
+    let by = (at.y - h / 2.0).clamp(0.0, (size.height - h).max(0.0));
+    (bx, by, w, h)
+}
+
+impl<Message> canvas::Program<Message> for Layer<Message> {
+    type State = ChartState;
+
+    fn update(
+        &self,
+        state: &mut ChartState,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        match self.part {
+            Part::Base => None,
+            Part::Top | Part::Whole => self.chart.handle(state, event, bounds, cursor),
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &ChartState,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        match self.part {
+            Part::Base => vec![self.chart.draw_base(state, renderer, bounds.size())],
+            Part::Top => vec![self.chart.draw_top(state, renderer, bounds)],
+            Part::Whole => vec![
+                self.chart.draw_base(state, renderer, bounds.size()),
+                self.chart.draw_top(state, renderer, bounds),
+            ],
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &ChartState,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        match self.part {
+            Part::Base => mouse::Interaction::default(),
+            Part::Top | Part::Whole => self.chart.interaction(state, bounds, cursor),
         }
     }
 }

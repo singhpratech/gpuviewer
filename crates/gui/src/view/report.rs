@@ -8,6 +8,10 @@ use super::widgets::*;
 use crate::app::{App, Message, REPORT_SPANS};
 use crate::fmt;
 
+/// A report card whose GPU was recorded but reported neither utilization nor memory use.
+pub const REPORTED_NOTHING: &str =
+    "Recorded, but this GPU reported no utilization or memory use in the window.";
+
 pub fn view(app: &App) -> El<'_> {
     let pal = app.pal();
     let units = app.settings.units;
@@ -98,25 +102,33 @@ pub fn view(app: &App) -> El<'_> {
             body = body.push(summary);
             let cards = rep.devices.iter().map(|d| {
                 let rows: El<'_> = if d.has_samples {
-                    column![
-                        kv("mean util", fmt::pct_opt(d.util_avg_pct), pal),
-                        kv("peak util", fmt::pct_opt(d.util_max_pct), pal),
-                        kv("peak VRAM", units.bytes_opt(d.mem_max_bytes), pal),
-                        kv("max temp", units.temp_opt(d.temp_max_c), pal),
-                        kv(
-                            match d.bucket_s {
-                                Some(60) => "throttled 1-min buckets",
-                                Some(10) => "throttled 10s buckets",
-                                _ => "throttled buckets",
-                            },
-                            match d.throttle_buckets {
-                                Some(n) => n.to_string(),
-                                None => "not observable on this source".to_string(),
-                            },
-                            pal,
-                        ),
-                    ]
-                    .spacing(6)
+                    let mut c = column![].spacing(6);
+                    if d.util_max_pct.is_none() && d.mem_max_bytes.is_none() {
+                        // Recorded rows with no util/VRAM reading (an iGPU without
+                        // fdinfo access): the "—" below are unreported, not unrecorded.
+                        c = c.push(t(REPORTED_NOTHING, 12.0, pal.muted));
+                    }
+                    c.push(
+                        column![
+                            kv("mean util", fmt::pct_opt(d.util_avg_pct), pal),
+                            kv("peak util", fmt::pct_opt(d.util_max_pct), pal),
+                            kv("peak VRAM", units.bytes_opt(d.mem_max_bytes), pal),
+                            kv("max temp", units.temp_opt(d.temp_max_c), pal),
+                            kv(
+                                match d.bucket_s {
+                                    Some(60) => "throttled 1-min buckets",
+                                    Some(10) => "throttled 10s buckets",
+                                    _ => "throttled buckets",
+                                },
+                                match d.throttle_buckets {
+                                    Some(n) => n.to_string(),
+                                    None => "not observable on this source".to_string(),
+                                },
+                                pal,
+                            ),
+                        ]
+                        .spacing(6),
+                    )
                     .into()
                 } else {
                     t(

@@ -189,11 +189,6 @@ const LONG_FILES: &[(&str, usize, &str)] = &[
         1_250,
         "the Engine tick loop; backoff, scale and hooks already live in submodules",
     ),
-    (
-        "gui/src/app.rs",
-        1_250,
-        "the iced App state + Message enum; update/loaders/view live in submodules",
-    ),
 ];
 
 #[test]

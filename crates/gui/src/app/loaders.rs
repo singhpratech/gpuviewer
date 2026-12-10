@@ -56,6 +56,36 @@ impl App {
         };
     }
 
+    /// The overview's 5-minute sparklines reach back past this window's own session:
+    /// every device's recorded 10 s rows for the window, refetched at most every 10 s.
+    pub fn refresh_overview(&mut self, force: bool) {
+        let now = self.now();
+        if !force
+            && self
+                .overview_rows
+                .as_ref()
+                .is_some_and(|(at, _)| now.saturating_sub(*at) < 10_000)
+        {
+            return;
+        }
+        if self.db.is_none() {
+            self.open_db();
+        }
+        let Some(db) = &self.db else {
+            self.overview_rows = None;
+            return;
+        };
+        let t1 = self.model.last_frame_ms.unwrap_or(now);
+        let t0 = t1.saturating_sub(crate::view::overview::SPARK_MS);
+        let rows = self
+            .model
+            .devices
+            .iter()
+            .map(|d| (d.id.clone(), db.rollups(&d.id, t0, t1, Tier::TenSec)))
+            .collect();
+        self.overview_rows = Some((now, rows));
+    }
+
     /// The cached range rows belong to another device than the selected one (or were
     /// never loaded): the live chart cannot tell recorded from unrecorded time yet.
     pub fn range_cache_stale_device(&self) -> bool {

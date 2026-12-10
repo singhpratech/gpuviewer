@@ -137,7 +137,15 @@ fn nav_btn<'a>(
 /// The `?` overlay: every shortcut, from the same table the handlers bind.
 fn shortcuts_overlay(app: &App) -> El<'_> {
     let pal = app.pal();
-    let mut rows = column![semi("Keyboard shortcuts", 15.0, pal.text)].spacing(8);
+    // Close sits beside the title, so a mouse user never has to scroll for it.
+    let mut rows = column![row![
+        container(semi("Keyboard shortcuts", 15.0, pal.text)).width(Length::Fixed(190.0 + 12.0)),
+        button(t("Close", 12.0, pal.link))
+            .style(pal.link_btn())
+            .on_press(Message::Shortcuts(false)),
+    ]
+    .align_y(Alignment::Center)]
+    .spacing(8);
     for (k, what) in crate::app::SHORTCUTS {
         rows = rows.push(
             row![
@@ -279,6 +287,9 @@ fn text_of<'a>(label: &'static str, on: bool, pal: Pal) -> El<'a> {
     }
 }
 
+/// The header's shortcut-list button (the `?` key's twin, for the mouse).
+pub const SHORTCUTS_BTN: &str = "?";
+
 /// Below this window width the header stacks into two rows (brand + screens + gear, then
 /// the honesty pills, host and recording status, wrapping as needed) — nothing is
 /// clipped off the right edge on a small window.
@@ -406,6 +417,15 @@ pub fn header(app: &App, width: f32) -> El<'_> {
             rec_tooltip(app.tray_owns_recording(), holder.as_deref()),
         ),
         RecStatus::Paused(why) => (pal.amber, "Recording starting".to_string(), why.clone()),
+        RecStatus::Starting(why) => (
+            pal.red,
+            if tiny {
+                "Rec · starting".to_string()
+            } else {
+                "Recording · starting".to_string()
+            },
+            why.clone(),
+        ),
         RecStatus::Off(why) => (pal.muted, "Not recording".to_string(), why.clone()),
         RecStatus::Unknown => (
             pal.muted,
@@ -430,6 +450,20 @@ pub fn header(app: &App, width: f32) -> El<'_> {
         .padding(if tiny { 4 } else { 6 })
         .style(pal.ghost())
         .on_press(Message::Nav(Screen::Settings));
+    // The shortcut list, reachable by mouse too (the header tooltips promise `?`).
+    let help = tip(
+        button(semi(
+            SHORTCUTS_BTN,
+            if tiny { 14.0 } else { 16.0 },
+            pal.muted,
+        ))
+        .padding(if tiny { [2, 7] } else { [3, 9] })
+        .style(pal.ghost())
+        .on_press(Message::Shortcuts(true)),
+        "Keyboard shortcuts (?)".to_string(),
+        pal,
+    );
+    let gear = row![help, gear].spacing(2).align_y(Alignment::Center);
     let inner: El<'_> = if narrow {
         let mut top = row![]
             .spacing(if tiny { 4 } else { 8 })

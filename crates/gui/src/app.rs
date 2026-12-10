@@ -31,6 +31,9 @@ mod loaders;
 mod shortcuts;
 pub use shortcuts::*;
 
+mod recording;
+pub use recording::*;
+
 /// Set when a `--smoke-exit-after` run closes without having proven what it exists to
 /// prove (a window the window manager opened, and at least one live frame); `main` then
 /// exits 1 instead of 0 — an exit code alone used to pass a run that showed nothing.
@@ -330,6 +333,8 @@ pub enum Message {
     ToggleDrawer {
         small: bool,
     },
+    /// Expand / collapse the hero's Details row.
+    ToggleDetails,
     /// Quit the running gpuviewer-tray (Settings offers it when recording is set to this
     /// window but a tray still records).
     QuitTray,
@@ -380,6 +385,8 @@ pub enum Message {
     CloseOverlay,
     SetAutoDpi(bool),
     DismissToast,
+    /// Open / close the shortcut list (`?`, or the header's `?` button).
+    Shortcuts(bool),
     /// Open / close the About box (logo click, F1, Settings, the shortcut list).
     About(bool),
     /// Open one of the About box's links in the system browser.
@@ -387,22 +394,6 @@ pub enum Message {
     /// A dead live child's backoff elapsed: start generation `.0` + 1 (ignored when a
     /// newer restart already happened).
     RestartChild(u32),
-}
-
-/// Where recording stands, for the header pill.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecStatus {
-    /// The recording is being written: `kept` = how far back it reaches. `holder` is
-    /// the lock holder's own note (`<db>.lock.holder`, e.g. "gpuviewer-tray" or
-    /// "gpuviewer") when one is readable — so the pill never credits the tray with a
-    /// recording another gpuviewer is writing while the tray's child waits its turn.
-    Recording {
-        kept_ms: u64,
-        holder: Option<String>,
-    },
-    Paused(String),
-    Off(String),
-    Unknown,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -473,6 +464,9 @@ pub struct ReportState {
 /// (the TUI uses the same 10 minutes).
 pub const YOUNG_HISTORY_MS: u64 = 10 * 60_000;
 
+/// Recorded rows per device (the overview sparklines' backfill).
+pub type DeviceRows = Vec<(DeviceId, Vec<SampleRollup>)>;
+
 /// A report on screen older than this is rebuilt on the next heartbeat.
 pub const REPORT_MAX_AGE_MS: u64 = 60_000;
 
@@ -508,6 +502,9 @@ pub struct App {
     pub notes: Vec<String>,
     pub rec: RecStatus,
     pub range_cache: RangeCache,
+    /// The overview cards' recorded 10 s rows for their 5-minute window, per device, and
+    /// when they were read (`None` = not loaded: no database). Loaded by `update`.
+    pub overview_rows: Option<(u64, DeviceRows)>,
     pub replay: Replay,
     pub timeline: Timeline,
     pub report: ReportState,
@@ -541,6 +538,10 @@ pub struct App {
     pub rail_narrow_open: bool,
     /// The drawer opened by hand on a window too short for it (this session only).
     pub drawer_small_open: bool,
+    /// The hero's "Details" row (the vendor readings and limits: clocks, PCIe traffic,
+    /// encoder, BAR1, ECC, temperature limits, …) is expanded. Starts closed: as an
+    /// always-open wall of chips it took the big chart's height.
+    pub details_open: bool,
     /// The tray's instance lock (set at boot; `None` = never probed — tests).
     pub tray_lock: Option<PathBuf>,
     /// Whether a gpuviewer-tray runs, from the last probe of its lock.
@@ -685,6 +686,8 @@ impl App {
             shown: Shown::default(),
             rail_narrow_open: false,
             drawer_small_open: false,
+            details_open: false,
+            overview_rows: None,
             tray_lock: None,
             tray_state: None,
             focus: Focus::Procs,
@@ -792,75 +795,6 @@ impl App {
         ))
     }
 
-    pub fn open_db(&mut self) {
-        let Some(p) = self.db_path.clone() else {
-            self.db_error = Some("no data directory ($HOME unset)".into());
-            return;
-        };
-        match Db::open(&p) {
-            Ok(db) => {
-                self.db = Some(db);
-                self.db_error = None;
-            }
-            Err(e) => self.db_error = Some(e),
-        }
-    }
-
-    /// Re-derive the recording status from the database itself (the honest source: what
-    /// is actually being written), plus what we know about who should be writing it.
-    pub fn refresh_rec_status(&mut self) {
-        let now = self.now();
-        if self.db.is_none() {
-            self.open_db();
-        }
-        let span = self.db.as_ref().and_then(Db::span);
-        let fresh = |b: u64| now.saturating_sub(b) <= 90_000;
-        // The holder note is only meaningful while rows are still landing (a note left
-        // by a holder that has since exited is stale by construction).
-        let holder = match span {
-            Some((_, b)) if fresh(b) => self
-                .db_path
-                .as_deref()
-                .and_then(gpuviewer_history::store::lock_holder),
-            _ => None,
-        };
-        self.rec = match (self.tray_owns_recording(), span) {
-            (false, _) => match self.model.child_recording {
-                ChildRecording::Recording => RecStatus::Recording {
-                    kept_ms: span.map_or(0, |(a, _)| now.saturating_sub(a)),
-                    holder: None,
-                },
-                ChildRecording::Degraded => RecStatus::Off("history writes are failing".into()),
-                ChildRecording::Stopped => RecStatus::Off("recording stopped".into()),
-                // Our child never announced a recording, yet rows are landing and someone
-                // holds the lock: it lost the lock to that recorder (e.g. the tray).
-                ChildRecording::Unknown => match (span, holder) {
-                    (Some((a, _)), Some(h)) => RecStatus::Recording {
-                        kept_ms: now.saturating_sub(a),
-                        holder: Some(h),
-                    },
-                    _ => RecStatus::Unknown,
-                },
-            },
-            // The 10s buckets land when they close: fresh = within ~90 s.
-            (true, Some((a, b))) if fresh(b) => RecStatus::Recording {
-                kept_ms: now.saturating_sub(a),
-                holder,
-            },
-            (true, Some((_, b))) => RecStatus::Off(format!(
-                "last recorded {} ago — is gpuviewer-tray running (or paused)?",
-                crate::fmt::dur(now.saturating_sub(b))
-            )),
-            (true, None) => match &self.tray {
-                Some(TrayLaunch::NotFound) => {
-                    RecStatus::Off("gpuviewer-tray was not found — nothing is recording".into())
-                }
-                Some(TrayLaunch::Failed(e)) => RecStatus::Off(format!("tray failed: {e}")),
-                _ => RecStatus::Paused("starting — no rows recorded yet".into()),
-            },
-        };
-    }
-
     /// The interface scale factor iced applies on top of the OS's own: the automatic
     /// DPI factor (only when the OS itself does not scale a high-density monitor) times
     /// the manual Interface scale.
@@ -904,12 +838,7 @@ impl App {
         let mut subs = vec![
             // `listen` only sees keys no widget captured, so typing in the process filter
             // never navigates. Ctrl+, (Cmd+, on macOS) opens Settings, as in most apps.
-            keyboard::listen().filter_map(|e| match e {
-                keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                    Some(shortcut(key, modifiers))
-                }
-                _ => None,
-            }),
+            keyboard::listen().filter_map(shortcuts::key_message),
             iced::window::resize_events().map(|(_, size)| Message::Resized(size.width)),
             iced::system::theme_changes()
                 .map(|m| Message::SystemDark(m == iced::theme::Mode::Dark)),
@@ -1111,6 +1040,9 @@ impl App {
             self.refresh_rec_status();
             if self.screen == Screen::Live {
                 self.refresh_range(false);
+            }
+            if self.screen == Screen::Overview {
+                self.refresh_overview(false);
             }
             if self.screen == Screen::Report && self.report_stale() {
                 task = self.load_report();

@@ -4,10 +4,20 @@ use crate::app::Shown;
 #[test]
 fn the_hero_is_about_half_the_window() {
     // 980 px window → ~920 px body: the chart gets 980 × 0.55 − 130 ≈ 409 px.
-    let h = hero_chart_height(920.0);
+    let h = hero_chart_height(920.0, hero_above_h(false));
     assert!((400.0..420.0).contains(&h), "{h}");
-    assert_eq!(hero_chart_height(1.0), 160.0, "never collapses to nothing");
-    assert!(hero_chart_height(2100.0) > hero_chart_height(920.0));
+    assert_eq!(
+        hero_chart_height(1.0, hero_above_h(false)),
+        160.0,
+        "never collapses to nothing"
+    );
+    assert!(hero_chart_height(2100.0, 245.0) > hero_chart_height(920.0, 245.0));
+    // The floor: never under ~42% of the window while it fits under the rows above.
+    let h = hero_chart_height(740.0, hero_above_h(false));
+    assert!(h >= 800.0 * 0.42, "{h}");
+    // …and capped by them on a short window: the chart stays on screen.
+    let h = hero_chart_height(515.0, hero_above_h(true));
+    assert!(h <= 515.0 - 305.0, "{h}");
 }
 
 #[test]
