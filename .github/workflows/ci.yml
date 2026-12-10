@@ -92,14 +92,16 @@ jobs:
       # endpoint tests and the non-UTF-8 autostart refusal are unix-only, the registry
       # round trip Windows-only; the bounded child-line reader's four run everywhere).
       # +1 everywhere: the --smoke-exit-after parse/never-forwarded test (Linux: 77).
+      # +1 everywhere in grading cycle 2: the training manual's ignored tray-frame dump
+      # (floor 64; Linux: 79).
       - name: Tray test-count floor
         shell: bash
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-tray -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-tray enumerates $n tests (floor: 63)"
-          if [ "$n" -lt 63 ]; then
-            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 63"
+          echo "gpuviewer-tray enumerates $n tests (floor: 64)"
+          if [ "$n" -lt 64 ]; then
+            echo "::error::gpuviewer-tray enumerates $n tests, below the floor of 64"
             exit 1
           fi
 
@@ -114,7 +116,9 @@ jobs:
       # --smoke-exit-after test and the golden-hash pair (goldens_match + its ignored
       # child; Linux: 106). +3 everywhere in grading cycle 1: series clipped to the plot,
       # the "now" tick only while following, OK only for an observed all-clear (floor
-      # 116). `--list`
+      # 116). +5 everywhere in grading cycle 2: the training manual (privacy guard, the
+      # Actions… tooltip reason, the drawer's header overlap, and the ignored frame and
+      # text dumps; floor 121). `--list`
       # includes the ignored screenshot dump. The iced build needs no apt packages: winit/wayland/x11/xkbcommon
       # are all dlopen'd (verified building with pkg-config finding nothing).
       - name: GUI test-count floor
@@ -122,9 +126,9 @@ jobs:
         run: |
           set -euo pipefail
           n="$(cargo test -p gpuviewer-gui -- --list | grep -c ': test$' || true)"
-          echo "gpuviewer-gui enumerates $n tests (floor: 116)"
-          if [ "$n" -lt 116 ]; then
-            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 116"
+          echo "gpuviewer-gui enumerates $n tests (floor: 121)"
+          if [ "$n" -lt 121 ]; then
+            echo "::error::gpuviewer-gui enumerates $n tests, below the floor of 121"
             exit 1
           fi
 

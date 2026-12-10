@@ -33,6 +33,7 @@ The chart's heading names the cause, says it is a FACT from the driver's throttl
   <a href="#how-it-compares">Compare</a> ·
   <a href="#platform-support">Platforms</a> ·
   <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/guide.md">Guide</a> ·
+  <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/manual/README.md">Manual</a> ·
   <a href="https://singhpratech.github.io/gpuviewer/">Website</a>
 </p>
 
@@ -227,6 +228,7 @@ wrong, the report is useful.
 ## Learn more
 
 - [User guide](https://github.com/singhpratech/gpuviewer/blob/main/docs/guide.md) — every view, every key, the tray, config, retention
+- [Training manual](https://github.com/singhpratech/gpuviewer/blob/main/docs/manual/README.md) — short animated walkthroughs of every feature: desktop app, terminal, tray
 - [Architecture](https://github.com/singhpratech/gpuviewer/blob/main/docs/architecture.md) — backends, storage, testing, roadmap, the journey
 - [Honesty contract](https://github.com/singhpratech/gpuviewer/blob/main/docs/honesty.md)
 - [Performance](https://github.com/singhpratech/gpuviewer/blob/main/docs/performance.md) — measured cost on real GPUs: per-tick percentiles, idle CPU, a 75-minute soak of the whole stack, 16 × 5,000 scale

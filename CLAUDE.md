@@ -775,6 +775,12 @@ Chrome/Chromium). README/site screenshots (`docs/assets/{replay,timeline,process
 `ui::render` over the seeded demo, never drawn by hand: `GPV_SHOTS_DIR=/tmp/shots cargo test -p
 gpuviewer-tui --bin gpuviewer -- --ignored screenshot_dump`, then `python3
 tools/make-screenshots.py /tmp/shots docs/assets` (stdlib-only; block glyphs become rects).
+The training manual (`docs/manual/*.gif` + `README.md`) is generated the same way, mock data
+only: ignored `manual::manual_frames` tests in gui (iced_test, `ICED_TEST_BACKEND=tiny-skia`),
+tui (`--bin gpuviewer`) and tray (needs a built `gpuviewer`) write `target/manual-frames/`,
+then `python3 tools/make-manual.py target/manual-frames docs/manual` (Pillow + ffmpeg) adds
+pointer/captions/key caps. Exact commands: `docs/manual/README.md` "Regenerating". The frame
+dumpers refuse any frame containing this user/home/hostname; GIFs are capped at 2.5 MB.
 
 deb/rpm asset lists live in `crates/tui/Cargo.toml` metadata and deliberately declare **no**
 NVIDIA package dependency — the dlopen'd `libnvidia-ml.so.1` is invisible to DT_NEEDED scanners

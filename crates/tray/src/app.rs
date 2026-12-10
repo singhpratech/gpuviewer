@@ -12,6 +12,21 @@ use crate::status::{self, IconState, Status};
 use crate::supervisor::Supervisor;
 use crate::{autostart, endpoint, terminal};
 
+/// The menu's words, shared by both frontends (and the training manual's tray frames):
+/// the disabled headline row comes first, then these.
+pub const MENU_OPEN: &str = "Open gpuviewer";
+pub const MENU_AUTOSTART: &str = "Start at login";
+pub const MENU_QUIT: &str = "Quit (stop recording)";
+
+/// The pause item's label for the current state.
+pub fn pause_label(paused: bool) -> &'static str {
+    if paused {
+        "Resume recording"
+    } else {
+        "Pause recording"
+    }
+}
+
 /// How often the frontends refresh tooltip and icon.
 pub const REFRESH: std::time::Duration = std::time::Duration::from_secs(2);
 

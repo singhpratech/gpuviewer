@@ -54,6 +54,29 @@ fn tag_of(kind: gpuviewer_core::ProcessKind, container: Option<&str>) -> String 
     t
 }
 
+/// Why "Actions…" is disabled, in the words that are TRUE for the selection: a selected
+/// simulated row is not "nothing selected" (the old tip told the user to select a running
+/// process while one was selected), and an exited one cannot be ended.
+pub fn actions_disabled_why(app: &App, rows: &[Row]) -> &'static str {
+    let selected = rows
+        .iter()
+        .any(|r| r.key.is_some() && r.key == app.sel_proc);
+    if !selected {
+        "Select a running process (click it, or ↑/↓) for its actions — also on right-click."
+    } else if app.proc_tab == ProcTab::Exited {
+        "This process already exited — there is nothing to end."
+    } else if app
+        .model
+        .devices
+        .get(app.sel)
+        .is_some_and(crate::live::Device::is_simulated)
+    {
+        "A simulated process (--mock) — there is nothing to end."
+    } else {
+        "Select a running process (click it, or ↑/↓) for its actions — also on right-click."
+    }
+}
+
 /// Build the current table (live or replay), filtered and sorted.
 pub fn table(app: &App, replay_at: Option<u64>) -> Table {
     let now = app.model.last_frame_ms.unwrap_or_else(|| app.now());
@@ -234,6 +257,10 @@ const W_USER: f32 = 84.0;
 const USER_CHARS: usize = 9;
 const W_NUM: f32 = 78.0;
 const W_SPARK: f32 = 104.0;
+/// The narrowest the process pane may be: its fixed columns (PID, User, VRAM, GPU, CPU,
+/// Runtime, sparkline), a readable Process column, and the panel's padding. The drawer
+/// stacks its panes below this ([`crate::view::dashboard::drawer_stacks`]).
+pub const TABLE_MIN_W: f32 = W_PID + W_USER + 4.0 * W_NUM + W_SPARK + 160.0 + 40.0;
 
 pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
     let pal = app.pal();
@@ -288,12 +315,7 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
             .style(pal.ghost());
         match selected_live {
             Some(k) => b.on_press(Message::ProcMenu(k)).into(),
-            None => tip(
-                b,
-                "Select a running process (click it, or ↑/↓) for its actions — also on right-click."
-                    .into(),
-                pal,
-            ),
+            None => tip(b, actions_disabled_why(app, &tb.rows).into(), pal),
         }
     });
     let filter = text_input("Filter name, user, container…", &app.filter)
