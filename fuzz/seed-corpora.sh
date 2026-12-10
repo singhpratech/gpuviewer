@@ -11,7 +11,7 @@ bin="${1:-target/release/gpuviewer}"
 [ -x "$bin" ] || { echo "build first: cargo build --release -p gpuviewer-tui ($bin missing)" >&2; exit 1; }
 fx=crates/core/tests/fixtures
 c=fuzz/corpus
-mkdir -p "$c"/{fdinfo_amd,fdinfo_intel,gpu_metrics,sysfs_amd,sysfs_intel,proc_meta,host_proc,kmsg_xid,ndjson_hello,ndjson_frame,config_toml,gpvr,apple_parse,wddm_instance,timespec,gui_settings}
+mkdir -p "$c"/{fdinfo_amd,fdinfo_intel,gpu_metrics,sysfs_amd,sysfs_intel,proc_meta,host_proc,kmsg_xid,ndjson_hello,ndjson_frame,config_toml,gpvr,gpvr_rows,apple_parse,wddm_instance,timespec,gui_settings}
 
 n=0
 for f in "$fx"/amd-*/proc/*/fdinfo/*; do

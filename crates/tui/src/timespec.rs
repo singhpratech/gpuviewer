@@ -90,6 +90,10 @@ pub fn clock_spec_in<Tz: chrono::TimeZone>(tz: &Tz, h: u32, m: u32, now_ms: u64)
 mod tests {
     use super::*;
 
+    /// Seeded-fuzz iterations: the full run natively, a slice under Miri (an
+    /// interpreter ~1000x slower), where the point is UB in the parse, not volume.
+    const MIRI_SCALED_ITERS: u32 = if cfg!(miri) { 200 } else { 20_000 };
+
     // A fixed "now": 2026-06-07 12:00:00 local. Computed from chrono so the test is
     // timezone-independent (the spec resolves in local time, like the user types it).
     fn fixed_now() -> u64 {
@@ -259,7 +263,7 @@ mod tests {
         };
         const ALPHABET: &[u8] = b"0123456789:smhd +-x\x009";
         let berlin_2026 = berlin(2026, 6, 1, 12, 0);
-        for case in 0..20_000 {
+        for case in 0..MIRI_SCALED_ITERS {
             let len = (next() % 12) as usize;
             let spec: String = (0..len)
                 .map(|_| ALPHABET[(next() % ALPHABET.len() as u64) as usize] as char)

@@ -40,7 +40,17 @@ struct Db {
 fn db() -> &'static Mutex<Db> {
     static DB: OnceLock<Mutex<Db>> = OnceLock::new();
     DB.get_or_init(|| {
-        let path = gpuviewer_fuzz::scratch().join("rows.gpvr");
+        // tmpfs when there is one: every input rewrites the file, and disk I/O, not
+        // the parse, would otherwise set the pace.
+        let shm = std::path::Path::new("/dev/shm");
+        let dir = if shm.is_dir() {
+            let d = shm.join(format!("gpv-fuzz-rows-{}", std::process::id()));
+            std::fs::create_dir_all(&d).expect("tmpfs scratch");
+            d
+        } else {
+            gpuviewer_fuzz::scratch().to_path_buf()
+        };
+        let path = dir.join("rows.gpvr");
         let _ = std::fs::remove_file(&path);
         {
             let (store, _) =
@@ -161,10 +171,15 @@ fn fill(d: &mut Db, u: &mut Unstructured) -> ArbResult<()> {
 
 fuzz_target!(|data: &[u8]| {
     let mut guard = db().lock().unwrap_or_else(|e| e.into_inner());
-    let mut u = Unstructured::new(data);
+    // First byte: whether this input also runs the export pass (it writes a whole new
+    // database, so it is the input's choice rather than every execution's cost).
+    let Some((&flags, rest)) = data.split_first() else {
+        return;
+    };
+    let mut u = Unstructured::new(rest);
     if fill(&mut guard, &mut u).is_err() {
         return;
     }
     let path = guard.path.clone();
-    gpuviewer_fuzz::read_gpvr(&path);
+    gpuviewer_fuzz::read_gpvr_with(&path, flags & 0x0f == 0);
 });
