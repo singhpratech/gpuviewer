@@ -1,11 +1,12 @@
 //! The process manager: Running / Recently exited, filter, sortable columns, row
 //! selection (click), the process record (double-click or Enter).
 
+use gpuviewer_core::proc_signal::Sig;
 use iced::widget::{button, canvas, column, container, mouse_area, row, text_input, Space};
 use iced::{Alignment, Length};
 
 use super::widgets::*;
-use crate::app::{App, Col, Message, ProcTab};
+use crate::app::{App, Col, Focus, Message, ProcTab, Screen};
 use crate::chart::{Fmt, Pt, Series, TimeChart};
 use crate::fmt::{self, NA};
 use crate::ledger::ProcKey;
@@ -16,7 +17,10 @@ pub const MAX_ROWS: usize = 12;
 
 #[derive(Clone, Debug)]
 pub struct Row {
+    /// The row's identity for selection (live: the run; replay: pid at the cursor).
     pub key: Option<ProcKey>,
+    /// A process running now, on a real device: one that can be ended.
+    pub live: bool,
     pub open: Option<Message>,
     pub pid: u32,
     pub cmd: String,
@@ -60,7 +64,12 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
         if let Some(dev) = r.devices.get(r.sel) {
             for p in &r.procs {
                 rows.push(Row {
-                    key: None,
+                    key: Some(ProcKey {
+                        dev: dev.device_id.clone(),
+                        pid: p.pid,
+                        first_seen_ms: at,
+                    }),
+                    live: false,
                     open: Some(Message::OpenRecorded(dev.device_id.clone(), p.pid, at)),
                     pid: p.pid,
                     cmd: p.cmdline.clone().unwrap_or_else(|| p.name.clone()),
@@ -89,6 +98,7 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
         unknown = d.processes.is_none() && d.latest().is_some();
         hint = d.info.process_hint.clone();
         let led = &app.model.ledger;
+        let real = !d.is_simulated();
         running = led.running(&d.id).count();
         exited = led.exited().filter(|e| e.rec.dev == d.id).count();
         dropped = led.exited_dropped();
@@ -98,6 +108,7 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
                     let p = &r.sample;
                     rows.push(Row {
                         key: Some(r.key()),
+                        live: real,
                         open: Some(Message::OpenProc(r.key())),
                         pid: p.pid,
                         cmd: p.cmdline.clone().unwrap_or_else(|| p.name.clone()),
@@ -121,6 +132,7 @@ pub fn table(app: &App, replay_at: Option<u64>) -> Table {
                     let p = &e.rec.sample;
                     rows.push(Row {
                         key: Some(e.rec.key()),
+                        live: false,
                         open: Some(Message::OpenProc(e.rec.key())),
                         pid: p.pid,
                         cmd: p.cmdline.clone().unwrap_or_else(|| p.name.clone()),
@@ -204,9 +216,10 @@ pub fn sort(rows: &mut [Row], col: Col, desc: bool) {
     });
 }
 
-/// Row keys in display order (keyboard navigation).
+/// Row keys in display order (keyboard navigation), on the screen being shown.
 pub fn visible_keys(app: &App) -> Vec<ProcKey> {
-    table(app, None)
+    let replay_at = (app.screen == Screen::Replay).then_some(app.replay.at);
+    table(app, replay_at)
         .rows
         .into_iter()
         .take(MAX_ROWS)
@@ -261,6 +274,28 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         .style(pal.sunken())
         .into()
     };
+    // The selected row's actions (also on right-click): enabled only for a process that
+    // is running now on a real device — the menu and the confirm say why otherwise.
+    let selected_live = tb
+        .rows
+        .iter()
+        .find(|r| r.key.is_some() && r.key == app.sel_proc)
+        .filter(|r| r.live)
+        .and_then(|r| r.key.clone());
+    let actions: Option<El<'a>> = replay_at.is_none().then(|| {
+        let b = button(t("Actions…", 13.0, pal.text))
+            .padding([7, 12])
+            .style(pal.ghost());
+        match selected_live {
+            Some(k) => b.on_press(Message::ProcMenu(k)).into(),
+            None => tip(
+                b,
+                "Select a running process (click it, or ↑/↓) for its actions — also on right-click."
+                    .into(),
+                pal,
+            ),
+        }
+    });
     let filter = text_input("Filter name, user, container…", &app.filter)
         .on_input(Message::Filter)
         .size(13)
@@ -321,6 +356,7 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         .unwrap_or_else(|| "The driver does not attribute memory to this process here.".into());
     for r in tb.rows.iter().take(MAX_ROWS) {
         let selected = r.key.is_some() && r.key == app.sel_proc;
+        let focused = selected && app.focus == Focus::Procs;
         let cell = |v: Option<String>, why: &str, w: f32| -> El<'a> {
             container(match v {
                 Some(s) => El::from(mono(s, 13.0, pal.text)),
@@ -431,10 +467,13 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
             container(line)
                 .padding([8, 0])
                 .width(Length::Fill)
-                .style(row_style(pal, selected)),
+                .style(row_style(pal, selected, focused)),
         );
         if let Some(k) = &r.key {
             area = area.on_press(Message::SelectProc(k.clone()));
+            if r.live {
+                area = area.on_right_press(Message::ProcMenu(k.clone()));
+            }
         }
         if let Some(open) = &r.open {
             area = area.on_double_click(open.clone());
@@ -470,36 +509,169 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         Some(h) => format!("{h}. "),
         None => String::new(),
     };
-    foot.push_str("\"—\" = not reported here (hover for why). Double-click or Enter opens the process record.");
+    foot.push_str(if replay_at.is_some() {
+        "\"—\" = not reported here (hover for why). Double-click or Enter opens the process record."
+    } else {
+        "\"—\" = not reported here (hover for why). Double-click or Enter opens the process record; \
+         right-click or Actions… to end one."
+    });
     if exited_tab && tb.exited_dropped > 0 {
         foot.push_str(&format!(" {} older exits not kept.", tb.exited_dropped));
     }
-    container(
-        column![
-            row![tabs, Space::new().width(Length::Fill), filter]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            body,
-            t(foot, 12.0, pal.muted),
-        ]
-        .spacing(10),
+    let mut bar = row![tabs, Space::new().width(Length::Fill)]
+        .spacing(10)
+        .align_y(Alignment::Center);
+    if let Some(a) = actions {
+        bar = bar.push(a);
+    }
+    bar = bar.push(filter);
+    mouse_area(
+        container(
+            column![
+                bar.wrap().vertical_spacing(8),
+                body,
+                t(foot, 12.0, pal.muted),
+            ]
+            .spacing(10),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(pal.pane(app.focus == Focus::Procs)),
     )
-    .padding([14, 16])
-    .width(Length::Fill)
-    .style(pal.panel())
+    .on_press(Message::SetFocus(Focus::Procs))
     .into()
 }
 
-fn row_style(pal: Pal, selected: bool) -> impl Fn(&iced::Theme) -> container::Style {
+fn row_style(pal: Pal, selected: bool, focused: bool) -> impl Fn(&iced::Theme) -> container::Style {
     move |_| container::Style {
         background: selected.then_some(pal.selected.into()),
         border: iced::Border {
-            color: pal.grid,
-            width: 0.0,
+            color: Pal::alpha(pal.util, 0.6),
+            width: if focused { 1.0 } else { 0.0 },
             radius: 4.0.into(),
         },
         ..Default::default()
     }
+}
+
+/// The process actions menu (right-click on a row, or Actions…): open the record, end
+/// the process, force-kill it. Modal; Esc or a click outside closes it.
+pub fn menu<'a>(app: &'a App, k: &ProcKey) -> El<'a> {
+    let pal = app.pal();
+    let name = app.model.ledger.find(k).map_or_else(
+        || "this process".to_string(),
+        |(r, _)| r.sample.name.clone(),
+    );
+    let can_signal = cfg!(target_os = "linux");
+    let item = |label: &'static str, m: Option<Message>, why: &'static str| -> El<'a> {
+        let b = button(t(
+            label,
+            13.0,
+            if m.is_some() { pal.text } else { pal.muted },
+        ))
+        .padding([8, 14])
+        .width(Length::Fill)
+        .style(pal.ghost());
+        match m {
+            Some(m) => b.on_press(m).into(),
+            None => tip(b, why.into(), pal),
+        }
+    };
+    let unsupported = "Ending processes is Linux-only in this build.";
+    column![
+        semi(
+            format!("{} (pid {})", fmt::ellipsize(&name, 40), k.pid),
+            14.0,
+            pal.text
+        ),
+        item("Open record", Some(Message::OpenProc(k.clone())), ""),
+        item(
+            "End process (SIGTERM)…",
+            can_signal.then(|| Message::AskKill(k.clone(), Sig::Term)),
+            unsupported
+        ),
+        item(
+            "Force kill (SIGKILL)…",
+            can_signal.then(|| Message::AskKill(k.clone(), Sig::Kill)),
+            unsupported
+        ),
+        item("Cancel", Some(Message::CloseOverlay), ""),
+    ]
+    .spacing(6)
+    .width(300)
+    .into()
+}
+
+/// The confirm step: what will be sent to whom, the guards that run first, and the two
+/// signals (the menu's choice is the primary button; `y` / `K` as in the TUI).
+pub fn confirm<'a>(app: &'a App, a: &crate::app::KillAsk) -> El<'a> {
+    let pal = app.pal();
+    let (title, what) = match a.sig {
+        Sig::Term => (
+            "End this process?",
+            "SIGTERM asks it to exit; it may clean up first, or ignore the request.",
+        ),
+        Sig::Kill => (
+            "Force kill this process?",
+            "SIGKILL ends it at once: no cleanup, unsaved work is lost.",
+        ),
+    };
+    let btn = |label: &'static str, sig: Sig| -> El<'a> {
+        let b = button(semi(
+            label,
+            13.0,
+            if sig == a.sig { pal.bg } else { pal.text },
+        ))
+        .padding([8, 14])
+        .on_press(Message::ConfirmKill(sig));
+        if sig == a.sig {
+            b.style(pal.primary_btn()).into()
+        } else {
+            b.style(pal.ghost()).into()
+        }
+    };
+    column![
+        semi(title, 16.0, pal.text),
+        mono_b(
+            format!(
+                "{} · pid {}{}",
+                fmt::ellipsize(&a.name, 40),
+                a.pid,
+                a.user
+                    .as_deref()
+                    .map(|u| format!(" · {u}"))
+                    .unwrap_or_default()
+            ),
+            13.0,
+            pal.text
+        ),
+        t(what, 13.0, pal.muted),
+        t(
+            format!(
+                "Before sending, gpuviewer checks that pid {} is still this process (its start \
+                 time) and that it is yours — otherwise nothing is sent.",
+                a.pid
+            ),
+            12.0,
+            pal.muted
+        ),
+        row![
+            button(t("Cancel", 13.0, pal.text))
+                .padding([8, 14])
+                .style(pal.ghost())
+                .on_press(Message::CloseOverlay),
+            Space::new().width(Length::Fill),
+            btn("End process (SIGTERM)", Sig::Term),
+            btn("Force kill (SIGKILL)", Sig::Kill),
+        ]
+        .spacing(8)
+        .wrap()
+        .vertical_spacing(8),
+        t("y = SIGTERM · K = SIGKILL · Esc cancels", 11.0, pal.muted),
+    ]
+    .spacing(12)
+    .max_width(520)
+    .into()
 }
 
 #[cfg(test)]
@@ -509,6 +681,7 @@ mod tests {
     fn r(pid: u32, vram: Option<u64>) -> Row {
         Row {
             key: None,
+            live: false,
             open: None,
             pid,
             cmd: format!("p{pid}"),

@@ -41,6 +41,10 @@ pub enum Feed {
     Exited(String),
     /// It could not be started at all.
     Failed(String),
+    /// Several items held by the pacer (`pace.rs`), delivered in order as one wake-up.
+    Batch(Vec<Feed>),
+    /// The pacer's heartbeat: nothing arrived for a while, refresh staleness and status.
+    Tick,
 }
 
 /// The live feed. Dropping the stream (window closed, spec changed) closes the child's

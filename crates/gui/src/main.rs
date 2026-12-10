@@ -22,6 +22,7 @@ mod icon;
 mod ledger;
 mod live;
 mod livesource;
+mod pace;
 mod procs;
 mod record;
 mod settings;
@@ -35,6 +36,8 @@ mod wire;
 mod snapshots;
 #[cfg(test)]
 mod torture;
+#[cfg(test)]
+mod ux_tests;
 
 use app::App;
 

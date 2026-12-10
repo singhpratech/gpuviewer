@@ -163,6 +163,23 @@ impl Pal {
         }
     }
 
+    /// A drawer pane: a panel whose edge shows keyboard focus (Tab moves it).
+    pub fn pane(&self, focused: bool) -> impl Fn(&Theme) -> container::Style {
+        let p = *self;
+        move |t| container::Style {
+            border: Border {
+                color: if focused {
+                    Pal::alpha(p.util, 0.7)
+                } else {
+                    p.border
+                },
+                width: if focused { 1.5 } else { 1.0 },
+                radius: 10.0.into(),
+            },
+            ..p.panel()(t)
+        }
+    }
+
     pub fn sunken(&self) -> impl Fn(&Theme) -> container::Style {
         let p = *self;
         move |_| container::Style {

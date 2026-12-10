@@ -44,6 +44,11 @@ pub struct Device {
 }
 
 impl Device {
+    /// A mock device: its pids are made up and must never be signalled.
+    pub fn is_simulated(&self) -> bool {
+        self.id.0.starts_with("mock:") || self.info.backend.as_deref() == Some("mock")
+    }
+
     fn new(id: DeviceId, name: String) -> Self {
         Self {
             id,
@@ -170,9 +175,7 @@ impl LiveModel {
 
     /// Any mock device in the stream: the "Simulated data" pill must show.
     pub fn is_simulated(&self) -> bool {
-        self.devices
-            .iter()
-            .any(|d| d.id.0.starts_with("mock:") || d.info.backend.as_deref() == Some("mock"))
+        self.devices.iter().any(Device::is_simulated)
     }
 
     /// Median of recent frame deltas — what the collector is actually doing (it stretches

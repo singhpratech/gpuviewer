@@ -2,11 +2,11 @@
 //! filter, and each event's evidence one hover away.
 
 use gpuviewer_core::{Confidence, Event, EventKind};
-use iced::widget::{button, column, container, row, Space};
+use iced::widget::{button, column, container, mouse_area, row, Space};
 use iced::{Alignment, Length};
 
 use super::widgets::*;
-use crate::app::{App, FeedFilter, Message};
+use crate::app::{App, EvKey, FeedFilter, Focus, Message, Screen};
 use crate::fmt;
 
 pub const MAX_EVENTS: usize = 14;
@@ -39,6 +39,16 @@ pub fn events(app: &App, replay_at: Option<u64>) -> Vec<Event> {
     };
     v.retain(|e| app.feed_filter.keeps(e));
     v
+}
+
+/// The rows the feed shows, in order, as selection keys (keyboard navigation).
+pub fn visible_keys(app: &App) -> Vec<EvKey> {
+    let replay_at = (app.screen == Screen::Replay).then_some(app.replay.at);
+    events(app, replay_at)
+        .iter()
+        .take(MAX_EVENTS)
+        .map(EvKey::of)
+        .collect()
 }
 
 fn host_wide(e: &Event) -> bool {
@@ -86,8 +96,10 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
     ]
     .align_y(Alignment::Center);
     let mut list = column![].spacing(12);
+    let focused = app.focus == Focus::Events;
     for e in evs.iter().take(MAX_EVENTS) {
         let fact = e.confidence == Confidence::Fact;
+        let selected = app.sel_event.as_ref() == Some(&EvKey::of(e));
         let mut title = row![
             dot(sev_color(e.severity, pal), 8.0),
             mono(fmt::clock(e.ts_ms), 12.0, pal.muted),
@@ -127,6 +139,15 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         } else {
             body.into()
         };
+        let item: El<'a> = if selected {
+            container(item)
+                .padding([4, 6])
+                .width(Length::Fill)
+                .style(selected_style(pal, focused))
+                .into()
+        } else {
+            item
+        };
         list = list.push(tip(item, ev, pal));
     }
     if evs.len() > MAX_EVENTS {
@@ -147,13 +168,31 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         list = list.push(t(msg, 13.0, pal.muted));
     }
     let foot = if replay_at.is_some() {
-        "Click an event to move the cursor there. Hover for the evidence."
+        "Click an event (or Tab, ↑/↓, Enter) to move the cursor there. Hover for the evidence."
     } else {
-        "FACT = read from the driver. LIKELY = an inference, dashed. Click to rewind; hover for evidence."
+        "FACT = read from the driver. LIKELY = an inference, dashed. Click (or Tab, ↑/↓, Enter) to rewind; hover for evidence."
     };
-    container(column![head, list, t(foot, 12.0, pal.muted)].spacing(12))
-        .padding([14, 16])
-        .width(Length::Fill)
-        .style(pal.panel())
-        .into()
+    mouse_area(
+        container(column![head, list, t(foot, 12.0, pal.muted)].spacing(12))
+            .padding([14, 16])
+            .width(Length::Fill)
+            .style(pal.pane(focused)),
+    )
+    .on_press(Message::SetFocus(Focus::Events))
+    .into()
+}
+
+fn selected_style(
+    pal: crate::theme::Pal,
+    focused: bool,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(pal.selected.into()),
+        border: iced::Border {
+            color: crate::theme::Pal::alpha(pal.util, 0.6),
+            width: if focused { 1.0 } else { 0.0 },
+            radius: 4.0.into(),
+        },
+        ..Default::default()
+    }
 }

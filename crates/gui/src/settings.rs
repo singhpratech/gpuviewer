@@ -32,6 +32,51 @@ pub struct Settings {
     /// Interface scale, percent of the OS's own scaling (100 = as the OS draws it). On
     /// top of — never instead of — the display's DPI factor.
     pub ui_scale_pct: u16,
+    /// Scale up automatically on a high-density monitor the OS reports at scale 1 (see
+    /// [`auto_factor`]). Multiplies with `ui_scale_pct`.
+    pub auto_dpi: bool,
+}
+
+/// Monitors at least this many physical pixels wide count as high-density when the OS
+/// reports no scaling for them (a 4K panel at "100%").
+pub const AUTO_DPI_MIN_PX: f32 = 3000.0;
+/// The logical width the automatic factor aims for (a 1080p-class workspace).
+pub const AUTO_DPI_TARGET_W: f32 = 1920.0;
+
+/// The automatic DPI factor: 1 whenever the OS scales the window itself (any factor but
+/// 1 — the OS knows the panel better than a guess does) or the monitor is unknown or
+/// narrower than [`AUTO_DPI_MIN_PX`]; otherwise the monitor's physical width over
+/// [`AUTO_DPI_TARGET_W`], in quarter steps, at most 3 (3840 px → 2, 5120 px → 2.75).
+pub fn auto_factor(os_scale: Option<f32>, monitor_px_w: Option<f32>) -> f32 {
+    let (Some(os), Some(w)) = (os_scale, monitor_px_w) else {
+        return 1.0;
+    };
+    if (os - 1.0).abs() > 0.01 || !w.is_finite() || w < AUTO_DPI_MIN_PX {
+        return 1.0;
+    }
+    ((w / AUTO_DPI_TARGET_W * 4.0).round() / 4.0).clamp(1.0, 3.0)
+}
+
+/// The factor the GUI asks iced for (iced multiplies it with the OS's): the automatic
+/// factor when enabled, times the manual Interface scale.
+pub fn effective_scale(
+    os_scale: Option<f32>,
+    monitor_px_w: Option<f32>,
+    auto: bool,
+    manual_pct: u16,
+) -> f32 {
+    let a = if auto {
+        auto_factor(os_scale, monitor_px_w)
+    } else {
+        1.0
+    };
+    a * f32::from(manual_pct.clamp(50, 300)) / 100.0
+}
+
+/// A monitor width iced reported in layout units back in physical pixels: iced divides
+/// by the OS factor AND the app's own factor in effect at that moment.
+pub fn physical_width(layout_w: f32, os_scale: f32, app_scale_then: f32) -> f32 {
+    layout_w * os_scale * app_scale_then
 }
 
 /// The UI-scale choices the Settings screen offers (percent).
@@ -47,6 +92,7 @@ impl Default for Settings {
             rail_collapsed: false,
             drawer_open: true,
             ui_scale_pct: 100,
+            auto_dpi: true,
         }
     }
 }
@@ -118,6 +164,7 @@ impl Settings {
                 "drawer" => s.drawer_open = v != "closed",
                 // Out-of-range or junk keeps 100%: a hand-edited file can never make the
                 // window unreadably tiny or huge.
+                "auto_dpi" => s.auto_dpi = v != "false",
                 "ui_scale" => {
                     if let Ok(p) = v.trim_end_matches('%').parse::<u16>() {
                         if (50..=300).contains(&p) {
@@ -141,7 +188,8 @@ impl Settings {
              keep_recording_in_tray = {}\n\
              device_rail = {}\n\
              drawer = {}\n\
-             ui_scale = {}\n",
+             ui_scale = {}\n\
+             auto_dpi = {}\n",
             match self.theme {
                 ThemePref::Auto => "auto",
                 ThemePref::Dark => "dark",
@@ -164,6 +212,7 @@ impl Settings {
             },
             if self.drawer_open { "open" } else { "closed" },
             self.ui_scale_pct,
+            self.auto_dpi,
         )
     }
 
@@ -207,6 +256,7 @@ mod tests {
             rail_collapsed: true,
             drawer_open: false,
             ui_scale_pct: 150,
+            auto_dpi: false,
         };
         assert_eq!(Settings::parse(&s.render()), s);
         // The scale is bounded: junk or extremes keep 100%.
@@ -221,6 +271,43 @@ mod tests {
             100,
             "clamped"
         );
+    }
+
+    /// Auto DPI: a 4K monitor the OS draws at scale 1 is scaled up; a monitor the OS
+    /// already scales, an ordinary one, or an unknown one is left alone; the manual
+    /// Interface scale multiplies on top; and iced's monitor size converts back to
+    /// physical pixels through BOTH factors.
+    #[test]
+    fn auto_dpi_math() {
+        assert_eq!(auto_factor(Some(1.0), Some(3840.0)), 2.0);
+        assert_eq!(auto_factor(Some(1.0), Some(5120.0)), 2.75);
+        assert_eq!(auto_factor(Some(1.0), Some(3200.0)), 1.75);
+        assert_eq!(auto_factor(Some(1.0), Some(7680.0)), 3.0, "capped");
+        assert_eq!(
+            auto_factor(Some(1.0), Some(2560.0)),
+            1.0,
+            "1440p is not HiDPI"
+        );
+        assert_eq!(
+            auto_factor(Some(2.0), Some(3840.0)),
+            1.0,
+            "the OS scales it already"
+        );
+        assert_eq!(auto_factor(Some(1.25), Some(3840.0)), 1.0);
+        assert_eq!(auto_factor(None, Some(3840.0)), 1.0, "unknown: no guess");
+        assert_eq!(auto_factor(Some(1.0), None), 1.0);
+        assert_eq!(auto_factor(Some(1.0), Some(f32::NAN)), 1.0);
+        assert_eq!(effective_scale(Some(1.0), Some(3840.0), true, 100), 2.0);
+        assert_eq!(effective_scale(Some(1.0), Some(3840.0), true, 125), 2.5);
+        assert_eq!(effective_scale(Some(1.0), Some(3840.0), false, 125), 1.25);
+        assert_eq!(effective_scale(Some(2.0), Some(3840.0), true, 80), 0.8);
+        assert_eq!(effective_scale(None, None, true, 100), 1.0);
+        // iced reports 1920 layout px for a 3840 px monitor while the app scale is 2.
+        assert_eq!(physical_width(1920.0, 1.0, 2.0), 3840.0);
+        assert_eq!(physical_width(1920.0, 2.0, 1.0), 3840.0);
+        let s = Settings::parse("auto_dpi = false");
+        assert!(!s.auto_dpi);
+        assert!(Settings::default().auto_dpi, "on by default");
     }
 
     /// The rail: the saved choice rules a wide window; a narrow one collapses it unless

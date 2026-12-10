@@ -224,6 +224,19 @@ and an existing output file is never overwritten.
   with N processes", Rewind, Export .gpvr;
 - the report and settings.
 
+The keys follow the TUI where the two overlap: `0`–`9` pick a GPU, Tab moves focus
+between the processes and the events, ↑/↓ select and Enter opens (a process's record, or
+replay at an event), `[`/`]` step the range presets, `t`/`r`/`o` open the timeline,
+replay and overview, and Ctrl+1–4 switch screens (`?` lists them all). The main chart
+zooms with the wheel (at the cursor) or `+`/`-`, drag selects a span, shift- or
+middle-drag pans, and a double-click or Ctrl+0 resets; a window older than this session
+reads the recording's rollups. A process row's right-click menu (or **Actions…**, or `K`)
+ends a process after a confirm — SIGTERM or SIGKILL, Linux only, refused for a
+simulated, exited, recycled or foreign process. On a 4K monitor the OS leaves unscaled,
+the interface scales itself (Settings → Automatic scaling, combined with Interface scale).
+While the GPUs are quiet the dashboard redraws every few seconds instead of every frame,
+and says so under the chart; nothing is dropped.
+
 It reads the recording read-only. Recording is the tray's job, so it starts
 `gpuviewer-tray` if it is not running; closing the window never stops the recorder
 (`--no-tray` makes the window record instead). Live data comes from ONE collector: while

@@ -11,7 +11,7 @@ pub mod settings;
 pub mod timeline;
 pub mod widgets;
 
-use iced::widget::{button, column, container, row, stack, Space};
+use iced::widget::{button, column, container, mouse_area, opaque, row, stack, Space};
 use iced::{Alignment, Length};
 
 use crate::app::{App, Message, RecStatus, Screen};
@@ -32,7 +32,7 @@ pub fn view(app: &App) -> El<'_> {
     };
     // The header adapts to the window width (two rows below HEADER_WIDE_W).
     // In layout units: the interface scale shrinks the room the header gets.
-    let page = column![header(app, app.win_w / app.ui_scale()), body];
+    let page = column![header(app, app.layout_width()), body];
     let mut layers = stack![container(page)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -67,21 +67,58 @@ pub fn view(app: &App) -> El<'_> {
     if app.shortcuts_open {
         layers = layers.push(shortcuts_overlay(app));
     }
+    if let Some(a) = &app.kill {
+        layers = layers.push(modal(app, procs::confirm(app, a)));
+    } else if let Some(k) = &app.proc_menu {
+        layers = layers.push(modal(app, procs::menu(app, k)));
+    }
     layers.into()
 }
 
-fn nav_btn<'a>(app: &'a App, label: &'static str, key: &'static str, s: Screen) -> El<'a> {
+/// A dialog over a dimmed page: clicks outside it close it (and never reach the page).
+fn modal<'a>(app: &'a App, content: El<'a>) -> El<'a> {
+    let pal = app.pal();
+    let shade = Pal::alpha(iced::Color::BLACK, if pal.dark { 0.45 } else { 0.25 });
+    stack![
+        opaque(
+            mouse_area(
+                container(Space::new().width(Length::Fill).height(Length::Fill)).style(
+                    move |_: &iced::Theme| container::Style {
+                        background: Some(shade.into()),
+                        ..Default::default()
+                    }
+                )
+            )
+            .on_press(Message::CloseOverlay)
+        ),
+        container(opaque(container(content).padding(20).style(pal.tooltip())))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(12)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    ]
+    .into()
+}
+
+fn nav_btn<'a>(
+    app: &'a App,
+    label: &'static str,
+    key: &'static str,
+    s: Screen,
+    tiny: bool,
+) -> El<'a> {
     let pal = app.pal();
     let on = app.screen == s
         || (s == Screen::Live && app.screen == Screen::Overview)
         || (s == Screen::Live && app.screen == Screen::Record && app.prev_screen == Screen::Live);
     let b = button(text_of(label, on, pal))
-        .padding([6, 12])
+        .padding(if tiny { [4, 6] } else { [6, 12] })
         .style(pal.seg(on))
         .on_press(Message::Nav(s));
     tip(
         b,
-        format!("{label} — press {key} · ? lists every shortcut"),
+        format!("{label} — Ctrl+{key} · ? lists every shortcut"),
         pal,
     )
 }
@@ -123,6 +160,10 @@ fn text_of<'a>(label: &'static str, on: bool, pal: Pal) -> El<'a> {
 pub const HEADER_WIDE_W: f32 = 1100.0;
 /// Below this the brand word is dropped (the logo stays) so the four screens fit at 320 px.
 const HEADER_BRAND_W: f32 = 480.0;
+/// Below this width the header shrinks to two short lines: no logo, tighter screen
+/// buttons, no host CPU/RAM line, and a short recording pill (its tooltip keeps the
+/// detail) — on a 320×240 window the chart needs the height.
+pub const HEADER_TINY_W: f32 = 440.0;
 
 /// The top bar: brand, screens, host CPU/RAM, honesty pills, recording status. `width` is
 /// the window's, so the layout adapts (see [`HEADER_WIDE_W`]).
@@ -130,6 +171,7 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     let pal = app.pal();
     let units = app.settings.units;
     let narrow = width < HEADER_WIDE_W;
+    let tiny = width < HEADER_TINY_W;
     let mut brand = row![icon(Icon::Logo, 22.0, pal)]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -138,10 +180,10 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     }
     let nav = container(
         row![
-            nav_btn(app, "Live", "1", Screen::Live),
-            nav_btn(app, "Timeline", "2", Screen::Timeline),
-            nav_btn(app, "Replay", "3", Screen::Replay),
-            nav_btn(app, "Report", "4", Screen::Report),
+            nav_btn(app, "Live", "1", Screen::Live, tiny),
+            nav_btn(app, "Timeline", "2", Screen::Timeline, tiny),
+            nav_btn(app, "Replay", "3", Screen::Replay, tiny),
+            nav_btn(app, "Report", "4", Screen::Report, tiny),
         ]
         .spacing(2),
     )
@@ -222,7 +264,11 @@ pub fn header(app: &App, width: f32) -> El<'_> {
     let (rec_dot, rec_text, rec_tip) = match &app.rec {
         RecStatus::Recording { kept_ms, holder } => (
             pal.red,
-            format!("Recording · {} kept", fmt::dur(*kept_ms)),
+            if tiny {
+                format!("Rec · {}", fmt::dur(*kept_ms))
+            } else {
+                format!("Recording · {} kept", fmt::dur(*kept_ms))
+            },
             rec_tooltip(app.tray_owns_recording(), holder.as_deref()),
         ),
         RecStatus::Paused(why) => (pal.amber, "Recording starting".to_string(), why.clone()),
@@ -241,23 +287,33 @@ pub fn header(app: &App, width: f32) -> El<'_> {
                 .spacing(6)
                 .align_y(Alignment::Center),
         )
-        .padding([4, 10])
+        .padding(if tiny { [3, 7] } else { [4, 10] })
         .style(Pal::pill(pal.raised, pal.text, Some(pal.border))),
         rec_tip,
         pal,
     );
-    let gear = button(icon(Icon::Gear, 18.0, pal))
-        .padding(6)
+    let gear = button(icon(Icon::Gear, if tiny { 16.0 } else { 18.0 }, pal))
+        .padding(if tiny { 4 } else { 6 })
         .style(pal.ghost())
         .on_press(Message::Nav(Screen::Settings));
     let inner: El<'_> = if narrow {
-        let top = row![brand, nav, Space::new().width(Length::Fill), gear]
-            .spacing(8)
+        let mut top = row![]
+            .spacing(if tiny { 4 } else { 8 })
             .align_y(Alignment::Center);
+        if !tiny {
+            top = top.push(brand);
+        }
+        let top = top
+            .push(nav)
+            .push(Space::new().width(Length::Fill))
+            .push(gear);
         let mut second = iced::widget::Row::with_children(pills)
-            .spacing(8)
+            .spacing(if tiny { 6 } else { 8 })
             .align_y(Alignment::Center);
-        second = second.push(host_el).push(rec);
+        if !tiny {
+            second = second.push(host_el);
+        }
+        second = second.push(rec);
         column![top, second.wrap().vertical_spacing(6)]
             .spacing(6)
             .into()

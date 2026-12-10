@@ -2,11 +2,13 @@
 
 use std::path::PathBuf;
 
+use gpuviewer_core::proc_signal::{self, Sig};
 use gpuviewer_core::{now_ms, DeviceId, Event, EventKind, Severity};
 use gpuviewer_history::{DeviceRow, ProcessRollup, SampleRollup, Tier};
 use iced::keyboard::{self, key::Named, Key};
 use iced::{Subscription, Task};
 
+use crate::chart::{apply_gesture, Gesture};
 use crate::cli::{self, Options};
 use crate::fmt::{MemUnits, TempUnits};
 use crate::history::Db;
@@ -41,6 +43,17 @@ pub enum Range {
 
 impl Range {
     pub const ALL: [Range; 5] = [Range::M1, Range::M5, Range::M15, Range::H1, Range::H24];
+
+    /// The next preset narrower (`wider = false`) or wider — the TUI's `[`/`]`.
+    pub fn step(self, wider: bool) -> Range {
+        let i = Range::ALL.iter().position(|&r| r == self).unwrap_or(2);
+        let j = if wider {
+            (i + 1).min(Range::ALL.len() - 1)
+        } else {
+            i.saturating_sub(1)
+        };
+        Range::ALL[j]
+    }
 
     pub fn ms(self) -> u64 {
         match self {
@@ -137,6 +150,63 @@ pub enum Col {
     Runtime,
 }
 
+/// Which drawer pane the arrow keys and Enter act on (Tab switches), as in the TUI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    #[default]
+    Procs,
+    Events,
+}
+
+/// A feed row's identity (selection survives new events arriving above it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvKey {
+    pub ts_ms: u64,
+    pub device: DeviceId,
+    pub title: String,
+}
+
+impl EvKey {
+    pub fn of(e: &Event) -> EvKey {
+        EvKey {
+            ts_ms: e.ts_ms,
+            device: e.device.clone(),
+            title: e.title.clone(),
+        }
+    }
+}
+
+/// The live chart zoomed away from its preset: `span_ms` wide, ending at `end` — or at
+/// the newest frame (following now) when `end` is `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveZoom {
+    pub span_ms: u64,
+    pub end: Option<u64>,
+}
+
+/// The confirm step for ending a process: the identity captured when it was asked for
+/// (pid AND start time), so the signal reaches the process the user saw or nobody.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KillAsk {
+    pub key: ProcKey,
+    pub pid: u32,
+    pub name: String,
+    pub user: Option<String>,
+    pub start_ms: Option<u64>,
+    /// The signal the menu item chose (the dialog's primary button).
+    pub sig: Sig,
+}
+
+/// What the display reports, for the automatic interface scale (see
+/// [`crate::settings::effective_scale`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Display {
+    /// The OS's own scale factor for the window (1.0 = none).
+    pub os_scale: Option<f32>,
+    /// The monitor's width in physical pixels.
+    pub monitor_px_w: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedFilter {
     All,
@@ -172,6 +242,14 @@ pub enum Message {
     Feed(Feed),
     Heartbeat,
     SystemDark(bool),
+    /// The window opened (or its scale factor changed): ask for its scale and monitor.
+    WindowSeen(iced::window::Id),
+    DisplayInfo {
+        os: f32,
+        monitor: Option<iced::Size>,
+        /// The interface scale in effect when the monitor size was measured.
+        scale_then: f32,
+    },
     Nav(Screen),
     /// The window was resized to this logical width.
     Resized(f32),
@@ -186,7 +264,11 @@ pub enum Message {
     ToggleRail {
         narrow: bool,
     },
-    ToggleDrawer,
+    /// The drawer's toggle; `small` = the window is short enough that the drawer starts
+    /// collapsed (the toggle then opens it for this session instead of the setting).
+    ToggleDrawer {
+        small: bool,
+    },
     /// Quit the running gpuviewer-tray (Settings offers it when recording is set to this
     /// window but a tray still records).
     QuitTray,
@@ -219,7 +301,21 @@ pub enum Message {
     SetAutostart(bool),
     Autostart(Result<bool, String>),
     TrayLaunched(TrayLaunch),
+    /// A key with no modifiers (the views' Back buttons send Esc).
     Key(Key),
+    KeyWith(Key, keyboard::Modifiers),
+    /// A zoom/pan gesture on the main chart (wheel, drag, keys).
+    Chart(Gesture),
+    SetFocus(Focus),
+    /// Right-click on a process row, or the Actions button: the process actions menu.
+    ProcMenu(ProcKey),
+    /// "End process…" / "Force kill…": the confirm dialog for that signal.
+    AskKill(ProcKey, Sig),
+    /// The confirm dialog's button (or `y` = SIGTERM, `K` = SIGKILL, as in the TUI).
+    ConfirmKill(Sig),
+    /// Close the actions menu / confirm dialog.
+    CloseOverlay,
+    SetAutoDpi(bool),
     DismissToast,
     /// A dead live child's backoff elapsed: start generation `.0` + 1 (ignored when a
     /// newer restart already happened).
@@ -245,7 +341,11 @@ pub enum RecStatus {
 #[derive(Clone, Debug, Default)]
 pub struct RangeCache {
     pub dev: Option<DeviceId>,
-    pub range: Option<Range>,
+    /// The window the rows were fetched for: (span, fixed end or `None` = following now).
+    pub key: Option<(u64, Option<u64>)>,
+    /// The time range actually fetched (a fixed window is fetched with margin, so a pan
+    /// inside it needs no new query).
+    pub fetched: (u64, u64),
     pub fetched_ms: u64,
     pub tier: Option<Tier>,
     pub rows: Vec<SampleRollup>,
@@ -261,6 +361,8 @@ pub struct Replay {
     pub sel: usize,
     /// Window rows for the selected device.
     pub window: (u64, u64),
+    /// A zoomed/panned window (`None` = the default 45 min before → 15 min after).
+    pub zoom: Option<(u64, u64)>,
     pub tier: Option<Tier>,
     pub rows: Vec<SampleRollup>,
     /// The bucket at the cursor, per device (cards).
@@ -341,10 +443,27 @@ pub struct App {
     pub shown: Shown,
     /// The device rail opened by hand on a window too narrow for it (this session only).
     pub rail_narrow_open: bool,
+    /// The drawer opened by hand on a window too short for it (this session only).
+    pub drawer_small_open: bool,
     /// The tray's instance lock (set at boot; `None` = never probed — tests).
     pub tray_lock: Option<PathBuf>,
     /// Whether a gpuviewer-tray runs, from the last probe of its lock.
     pub tray_state: Option<crate::trayctl::TrayState>,
+    /// The drawer pane the keyboard acts on.
+    pub focus: Focus,
+    /// The selected feed row (keyboard).
+    pub sel_event: Option<EvKey>,
+    /// The live chart's custom window (`None` = the preset range, following now).
+    pub live_zoom: Option<LiveZoom>,
+    /// The process actions menu is open for this row.
+    pub proc_menu: Option<ProcKey>,
+    /// The end-process confirm dialog is open.
+    pub kill: Option<KillAsk>,
+    pub display: Display,
+    /// Tells the live feed's pacer what the window shows (see `pace.rs`).
+    pub pace: crate::pace::Pace,
+    /// The last live delivery was a held batch (the chart caption says so).
+    pub paced: bool,
 }
 
 /// The live child's restart policy: a child that ended — crashed, or never started — is
@@ -458,8 +577,17 @@ impl App {
             child_restart: ChildRestart::default(),
             shown: Shown::default(),
             rail_narrow_open: false,
+            drawer_small_open: false,
             tray_lock: None,
             tray_state: None,
+            focus: Focus::Procs,
+            sel_event: None,
+            live_zoom: None,
+            proc_menu: None,
+            kill: None,
+            display: Display::default(),
+            pace: crate::pace::Pace::default(),
+            paced: false,
         }
     }
 
@@ -605,14 +733,47 @@ impl App {
         };
     }
 
-    /// The interface scale factor iced applies on top of the display's own.
+    /// The interface scale factor iced applies on top of the OS's own: the automatic
+    /// DPI factor (only when the OS itself does not scale a high-density monitor) times
+    /// the manual Interface scale.
     pub fn ui_scale(&self) -> f32 {
-        f32::from(self.settings.ui_scale_pct) / 100.0
+        crate::settings::effective_scale(
+            self.display.os_scale,
+            self.display.monitor_px_w,
+            self.settings.auto_dpi,
+            self.settings.ui_scale_pct,
+        )
+    }
+
+    /// The window width in layout units at the current scale (`win_w` is kept in the
+    /// OS's logical pixels, so a scale change re-flows the header at once).
+    pub fn layout_width(&self) -> f32 {
+        self.win_w / self.ui_scale()
+    }
+
+    /// The newest moment the live chart can show.
+    pub fn live_edge(&self) -> u64 {
+        self.model.last_frame_ms.unwrap_or_else(|| self.now())
+    }
+
+    /// The live chart's window: the zoom's, else the preset range ending at the newest
+    /// frame.
+    pub fn live_window(&self) -> (u64, u64) {
+        let (span, end) = self.live_key();
+        let t1 = end.unwrap_or_else(|| self.live_edge());
+        (t1.saturating_sub(span), t1)
+    }
+
+    /// The live window's identity: (span, fixed end or `None` = following now).
+    pub fn live_key(&self) -> (u64, Option<u64>) {
+        (
+            self.live_zoom.map_or(self.range.ms(), |z| z.span_ms),
+            self.live_zoom.and_then(|z| z.end),
+        )
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
-            Subscription::run(procs::heartbeat_stream).map(|()| Message::Heartbeat),
             // `listen` only sees keys no widget captured, so typing in the process filter
             // never navigates. Ctrl+, (Cmd+, on macOS) opens Settings, as in most apps.
             keyboard::listen().filter_map(|e| match e {
@@ -624,16 +785,43 @@ impl App {
             iced::window::resize_events().map(|(_, size)| Message::Resized(size.width)),
             iced::system::theme_changes()
                 .map(|m| Message::SystemDark(m == iced::theme::Mode::Dark)),
+            // The OS scale and the monitor, for the automatic interface scale: asked when
+            // the window opens and again whenever its scale factor changes.
+            iced::window::open_events().map(Message::WindowSeen),
+            iced::event::listen_with(|e, _, id| match e {
+                iced::Event::Window(iced::window::Event::Rescaled(_)) => {
+                    Some(Message::WindowSeen(id))
+                }
+                _ => None,
+            }),
         ];
-        if !matches!(self.child, ChildState::Detached) {
+        if matches!(self.child, ChildState::Detached) {
+            subs.push(Subscription::run(procs::heartbeat_stream).map(|()| Message::Heartbeat));
+        } else {
+            // The live feed, paced (pace.rs). Its own heartbeat replaces the separate one,
+            // so an idle window wakes only when something is due.
             subs.push(
-                Subscription::run_with(self.child_spec(), procs::child_stream).map(Message::Feed),
+                Subscription::run_with(
+                    (self.child_spec(), self.pace.clone()),
+                    crate::pace::paced_stream,
+                )
+                .map(Message::Feed),
             );
         }
         Subscription::batch(subs)
     }
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
+        let task = self.dispatch(msg);
+        // The live feed's pacer holds quiet frames harder on screens with no live chart.
+        self.pace.set(match self.screen {
+            Screen::Live | Screen::Overview => crate::pace::Mode::Live,
+            _ => crate::pace::Mode::Background,
+        });
+        task
+    }
+
+    fn dispatch(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Feed(f) => return self.on_feed(f),
             Message::RestartChild(g) => {
@@ -649,43 +837,188 @@ impl App {
                     self.child = ChildState::Starting;
                 }
             }
-            Message::Heartbeat => {
-                let now = self.now();
-                let mut task = Task::none();
-                if now.saturating_sub(self.last_db_poll) >= 10_000 {
-                    self.last_db_poll = now;
-                    self.probe_tray();
-                    self.refresh_rec_status();
-                    if self.screen == Screen::Live {
-                        self.refresh_range(false);
-                    }
-                    if self.screen == Screen::Report && self.report_stale() {
-                        task = self.load_report();
-                    }
-                    // A running process's record keeps growing: rebuild it.
-                    if self.screen == Screen::Record {
-                        if let Some(k) = self
-                            .record
-                            .as_ref()
-                            .filter(|r| r.running)
-                            .and_then(|r| r.key.clone())
-                        {
-                            self.open_record(k);
-                        }
-                    }
-                }
-                if self
-                    .toast
-                    .as_ref()
-                    .is_some_and(|t| now.saturating_sub(t.2) > 8_000)
-                {
-                    self.toast = None;
-                }
-                return task;
+            Message::Heartbeat => return self.periodic(),
+            Message::WindowSeen(id) => {
+                let scale_then = self.ui_scale();
+                return iced::window::scale_factor(id).then(move |os| {
+                    iced::window::monitor_size(id).map(move |monitor| Message::DisplayInfo {
+                        os,
+                        monitor,
+                        scale_then,
+                    })
+                });
             }
+            Message::DisplayInfo {
+                os,
+                monitor,
+                scale_then,
+            } => {
+                self.display = Display {
+                    os_scale: Some(os),
+                    monitor_px_w: monitor
+                        .map(|m| crate::settings::physical_width(m.width, os, scale_then)),
+                };
+            }
+            Message::KeyWith(k, m) => return self.on_key(k, m),
+            Message::Chart(g) => self.on_gesture(g),
+            Message::SetFocus(f) => self.focus = f,
+            Message::ProcMenu(k) => {
+                self.sel_proc = Some(k.clone());
+                self.focus = Focus::Procs;
+                self.proc_menu = Some(k);
+            }
+            Message::AskKill(k, sig) => {
+                self.proc_menu = None;
+                self.ask_kill(k, sig);
+            }
+            Message::ConfirmKill(sig) => {
+                // Synchronous, as in the TUI: the guards and the signal are a few /proc
+                // reads and one syscall, and the notice must name what really happened.
+                let Some(a) = self.kill.take() else {
+                    return Task::none();
+                };
+                let out = proc_signal::send(a.pid, a.start_ms, sig);
+                let err = out != proc_signal::Outcome::Sent;
+                self.toast = Some((
+                    capitalize(&out.notice(sig, a.pid, &a.name)),
+                    err,
+                    self.now(),
+                ));
+            }
+            Message::CloseOverlay => {
+                self.proc_menu = None;
+                self.kill = None;
+            }
+            Message::SetAutoDpi(on) => {
+                self.settings.auto_dpi = on;
+                self.save_settings();
+            }
+            other => return self.update_rest(other),
+        }
+        Task::none()
+    }
+
+    /// The periodic work (the heartbeat, and every live delivery): the recording status
+    /// and the cached history every 10 s, a stale report, a running record, toasts.
+    fn periodic(&mut self) -> Task<Message> {
+        let now = self.now();
+        let mut task = Task::none();
+        if now.saturating_sub(self.last_db_poll) >= 10_000 {
+            self.last_db_poll = now;
+            self.probe_tray();
+            self.refresh_rec_status();
+            if self.screen == Screen::Live {
+                self.refresh_range(false);
+            }
+            if self.screen == Screen::Report && self.report_stale() {
+                task = self.load_report();
+            }
+            // A running process's record keeps growing: rebuild it.
+            if self.screen == Screen::Record {
+                if let Some(k) = self
+                    .record
+                    .as_ref()
+                    .filter(|r| r.running)
+                    .and_then(|r| r.key.clone())
+                {
+                    self.open_record(k);
+                }
+            }
+        }
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| now.saturating_sub(t.2) > 8_000)
+        {
+            self.toast = None;
+        }
+        task
+    }
+
+    /// Open the end-process confirm step for a row — refused up front (with the reason)
+    /// for a process that already left, or one that only exists in the simulation.
+    pub fn ask_kill(&mut self, k: ProcKey, sig: Sig) {
+        let now = self.now();
+        let Some((rec, gone)) = self.model.ledger.find(&k) else {
+            self.toast = Some((
+                format!("pid {} is no longer listed — nothing to end", k.pid),
+                true,
+                now,
+            ));
+            return;
+        };
+        if gone.is_some() {
+            self.toast = Some((
+                format!("pid {} already exited — nothing to end", k.pid),
+                true,
+                now,
+            ));
+            return;
+        }
+        if self
+            .model
+            .device(&k.dev)
+            .is_some_and(crate::live::Device::is_simulated)
+        {
+            self.toast = Some((
+                format!(
+                    "pid {} is a simulated process (--mock) — nothing to end",
+                    k.pid
+                ),
+                true,
+                now,
+            ));
+            return;
+        }
+        self.kill = Some(KillAsk {
+            pid: k.pid,
+            name: rec.sample.name.clone(),
+            user: rec.sample.user.clone(),
+            start_ms: rec.sample.start_ms,
+            key: k,
+            sig,
+        });
+    }
+
+    /// A chart gesture on the current screen's main chart.
+    fn on_gesture(&mut self, g: Gesture) {
+        match self.screen {
+            Screen::Live => {
+                let edge = self.live_edge();
+                self.live_zoom =
+                    apply_gesture(self.live_window(), g, edge).map(|(a, b)| LiveZoom {
+                        span_ms: b - a,
+                        // Reaching the newest frame means following it again.
+                        end: (b < edge).then_some(b),
+                    });
+                self.refresh_range(false);
+            }
+            Screen::Replay => {
+                self.replay.zoom = apply_gesture(self.replay.window, g, self.now());
+                self.load_replay();
+            }
+            _ => {}
+        }
+    }
+
+    /// Keep the replay cursor inside a zoomed window (re-centred on it when it left).
+    fn replay_follow_cursor(&mut self) {
+        let at = self.replay.at;
+        if let Some((a, b)) = self.replay.zoom {
+            if at < a || at > b {
+                let half = (b - a) / 2;
+                self.replay.zoom =
+                    Some((at.saturating_sub(half), at.saturating_sub(half) + (b - a)));
+            }
+        }
+    }
+
+    fn update_rest(&mut self, msg: Message) -> Task<Message> {
+        match msg {
             Message::SystemDark(d) => self.system_dark = d,
             Message::Nav(s) => return self.nav(s),
-            Message::Resized(w) => self.win_w = w,
+            // Kept in the OS's logical pixels (iced reports layout units).
+            Message::Resized(w) => self.win_w = w * self.ui_scale(),
             Message::SelectDevice(i) => {
                 if self.screen == Screen::Replay {
                     self.replay.sel = i;
@@ -700,6 +1033,7 @@ impl App {
             }
             Message::Range(r) => {
                 self.range = r;
+                self.live_zoom = None;
                 self.refresh_range(true);
             }
             Message::ToggleSeries(m) => self.shown.toggle(m),
@@ -712,9 +1046,13 @@ impl App {
                     self.save_settings();
                 }
             }
-            Message::ToggleDrawer => {
-                self.settings.drawer_open = !self.settings.drawer_open;
-                self.save_settings();
+            Message::ToggleDrawer { small } => {
+                if small {
+                    self.drawer_small_open = !self.drawer_small_open;
+                } else {
+                    self.settings.drawer_open = !self.settings.drawer_open;
+                    self.save_settings();
+                }
             }
             Message::QuitTray => {
                 let Some(lock) = self.tray_lock.clone() else {
@@ -754,7 +1092,10 @@ impl App {
                     (c, !matches!(c, Col::Pid | Col::Process | Col::User))
                 };
             }
-            Message::SelectProc(k) => self.sel_proc = Some(k),
+            Message::SelectProc(k) => {
+                self.sel_proc = Some(k);
+                self.focus = Focus::Procs;
+            }
             Message::OpenProc(k) => self.open_record(k),
             Message::OpenRecorded(dev, pid, at) => {
                 self.open_record(ProcKey {
@@ -782,12 +1123,14 @@ impl App {
             }
             Message::ReplayAt(t) => {
                 self.replay.at = t;
+                self.replay_follow_cursor();
                 self.load_replay();
             }
             Message::ReplayStep(d) => {
                 let (a, b) = self.replay.span.unwrap_or((0, u64::MAX));
                 self.replay.at =
                     gpuviewer_history::clamp_ms(self.replay.at.saturating_add_signed(d), a, b);
+                self.replay_follow_cursor();
                 self.load_replay();
             }
             Message::ReplayEvent(next) => {
@@ -820,6 +1163,7 @@ impl App {
                     {
                         self.replay.sel = i;
                     }
+                    self.replay_follow_cursor();
                     self.load_replay();
                 }
             }
@@ -894,20 +1238,38 @@ impl App {
                 self.probe_tray();
                 self.refresh_rec_status();
             }
-            Message::Key(k) => return self.on_key(k),
+            Message::Key(k) => return self.on_key(k, keyboard::Modifiers::empty()),
             Message::DismissToast => self.toast = None,
+            _ => {}
         }
         Task::none()
     }
 
     fn on_feed(&mut self, f: Feed) -> Task<Message> {
+        // Every live delivery doubles as the heartbeat (the pacer sends a bare Tick only
+        // when nothing else came).
+        let mut tasks = vec![self.fold_feed(f)];
+        tasks.push(self.periodic());
+        Task::batch(tasks)
+    }
+
+    fn fold_feed(&mut self, f: Feed) -> Task<Message> {
         match f {
+            Feed::Tick => {}
+            Feed::Batch(items) => {
+                let paced = items.len() > 1;
+                let tasks: Vec<_> = items.into_iter().map(|i| self.fold_feed(i)).collect();
+                // After the fold: each frame inside clears the flag as it lands.
+                self.paced = paced;
+                return Task::batch(tasks);
+            }
             Feed::Source(src) => self.live_source = Some(src),
             Feed::Started { pid } => {
                 self.child = ChildState::Running(pid);
                 self.child_restart.started_ms = Some(self.now());
             }
             Feed::Line(Line::Frame(fr)) => {
+                self.paced = false;
                 let first = self.model.frames == 0;
                 self.model.fold_frame(*fr);
                 if first {
@@ -959,25 +1321,96 @@ impl App {
         )
     }
 
-    fn on_key(&mut self, k: Key) -> Task<Message> {
+    /// The keyboard model, shared with the TUI where the two overlap: 0-9 pick a GPU,
+    /// Tab moves focus between the processes and the events, ↑/↓ select in the focused
+    /// pane and Enter acts on the selection, `K` ends the selected process (after a
+    /// confirm: `y` SIGTERM, `K` SIGKILL), `[`/`]` step the range presets, `+`/`-` zoom
+    /// the chart (Ctrl+0 resets), `t`/`r`/`o` open the timeline, replay and overview.
+    fn on_key(&mut self, k: Key, m: keyboard::Modifiers) -> Task<Message> {
+        let ch = match &k {
+            Key::Character(c) => Some(c.as_str()),
+            _ => None,
+        };
+        let esc = matches!(&k, Key::Named(Named::Escape));
         // The shortcut overlay is modal: Esc or `?` closes it, nothing else acts under it.
         if self.shortcuts_open {
-            if matches!(&k, Key::Named(Named::Escape))
-                || matches!(&k, Key::Character(c) if c.as_str() == "?")
-            {
+            if esc || ch == Some("?") {
                 self.shortcuts_open = false;
             }
             return Task::none();
         }
-        if let Key::Character(c) = &k {
-            match c.as_str() {
-                "?" => self.shortcuts_open = true,
+        // The end-process confirm is modal too, and takes the TUI's answers.
+        if let Some(ask) = &self.kill {
+            let sig = match (&k, ch) {
+                (_, Some("y")) => Some(Sig::Term),
+                (_, Some("K")) => Some(Sig::Kill),
+                (Key::Named(Named::Enter), _) => Some(ask.sig),
+                _ => None,
+            };
+            return match sig {
+                Some(sig) => self.update(Message::ConfirmKill(sig)),
+                None => {
+                    if esc {
+                        self.kill = None;
+                    }
+                    Task::none()
+                }
+            };
+        }
+        if self.proc_menu.is_some() {
+            if esc {
+                self.proc_menu = None;
+            }
+            return Task::none();
+        }
+        let dash = matches!(self.screen, Screen::Live | Screen::Replay);
+        if m.command() {
+            match ch {
                 // The header's screens, left to right.
-                "1" => return self.nav(Screen::Live),
-                "2" => return self.nav(Screen::Timeline),
-                "3" => return self.nav(Screen::Replay),
-                "4" => return self.nav(Screen::Report),
+                Some("1") => return self.nav(Screen::Live),
+                Some("2") => return self.nav(Screen::Timeline),
+                Some("3") => return self.nav(Screen::Replay),
+                Some("4") => return self.nav(Screen::Report),
+                Some("0") if dash => self.on_gesture(Gesture::Reset),
+                _ => {}
+            }
+            return Task::none();
+        }
+        if let Some(c) = ch {
+            match c {
+                "?" => self.shortcuts_open = true,
                 "o" => return self.nav(Screen::Overview),
+                "t" => return self.nav(Screen::Timeline),
+                "r" if self.screen != Screen::Replay => return self.nav(Screen::Replay),
+                // A GPU by its index, as the TUI's tab chips count (from 0).
+                d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                    let i = usize::from(d.as_bytes()[0] - b'0');
+                    let n = if self.screen == Screen::Replay {
+                        self.replay.devices.len()
+                    } else {
+                        self.model.devices.len()
+                    };
+                    if i < n {
+                        return self.update(Message::SelectDevice(i));
+                    }
+                }
+                "+" | "=" if dash => self.zoom_key(0.5),
+                "-" if dash => self.zoom_key(2.0),
+                "+" | "=" if self.screen == Screen::Timeline => {
+                    return self.update(Message::TlZoom(self.timeline.zoom.saturating_sub(1)));
+                }
+                "-" if self.screen == Screen::Timeline => {
+                    return self.update(Message::TlZoom(self.timeline.zoom + 1));
+                }
+                "[" | "]" if self.screen == Screen::Live => {
+                    return self.update(Message::Range(self.range.step(c == "]")));
+                }
+                "K" if self.screen == Screen::Live => match self.sel_proc.clone() {
+                    Some(key) => self.ask_kill(key, Sig::Term),
+                    None => {
+                        self.toast = Some(("Select a process first (↑/↓)".into(), true, self.now()))
+                    }
+                },
                 _ => {}
             }
             return Task::none();
@@ -994,31 +1427,46 @@ impl App {
                     }
                 }
             },
-            Key::Named(Named::Enter) => {
-                if matches!(self.screen, Screen::Live) {
+            Key::Named(Named::Tab) if dash => {
+                self.focus = match self.focus {
+                    Focus::Procs => Focus::Events,
+                    Focus::Events => Focus::Procs,
+                };
+                // Focus on a closed drawer would be invisible: open it.
+                self.drawer_small_open = true;
+                if !self.settings.drawer_open {
+                    self.settings.drawer_open = true;
+                    self.save_settings();
+                }
+            }
+            Key::Named(Named::Enter) if dash => match self.focus {
+                Focus::Procs => {
                     if let Some(k) = self.sel_proc.clone() {
                         self.open_record(k);
                     }
                 }
-            }
-            Key::Named(Named::ArrowDown) | Key::Named(Named::ArrowUp)
-                if self.screen == Screen::Live =>
-            {
-                let keys = crate::view::procs::visible_keys(self);
-                if keys.is_empty() {
-                    return Task::none();
+                Focus::Events => {
+                    let replay = self.screen == Screen::Replay;
+                    if let Some(e) = self.sel_event.clone() {
+                        if replay {
+                            return self.update(Message::ReplayAt(e.ts_ms));
+                        }
+                        self.rewind(Some(e.device), e.ts_ms);
+                    }
                 }
-                let cur = self
-                    .sel_proc
-                    .as_ref()
-                    .and_then(|s| keys.iter().position(|k| k == s));
+            },
+            Key::Named(Named::ArrowDown) | Key::Named(Named::ArrowUp) if dash => {
                 let down = matches!(k, Key::Named(Named::ArrowDown));
-                let next = match cur {
-                    None => 0,
-                    Some(i) if down => (i + 1).min(keys.len() - 1),
-                    Some(i) => i.saturating_sub(1),
-                };
-                self.sel_proc = Some(keys[next].clone());
+                match self.focus {
+                    Focus::Procs => {
+                        let keys = crate::view::procs::visible_keys(self);
+                        self.sel_proc = step_sel(&keys, self.sel_proc.as_ref(), down);
+                    }
+                    Focus::Events => {
+                        let keys = crate::view::feed::visible_keys(self);
+                        self.sel_event = step_sel(&keys, self.sel_event.as_ref(), down);
+                    }
+                }
             }
             Key::Named(Named::ArrowLeft) if self.screen == Screen::Replay => {
                 return self.update(Message::ReplayStep(-10_000));
@@ -1029,6 +1477,18 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    /// `+`/`-`: zoom the main chart around the middle of its window.
+    fn zoom_key(&mut self, factor: f64) {
+        let (a, b) = match self.screen {
+            Screen::Replay => self.replay.window,
+            _ => self.live_window(),
+        };
+        self.on_gesture(Gesture::Zoom {
+            at: a + (b - a) / 2,
+            factor,
+        });
     }
 
     fn nav(&mut self, s: Screen) -> Task<Message> {
@@ -1074,38 +1534,51 @@ impl App {
         }
     }
 
-    /// (Re)load the recorded rows behind the 1h/24h ranges.
+    /// (Re)load the recorded rows behind the live chart's window — whatever reaches past
+    /// the live buffer reads the recording. A window following now is refetched every
+    /// 30 s; a fixed (zoomed or panned) one is fetched with half a span of margin on
+    /// each side, so panning inside it costs no query.
     pub fn refresh_range(&mut self, force: bool) {
         let Some(dev) = self.model.devices.get(self.sel).map(|d| d.id.clone()) else {
             return;
         };
         let now = self.now();
+        let key = self.live_key();
+        let (t0, t1) = self.live_window();
         let c = &self.range_cache;
-        if !force
-            && c.dev.as_ref() == Some(&dev)
-            && c.range == Some(self.range)
-            && now.saturating_sub(c.fetched_ms) < 30_000
-        {
+        let fresh = match key.1 {
+            None => c.key == Some(key) && now.saturating_sub(c.fetched_ms) < 30_000,
+            Some(_) => c.key.map(|k| k.0) == Some(key.0) && c.fetched.0 <= t0 && c.fetched.1 >= t1,
+        };
+        if !force && c.dev.as_ref() == Some(&dev) && fresh {
             return;
         }
+        let (from, to) = match key.1 {
+            None => (now.saturating_sub(key.0), now),
+            Some(_) => (
+                t0.saturating_sub(key.0 / 2),
+                t1.saturating_add(key.0 / 2).min(now.max(t1)),
+            ),
+        };
         if self.db.is_none() {
             self.open_db();
         }
         let Some(db) = &self.db else {
             self.range_cache = RangeCache {
                 dev: Some(dev),
-                range: Some(self.range),
+                key: Some(key),
+                fetched: (from, to),
                 fetched_ms: now,
                 ..Default::default()
             };
             return;
         };
-        let from = now.saturating_sub(self.range.ms());
-        let (tier, rows) = db.rollups_auto(&dev, from, now, now);
-        let events = db.events(from, now);
+        let (tier, rows) = db.rollups_auto(&dev, from, to, now);
+        let events = db.events(from, to);
         self.range_cache = RangeCache {
             dev: Some(dev),
-            range: Some(self.range),
+            key: Some(key),
+            fetched: (from, to),
             fetched_ms: now,
             tier: Some(tier),
             rows,
@@ -1136,6 +1609,7 @@ impl App {
                 self.replay.sel = i;
             }
         }
+        self.replay_follow_cursor();
         self.load_replay();
     }
 
@@ -1151,10 +1625,10 @@ impl App {
         }
         r.sel = r.sel.min(r.devices.len().saturating_sub(1));
         let at = r.at;
-        let (from, to) = (
+        let (from, to) = r.zoom.unwrap_or((
             at.saturating_sub(45 * 60_000),
             at.saturating_add(15 * 60_000),
-        );
+        ));
         r.window = (from, to);
         r.rows.clear();
         r.procs.clear();
@@ -1321,15 +1795,47 @@ impl App {
 /// Every keyboard shortcut, as the `?` overlay lists them — keys first. Kept beside the
 /// handlers ([`App::on_key`], [`shortcut`]) so the list cannot drift from what is bound.
 pub const SHORTCUTS: &[(&str, &str)] = &[
-    ("1 · 2 · 3 · 4", "Live · Timeline · Replay · Report"),
-    ("o", "all-GPUs overview"),
+    ("0 – 9", "select a GPU by its index (as in the TUI)"),
+    ("Tab", "focus processes ↔ events"),
+    ("↑ ↓", "select in the focused pane"),
+    ("Enter", "open the process record / rewind to the event"),
+    ("K", "end the selected process (y = SIGTERM, K = SIGKILL)"),
+    (
+        "+ −  ·  Ctrl+0",
+        "zoom the chart · reset (also: wheel, drag, double-click)",
+    ),
+    ("[ ]", "narrower / wider range preset (Live)"),
+    ("t · r · o", "timeline · replay · all-GPUs overview"),
+    ("Ctrl+1 · 2 · 3 · 4", "Live · Timeline · Replay · Report"),
     ("Ctrl+,  (Cmd+, on macOS)", "Settings"),
-    ("↑ ↓", "select a process (Live)"),
-    ("Enter", "open the selected process's record"),
     ("← →", "step 10 s (Replay)"),
     ("Esc", "close / back / clear the filter"),
     ("?", "this list"),
 ];
+
+/// The next selection when moving `down` (or up) through `keys` from `cur`: the first
+/// row when nothing (or something no longer listed) was selected, clamped at the ends.
+pub fn step_sel<K: Clone + PartialEq>(keys: &[K], cur: Option<&K>, down: bool) -> Option<K> {
+    if keys.is_empty() {
+        return cur.cloned();
+    }
+    let i = cur.and_then(|c| keys.iter().position(|k| k == c));
+    let next = match i {
+        None => 0,
+        Some(i) if down => (i + 1).min(keys.len() - 1),
+        Some(i) => i.saturating_sub(1),
+    };
+    Some(keys[next].clone())
+}
+
+/// A notice's first letter in upper case (the toasts read as sentences).
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
 
 /// A key press → its message: Ctrl+, (Cmd+, on macOS) is Settings; everything else goes
 /// to [`App::on_key`].
@@ -1338,7 +1844,7 @@ pub(crate) fn shortcut(key: Key, modifiers: keyboard::Modifiers) -> Message {
         Key::Character(c) if modifiers.command() && c.as_str() == "," => {
             Message::Nav(Screen::Settings)
         }
-        _ => Message::Key(key),
+        _ => Message::KeyWith(key, modifiers),
     }
 }
 

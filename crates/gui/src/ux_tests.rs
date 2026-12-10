@@ -1,0 +1,626 @@
+//! The 0.3 round-4 usability contract, rendered over the same fixture as `snapshots.rs`:
+//! the keyboard/focus model shared with the TUI, chart zoom/pan, process actions (end a
+//! process behind a confirm), small windows that stay usable, every "+N more" cut-off,
+//! redraw pacing, and the interface-scale math.
+
+use gpuviewer_core::proc_signal::Sig;
+use gpuviewer_core::{
+    Confidence, DeviceId, DynamicSample, Event, EventKind, ProcessSample, Severity,
+};
+use iced::keyboard::{key::Named, Key, Modifiers};
+use iced_test::selector::Candidate;
+
+use crate::app::{App, ChildState, EvKey, Focus, Message, Metric, Screen};
+use crate::chart::Gesture;
+use crate::cli::Options;
+use crate::procs::Feed;
+use crate::settings::Settings;
+use crate::snapshots::{app_on, fixture, fully_visible, has_text, simulator, SNAP_SIZE};
+use crate::view;
+use crate::view::dashboard::HERO_CHART_ID;
+use crate::wire::{DeviceInfo, Frame, Line, WireDevice};
+
+fn ch(c: &str) -> Message {
+    Message::Key(Key::Character(c.into()))
+}
+
+fn named(n: Named) -> Message {
+    Message::Key(Key::Named(n))
+}
+
+fn ev(ts: u64, dev: &DeviceId, title: String) -> Event {
+    Event {
+        ts_ms: ts,
+        device: dev.clone(),
+        kind: EventKind::ProcessAttached,
+        severity: Severity::Info,
+        confidence: Confidence::Fact,
+        title,
+        evidence: "test".into(),
+    }
+}
+
+/// The hero chart's bounds and visible bounds on screen, if it is rendered.
+fn hero_chart(
+    sim: &mut iced_test::Simulator<'_, Message>,
+) -> Option<(iced::Rectangle, Option<iced::Rectangle>)> {
+    let want = iced::widget::Id::from(HERO_CHART_ID);
+    sim.find(move |c: Candidate<'_>| match c {
+        Candidate::Container {
+            id: Some(id),
+            bounds,
+            visible_bounds,
+        } if *id == want => Some((bounds, visible_bounds)),
+        _ => None,
+    })
+    .ok()
+}
+
+/// Every text drawn narrower than its own layout box (cut off sideways), with its box.
+/// Vertical clipping by the scroll viewport is allowed — that text is one scroll away.
+fn clipped_sideways(sim: &mut iced_test::Simulator<'_, Message>, w: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    let _ = sim.find(|c: Candidate<'_>| {
+        if let Candidate::Text {
+            content,
+            bounds,
+            visible_bounds: Some(v),
+            ..
+        } = c
+        {
+            let cut = v.width + 0.5 < bounds.width
+                || bounds.x < -0.5
+                || bounds.x + bounds.width > w + 0.5;
+            if cut && v.height > 0.0 && !content.trim().is_empty() {
+                out.push(format!("{content:?} {bounds:?} visible {v:?}"));
+            }
+        }
+        None::<()>
+    });
+    out
+}
+
+/// "Usable" at a small size, defined and pinned: the rail collapses to chips, the hero
+/// chart is on screen WITHOUT scrolling and at least `min_chart` px tall, the drawer
+/// starts collapsed to its summary on a short window (body under 420 px — 640×480
+/// included: there the chart gets the height), and no text is cut off sideways.
+#[test]
+fn small_windows_stay_usable() {
+    for (w, h, min_chart, drawer_collapsed) in [
+        (320.0, 240.0, 72.0, true),
+        (640.0, 480.0, 200.0, true),
+        (900.0, 600.0, 160.0, false),
+    ] {
+        let mut app = app_on(Screen::Live, false);
+        app.win_w = w;
+        let name = crate::fmt::ellipsize(&app.model.devices[1].name, 24);
+        let theme = app.pal().iced_theme();
+        let mut sim = simulator((w, h), view::view(&app));
+        let (b, vis) = hero_chart(&mut sim).expect("the hero chart is rendered");
+        let vis = vis.expect("the hero chart is not scrolled out of view");
+        assert!(
+            b.y >= 0.0 && b.y + b.height <= h + 0.5,
+            "{w}x{h}: chart {b:?} not wholly on screen"
+        );
+        assert!(
+            vis.height + 0.5 >= b.height && b.height >= min_chart,
+            "{w}x{h}: chart {b:?} visible {vis:?}, want >= {min_chart} px"
+        );
+        assert!(
+            b.width >= w * 0.5,
+            "{w}x{h}: chart only {} px wide",
+            b.width
+        );
+        if w < crate::settings::RAIL_AUTO_COLLAPSE_W {
+            assert!(
+                !has_text(&mut sim, &name),
+                "{w}x{h}: rail collapsed to chips"
+            );
+        }
+        assert!(
+            has_text(&mut sim, "Processes & events"),
+            "{w}x{h}: the drawer toggle"
+        );
+        assert_eq!(
+            !has_text(&mut sim, "What happened"),
+            drawer_collapsed,
+            "{w}x{h}: drawer collapsed only on a short window"
+        );
+        let cut = clipped_sideways(&mut sim, w);
+        assert!(
+            cut.is_empty(),
+            "{w}x{h}: text cut off sideways:\n{}",
+            cut.join("\n")
+        );
+        sim.snapshot(&theme).expect("renders");
+    }
+}
+
+/// The collapsed drawer still opens on a short window, for this session only.
+#[test]
+fn a_short_window_drawer_opens_by_hand() {
+    let mut app = app_on(Screen::Live, false);
+    app.win_w = 320.0;
+    let _ = app.update(Message::ToggleDrawer { small: true });
+    assert!(app.drawer_small_open);
+    assert!(app.settings.drawer_open, "the saved choice is untouched");
+    let mut sim = simulator((320.0, 240.0), view::view(&app));
+    assert!(has_text(&mut sim, "What happened"));
+}
+
+/// The TUI's keyboard model: Tab moves focus processes ↔ events, ↑/↓ select in the
+/// focused pane only, Enter acts on the selection (record / rewind to the event).
+#[test]
+fn tab_moves_focus_and_arrows_select_in_the_focused_pane() {
+    let mut app = app_on(Screen::Live, false);
+    assert_eq!(app.focus, Focus::Procs);
+    let _ = app.update(named(Named::ArrowDown));
+    let first_proc = crate::view::procs::visible_keys(&app)[0].clone();
+    assert_eq!(app.sel_proc.as_ref(), Some(&first_proc));
+    let _ = app.update(named(Named::ArrowDown));
+    let second = app.sel_proc.clone();
+    assert_ne!(second.as_ref(), Some(&first_proc));
+    let _ = app.update(named(Named::Tab));
+    assert_eq!(app.focus, Focus::Events);
+    let _ = app.update(named(Named::ArrowDown));
+    let _ = app.update(named(Named::ArrowDown));
+    let evs = crate::view::feed::visible_keys(&app);
+    assert!(evs.len() >= 2, "the fixture narrates events");
+    assert_eq!(app.sel_event.as_ref(), Some(&evs[1]));
+    assert_eq!(
+        app.sel_proc, second,
+        "arrows on the events leave processes alone"
+    );
+    let _ = app.update(named(Named::ArrowUp));
+    assert_eq!(app.sel_event.as_ref(), Some(&evs[0]));
+    // The focused pane is drawn as such, and the selected event is highlighted.
+    {
+        let mut sim = simulator(SNAP_SIZE, view::view(&app));
+        assert!(has_text(&mut sim, "What happened"));
+        sim.snapshot(&app.pal().iced_theme()).unwrap();
+    }
+    // Enter on an event rewinds to it.
+    let at = evs[0].ts_ms;
+    let _ = app.update(named(Named::Enter));
+    assert_eq!(app.screen, Screen::Replay);
+    assert_eq!(app.replay.at, at);
+    // Tab works in replay too; back on processes Enter opens the record.
+    let _ = app.update(named(Named::Tab));
+    assert_eq!(app.focus, Focus::Procs);
+    let _ = app.update(named(Named::Escape));
+    let _ = app.update(named(Named::Enter));
+    assert_eq!(app.screen, Screen::Record);
+    // Clicking a pane focuses it.
+    let _ = app.update(Message::SetFocus(Focus::Events));
+    assert_eq!(app.focus, Focus::Events);
+    // Selection survives new events arriving above it (keyed, not indexed).
+    let mut app = app_on(Screen::Live, false);
+    let _ = app.update(named(Named::Tab));
+    let _ = app.update(named(Named::ArrowDown));
+    let picked = app.sel_event.clone().unwrap();
+    let dev = app.model.devices[0].id.clone();
+    let _ = app.update(Message::Feed(Feed::Line(Line::Event(Box::new(ev(
+        picked.ts_ms + 1,
+        &dev,
+        "newer".into(),
+    ))))));
+    let _ = app.update(named(Named::ArrowDown));
+    let keys = crate::view::feed::visible_keys(&app);
+    let i = keys.iter().position(|k| *k == picked).unwrap();
+    assert_eq!(app.sel_event.as_ref(), keys.get(i + 1));
+}
+
+/// Zoom on the main chart: `+`/`-` and gestures change the window, a pan into the past
+/// beyond the live buffer reads the recording's rollups, ranges and Ctrl+0 reset, and
+/// the zoomed state is shown with its reset.
+#[test]
+fn chart_zoom_and_pan_reach_into_the_recording() {
+    let mut app = app_on(Screen::Live, false);
+    let (a, b) = app.live_window();
+    assert_eq!(b - a, 15 * 60_000);
+    let _ = app.update(ch("+"));
+    let (a2, b2) = app.live_window();
+    assert_eq!(b2 - a2, (b - a) / 2, "+ halves the window");
+    assert!(app.live_zoom.is_some());
+    let _ = app.update(ch("-"));
+    let (a3, b3) = app.live_window();
+    assert_eq!(b3 - a3, b - a, "- doubles it back");
+    // Pan three hours back: far older than this session's live samples.
+    let _ = app.update(Message::Chart(Gesture::Pan(-3 * 3_600_000)));
+    let (t0, t1) = app.live_window();
+    assert!(t1 + 2 * 3_600_000 < app.live_edge());
+    let d = crate::view::dashboard::live(&app);
+    let util = d.track(Metric::Util).unwrap();
+    assert!(
+        util.series[0]
+            .pts
+            .iter()
+            .any(|p| p.t >= t0 && p.t <= t1 && p.v.is_some()),
+        "the recording fills a window the live buffer never saw"
+    );
+    assert!(d.source_note.contains("recording"), "{}", d.source_note);
+    {
+        let mut sim = simulator(SNAP_SIZE, view::view(&app));
+        assert!(has_text(&mut sim, "· reset"), "the zoom chip");
+        sim.click("15m · reset").expect("the chip resets");
+        assert!(sim
+            .into_messages()
+            .any(|m| matches!(m, Message::Chart(Gesture::Reset))));
+    }
+    // Ctrl+0 resets, as does picking a preset.
+    let _ = app.update(crate::app::shortcut(
+        Key::Character("0".into()),
+        Modifiers::CTRL,
+    ));
+    assert!(app.live_zoom.is_none());
+    let _ = app.update(Message::Chart(Gesture::Select(t0, t0 + 60_000)));
+    assert!(app.live_zoom.is_some());
+    let _ = app.update(Message::Range(crate::app::Range::H1));
+    assert!(app.live_zoom.is_none());
+    // `[`/`]` step through the presets, like the TUI's live zoom.
+    let _ = app.update(ch("["));
+    assert_eq!(app.range, crate::app::Range::M15);
+    let _ = app.update(ch("]"));
+    assert_eq!(app.range, crate::app::Range::H1);
+    // Zooming back out to the newest frame follows it again.
+    let _ = app.update(Message::Chart(Gesture::Zoom {
+        at: app.live_edge(),
+        factor: 0.5,
+    }));
+    assert_eq!(
+        app.live_zoom.and_then(|z| z.end),
+        None,
+        "still at now: following"
+    );
+    // Replay: the same gestures zoom the replay window; a cursor step out of it follows.
+    let mut app = app_on(Screen::Replay, false);
+    let at = app.replay.at;
+    let _ = app.update(Message::Chart(Gesture::Zoom { at, factor: 0.25 }));
+    let (ra, rb) = app.replay.window;
+    assert_eq!(rb - ra, 15 * 60_000);
+    let _ = app.update(Message::ReplayStep(-3_600_000));
+    let (ra, rb) = app.replay.window;
+    assert!(
+        ra <= app.replay.at && app.replay.at <= rb,
+        "the window follows the cursor"
+    );
+    let _ = app.update(Message::Chart(Gesture::Reset));
+    assert!(app.replay.zoom.is_none());
+}
+
+/// A live app with one REAL (non-mock) device whose only process is `pid`.
+fn real_app(pid: u32, start_ms: Option<u64>) -> App {
+    let mut app = App::with(Options::default(), Settings::default());
+    app.fixed_now = Some(1_000_000);
+    app.child = ChildState::Detached;
+    let frame = |ts: u64, procs: Vec<ProcessSample>| {
+        Message::Feed(Feed::Line(Line::Frame(Box::new(Frame {
+            ts_ms: ts,
+            devices: vec![WireDevice {
+                id: DeviceId("0000:01:00.0".into()),
+                name: "Real GPU".into(),
+                mem_total_bytes: Some(8 << 30),
+                sample: Some(DynamicSample {
+                    ts_ms: ts,
+                    util_pct: Some(40.0),
+                    ..Default::default()
+                }),
+                processes: Some(procs),
+                info: Some(DeviceInfo {
+                    backend: Some("nvidia".into()),
+                    ..Default::default()
+                }),
+            }],
+            host: None,
+            cadence_ms: Some(1000),
+        }))))
+    };
+    let p = ProcessSample {
+        pid,
+        name: "sleep".into(),
+        start_ms,
+        mem_bytes: Some(1 << 20),
+        ..Default::default()
+    };
+    let _ = app.update(frame(999_000, vec![p.clone()]));
+    let _ = app.update(frame(1_000_000, vec![p]));
+    app
+}
+
+/// Ending a process: right-click (or Actions…) opens the menu, a menu item opens the
+/// confirm dialog with the captured identity, Esc cancels with nothing sent, and the
+/// confirm sends through `gpuviewer_core::proc_signal` — the toast says what really
+/// happened. Exited and simulated processes are refused before any dialog.
+#[test]
+fn ending_a_process_goes_through_a_confirm() {
+    let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
+        .args(if cfg!(windows) {
+            vec!["/C", "ping -n 30 127.0.0.1 >NUL"]
+        } else {
+            vec!["30"]
+        })
+        .spawn()
+        .expect("spawn a sleeper");
+    let pid = child.id();
+    #[cfg(target_os = "linux")]
+    let start = gpuviewer_core::proc_meta::ProcIdentity::new().lookup(pid).1;
+    #[cfg(not(target_os = "linux"))]
+    let start = None;
+    let mut app = real_app(pid, start);
+    let key = crate::view::procs::visible_keys(&app)[0].clone();
+    assert_eq!(key.pid, pid);
+    // The row offers its actions on right-click.
+    {
+        let _ = app.update(Message::SelectProc(key.clone()));
+        let mut sim = simulator(SNAP_SIZE, view::view(&app));
+        let pid_text = pid.to_string();
+        let b = sim
+            .find(move |c: Candidate<'_>| match c {
+                Candidate::Text {
+                    content, bounds, ..
+                } if content == pid_text => Some(bounds),
+                _ => None,
+            })
+            .expect("the row's pid");
+        sim.point_at(b.center());
+        let _ = sim.simulate([
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Right,
+            )),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Right,
+            )),
+        ]);
+        sim.click("Actions…")
+            .expect("the selected row's Actions button");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter()
+                .filter(|m| matches!(m, Message::ProcMenu(k) if *k == key))
+                .count()
+                == 2,
+            "right-click and Actions… both open the menu: {msgs:?}"
+        );
+    }
+    let _ = app.update(Message::ProcMenu(key.clone()));
+    {
+        let mut sim = simulator(SNAP_SIZE, view::view(&app));
+        for n in [
+            "Open record",
+            "End process (SIGTERM)…",
+            "Force kill (SIGKILL)…",
+        ] {
+            assert!(has_text(&mut sim, n), "{n}");
+        }
+        if cfg!(target_os = "linux") {
+            sim.click("End process (SIGTERM)…").unwrap();
+            assert!(sim
+                .into_messages()
+                .any(|m| matches!(m, Message::AskKill(_, Sig::Term))));
+        }
+    }
+    let _ = app.update(Message::AskKill(key.clone(), Sig::Term));
+    assert!(app.proc_menu.is_none());
+    let ask = app.kill.clone().expect("the confirm dialog");
+    assert_eq!((ask.pid, ask.start_ms, ask.sig), (pid, start, Sig::Term));
+    {
+        let mut sim = simulator(SNAP_SIZE, view::view(&app));
+        for n in [
+            "End this process?",
+            "Before sending",
+            "End process (SIGTERM)",
+            "Cancel",
+        ] {
+            assert!(has_text(&mut sim, n), "{n}");
+        }
+    }
+    // Esc cancels: nothing is sent, the process lives.
+    let _ = app.update(named(Named::Escape));
+    assert!(app.kill.is_none());
+    assert!(child.try_wait().unwrap().is_none(), "cancel sends nothing");
+    // `K` (the TUI's key) asks again; `y` confirms with SIGTERM.
+    let _ = app.update(ch("K"));
+    assert!(app.kill.is_some());
+    let _ = app.update(ch("y"));
+    assert!(app.kill.is_none());
+    let (notice, err, _) = app.toast.clone().expect("the outcome is told");
+    if err {
+        assert!(notice.contains("nothing sent"), "{notice}");
+        assert!(child.try_wait().unwrap().is_none(), "refused: untouched");
+        let _ = child.kill();
+    } else {
+        assert!(
+            notice.contains("SIGTERM") && notice.contains(&pid.to_string()),
+            "{notice}"
+        );
+    }
+    let _ = child.wait();
+    // Refused before any dialog: a process that already left…
+    let _ = app.update(Message::Feed(Feed::Line(Line::Frame(Box::new(Frame {
+        ts_ms: 1_001_000,
+        devices: vec![WireDevice {
+            id: DeviceId("0000:01:00.0".into()),
+            name: "Real GPU".into(),
+            mem_total_bytes: None,
+            sample: Some(DynamicSample {
+                ts_ms: 1_001_000,
+                ..Default::default()
+            }),
+            processes: Some(vec![]),
+            info: None,
+        }],
+        host: None,
+        cadence_ms: Some(1000),
+    })))));
+    let _ = app.update(Message::AskKill(key, Sig::Kill));
+    assert!(app.kill.is_none());
+    assert!(app.toast.as_ref().unwrap().0.contains("already exited"));
+    // …and a simulated one (its pid is made up).
+    let mut app = app_on(Screen::Live, false);
+    let _ = app.update(named(Named::ArrowDown));
+    let _ = app.update(ch("K"));
+    assert!(app.kill.is_none());
+    assert!(
+        app.toast.as_ref().unwrap().0.contains("simulated"),
+        "{:?}",
+        app.toast
+    );
+}
+
+/// Every list cut off on a rendered screen says how much is hidden: the event feed, a
+/// process record's events and the report's events.
+#[test]
+fn every_truncated_list_says_plus_n_more() {
+    // The feed (live) shows MAX_EVENTS.
+    let mut app = app_on(Screen::Live, false);
+    let dev = app.model.devices[0].id.clone();
+    let shown = crate::view::feed::events(&app, None).len();
+    let extra = crate::view::feed::MAX_EVENTS + 5;
+    for i in 0..extra {
+        let _ = app.update(Message::Feed(Feed::Line(Line::Event(Box::new(ev(
+            fixture().t_end + 1 + i as u64,
+            &dev,
+            format!("burst {i}"),
+        ))))));
+    }
+    let total = crate::view::feed::events(&app, None).len();
+    assert_eq!(total, shown + extra);
+    let mut sim = simulator(SNAP_SIZE, view::view(&app));
+    let want = format!("+{} more", total - crate::view::feed::MAX_EVENTS);
+    assert!(has_text(&mut sim, &want), "feed: {want}");
+    drop(sim);
+    // A process record (30 events).
+    let mut app = app_on(Screen::Record, false);
+    let r = app.record.as_mut().unwrap();
+    let dev = r.dev_id.clone().unwrap();
+    for i in 0..40u64 {
+        r.events.push(ev(r.first_ms + i, &dev, format!("rec {i}")));
+    }
+    let n = r.events.len();
+    let mut sim = simulator(SNAP_SIZE, view::view(&app));
+    let want = format!("+{} more", n - 30);
+    assert!(has_text(&mut sim, &want), "record: {want}");
+    drop(sim);
+    // The report (40 events).
+    let mut app = app_on(Screen::Report, false);
+    let events: Vec<Event> = (0..55u64)
+        .map(|i| ev(fixture().t_end - 1000 * i, &dev, format!("rep {i}")))
+        .collect();
+    app.report.loading = false;
+    app.report.loaded_ms = app.now();
+    app.report.result = Some(Ok(crate::wire::Report {
+        from_ms: fixture().t_end - 86_400_000,
+        to_ms: fixture().t_end,
+        devices: vec![],
+        events,
+    }));
+    let mut sim = simulator(SNAP_SIZE, view::view(&app));
+    assert!(has_text(&mut sim, "+15 more"), "report: +15 more");
+}
+
+/// Redraw pacing reaches the app: a held batch folds every frame in order and the chart
+/// caption says the picture is refreshed less often; a single frame clears it.
+#[test]
+fn a_paced_batch_folds_every_frame_and_is_labeled() {
+    let mut app = app_on(Screen::Live, false);
+    let before = app.model.frames;
+    let mut f = crate::snapshots::last_frame();
+    let mut batch = Vec::new();
+    for k in 1..=3u64 {
+        f.ts_ms += 1000;
+        for d in &mut f.devices {
+            if let Some(s) = d.sample.as_mut() {
+                s.ts_ms = f.ts_ms;
+            }
+        }
+        batch.push(Feed::Line(Line::Frame(Box::new(f.clone()))));
+        let _ = k;
+    }
+    let last = f.ts_ms;
+    let _ = app.update(Message::Feed(Feed::Batch(batch)));
+    assert_eq!(app.model.frames, before + 3);
+    assert_eq!(app.model.last_frame_ms, Some(last));
+    assert!(app.paced);
+    let d = crate::view::dashboard::live(&app);
+    assert!(d.source_note.contains("quiet"), "{}", d.source_note);
+    f.ts_ms += 1000;
+    let _ = app.update(Message::Feed(Feed::Line(Line::Frame(Box::new(f)))));
+    assert!(!app.paced);
+    // A bare heartbeat changes nothing but still runs the periodic work.
+    let _ = app.update(Message::Feed(Feed::Tick));
+    assert_eq!(app.model.frames, before + 4);
+    // The pacer is told which screens draw no live chart.
+    assert_eq!(app.pace.get(), crate::pace::Mode::Live);
+    let _ = app.update(Message::Nav(Screen::Timeline));
+    assert_eq!(app.pace.get(), crate::pace::Mode::Background);
+}
+
+/// Review regression: iced reports the window size in layout units (already divided by
+/// the interface scale), and the header divided it again — at 200% a 1440 px window
+/// laid out its header as if it were 360 px wide. And the automatic scale: a 4K monitor
+/// reported at OS scale 1 is scaled ×2 on top of the manual setting.
+#[test]
+fn the_header_width_and_auto_dpi_follow_the_scale() {
+    let mut app = App::with(Options::default(), Settings::default());
+    app.fixed_now = Some(1);
+    app.settings.ui_scale_pct = 200;
+    // A 1440 px (OS-logical) window at 200% is 720 layout units wide.
+    let _ = app.update(Message::Resized(720.0));
+    assert_eq!(app.layout_width(), 720.0);
+    assert_eq!(app.win_w, 1440.0);
+    // The display: OS scale 1, a monitor iced measured at 1920 layout px while the app
+    // scale was 2 → 3840 physical px → auto ×2, times the manual 200%.
+    let _ = app.update(Message::DisplayInfo {
+        os: 1.0,
+        monitor: Some(iced::Size::new(1920.0, 1080.0)),
+        scale_then: 2.0,
+    });
+    assert_eq!(app.display.monitor_px_w, Some(3840.0));
+    assert_eq!(app.ui_scale(), 4.0);
+    assert_eq!(
+        app.layout_width(),
+        360.0,
+        "the header re-flows at the new scale"
+    );
+    let _ = app.update(Message::SetAutoDpi(false));
+    assert_eq!(app.ui_scale(), 2.0);
+    // An OS that scales the display itself is trusted: nothing is added.
+    let _ = app.update(Message::SetAutoDpi(true));
+    let _ = app.update(Message::DisplayInfo {
+        os: 2.0,
+        monitor: Some(iced::Size::new(960.0, 540.0)),
+        scale_then: 2.0,
+    });
+    assert_eq!(app.ui_scale(), 2.0);
+    // Settings says what it does.
+    let mut app = app_on(Screen::Settings, false);
+    app.display = crate::app::Display {
+        os_scale: Some(1.0),
+        monitor_px_w: Some(3840.0),
+    };
+    let mut sim = simulator(SNAP_SIZE, view::view(&app));
+    assert!(has_text(&mut sim, "Automatic scaling"));
+    assert!(has_text(&mut sim, "scaled ×2.00"));
+    // The header stays whole at the auto-scaled size of a 4K window.
+    drop(sim);
+    let mut app = app_on(Screen::Live, false);
+    app.display = crate::app::Display {
+        os_scale: Some(1.0),
+        monitor_px_w: Some(3840.0),
+    };
+    app.win_w = 3840.0;
+    let (w, h) = (3840.0 / app.ui_scale(), 2160.0 / app.ui_scale());
+    let mut sim = simulator((w, h), view::view(&app));
+    for needle in ["Live", "Timeline", "Replay", "Report", "Simulated data"] {
+        assert!(fully_visible(&mut sim, needle, w, h), "{needle}");
+    }
+}
+
+#[test]
+fn the_shortcut_list_names_the_new_keys() {
+    let keys: Vec<&str> = crate::app::SHORTCUTS.iter().map(|(k, _)| *k).collect();
+    for k in ["0 – 9", "Tab", "K", "[ ]", "Ctrl+1 · 2 · 3 · 4"] {
+        assert!(keys.contains(&k), "{k} missing from {keys:?}");
+    }
+    let _ = EvKey::of;
+}
