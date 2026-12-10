@@ -45,6 +45,9 @@ pub const MAX_SPAN_MS: u64 = 30 * 86_400_000;
 const MONO_11_ADVANCE: f32 = 7.0;
 /// The least gap between two time labels.
 const LABEL_GAP: f32 = 8.0;
+/// Half the height of a 10 px axis label: the top label (centred on the plot's top
+/// edge) is moved down this far so it is never cut by the canvas edge.
+const LABEL_HALF_H: f32 = 7.0;
 
 /// Which time labels to draw, given each one's `(left, right)` extent: the first and
 /// last always (when they collide only the last, which carries "now"), an inner one only
@@ -581,13 +584,29 @@ impl<Message> TimeChart<Message> {
         h.0
     }
 
-    /// The series whose scale labels the right axis: the second one, when its scale or
-    /// unit differs from the first's.
-    pub fn right_axis(&self) -> Option<&Series> {
+    /// Whether `s` has a reading inside the window.
+    fn in_view(&self, s: &Series) -> bool {
+        s.pts
+            .iter()
+            .any(|p| p.v.is_some_and(f64::is_finite) && p.t >= self.t0 && p.t <= self.t1)
+    }
+
+    /// The series whose scale labels the left axis: the first one with a reading in
+    /// view. A series with nothing in view gets no axis — its scale may be a placeholder
+    /// (a VRAM total the driver never reported read "0M / 0M / 0").
+    pub fn left_axis(&self) -> Option<&Series> {
         if !self.y_labels {
             return None;
         }
-        let (a, b) = (self.series.first()?, self.series.get(1)?);
+        self.series.iter().find(|s| self.in_view(s))
+    }
+
+    /// The series whose scale labels the right axis: the next one after the left axis's
+    /// with a reading in view, when its scale or unit differs.
+    pub fn right_axis(&self) -> Option<&Series> {
+        let a = self.left_axis()?;
+        let i = self.series.iter().position(|s| std::ptr::eq(s, a))?;
+        let b = self.series[i + 1..].iter().find(|s| self.in_view(s))?;
         (a.fmt != b.fmt || a.lo != b.lo || a.hi != b.hi).then_some(b)
     }
 
@@ -772,7 +791,7 @@ impl<Message> TimeChart<Message> {
                         size: Pixels(10.0),
                         align_x: iced::alignment::Horizontal::Right.into(),
                         align_y: alignment::Vertical::Bottom,
-                        font: iced::Font::MONOSPACE,
+                        font: crate::view::widgets::MONO,
                         ..Text::default()
                     });
                 }
@@ -815,17 +834,20 @@ impl<Message> TimeChart<Message> {
                     let v = s.lo + (s.hi - s.lo) * i as f64 / 2.0;
                     frame.fill_text(Text {
                         content: axis_value(s.fmt, v, self.units),
-                        position: Point::new(plot.x + plot.width + 4.0, map.y(v, s.lo, s.hi)),
+                        position: Point::new(
+                            plot.x + plot.width + 4.0,
+                            map.y(v, s.lo, s.hi).max(LABEL_HALF_H),
+                        ),
                         color: s.color,
                         size: Pixels(10.0),
                         align_x: iced::alignment::Horizontal::Left.into(),
                         align_y: alignment::Vertical::Center,
-                        font: iced::Font::MONOSPACE,
+                        font: crate::view::widgets::MONO,
                         ..Text::default()
                     });
                 }
             }
-            if let Some(first) = self.series.first() {
+            if let Some(first) = self.left_axis() {
                 let color = if right.is_some() {
                     first.color
                 } else {
@@ -833,7 +855,7 @@ impl<Message> TimeChart<Message> {
                 };
                 for i in 0..=2 {
                     let v = first.lo + (first.hi - first.lo) * i as f64 / 2.0;
-                    let y = map.y(v, first.lo, first.hi);
+                    let y = map.y(v, first.lo, first.hi).max(LABEL_HALF_H);
                     frame.fill_text(Text {
                         content: axis_value(first.fmt, v, self.units),
                         position: Point::new(plot.x - 4.0, y),
@@ -841,7 +863,7 @@ impl<Message> TimeChart<Message> {
                         size: Pixels(10.0),
                         align_x: iced::alignment::Horizontal::Right.into(),
                         align_y: alignment::Vertical::Center,
-                        font: iced::Font::MONOSPACE,
+                        font: crate::view::widgets::MONO,
                         ..Text::default()
                     });
                 }
@@ -903,16 +925,19 @@ impl<Message> TimeChart<Message> {
                     size: Pixels(11.0),
                     align_x: align,
                     align_y: alignment::Vertical::Bottom,
-                    font: iced::Font::MONOSPACE,
+                    font: crate::view::widgets::MONO,
                     ..Text::default()
                 });
             }
         }
         if !self.has_data() {
             if let Some(note) = &self.empty_note {
+                // Wrapped to the plot: a long note on a small window never runs over
+                // the axis labels.
                 frame.fill_text(Text {
                     content: note.clone(),
                     position: Point::new(plot.x + plot.width / 2.0, plot.y + plot.height / 2.0),
+                    max_width: (plot.width - 12.0).max(40.0),
                     color: p.muted,
                     size: Pixels(12.0),
                     align_x: iced::alignment::Horizontal::Center.into(),

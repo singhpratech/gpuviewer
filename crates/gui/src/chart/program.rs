@@ -327,7 +327,7 @@ impl<Message> canvas::Program<Message> for TimeChart<Message> {
                     position: Point::new(bx + 8.0, by + 5.0 + i as f32 * 15.0),
                     color: c,
                     size: Pixels(11.0),
-                    font: iced::Font::MONOSPACE,
+                    font: crate::view::widgets::MONO,
                     ..Text::default()
                 });
             }

@@ -571,6 +571,40 @@ pub(crate) fn labels_now(app: &App, d: &Dash) -> bool {
     d.replay_at.is_none() && app.live_key().1.is_none()
 }
 
+/// What the hero says when it has nothing to draw — never "nothing recorded" for a
+/// window the device WAS recorded in: then the shown readings are simply not reported,
+/// and each says why (the absence reason the legend's "—" carries).
+pub fn hero_empty_note(app: &App, d: &Dash, none_on: bool) -> String {
+    if none_on {
+        return "No series selected — click a reading above to chart it".into();
+    }
+    if !d.recorded {
+        return "Nothing recorded in this window".into();
+    }
+    let shown: Vec<&Track> = d
+        .tracks
+        .iter()
+        .filter(|tr| app.shown.has(tr.metric))
+        .collect();
+    if let [tr] = shown.as_slice() {
+        return tr.empty.clone();
+    }
+    const MAX: usize = 3;
+    let mut lines = vec![if d.replay_at.is_some() {
+        "Recorded here, but none of the shown readings were reported:".to_string()
+    } else {
+        "This GPU reports none of the shown readings:".to_string()
+    }];
+    lines.extend(shown.iter().take(MAX).map(|tr| tr.empty.clone()));
+    if shown.len() > MAX {
+        lines.push(format!(
+            "+{} more — hover a \u{2014} in the legend for why",
+            shown.len() - MAX
+        ));
+    }
+    lines.join("\n")
+}
+
 pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
     let pal = app.pal();
     let mut c: TimeChart<Message> = TimeChart::new(d.t0, d.t1, pal, app.settings.units);
@@ -590,11 +624,7 @@ pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
     c.y_labels = true;
     c.now_label = labels_now(app, d);
     c.cursor = d.replay_at;
-    c.empty_note = Some(match app.shown.sole().and_then(|m| d.track(m)) {
-        _ if none_on => "No series selected — click a reading above to chart it".into(),
-        Some(tr) if d.replay_at.is_none() => tr.empty.clone(),
-        _ => "Nothing recorded in this window".into(),
-    });
+    c.empty_note = Some(hero_empty_note(app, d, none_on));
     if d.replay_at.is_some() {
         c.on_click = Some(Box::new(Message::ReplayAt));
     }

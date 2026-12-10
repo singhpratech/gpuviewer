@@ -128,10 +128,11 @@ fn y_scaling_is_nice_and_mapping_is_inverted() {
 fn independent_scales_get_their_own_axis_and_refs() {
     let mut c: TimeChart<()> = TimeChart::new(0, 100, Pal::DARK, Units::default());
     c.y_labels = true;
+    let some = pts(&[(10, Some(1.0)), (50, Some(2.0))]);
     c.series.push(Series::line(
         "util",
         Pal::DARK.util,
-        vec![],
+        some.clone(),
         0.0,
         100.0,
         Fmt::Pct,
@@ -140,7 +141,7 @@ fn independent_scales_get_their_own_axis_and_refs() {
     c.series.push(Series::line(
         "power",
         Pal::DARK.amber,
-        vec![],
+        some.clone(),
         0.0,
         200_000.0,
         Fmt::Watts,
@@ -575,6 +576,13 @@ fn a_series_is_drawn_where_the_axes_say() {
     c.series
         .push(Series::line("util", MAGENTA, pts, 0.0, 100.0, Fmt::Pct));
     let (map, px) = render_chart(c, size);
+    if let Ok(d) = std::env::var("GPV_DUMP") {
+        let (w, h, b) = &px;
+        let f = std::fs::File::create(d).unwrap();
+        let mut e = png::Encoder::new(f, *w, *h);
+        e.set_color(png::ColorType::Rgba);
+        e.write_header().unwrap().write_image_data(b).unwrap();
+    }
     let m = magenta(&px, size);
     assert!(!m.is_empty(), "the line is drawn");
     let min_x = m.iter().map(|p| p.0).fold(f32::MAX, f32::min);
@@ -680,4 +688,66 @@ fn clip_x_cuts_at_the_edges_with_the_entering_slope() {
         clip_x(&[p(5.0, 0.0), p(10.0, 2.0), p(20.0, 2.0)], 10.0, 50.0),
         vec![p(10.0, 2.0), p(20.0, 2.0)]
     );
+}
+
+/// Cycle-2 grading (real i915): a VRAM series whose total was never reported and that
+/// had no reading drew a right axis "0M / 0M / 0". A series with nothing in view gets no
+/// axis; the next one that has readings takes it.
+#[test]
+fn a_series_with_nothing_in_view_gets_no_axis() {
+    let mut c: TimeChart<()> = TimeChart::new(0, 100, Pal::DARK, Units::default());
+    c.y_labels = true;
+    let none = pts(&[(10, None), (50, None)]);
+    let some = pts(&[(10, Some(1.0)), (50, Some(2.0))]);
+    c.series.push(Series::line(
+        "util",
+        Pal::DARK.util,
+        none.clone(),
+        0.0,
+        100.0,
+        Fmt::Pct,
+    ));
+    c.series.push(Series::line(
+        "VRAM",
+        Pal::DARK.vram,
+        none,
+        0.0,
+        1.0,
+        Fmt::Bytes,
+    ));
+    assert!(
+        c.left_axis().is_none() && c.right_axis().is_none(),
+        "nothing to read against"
+    );
+    c.series.push(Series::line(
+        "power",
+        Pal::DARK.amber,
+        some.clone(),
+        0.0,
+        200_000.0,
+        Fmt::Watts,
+    ));
+    assert_eq!(c.left_axis().map(|s| s.label.as_str()), Some("power"));
+    assert!(c.right_axis().is_none());
+    c.series.push(Series::line(
+        "temp",
+        Pal::DARK.red,
+        some,
+        30.0,
+        100.0,
+        Fmt::Temp,
+    ));
+    assert_eq!(c.right_axis().map(|s| s.label.as_str()), Some("temp"));
+    // Readings outside the window do not count.
+    let mut late: TimeChart<()> = TimeChart::new(0, 100, Pal::DARK, Units::default());
+    late.y_labels = true;
+    late.series.push(Series::line(
+        "u",
+        Pal::DARK.util,
+        pts(&[(500, Some(3.0))]),
+        0.0,
+        100.0,
+        Fmt::Pct,
+    ));
+    assert!(late.left_axis().is_none());
 }

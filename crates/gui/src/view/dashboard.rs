@@ -131,6 +131,9 @@ pub struct Dash {
     pub gap_ms: u64,
     /// Events of the selected device inside `[t0, t1]` (the drawer's summary).
     pub events_in_range: usize,
+    /// Some frame or rollup of the selected device lies inside `[t0, t1]`: an empty
+    /// chart then means "not reported", never "not recorded".
+    pub recorded: bool,
 }
 
 impl Dash {
@@ -151,6 +154,7 @@ impl Dash {
             source_note: String::new(),
             gap_ms: GAP_BRIDGE_MS,
             events_in_range: 0,
+            recorded: false,
         }
     }
 
@@ -308,7 +312,14 @@ pub fn live(app: &App) -> Dash {
             },
         },
     };
-    let tracks = tracks(inputs, app);
+    let mut tracks = tracks(inputs, app);
+    // A chart left empty by a reading this GPU does not report says why, with the cause
+    // the backend observed (the same text as the legend chip's "—").
+    for tr in &mut tracks {
+        if let Some(r) = readings.iter().find(|r| r.metric == Some(tr.metric)) {
+            tr.empty = r.why.clone();
+        }
+    }
 
     let mut spans = history::throttle_spans(
         &rolled.1.iter().map(|r| (*r).clone()).collect::<Vec<_>>(),
@@ -368,6 +379,7 @@ pub fn live(app: &App) -> Dash {
         // The pacer is holding quiet frames: say the picture refreshes less often.
         source_note.push_str(" · quiet: redrawn every few seconds");
     }
+    let recorded = !times.is_empty();
     Dash {
         replay_at: None,
         cards,
@@ -384,6 +396,7 @@ pub fn live(app: &App) -> Dash {
         source_note,
         gap_ms: gap,
         events_in_range,
+        recorded,
     }
 }
 
@@ -531,7 +544,7 @@ pub fn replay(app: &App) -> Dash {
                     format!("MHz · range {a}–{b}")
                 }),
             color: pal.purple,
-            why: why_of("the shader clock", "sm clock"),
+            why: why_of("shader clock", "sm clock"),
             area: false,
             hot: false,
         },
@@ -616,6 +629,10 @@ pub fn replay(app: &App) -> Dash {
             if tier == Tier::TenSec { "10s" } else { "1m" }
         ),
         gap_ms: history::bucket_gap(tier),
+        recorded: r
+            .rows
+            .iter()
+            .any(|x| x.bucket_ms <= t1 && x.bucket_ms + tier.width_ms() >= t0),
     }
 }
 

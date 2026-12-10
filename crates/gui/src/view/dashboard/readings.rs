@@ -16,6 +16,8 @@ pub(crate) fn na_why(
     sample: Option<&DynamicSample>,
 ) -> String {
     let backend = backend.unwrap_or("");
+    // "No PCIe link reading", never "No the PCIe link reading".
+    let metric = metric.strip_prefix("the ").unwrap_or(metric);
     let reason = match sample {
         Some(s) => gpuviewer_core::absence::why_absent_in(backend, key, s),
         None => gpuviewer_core::absence::why_absent(backend, key),
@@ -26,6 +28,11 @@ pub(crate) fn na_why(
         s.push_str(c);
     }
     s
+}
+
+/// The backend observed that this GPU is integrated (no PCIe link of its own).
+pub(crate) fn integrated(s: &DynamicSample) -> bool {
+    s.absence_cause("pcie_gen") == Some(gpuviewer_core::absence::cause::INTEGRATED)
 }
 
 /// The vendor readings for a live device, from the same rows the TUI's info panel draws
@@ -253,7 +260,7 @@ pub(super) fn live_readings(
                 v.join(" · ")
             },
             color: pal.purple,
-            why: na_why(backend, "the shader clock", "sm clock", caveat, Some(s)),
+            why: na_why(backend, "shader clock", "sm clock", caveat, Some(s)),
             area: false,
             hot: false,
         },
@@ -286,12 +293,14 @@ pub(super) fn live_readings(
                 )
             }),
             sub: match (d.info.pcie_max_gen, d.info.pcie_max_width) {
+                // An on-die GPU has no link of its own: nothing to report a max for.
+                _ if integrated(s) => "n/a: integrated (on-die, no link)".into(),
                 (Some(gm), Some(wm)) => format!("max Gen{gm} x{wm} · width not judged"),
                 (Some(gm), None) => format!("max Gen{gm} · width not judged"),
                 _ => "max not reported · width not judged".into(),
             },
             color: pal.muted,
-            why: na_why(backend, "the PCIe link", "pcie gen", caveat, Some(s)),
+            why: na_why(backend, "PCIe link", "pcie gen", caveat, Some(s)),
             area: false,
             hot: false,
         },

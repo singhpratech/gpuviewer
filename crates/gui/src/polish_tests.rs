@@ -76,3 +76,99 @@ fn unread_history_is_loading_not_unrecorded() {
         d.source_note
     );
 }
+
+/// A live app with one Intel iGPU that, like the real i915 run, reports no util and no
+/// VRAM (with the causes the backend observed) — `n` frames, 1 s apart, ending at now.
+pub(crate) fn igpu_app(n: u64) -> App {
+    use gpuviewer_core::absence::cause;
+    use gpuviewer_core::{DeviceId, DynamicSample};
+    let mut app = App::with(Options::default(), Settings::default());
+    let now = 10_000_000u64;
+    app.fixed_now = Some(now);
+    app.child = ChildState::Detached;
+    for k in 0..n {
+        let ts = now - (n - 1 - k) * 1000;
+        let mut s = DynamicSample {
+            ts_ms: ts,
+            sm_clock_mhz: Some(350),
+            ..Default::default()
+        };
+        s.note_absent("util_pct", cause::NEEDS_PRIVILEGE);
+        for f in ["mem_used_bytes", "pcie_gen", "pcie_width"] {
+            s.note_absent(f, cause::INTEGRATED);
+        }
+        for f in ["power_mw", "temp_c", "fan_pct", "fan_rpm"] {
+            s.note_absent(f, cause::INTEGRATED);
+        }
+        let _ = app.update(frame_msg(crate::wire::Frame {
+            ts_ms: ts,
+            devices: vec![crate::wire::WireDevice {
+                id: DeviceId("0000:00:02.0".into()),
+                name: "Intel UHD Graphics 620".into(),
+                mem_total_bytes: None,
+                sample: Some(s),
+                processes: Some(Vec::new()),
+                info: Some(crate::wire::DeviceInfo {
+                    vendor: Some("intel".into()),
+                    backend: Some("intel".into()),
+                    ..Default::default()
+                }),
+            }],
+            host: None,
+            cadence_ms: Some(1000),
+        }));
+    }
+    app
+}
+
+/// Cycle-2 grading (real i915): the hero said "Nothing recorded in this window" for a
+/// device recorded for minutes that simply reports no util/VRAM; the PCIe chip said
+/// "max not reported" for an on-die GPU, and its tooltip read "No the PCIe link
+/// reading". The empty note now gives the observed reasons; the chip says n/a.
+#[test]
+fn a_gpu_that_reports_nothing_says_why_not_unrecorded() {
+    use crate::app::Metric;
+    use crate::view::dashboard::{hero_empty_note, live};
+    let mut app = igpu_app(120);
+    let d = live(&app);
+    assert!(d.recorded, "two minutes of frames are in the window");
+    // Util + VRAM only (the clock IS reported; hide the rest).
+    for m in [Metric::Power, Metric::Temp, Metric::Clock, Metric::Fan] {
+        let _ = app.update(Message::ToggleSeries(m));
+    }
+    let note = hero_empty_note(&app, &live(&app), false);
+    assert!(!note.contains("Nothing recorded"), "{note}");
+    assert!(note.contains("fdinfo"), "the util cause: {note}");
+    assert!(note.contains("no VRAM"), "the VRAM cause: {note}");
+    // One series shown: its reason alone.
+    let _ = app.update(Message::ToggleSeries(Metric::Vram));
+    let note = hero_empty_note(&app, &live(&app), false);
+    assert!(note.starts_with("No utilization reading:"), "{note}");
+    // The PCIe chip on an on-die GPU.
+    let pcie = d.readings.iter().find(|r| r.label == "PCIe").unwrap();
+    assert!(pcie.sub.contains("n/a: integrated"), "{}", pcie.sub);
+    assert!(!pcie.sub.contains("max not reported"), "{}", pcie.sub);
+    for r in d.readings.iter().chain(&d.details) {
+        assert!(!r.why.contains("No the "), "grammar: {}", r.why);
+    }
+    assert!(
+        pcie.why.starts_with("No PCIe link reading: integrated GPU"),
+        "{}",
+        pcie.why
+    );
+}
+
+/// A window with no frame at all still says "Nothing recorded".
+#[test]
+fn an_unrecorded_window_still_says_nothing_recorded() {
+    use crate::view::dashboard::{hero_empty_note, live};
+    let mut app = igpu_app(3);
+    // Pan an hour back, before the first frame (no db: nothing recorded there).
+    let _ = app.update(Message::Chart(crate::chart::Gesture::Pan(-3_600_000)));
+    let d = live(&app);
+    assert!(!d.recorded);
+    assert_eq!(
+        hero_empty_note(&app, &d, false),
+        "Nothing recorded in this window"
+    );
+}

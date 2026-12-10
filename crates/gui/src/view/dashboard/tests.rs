@@ -71,17 +71,11 @@ fn a_dot_is_green_only_for_an_observed_all_clear() {
 fn dash_tooltips_use_the_observed_cause() {
     let mut s = DynamicSample::default();
     s.note_absent("sm_clock_mhz", gpuviewer_core::absence::cause::GT_ASLEEP);
-    let observed = na_why(
-        Some("intel"),
-        "the shader clock",
-        "sm clock",
-        None,
-        Some(&s),
-    );
+    let observed = na_why(Some("intel"), "shader clock", "sm clock", None, Some(&s));
     assert!(observed.contains("RC6"), "{observed}");
     let structural = na_why(
         Some("intel"),
-        "the shader clock",
+        "shader clock",
         "sm clock",
         None,
         Some(&DynamicSample::default()),
@@ -110,4 +104,21 @@ fn vendor_readings_are_legend_chips() {
     assert_eq!(d.readings.len(), 7);
     assert_eq!(d.readings[0].label, "Util");
     assert_eq!(d.readings[5].label, "Fan");
+}
+
+#[test]
+fn zz_dump_hero() {
+    let Ok(path) = std::env::var("GPV_DUMP") else {
+        return;
+    };
+    let app = crate::snapshots::app_on(Screen::Live, false);
+    let d = live(&app);
+    let el = main_chart(&app, &d, 500.0);
+    let mut sim = crate::snapshots::simulator(Size::new(1200.0, 500.0), el);
+    let snap = sim.snapshot(&Pal::DARK.iced_theme()).unwrap();
+    let (w, h, b) = crate::snapshots::pixels(&snap);
+    let f = std::fs::File::create(path).unwrap();
+    let mut e = png::Encoder::new(f, w, h);
+    e.set_color(png::ColorType::Rgba);
+    e.write_header().unwrap().write_image_data(&b).unwrap();
 }
