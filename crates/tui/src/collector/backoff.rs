@@ -73,6 +73,25 @@ pub(super) fn util_less_activity(prev: Option<&DynamicSample>, s: &DynamicSample
     }
 }
 
+/// Whether a NON-idle device tick is only a light blip the idle streak may absorb
+/// ([`Backoff::observe`]'s hysteresis): the probe answered, no throttle reason is
+/// asserted, and neither the device nor any process reached [`BLIP_MAX_UTIL_PCT`]. A
+/// desktop-driving GPU flickers to 5–15% on a redraw; that must not cost a minute of full-
+/// rate polling, while real work (≥25%), a throttle onset or a failed probe still snaps the
+/// cadence back on the spot.
+pub(super) fn device_tick_is_light(
+    sample: Option<&DynamicSample>,
+    procs: &[ProcessSample],
+) -> bool {
+    let Some(s) = sample else { return false };
+    let heavy = |u: Option<f32>| u.is_some_and(|u| u >= BLIP_MAX_UTIL_PCT);
+    !s.throttle.is_some_and(|t| t.any())
+        && !heavy(s.util_pct)
+        && !heavy(s.encoder_pct)
+        && !heavy(s.decoder_pct)
+        && !procs.iter().any(|p| heavy(p.util_pct))
+}
+
 /// A device counts as idle below this util (device or any process). Matches the "low-power
 /// cadence" wedge: a desktop GPU at <5% with nothing computing is genuinely asleep.
 pub(super) const IDLE_UTIL_PCT: f32 = 5.0;
@@ -86,6 +105,18 @@ pub(super) const IDLE_MEM_DELTA_BYTES: u64 = 4 * 1024 * 1024;
 /// a wake-up within one tick.
 pub(super) const IDLE_CLOCK_JITTER_MHZ: u32 = 25;
 
+/// Ceiling of a "light blip" ([`device_tick_is_light`]): below this, an isolated busy tick
+/// does not reset the idle streak.
+pub(super) const BLIP_MAX_UTIL_PCT: f32 = 25.0;
+
+/// Light blips are absorbed only while fewer than [`BLIP_BUDGET`] non-idle ticks sit in the
+/// last this-many ticks: a redraw blip of a few seconds once a minute is absorbed, while
+/// sustained light activity resets the streak like any other activity.
+pub(super) const BLIP_WINDOW_TICKS: u32 = 30;
+
+/// Non-idle ticks tolerated inside one [`BLIP_WINDOW_TICKS`] window (see there).
+pub(super) const BLIP_BUDGET: u32 = 3;
+
 /// Consecutive all-idle ticks before the cadence stretches.
 pub const BACKOFF_AFTER_IDLE_TICKS: u32 = 60;
 
@@ -94,8 +125,9 @@ pub(super) const BACKOFF_MULTIPLIER: u32 = 5;
 pub(super) const BACKOFF_CAP: Duration = Duration::from_secs(10);
 
 /// The effective sleep for the next loop iteration given how many consecutive all-idle ticks
-/// have elapsed. ANY non-idle tick resets `idle_streak` to 0 ([`Backoff::observe`]'s job),
-/// which snaps the cadence back to the configured interval instantly. Pure for unit testing.
+/// have elapsed. A non-idle tick resets `idle_streak` to 0 ([`Backoff::observe`]'s job, which
+/// absorbs at most [`BLIP_BUDGET`] light blips per [`BLIP_WINDOW_TICKS`]), snapping the cadence
+/// back to the configured interval instantly. Pure for unit testing.
 ///
 /// WHY this exists (CLAUDE.md / bottom #1291): polling has side effects — NVIDIA temp polling
 /// keeps GPUs awake and AMD GRBM register reads break GFXOFF. On a genuinely idle GPU the
@@ -120,8 +152,12 @@ pub struct Backoff {
     /// `--no-backoff` → false: always the configured interval, streak irrelevant.
     pub(super) enabled: bool,
     pub(super) interval: Duration,
-    /// Consecutive all-idle ticks; any non-idle tick resets it to 0.
+    /// Consecutive all-idle ticks (an absorbed blip neither adds nor resets); any other
+    /// non-idle tick resets it to 0.
     pub(super) idle_streak: u32,
+    /// Busy-tick history, newest in bit 0, the last [`BLIP_WINDOW_TICKS`] ticks: a light
+    /// blip is absorbed only while it holds fewer than [`BLIP_BUDGET`] busy ticks.
+    pub(super) recent_busy: u32,
     /// Last good sample per device (collection order) — the delta baseline. Carried across
     /// failed-probe ticks: "VRAM moved since we last could look" is still activity.
     pub(super) prev: Vec<Option<DynamicSample>>,
@@ -133,6 +169,7 @@ impl Backoff {
             enabled,
             interval,
             idle_streak: 0,
+            recent_busy: 0,
             prev: vec![None; devices],
         }
     }
@@ -140,6 +177,7 @@ impl Backoff {
     /// Fold one tick's frame in; returns the sleep before the next tick.
     pub fn observe(&mut self, frame: &Frame) -> Duration {
         let mut all_idle = true;
+        let mut all_light = true;
         for (i, fd) in frame.devices.iter().enumerate() {
             let prev = self.prev.get(i).and_then(Option::as_ref);
             // Unobservable processes fall back to an empty slice for the IDLE decision
@@ -150,6 +188,7 @@ impl Backoff {
             let procs = fd.processes.as_deref().unwrap_or(&[]);
             if !device_is_idle(prev, fd.sample.as_ref(), procs) {
                 all_idle = false;
+                all_light &= device_tick_is_light(fd.sample.as_ref(), procs);
             }
             if let (Some(slot), Some(s)) = (self.prev.get_mut(i), &fd.sample) {
                 *slot = Some(s.clone());
@@ -158,11 +197,18 @@ impl Backoff {
         if !self.enabled {
             return self.interval;
         }
+        let window = (1u32 << BLIP_WINDOW_TICKS) - 1;
+        let busy_before = self.recent_busy.count_ones();
+        self.recent_busy = ((self.recent_busy << 1) | u32::from(!all_idle)) & window;
         if all_idle {
             self.idle_streak = self.idle_streak.saturating_add(1);
-        } else {
+        } else if !(all_light && busy_before < BLIP_BUDGET) {
             self.idle_streak = 0;
         }
+        // else — hysteresis: an occasional light blip keeps the streak (and a stretched
+        // cadence) without adding to it. Measured on a desktop-driving NVIDIA GPU: 5%
+        // redraw blips every minute or so reset the 60-tick streak often enough that the
+        // backoff rarely engaged.
         effective_interval(self.interval, self.idle_streak)
     }
 

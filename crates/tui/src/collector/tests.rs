@@ -402,6 +402,87 @@ fn wake_on_util_less_device_snaps_cadence_back() {
     );
 }
 
+/// Cycle-2 grading: on a desktop-driving NVIDIA GPU any 5% redraw blip reset the 60-tick
+/// streak, so the backoff rarely engaged (94 real frames, all at 1000 ms). A light blip
+/// (<25%, probe answered, no throttle) is now absorbed while the last 30 ticks hold fewer
+/// than 3 busy ones: with one every 15 ticks — or a 3-tick blip once a minute, the
+/// measured shape — the cadence still stretches, and a blip while stretched keeps it.
+#[test]
+fn isolated_light_blips_do_not_reset_the_streak() {
+    let interval = Duration::from_secs(1);
+    let idle = || frame_of(vec![(Some(sample(Some(0.0))), vec![])]);
+    let blip = || frame_of(vec![(Some(sample(Some(12.0))), vec![proc(Some(8.0))])]);
+    let mut cadence = Backoff::new(true, interval, 1);
+    let mut last = interval;
+    for tick in 1..=(BACKOFF_AFTER_IDLE_TICKS + 20) {
+        last = cadence.observe(&if tick % 15 == 0 { blip() } else { idle() });
+    }
+    assert_eq!(last, Duration::from_secs(5), "periodic single blips");
+    let mut c = Backoff::new(true, interval, 1);
+    for tick in 1..=(BACKOFF_AFTER_IDLE_TICKS * 3) {
+        last = c.observe(&if tick % 60 < 3 { blip() } else { idle() });
+    }
+    assert_eq!(last, Duration::from_secs(5), "a 3-tick blip once a minute");
+    for _ in 0..BLIP_WINDOW_TICKS {
+        cadence.observe(&idle());
+    }
+    assert_eq!(
+        cadence.observe(&blip()),
+        Duration::from_secs(5),
+        "an isolated blip keeps the stretched cadence"
+    );
+}
+
+/// The hysteresis absorbs only a BUDGET of light blips per window: sustained light
+/// activity, real work, a throttle onset and a failed probe all still snap back at once.
+#[test]
+fn sustained_or_real_activity_still_snaps_back() {
+    let interval = Duration::from_secs(1);
+    let stretched = |c: &mut Backoff| {
+        for _ in 0..BACKOFF_AFTER_IDLE_TICKS + BLIP_WINDOW_TICKS {
+            c.observe(&frame_of(vec![(Some(sample(Some(0.0))), vec![])]));
+        }
+    };
+    let light = || frame_of(vec![(Some(sample(Some(12.0))), vec![])]);
+    // More light ticks than the budget inside one window: sustained, so it resets.
+    let mut c = Backoff::new(true, interval, 1);
+    stretched(&mut c);
+    for _ in 0..BLIP_BUDGET {
+        assert_eq!(c.observe(&light()), Duration::from_secs(5));
+    }
+    assert_eq!(
+        c.observe(&light()),
+        interval,
+        "past the budget is sustained activity"
+    );
+
+    // Util-less (the throttle bit is an activity signal only where util is unreadable).
+    let mut throttled = sample(None);
+    throttled.throttle = Some(ThrottleReasons {
+        thermal: true,
+        ..Default::default()
+    });
+    for (what, f) in [
+        (
+            "real work",
+            frame_of(vec![(Some(sample(Some(40.0))), vec![])]),
+        ),
+        (
+            "a busy process",
+            frame_of(vec![(Some(sample(Some(2.0))), vec![proc(Some(60.0))])]),
+        ),
+        (
+            "a throttle onset",
+            frame_of(vec![(Some(throttled.clone()), vec![])]),
+        ),
+        ("a failed probe", frame_of(vec![(None, vec![])])),
+    ] {
+        let mut c = Backoff::new(true, interval, 1);
+        stretched(&mut c);
+        assert_eq!(c.observe(&f), interval, "{what} must snap back at once");
+    }
+}
+
 /// `--no-backoff` means exactly that: the configured interval regardless of idleness.
 #[test]
 fn disabled_backoff_never_stretches() {

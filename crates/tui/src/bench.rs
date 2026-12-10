@@ -7,6 +7,9 @@
 //! * `bench_real_tick_percentiles` — the collector's whole tick (every real backend,
 //!   events, host sample; recording off so disk does not enter it) at the default 1 s
 //!   cadence, as p50/p95/p99/max wall time and CPU time per tick.
+//! * `bench_real_tick_percentiles_recording` — the same with recording ON into a scratch
+//!   db (the background writer active, as the tray's recorder runs).
+//! * `bench_real_pcie_throughput_cost` — `--pcie-throughput`'s per-GPU cost.
 //! * `bench_real_backend_breakdown` — the same work split per backend and per call
 //!   (`refresh_dynamic` vs `refresh_processes`), to say WHERE a tick's cost goes.
 //!
@@ -59,13 +62,19 @@ pub(crate) fn percentiles(mut v: Vec<Duration>) -> String {
     )
 }
 
-#[test]
-#[ignore = "real-hardware benchmark: run by hand in --release (see module docs)"]
-fn bench_real_tick_percentiles() {
+/// The whole-tick benchmark, recording off (`db` None) or on into a scratch `db`.
+fn tick_percentiles(db: Option<std::path::PathBuf>) {
+    let recording = db.is_some();
     let mut engine = Engine::new(EngineConfig {
-        persist: false,
+        persist: recording,
+        db_path: db.clone(),
         ..Default::default()
     });
+    assert_eq!(
+        engine.is_recording(),
+        recording,
+        "the recording state is what was asked"
+    );
     let mut n_dev = 0;
     let mut walls = Vec::new();
     let cpu0 = cpu_time();
@@ -80,13 +89,69 @@ fn bench_real_tick_percentiles() {
         std::thread::sleep(Duration::from_secs(1).saturating_sub(dt));
     }
     let cpu = cpu_time().saturating_sub(cpu0);
+    let _ = engine.finish();
     eprintln!(
-        "| {n_dev} real device(s), {} ticks at 1 s | {} | {:.2?} |",
+        "| {n_dev} real device(s), {} ticks at 1 s, recording {} | {} | {:.2?} |",
         walls.len(),
+        if recording { "on" } else { "off" },
         percentiles(walls.clone()),
         cpu / (walls.len() as u32 + 1)
     );
-    eprintln!("(columns: setup | p50 | p95 | p99 | max | CPU per tick)");
+    eprintln!("(columns: setup | p50 | p95 | p99 | max | CPU per tick — CPU counts every thread, the writer's included)");
+    if let Some(db) = db {
+        if let Some(dir) = db.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[test]
+#[ignore = "real-hardware benchmark: run by hand in --release (see module docs)"]
+fn bench_real_tick_percentiles() {
+    tick_percentiles(None);
+}
+
+/// The same tick with the background writer active: folding, the bounded queue and the
+/// writer thread's SQLite work (whose CPU lands in this process's CPU time).
+#[test]
+#[ignore = "real-hardware benchmark: run by hand in --release (see module docs)"]
+fn bench_real_tick_percentiles_recording() {
+    let dir = std::env::temp_dir().join(format!("gpv-bench-rec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    tick_percentiles(Some(dir.join("bench.db")));
+}
+
+/// What `--pcie-throughput` costs per NVIDIA GPU per tick: `refresh_dynamic` with the
+/// opt-in off vs on (the published `options::PCIE_THROUGHPUT_COST_PER_GPU`).
+#[test]
+#[ignore = "real-hardware benchmark: run by hand in --release (see module docs)"]
+fn bench_real_pcie_throughput_cost() {
+    let mut backends = gpuviewer_core::all_backends(false);
+    for b in backends.iter_mut().filter(|b| b.name() == "nvidia") {
+        let devs = b.devices();
+        for d in &devs {
+            let _ = b.static_info(d);
+        }
+        for on in [false, true] {
+            gpuviewer_core::set_pcie_throughput(on);
+            let mut walls = Vec::new();
+            for _ in 0..ticks().min(60) {
+                let t0 = Instant::now();
+                for d in &devs {
+                    let _ = b.refresh_dynamic(d);
+                }
+                walls.push(t0.elapsed() / devs.len().max(1) as u32);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            eprintln!(
+                "| nvidia refresh_dynamic per GPU, pcie_throughput {} | {} |",
+                if on { "on" } else { "off" },
+                percentiles(walls)
+            );
+        }
+        gpuviewer_core::set_pcie_throughput(false);
+    }
+    eprintln!("(columns: setup | p50 | p95 | p99 | max)");
 }
 
 #[test]

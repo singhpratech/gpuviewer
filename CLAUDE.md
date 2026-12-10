@@ -509,7 +509,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
 - **Backoff policy** (tested constants — change together with `ui/footer.rs`): idle = <5% util, with a
   util-less fallback for Intel (encoder/decoder ≥5%, an asserted throttle bit, ≥4 MiB VRAM
   delta, or >25 MHz clock jitter); 60 consecutive all-idle ticks stretch cadence to 5×
-  interval capped at 10s, and any activity snaps back instantly; **a failed probe is not idle**
+  interval capped at 10s, and any activity snaps back instantly — except a LIGHT blip
+  (<25% util, probe answered, no throttle) while the last 30 ticks hold <3 busy ones,
+  which neither adds to nor resets the streak (`BLIP_*` consts); **a failed probe is not idle**
   — faults are watched at full rate. Stall threshold = `max(3×cadence, 5s)` where cadence is
   the sleep the collector actually takes (`Engine::set_cadence`) — judging a backed-off 5s
   sleep against the 1s interval narrated a false stall every low-power tick; 3 consecutive
