@@ -1411,7 +1411,7 @@ mod fuzz {
             "tool --jwt LEAK29",
             "tool --client-cert-password=LEAK30",
             "app Bearer LEAK31",
-            // 0.3.1: bare vendor tokens, login/openssl/curl forms.
+            // 0.3.0: bare vendor tokens, login/openssl/curl forms.
             "huggingface-cli login --token hf_LEAK32abcdefghijklmnopqrstu",
             "python dl.py hf_LEAK33abcdefghijklmnopqrstuvwx KEEP33",
             "git push https://ghp_LEAK34abcdefghijklmnopqrstuvwxyz0123@github.com/o/KEEP34",

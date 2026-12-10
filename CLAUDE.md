@@ -160,7 +160,10 @@ dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented
   host), shared Linux `/proc` metadata
   (`proc_meta.rs` — `CpuTracker` cumulative-ticks→rate, `parse_cgroup`/`container_of`
   docker/k8s/podman/lxc labels (never a fabricated id), and `cmdline_of`; used by all three
-  Linux backends), the NVIDIA Xid kernel-log reader (`kmsg.rs` — pure `parse_xid` on every OS,
+  Linux backends), `readings.rs` (the vendor readings — clocks, PCIe traffic, BAR1, GTT,
+  ECC, retired pages, remapped rows, media, RC6, MIG, NVLink — as label/value/note rows
+  filtered by `absence::applies`; ONE source for the TUI info panel and the GUI details
+  row; `scope_backend` maps a mock device to the vendor it plays), the NVIDIA Xid kernel-log reader (`kmsg.rs` — pure `parse_xid` on every OS,
   a non-blocking `/dev/kmsg` `XidWatcher` on Linux that starts at the buffer END; needs
   CAP_SYSLOG under `dmesg_restrict=1`, otherwise off and reported by `doctor`), and
   the vendor backends: `nvidia.rs` (NVML, Linux+Windows), `amd.rs`/`intel.rs` (Linux
@@ -204,11 +207,15 @@ dep bumps or new syntax). Every crate root carries `#![deny(clippy::undocumented
   `UNIQUE(ts_ms, device_id, kind, title)` created **only** by `migrate_event_dedupe`, never in
   `SCHEMA_SQL`: a CREATE UNIQUE there would fail on pre-v2 duplicates, read as corruption, and
   quarantine a healthy file. Schema changes = bump `SCHEMA_VERSION` + add a migration; never
-  add constraints to `SCHEMA_SQL` that can fail on existing data. Current `SCHEMA_VERSION` 4:
-  v2 dedupe index, v3 `throttle_observed_n`, v4 `processes_10s.cmdline` — the v3/v4 columns
-  exist ONLY via ADD COLUMN migrations (not in `SCHEMA_SQL`), so `cmdline` is last in
-  `PROC_COLS` and read paths go through `proc_select_cols` (NULL for a pre-v4 file opened
-  read-only — old recordings and `.gpvr`s must still replay). Rows are decoded through
+  add constraints to `SCHEMA_SQL` that can fail on existing data. Current `SCHEMA_VERSION` 5:
+  v2 dedupe index, v3 `throttle_observed_n`, v4 `processes_10s.cmdline`, v5 per-bucket
+  vendor maxima on both sample tiers (`ecc_uncorr_max`, `ecc_corr_max`, `retired_pages_max`,
+  `remapped_rows_max`, `bar1_used_max`, `gtt_used_max` → `SampleRollup::extra`
+  (`SampleExtras`), merged by max; `report` prints ECC first→max and BAR1/GTT peaks, the
+  TUI info panel and the GUI details row show them in replay) — the v3–v5 columns exist
+  ONLY via ADD COLUMN migrations (not in `SCHEMA_SQL`), so `cmdline` is last in
+  `PROC_COLS` and read paths go through `proc_select_cols`/`sample_select_cols` (NULL for
+  a pre-v4/v5 file opened read-only — old recordings and `.gpvr`s must still replay). Rows are decoded through
   `decode.rs` (checked `ValueRef` reads with documented bounds: a bad key/timestamp skips
   the row, a bad metric cell is `None`, never a wrapped or guessed number) — a `.gpvr` is
   untrusted input; `tests/hostile_gpvr.rs` is the seeded mutation suite and
@@ -392,6 +399,13 @@ GPU (no panes to focus). **Overlay precedence** (top of
 anywhere except inside the filter input (literal '?'); the overview disables the process keys
 (it owns j/k). Mouse: tab click, wheel over story/process list, click/wheel on timeline
 strips; the help overlay and process popup are modal to it.
+
+GUI (`crates/gui/src/app.rs` `on_key` + `SHORTCUTS`, the `?` list — pinned by
+`the_shortcut_list_names_the_new_keys`): the same GPU keys (`0`-`9`, `[``]`, ←→ on Live;
+←→ step 10 s in Replay), Tab focus processes ↔ events, ↑↓ in the focused pane, `j``k`
+processes and `w``s` events in any focus, Enter opens, `K` end process, `+`/`-`/Ctrl+0
+chart zoom (the range presets are buttons, no key), `t`/`r`/`o`, Ctrl+1-4 screens, Ctrl+,
+settings (Cmd on macOS), Esc, `?`. Tests send modifiers as `Modifiers::COMMAND`.
 
 ## Roadmap sequencing (do not reorder casually)
 

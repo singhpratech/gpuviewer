@@ -47,6 +47,8 @@ pub mod proc_meta;
 // Ending a user-chosen process behind identity/ownership guards (TUI `K`, GUI actions).
 // Every OS: the platform half is cfg-gated inside, an unsupported one says so.
 pub mod proc_signal;
+// The vendor readings both front ends show (info panel, GUI chips), formatted once.
+pub mod readings;
 // Deliberately no target_os fence (unlike the design §9 sketch): the module's
 // counter-instance grammar and aggregation math are pure and their unit tests must run
 // on every OS (design §10 — CI has no GPUs); everything that touches a Windows API is

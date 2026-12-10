@@ -27,6 +27,7 @@ mod timeline;
 
 use chrono::{Local, TimeZone};
 use gpuviewer_core::{Severity, Vendor};
+use gpuviewer_history::Tier;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -253,7 +254,13 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
             } else {
                 info::Freshness::live(shared, app.selected, app.paused())
             };
-            info::render_info(f, a, info, sample, fresh);
+            // Replay: what the recording kept for the cursor's bucket (schema v5).
+            let recorded = replay.and_then(|w| {
+                let rows = w.samples.get(app.selected)?;
+                let key = app.cursor_ms - app.cursor_ms % Tier::TenSec.width_ms();
+                rows.iter().find(|r| r.bucket_ms == key).map(|r| r.extra)
+            });
+            info::render_info(f, a, info, sample, recorded.as_ref(), fresh);
         }
     }
     if let Some(n) = lay.note {

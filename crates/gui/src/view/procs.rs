@@ -1,7 +1,7 @@
 //! The process manager: Running / Recently exited, filter, sortable columns, row
 //! selection (click), the process record (double-click or Enter).
 
-use gpuviewer_core::proc_signal::Sig;
+use gpuviewer_core::proc_signal::{Guard, Sig};
 use iced::widget::{button, canvas, column, container, mouse_area, row, text_input, Space};
 use iced::{Alignment, Length};
 
@@ -308,9 +308,9 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         let arrow = if !active {
             ""
         } else if app.sort.1 {
-            " ▾"
+            " ↓"
         } else {
-            " ▴"
+            " ↑"
         };
         let b = button(t(
             format!("{label}{arrow}"),
@@ -562,7 +562,9 @@ pub fn menu<'a>(app: &'a App, k: &ProcKey) -> El<'a> {
         || "this process".to_string(),
         |(r, _)| r.sample.name.clone(),
     );
-    let can_signal = cfg!(target_os = "linux");
+    // Whatever `gpuviewer_core::proc_signal` can do safely on this OS (Linux pidfd,
+    // the Windows process handle, macOS start-time check); a build that cannot says so.
+    let can_signal = gpuviewer_core::proc_signal::guard() != Guard::Unavailable;
     let item = |label: &'static str, m: Option<Message>, why: &'static str| -> El<'a> {
         let b = button(t(
             label,
@@ -577,45 +579,70 @@ pub fn menu<'a>(app: &'a App, k: &ProcKey) -> El<'a> {
             None => tip(b, why.into(), pal),
         }
     };
-    let unsupported = "Ending processes is Linux-only in this build.";
-    column![
+    let unsupported = "Ending processes is not supported in this build.";
+    let mut items = column![
         semi(
             format!("{} (pid {})", fmt::ellipsize(&name, 40), k.pid),
             14.0,
             pal.text
         ),
         item("Open record", Some(Message::OpenProc(k.clone())), ""),
-        item(
-            "End process (SIGTERM)…",
-            can_signal.then(|| Message::AskKill(k.clone(), Sig::Term)),
-            unsupported
-        ),
-        item(
-            "Force kill (SIGKILL)…",
-            can_signal.then(|| Message::AskKill(k.clone(), Sig::Kill)),
-            unsupported
-        ),
-        item("Cancel", Some(Message::CloseOverlay), ""),
     ]
     .spacing(6)
-    .width(300)
-    .into()
+    .width(300);
+    // Windows has no SIGTERM: one honest item instead of two that do the same thing.
+    for (label, sig) in signal_items() {
+        items = items.push(item(
+            label,
+            can_signal.then(|| Message::AskKill(k.clone(), sig)),
+            unsupported,
+        ));
+    }
+    items
+        .push(item("Cancel", Some(Message::CloseOverlay), ""))
+        .into()
+}
+
+/// The menu's end-process items on this OS: SIGTERM and SIGKILL on unix; on Windows one
+/// "End process (TerminateProcess)" — there is no graceful request to offer.
+pub fn signal_items() -> Vec<(&'static str, Sig)> {
+    if cfg!(windows) {
+        vec![("End process (TerminateProcess)…", Sig::Kill)]
+    } else {
+        vec![
+            ("End process (SIGTERM)…", Sig::Term),
+            ("Force kill (SIGKILL)…", Sig::Kill),
+        ]
+    }
+}
+
+/// The confirm dialog's wording for `sig` on this OS: `(title, what it does, button)`.
+pub fn signal_words(sig: Sig) -> (&'static str, &'static str, &'static str) {
+    match sig {
+        _ if cfg!(windows) => (
+            "End this process?",
+            "Windows has no graceful stop: TerminateProcess ends it at once — no cleanup, \
+             unsaved work is lost.",
+            "End process",
+        ),
+        Sig::Term => (
+            "End this process?",
+            "SIGTERM asks it to exit; it may clean up first, or ignore the request.",
+            "End process (SIGTERM)",
+        ),
+        Sig::Kill => (
+            "Force kill this process?",
+            "SIGKILL ends it at once: no cleanup, unsaved work is lost.",
+            "Force kill (SIGKILL)",
+        ),
+    }
 }
 
 /// The confirm step: what will be sent to whom, the guards that run first, and the two
 /// signals (the menu's choice is the primary button; `y` / `K` as in the TUI).
 pub fn confirm<'a>(app: &'a App, a: &crate::app::KillAsk) -> El<'a> {
     let pal = app.pal();
-    let (title, what) = match a.sig {
-        Sig::Term => (
-            "End this process?",
-            "SIGTERM asks it to exit; it may clean up first, or ignore the request.",
-        ),
-        Sig::Kill => (
-            "Force kill this process?",
-            "SIGKILL ends it at once: no cleanup, unsaved work is lost.",
-        ),
-    };
+    let (title, what, _) = signal_words(a.sig);
     let btn = |label: &'static str, sig: Sig| -> El<'a> {
         let b = button(semi(
             label,
@@ -646,32 +673,60 @@ pub fn confirm<'a>(app: &'a App, a: &crate::app::KillAsk) -> El<'a> {
             pal.text
         ),
         t(what, 13.0, pal.muted),
-        t(
-            format!(
-                "Before sending, gpuviewer checks that pid {} is still this process (its start \
-                 time) and that it is yours — otherwise nothing is sent.",
-                a.pid
-            ),
-            12.0,
-            pal.muted
-        ),
+        t(guard_words(a.pid, a.start_ms.is_some()), 12.0, pal.muted),
         row![
             button(t("Cancel", 13.0, pal.text))
                 .padding([8, 14])
                 .style(pal.ghost())
                 .on_press(Message::CloseOverlay),
             Space::new().width(Length::Fill),
-            btn("End process (SIGTERM)", Sig::Term),
-            btn("Force kill (SIGKILL)", Sig::Kill),
         ]
+        .extend(
+            signal_items()
+                .into_iter()
+                .map(|(_, sig)| btn(signal_words(sig).2, sig))
+        )
         .spacing(8)
         .wrap()
         .vertical_spacing(8),
-        t("y = SIGTERM · K = SIGKILL · Esc cancels", 11.0, pal.muted),
+        t(
+            format!(
+                "{} · Esc cancels",
+                gpuviewer_core::proc_signal::confirm_choices()
+            ),
+            11.0,
+            pal.muted
+        ),
     ]
     .spacing(12)
     .max_width(520)
     .into()
+}
+
+/// What runs before anything is sent, stated for THIS row and OS: the start-time check
+/// only when the row knew the start time (Windows/macOS rows carry it since 0.3.0; a
+/// row without it is checked for existence and ownership only — and says so).
+pub fn guard_words(pid: u32, knows_start: bool) -> String {
+    use gpuviewer_core::proc_signal::guard;
+    let pin = match guard() {
+        Guard::Pidfd => " The signal goes through a pidfd, so it cannot reach a recycled pid.",
+        Guard::Handle => " The process handle pins it, so a recycled pid cannot be reached.",
+        Guard::StartTimeCheck => {
+            " A tiny pid-reuse window remains between the check and the signal."
+        }
+        Guard::Unavailable => "",
+    };
+    if knows_start {
+        format!(
+            "Before sending, gpuviewer checks that pid {pid} is still this process (its start \
+             time) and that it is yours — otherwise nothing is sent.{pin}"
+        )
+    } else {
+        format!(
+            "This row has no start time, so gpuviewer can only check that pid {pid} still \
+             exists and is yours before sending — otherwise nothing is sent.{pin}"
+        )
+    }
 }
 
 #[cfg(test)]

@@ -225,7 +225,7 @@ pub struct DynamicSample {
     pub engines: Option<Vec<EngineUtil>>,
     /// Correctable (single-bit) ECC memory errors since the driver loaded: NVML's volatile
     /// counter, or the `ce:` count of amdgpu's `ras/umc_err_count`. `None` on parts
-    /// without ECC/RAS or with it disabled — never `0` for "no ECC". (0.3.1, additive.)
+    /// without ECC/RAS or with it disabled — never `0` for "no ECC". (0.3.0, additive.)
     #[serde(default)]
     pub ecc_corrected: Option<u64>,
     /// Memory pages the NVIDIA driver has retired (both causes summed: multiple

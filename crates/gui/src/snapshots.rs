@@ -305,7 +305,7 @@ fn keyboard_shortcuts_navigate_and_list_themselves() {
     use iced::keyboard::{key::Named, Key, Modifiers};
     let mut app = app_on(Screen::Live, false);
     let ch = |c: &str| Message::Key(Key::Character(c.into()));
-    let ctrl = |c: &str| crate::app::shortcut(Key::Character(c.into()), Modifiers::CTRL);
+    let ctrl = |c: &str| crate::app::shortcut(Key::Character(c.into()), Modifiers::COMMAND);
     let _ = app.update(ctrl("2"));
     assert_eq!(app.screen, Screen::Timeline);
     let _ = app.update(ctrl("4"));

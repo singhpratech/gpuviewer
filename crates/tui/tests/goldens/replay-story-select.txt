@@ -30,4 +30,4 @@
 │19:59:23 ⚠ GPU0 began throttling (thermal) — clocks 2507→1759 MHz                                                                             │
 │19:59:32 · ollama (pid 7777) attached to GPU1, using 11.3 GiB                                                                                 │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub · ↑↓ move · Enter detail · S/R sort · / filter · K end · Tab → st
+ REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub · ↑↓ move · Enter detail · S/R sort · / filter · K end

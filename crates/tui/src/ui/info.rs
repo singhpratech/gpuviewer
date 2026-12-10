@@ -11,8 +11,14 @@
 //! Every field reads "—" when unread: an absent metric is a normal outcome and is never
 //! rendered as zero. The PCIe link width is SHOWN against the reported max, never judged
 //! (a laptop RTX 4090 runs x8 against a reported x16 by design). In replay the panel shows
-//! the device's static facts only: the live-only readings are not in the recording, and
-//! showing the present's values beside a past cursor would mix two times.
+//! the device's static facts plus what the recording keeps for the bucket at the cursor
+//! (schema v5: the ECC counters, retired pages, remapped rows, BAR1 and GTT peaks); the
+//! other live-only readings are not in the recording, and showing the present's values
+//! beside a past cursor would mix two times.
+//!
+//! The vendor rows (BAR1, GTT, ECC, clocks, PCIe traffic, media, RC6, MIG, NVLink) come
+//! from `gpuviewer_core::readings`, the same rows the GUI's chips draw, and appear only
+//! for a source that could ever report them.
 //!
 //! Staleness ([`Freshness`]): when the device is LOST, collection STOPPED, or the user
 //! PAUSED, the latest sample is the last good one, not the present — the title says so
@@ -21,6 +27,7 @@
 //! the chart column and the charts' own STALE tag is not drawn at all.
 
 use gpuviewer_core::{fmt_bytes, DynamicSample, StaticInfo};
+use gpuviewer_history::SampleExtras;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -93,7 +100,8 @@ pub(super) enum Freshness {
     Lost(u64),
     /// The collector is dead: every reading is the last one before the stop.
     Stopped,
-    /// Replay: the live readings are not shown at all (they are not recorded).
+    /// Replay: the live readings are not shown (they are not recorded); what the
+    /// recording keeps for the cursor's bucket is, labeled as recorded.
     Replay,
 }
 
@@ -116,7 +124,7 @@ impl Freshness {
     fn title(self) -> String {
         match self {
             Freshness::Current => " info (i close) ".into(),
-            Freshness::Replay => " info — REPLAY: static facts only (i close) ".into(),
+            Freshness::Replay => " info — REPLAY: static facts + recorded (i close) ".into(),
             Freshness::Paused => " info — PAUSED: frozen readings (i close) ".into(),
             Freshness::Lost(at) => format!(
                 " info — STALE · LOST since {} (i close) ",
@@ -249,10 +257,6 @@ pub(super) fn info_lines(
                 format!("{p:.0}% (duty-cycle)")
             }),
         ),
-        row(
-            "ECC uncorr.",
-            dash(s.and_then(|s| s.ecc_uncorrected), |n| n.to_string()),
-        ),
         row("temps", temps),
         row(
             "slowdown at",
@@ -264,6 +268,13 @@ pub(super) fn info_lines(
         ),
         row("fan", fan),
     ];
+    // The vendor rows, shared with the GUI: only what this source could ever report.
+    if let Some(s) = s {
+        let scope = gpuviewer_core::readings::scope_backend(&info.backend, info.vendor);
+        for r in gpuviewer_core::readings::vendor_rows(scope, s, &fmt_bytes) {
+            lines.push(row(r.label, r.value.unwrap_or_else(|| "—".into())));
+        }
+    }
     let note_w = text_w.saturating_sub(LABEL_W);
     for (l, text) in [
         ("caveat", info.source_caveat.as_deref()),
@@ -306,13 +317,58 @@ pub(super) fn info_lines(
     lines
 }
 
+/// What the recording kept for the replay cursor's bucket (schema v5), as rows labeled
+/// "recorded" — only the readings the bucket actually holds; a pre-v5 recording or a
+/// source without them adds nothing (never a zero for "not recorded").
+pub(super) fn recorded_lines(x: &SampleExtras) -> Vec<Line<'static>> {
+    let label = |l: &str| {
+        Span::styled(
+            format!("{l:<LABEL_W$}"),
+            Style::default().fg(Color::DarkGray),
+        )
+    };
+    let mut out = Vec::new();
+    let mut push = |l: &str, v: Option<String>| {
+        if let Some(v) = v {
+            out.push(Line::from(vec![label(l), Span::raw(v)]));
+        }
+    };
+    push(
+        "ECC",
+        match (x.ecc_uncorr_max, x.ecc_corr_max) {
+            (None, None) => None,
+            (u, c) => Some(format!(
+                "uncorr {} · corr {}",
+                dash(u, |n| n.to_string()),
+                dash(c, |n| n.to_string())
+            )),
+        },
+    );
+    push("retired pages", x.retired_pages_max.map(|n| n.to_string()));
+    push("remapped rows", x.remapped_rows_max.map(|n| n.to_string()));
+    push("BAR1 peak", x.bar1_used_max.map(fmt_bytes));
+    push("GTT peak", x.gtt_used_max.map(fmt_bytes));
+    if !out.is_empty() {
+        out.insert(
+            0,
+            Line::styled(
+                "recorded at the cursor (10s max):",
+                Style::default().fg(Color::DarkGray),
+            ),
+        );
+    }
+    out
+}
+
 /// Draw the panel. [`Freshness::Replay`] hides the live readings (they are not recorded)
-/// and says so; a frozen freshness (paused/lost/stopped) tags the title and dims them.
+/// and says so, showing instead what the recording kept at the cursor (`recorded`); a
+/// frozen freshness (paused/lost/stopped) tags the title and dims them.
 pub(super) fn render_info(
     f: &mut Frame,
     area: Rect,
     info: &StaticInfo,
     sample: Option<&DynamicSample>,
+    recorded: Option<&SampleExtras>,
     fresh: Freshness,
 ) {
     let replay = fresh == Freshness::Replay;
@@ -357,6 +413,10 @@ pub(super) fn render_info(
         }
     }
     lines.extend(body);
+    // The recorded maxima follow the static facts (identity first, as in live).
+    if let Some(x) = recorded.filter(|_| replay) {
+        lines.extend(recorded_lines(x));
+    }
     // A clipped list says how much it hides.
     let h = inner.height as usize;
     if lines.len() > h && h > 0 {
@@ -382,6 +442,7 @@ mod tests {
     use super::{fmt_pcie, render_info, split_for_info, Freshness};
     use crate::app::{App, KeyOutcome};
     use crate::collector::test_collector;
+    use gpuviewer_history::SampleExtras;
     use ratatui::layout::Rect;
 
     fn bare_info() -> StaticInfo {
@@ -404,7 +465,7 @@ mod tests {
 
     fn render_panel(info: &StaticInfo, s: Option<&DynamicSample>, w: u16, h: u16) -> String {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render_info(f, f.area(), info, s, Freshness::Current))
+        t.draw(|f| render_info(f, f.area(), info, s, None, Freshness::Current))
             .unwrap();
         t.backend().to_string()
     }
@@ -429,7 +490,7 @@ mod tests {
         for s in [None, Some(&empty)] {
             let screen = render_panel(&info, s, 46, 30);
             assert!(screen.contains("PCIe link"), "{screen}");
-            assert!(screen.contains("ECC uncorr."), "{screen}");
+            assert!(screen.contains("slowdown at"), "{screen}");
             assert!(screen.contains('—'), "{screen}");
             assert!(
                 !screen.chars().any(|c| c.is_ascii_digit()),
@@ -469,6 +530,7 @@ mod tests {
             pcie_max_width: Some(16),
             source_caveat: Some("unified-memory working-set budget, not VRAM".into()),
             process_hint: Some("your processes only".into()),
+            backend: "nvidia".into(),
             ..bare_info()
         };
         let s = DynamicSample {
@@ -484,7 +546,7 @@ mod tests {
             encoder_pct: Some(3.0),
             ..Default::default()
         };
-        let screen = render_panel(&info, Some(&s), 46, 30);
+        let screen = render_panel(&info, Some(&s), 46, 60);
         for want in [
             "580.10",
             "Gen4 x8 of Gen4 x16",
@@ -500,8 +562,8 @@ mod tests {
         ] {
             assert!(screen.contains(want), "missing {want:?}:\n{screen}");
         }
-        // An observed zero is a real zero.
-        assert!(screen.contains("ECC uncorr. 0"), "{screen}");
+        // An observed zero is a real zero (and the unread half stays a dash).
+        assert!(screen.contains("ECC         uncorr 0 · —"), "{screen}");
 
         // Too short: the cut is counted.
         let short = render_panel(&info, Some(&s), 46, 8);
@@ -617,6 +679,76 @@ mod tests {
         assert!(screen.contains("info — PAUSED"), "{screen}");
     }
 
+    /// The vendor rows (shared with the GUI through `gpuviewer_core::readings`): an
+    /// NVIDIA board lists BAR1, the clocks and the ECC family — with "—" and its reason
+    /// where unread — and an Intel iGPU lists RC6 but no BAR1/MIG/NVLink noise.
+    #[test]
+    fn vendor_rows_follow_the_source() {
+        let nvidia = StaticInfo {
+            backend: "nvidia".into(),
+            ..bare_info()
+        };
+        let s = DynamicSample {
+            bar1_used_bytes: Some(9 << 20),
+            bar1_total_bytes: Some(16 << 30),
+            graphics_clock_mhz: Some(1815),
+            video_clock_mhz: Some(1785),
+            ..Default::default()
+        };
+        let screen = render_panel(&nvidia, Some(&s), 60, 70);
+        assert!(screen.contains("BAR1        9 MiB of 16.0 GiB"), "{screen}");
+        assert!(
+            screen.contains("clocks      gfx 1815 · video 1785 MHz"),
+            "{screen}"
+        );
+        assert!(screen.contains("ECC         —"), "{screen}");
+        assert!(screen.contains("MIG         —"), "{screen}");
+        assert!(screen.contains("ECC is off or not present"), "{screen}");
+        let intel = StaticInfo {
+            backend: "intel".into(),
+            ..bare_info()
+        };
+        let s = DynamicSample {
+            rc6_pct: Some(100.0),
+            ..Default::default()
+        };
+        let screen = render_panel(&intel, Some(&s), 60, 70);
+        assert!(screen.contains("RC6         100% asleep"), "{screen}");
+        for absent in ["BAR1", "MIG", "NVLink", "GTT"] {
+            assert!(!screen.contains(absent), "{absent}:\n{screen}");
+        }
+    }
+
+    /// Replay shows what the recording kept at the cursor (schema v5) — and nothing at
+    /// all for a bucket without those readings (a pre-v5 file), never zeros.
+    #[test]
+    fn replay_shows_the_recorded_vendor_maxima_only_when_recorded() {
+        let info = bare_info();
+        let draw = |x: Option<&SampleExtras>| {
+            let mut t = Terminal::new(TestBackend::new(60, 40)).unwrap();
+            t.draw(|f| render_info(f, f.area(), &info, None, x, Freshness::Replay))
+                .unwrap();
+            t.backend().to_string()
+        };
+        let x = SampleExtras {
+            ecc_uncorr_max: Some(5),
+            bar1_used_max: Some(41 << 20),
+            ..Default::default()
+        };
+        let screen = draw(Some(&x));
+        assert!(screen.contains("recorded at the cursor"), "{screen}");
+        assert!(screen.contains("uncorr 5 · corr —"), "{screen}");
+        assert!(screen.contains("BAR1 peak   41 MiB"), "{screen}");
+        assert!(!screen.contains("GTT"), "{screen}");
+        // Identity first: the recorded block follows the static facts.
+        assert!(
+            screen.find("backend").unwrap() < screen.find("recorded at").unwrap(),
+            "{screen}"
+        );
+        let screen = draw(Some(&SampleExtras::default()));
+        assert!(!screen.contains("recorded at"), "{screen}");
+    }
+
     /// Frozen values are dimmed so they cannot pass for live ones at a glance.
     #[test]
     fn frozen_values_are_dimmed() {
@@ -628,7 +760,7 @@ mod tests {
         };
         let dimmed = |fresh: Freshness| {
             let mut t = Terminal::new(TestBackend::new(46, 30)).unwrap();
-            t.draw(|f| render_info(f, f.area(), &info, Some(&s), fresh))
+            t.draw(|f| render_info(f, f.area(), &info, Some(&s), None, fresh))
                 .unwrap();
             let buf = t.backend().buffer().clone();
             let (x, y) = (0..buf.area.height)

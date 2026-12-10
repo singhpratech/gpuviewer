@@ -971,7 +971,7 @@ the owner's MacBook (`stat|` lines from the test above) once it has run.
 ## Addendum (2026-12-09): §3.6 ADAPTERPERFDATA reversed — opportunistic probe ON
 
 §3.6 recorded D3DKMT `KMTQAITYPE_ADAPTERPERFDATA` as "future opportunistic runtime probe,
-OFF for v1.5". The 0.3.1 metrics-honesty regrade turned that around: the stated reason a
+OFF for v1.5". The 0.3.0 metrics-honesty regrade turned that around: the stated reason a
 WDDM row shows no temperature ("Windows exposes no public temperature API") is false on
 every machine whose driver answers the thunk Task Manager itself uses, and a confident
 false cause is the failure this product exists to avoid. New evidence, not taste: the

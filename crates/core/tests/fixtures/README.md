@@ -21,7 +21,7 @@ new captures taken per kernel/driver release.
   a placeholder, confirm at capture time) on kernel ~6.10: APU hwmon (edge `temp1` only,
   `power1_average` plus a `power1_input` decoy that must stay un-preferred, no fan, no
   `power1_cap`), `pp_dpm_*` tables, the 512 MiB UMA carve-out as `mem_info_vram_*` plus
-  `mem_info_gtt_*` files (read as `gtt_*_bytes` since 0.3.1), and a
+  `mem_info_gtt_*` files (read as `gtt_*_bytes` since 0.3.0), and a
   `gpu_metrics` **v3_0** blob (sizeof 264). The blob carries residency ACCUMULATORS at
   the compiled offsets 228–255 (prochot=37, spl=9, sppt=4, thm_gfx=12, thm_soc=3), a
   `current_gfx_maxfreq` decoy (2900) @224, and **the killer decoy: the 2-byte struct pad
@@ -66,10 +66,10 @@ new captures taken per kernel/driver release.
   6.13+ residency revisions' total sizeof is not pinned by the in-repo docs, so their
   tests build blobs in-test at the literal prefix offsets instead of committing a
   fabricated size. MI300 XCP partition topology vs PCI dedupe is **[HW-VERIFY]**.
-  0.3.1: `vcn_activity[4]`@16 = [12, 57, 0xFFFF (absent instance), 3] → `media_pct` 57,
+  0.3.0: `vcn_activity[4]`@16 = [12, 57, 0xFFFF (absent instance), 3] → `media_pct` 57,
   with `jpeg_activity[0]`@24 = 88 as the overrun decoy; `ras/umc_err_count` (`ue: 2`,
   `ce: 17`) is memory ECC and `ras/gfx_err_count` (99/999) the other-block decoy.
-- 0.3.1 on `amd-rx7900xtx-kernel6.8/`: the v1_3 `gpu_metrics` words @16/@18/@20 are
+- 0.3.0 on `amd-rx7900xtx-kernel6.8/`: the v1_3 `gpu_metrics` words @16/@18/@20 are
   gfx 99 / umc 41 (decoys) / `average_mm_activity` 23 → `media_pct` 23.
 - `amd-pcie-topology/` — a bare `sys/devices` PCI chain (no class/drm tree) for the
   slot-link walk. `:` in real sysfs names is `-` here (not checkout-able on Windows; the
@@ -87,7 +87,7 @@ new captures taken per kernel/driver release.
   one game pid (dota2) in the 6.8 fdinfo dialect.
 - `amd-phoenix-apu-kernel6.8/` — models a Phoenix APU (Radeon 780M, `1002:15bf` rev `c4`):
   edge temp1 only, `power1_input` µW only, no fan/cap, a 512 MiB carve-out plus 15 GiB
-  `mem_info_gtt_*` (read as `gtt_*_bytes` since 0.3.1 — never added to VRAM), and a `gpu_metrics` **v2_1** blob (sizeof 120) with
+  `mem_info_gtt_*` (read as `gtt_*_bytes` since 0.3.0 — never added to VRAM), and a `gpu_metrics` **v2_1** blob (sizeof 120) with
   legacy `throttle_status`@108 = 0 between a nonzero `current_l3clk` decoy @104 and the
   0xFF'd `fan_pwm`/padding @112–119. `/proc` holds a GTT-dominant game pid 5150
   (192 MiB VRAM, 2.5 GiB GTT, `amd-requested-*`/`amd-evicted-*` decoys) and a VAAPI
@@ -150,7 +150,7 @@ new captures taken per kernel/driver release.
   decoy (1500, differing from the card-level `gt_act_freq_mhz` 1850 — proves which freq
   file is read) and an rc6 residency decoy pair (`gt/gt0/rc6_residency_ms` 480000 vs the
   legacy `power/rc6_residency_ms` 480250) — `rc6_pct` reads the per-GT file; the legacy
-  one is the decoy (0.3.1).
+  one is the decoy (0.3.0).
 - `intel-xe-kernel6.15-bmg/` — the Arc B580 xe tree advanced to the kernel 6.15 ABI,
   where xe hwmon temps landed. xe's channel layout differs from i915's: the package
   sensor is `temp2_input` = 58000 milli-°C (REAL), `temp3_input` = 64000 is the VRAM
@@ -160,7 +160,7 @@ new captures taken per kernel/driver release.
   path. Channel-choice decoys `power2_max` (220 W pkg) / `energy2_input` assert the card
   channel (`power1_max`/`energy1_input`) stays preferred; `fan1_input` = 1450 RPM with no
   max asserts `fan_pct` stays `None`; `freq0/rpa_freq` (2200) is a freq-file decoy; and
-  `tile0/gt0/gtidle/idle_residency_ms` feeds xe `rc6_pct` (0.3.1).
+  `tile0/gt0/gtidle/idle_residency_ms` feeds xe `rc6_pct` (0.3.0).
 - `intel-xe-dg2-forced/` — an Arc A770 (DG2, `8086:56a0`) force-probed onto the **xe**
   driver (DRIVER=xe — a real user configuration; DG2 stays i915-default), kernel ~6.12
   ABI. Its hwmon is **pkg-only**: `power2_max` = 225 W and `energy2_input`, with NO

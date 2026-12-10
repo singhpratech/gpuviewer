@@ -171,7 +171,7 @@ pub unsafe extern "C" fn nvmlDeviceGetFieldValues(
     NVML_SUCCESS
 }
 
-// ---- 0.3.1 metrics ----
+// ---- 0.3.0 metrics ----
 
 /// Row remapping (Ampere+ datacenter) — a call nvml-wrapper 0.12 does not wrap: the
 /// backend reaches it through the wrapper's own symbol table, and this proves the raw

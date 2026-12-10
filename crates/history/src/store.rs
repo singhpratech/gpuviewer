@@ -51,7 +51,11 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 ///
 /// v3: `throttle_observed_n` on both rollup tables (`SqliteStore::migrate_throttle_observed`).
 /// v4: `processes_10s.cmdline` (`SqliteStore::migrate_process_cmdline`).
-pub const SCHEMA_VERSION: u32 = 4;
+/// v5: the vendor health/memory maxima on both rollup tables ([`V5_SAMPLE_COLS`],
+/// `SqliteStore::migrate_vendor_maxima`) — ECC counters, retired pages, remapped rows,
+/// BAR1 and GTT use, so a replay or `report` can say after the fact what only `--json`
+/// carried in 0.3.0.
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Retention windows. Public because the UI tells the user how far back history reaches
 /// ("10s detail for 48h, 1m for 30 days").
@@ -162,6 +166,29 @@ pub struct SampleRollup {
     /// since those rows genuinely never recorded the distinction. `throttle_n > 0` on such
     /// a row remains a fact and still renders as throttling.
     pub throttle_observed_n: u32,
+    /// Schema v5: per-bucket maxima of the vendor health and memory readings. All `None`
+    /// for a bucket recorded before v5, or on a source that does not report them.
+    pub extra: SampleExtras,
+}
+
+/// The v5 rollup columns: the MAXIMUM each reading took in the bucket (`None` = never
+/// observed in it). The ECC/retired/remapped values are cumulative counters, so the max
+/// is the bucket's last word and a rise between buckets is a fact; BAR1/GTT are the
+/// bucket's peak use, the figure an allocation failure would have hit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SampleExtras {
+    /// Volatile uncorrected ECC errors (NVIDIA; AMD RAS `ue`).
+    pub ecc_uncorr_max: Option<u64>,
+    /// Volatile corrected ECC errors (NVIDIA; AMD RAS `ce`).
+    pub ecc_corr_max: Option<u64>,
+    /// Retired framebuffer pages (NVIDIA, pre-Ampere page retirement).
+    pub retired_pages_max: Option<u64>,
+    /// Remapped rows, correctable + uncorrectable (NVIDIA Ampere+).
+    pub remapped_rows_max: Option<u64>,
+    /// BAR1 aperture in use, bytes (NVIDIA).
+    pub bar1_used_max: Option<u64>,
+    /// GTT (system memory mapped for the GPU) in use, bytes (AMD).
+    pub gtt_used_max: Option<u64>,
 }
 
 /// A downsampled per-process bucket. Keyed by (device, bucket, pid); a process spanning
@@ -209,7 +236,50 @@ pub struct ExportCounts {
 const SAMPLE_COLS: &str = "device_id, bucket_ms, n, util_min, util_avg, util_max, mem_avg, \
      mem_max, power_avg_mw, power_max_mw, temp_avg_c, temp_max_c, fan_max_pct, sm_clock_min, \
      sm_clock_avg, sm_clock_max, throttle_n, throttle_thermal_n, throttle_power_n, \
-     throttle_hw_n, throttle_observed_n";
+     throttle_hw_n, throttle_observed_n, ecc_uncorr_max, ecc_corr_max, retired_pages_max, \
+     remapped_rows_max, bar1_used_max, gtt_used_max";
+/// The columns schema v5 added to both rollup tables (by ADD COLUMN only — never in
+/// `SCHEMA_SQL`'s original shape), in [`SAMPLE_COLS`] order. One migration adds all of
+/// them, so a table has either every one or none.
+const V5_SAMPLE_COLS: [&str; 6] = [
+    "ecc_uncorr_max",
+    "ecc_corr_max",
+    "retired_pages_max",
+    "remapped_rows_max",
+    "bar1_used_max",
+    "gtt_used_max",
+];
+
+/// Whether `schema.table` has `column` (a read-only open of an older file never migrates).
+fn has_column(conn: &Connection, schema: &str, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM pragma_table_info(?1, ?2) WHERE name = ?3",
+        params![table, schema, column],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// [`SAMPLE_COLS`] as a SELECT list over `schema.table`, with every column the table
+/// predates replaced by its "not recorded" value: NULL for the v5 maxima, 0 for the v3
+/// `throttle_observed_n` (which is exactly how the schema spells "unknown"). A pre-v5
+/// recording or `.gpvr` opened read-only must still replay and export — selecting a
+/// missing column would fail the whole query.
+fn sample_select_cols(conn: &Connection, schema: &str, table: &str) -> String {
+    let mut cols = SAMPLE_COLS.to_string();
+    if !has_column(conn, schema, table, "throttle_observed_n") {
+        cols = cols.replace("throttle_hw_n, throttle_observed_n", "throttle_hw_n, 0");
+    }
+    if !has_column(conn, schema, table, V5_SAMPLE_COLS[0]) {
+        for c in V5_SAMPLE_COLS {
+            cols = cols.replace(&format!(", {c}"), ", NULL");
+        }
+    }
+    cols
+}
 /// `cmdline` is last because it is the migration-added column; every INSERT names its
 /// columns, so physical column order never matters.
 const PROC_COLS: &str =
@@ -297,6 +367,12 @@ fn sample_merge_clause() -> String {
         sum("throttle_power_n"),
         sum("throttle_hw_n"),
         sum("throttle_observed_n"),
+        fold("max", "ecc_uncorr_max"),
+        fold("max", "ecc_corr_max"),
+        fold("max", "retired_pages_max"),
+        fold("max", "remapped_rows_max"),
+        fold("max", "bar1_used_max"),
+        fold("max", "gtt_used_max"),
     ];
     format!(
         "ON CONFLICT(device_id, bucket_ms) DO UPDATE SET {}",
@@ -882,6 +958,7 @@ impl SqliteStore {
         self.migrate_event_dedupe()?;
         self.migrate_throttle_observed()?;
         self.migrate_process_cmdline()?;
+        self.migrate_vendor_maxima()?;
         self.conn
             .pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let now = now_ms_wall();
@@ -1001,6 +1078,26 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Schema v4 -> v5: add the nullable vendor maxima ([`V5_SAMPLE_COLS`]) to both
+    /// rollup tables. Same shape and rationale as [`Self::migrate_throttle_observed`]:
+    /// gated on presence, ADD COLUMN only (cannot fail on existing data, O(1), keeps every
+    /// row), and historical buckets read NULL — "not recorded", the truth for them. All
+    /// six columns of a table land in one transaction, so a crash never leaves half of
+    /// them (the read path keys on the first column standing for all).
+    fn migrate_vendor_maxima(&self) -> Result<(), StoreError> {
+        for table in ["samples_10s", "samples_1m"] {
+            if has_column(&self.conn, "main", table, V5_SAMPLE_COLS[0]) {
+                continue;
+            }
+            let adds: String = V5_SAMPLE_COLS
+                .iter()
+                .map(|c| format!("ALTER TABLE {table} ADD COLUMN {c} INTEGER;"))
+                .collect();
+            self.conn.execute_batch(&format!("BEGIN; {adds} COMMIT;"))?;
+        }
+        Ok(())
+    }
+
     /// Verify (or establish) the `meta.data_source` stamp for a recording session.
     ///
     /// An absent stamp is claimed with the session's own source. One rule covers two cases:
@@ -1107,6 +1204,12 @@ impl SqliteStore {
                     r.throttle_power_n as i64,
                     r.throttle_hw_n as i64,
                     r.throttle_observed_n as i64,
+                    r.extra.ecc_uncorr_max.map(sql_u64),
+                    r.extra.ecc_corr_max.map(sql_u64),
+                    r.extra.retired_pages_max.map(sql_u64),
+                    r.extra.remapped_rows_max.map(sql_u64),
+                    r.extra.bar1_used_max.map(sql_u64),
+                    r.extra.gtt_used_max.map(sql_u64),
                 ])?;
             }
         }
@@ -1190,10 +1293,11 @@ impl SqliteStore {
         to_ms: u64,
         tier: Tier,
     ) -> Result<Vec<SampleRollup>, StoreError> {
+        let table = tier.samples_table();
         let sql = format!(
-            "SELECT {SAMPLE_COLS} FROM {} WHERE device_id = ?1 AND bucket_ms >= ?2 \
+            "SELECT {} FROM {table} WHERE device_id = ?1 AND bucket_ms >= ?2 \
              AND bucket_ms <= ?3 ORDER BY bucket_ms ASC",
-            tier.samples_table()
+            sample_select_cols(&self.conn, "main", table)
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
@@ -1516,16 +1620,20 @@ impl SqliteStore {
         // and scrambled four throttle counters in every export — `throttle_observed_n`
         // landed in `throttle_hw_n`, so a replayed file read "hw slowdown" or "throttle
         // n/a" where the recording said "observed, quiet".
+        // A source older than this build lacks the migration-added columns: copy them as
+        // "not recorded" (sample_select_cols) rather than failing the export.
+        let src_10s = sample_select_cols(&tx, "src", "samples_10s");
+        let src_1m = sample_select_cols(&tx, "src", "samples_1m");
         let samples_10s = tx.execute(
             &format!(
-                "INSERT INTO samples_10s ({SAMPLE_COLS}) SELECT {SAMPLE_COLS} FROM src.samples_10s \
+                "INSERT INTO samples_10s ({SAMPLE_COLS}) SELECT {src_10s} FROM src.samples_10s \
                  WHERE bucket_ms >= ?1 AND bucket_ms <= ?2"
             ),
             params![from, to],
         )?;
         let samples_1m = tx.execute(
             &format!(
-                "INSERT INTO samples_1m ({SAMPLE_COLS}) SELECT {SAMPLE_COLS} FROM src.samples_1m \
+                "INSERT INTO samples_1m ({SAMPLE_COLS}) SELECT {src_1m} FROM src.samples_1m \
                  WHERE bucket_ms >= ?1 AND bucket_ms <= ?2"
             ),
             params![from, to],
@@ -1611,7 +1719,21 @@ fn sample_rollup_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Sample
         throttle_power_n: throttle.2,
         throttle_hw_n: throttle.3,
         throttle_observed_n: throttle.4,
+        extra: SampleExtras {
+            ecc_uncorr_max: bounded_u64(row, 21, MAX_COUNTER),
+            ecc_corr_max: bounded_u64(row, 22, MAX_COUNTER),
+            retired_pages_max: bounded_u64(row, 23, MAX_COUNTER),
+            remapped_rows_max: bounded_u64(row, 24, MAX_COUNTER),
+            bar1_used_max: bounded_u64(row, 25, MAX_MEM_BYTES),
+            gtt_used_max: bounded_u64(row, 26, MAX_MEM_BYTES),
+        },
     }))
+}
+
+/// A u64 reading as SQLite's i64, clamped rather than wrapped (`as` turned `u64::MAX`
+/// negative — see [`sql_ms`]).
+fn sql_u64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
 }
 
 /// Decode one `processes_10s` row; same contract as [`sample_rollup_from_row`].
@@ -2194,6 +2316,7 @@ mod tests {
                         // Written as OBSERVED; the DROP below is what makes it a v2 row,
                         // so the assertion proves the migration's default, not this value.
                         throttle_observed_n: 5,
+                        extra: Default::default(),
                         throttle_thermal_n: 0,
                         throttle_power_n: 0,
                         throttle_hw_n: 0,
@@ -2242,6 +2365,183 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// One bucket carrying every v5 maximum (and util, so the row is plainly real).
+    fn v5_row(dev: &DeviceId, bucket_ms: u64, scale: u64) -> SampleRollup {
+        SampleRollup {
+            device_id: dev.clone(),
+            bucket_ms,
+            n: 2,
+            util_min: Some(10.0),
+            util_avg: Some(10.0),
+            util_max: Some(10.0),
+            mem_avg: None,
+            mem_max: None,
+            power_avg_mw: None,
+            power_max_mw: None,
+            temp_avg_c: None,
+            temp_max_c: None,
+            fan_max_pct: None,
+            sm_clock_min: None,
+            sm_clock_avg: None,
+            sm_clock_max: None,
+            throttle_n: 0,
+            throttle_thermal_n: 0,
+            throttle_power_n: 0,
+            throttle_hw_n: 0,
+            throttle_observed_n: 2,
+            extra: SampleExtras {
+                ecc_uncorr_max: Some(scale),
+                ecc_corr_max: Some(2 * scale),
+                retired_pages_max: Some(3 * scale),
+                remapped_rows_max: Some(4 * scale),
+                bar1_used_max: Some((5 * scale) << 20),
+                gtt_used_max: Some((6 * scale) << 20),
+            },
+        }
+    }
+
+    /// Schema v5: the vendor maxima round-trip, and a second write of the same bucket
+    /// (a restart inside it) MERGES them by max — a cumulative ECC counter must never
+    /// read lower after a merge than either session saw.
+    #[test]
+    fn v5_vendor_maxima_round_trip_and_merge_by_max() {
+        let scratch = Scratch::new();
+        let dev = DeviceId("gpu0".into());
+        let (mut store, _) = SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
+        store
+            .insert_sample_rollups(Tier::TenSec, &[v5_row(&dev, 10_000, 3)])
+            .unwrap();
+        let mut lower = v5_row(&dev, 10_000, 1);
+        lower.extra.bar1_used_max = None;
+        store.insert_sample_rollups(Tier::TenSec, &[lower]).unwrap();
+        let rows = store
+            .samples_between(&dev, 0, 100_000, Tier::TenSec)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].n, 4, "the two writes merged");
+        assert_eq!(
+            rows[0].extra,
+            v5_row(&dev, 0, 3).extra,
+            "max wins, NULL never erases"
+        );
+    }
+
+    /// A v4 database (no v5 columns) migrates in place on a write open: rows survive and
+    /// read the new maxima as "not recorded" (None) — never as zero errors. Read-only, the
+    /// same file replays and EXPORTS without migrating (the columns stay absent in it),
+    /// and the export reads back with the maxima unknown.
+    #[test]
+    fn v4_database_migrates_and_replays_read_only_without_v5_columns() {
+        let scratch = Scratch::new();
+        let dev = DeviceId("gpu0".into());
+        {
+            let (mut store, _) =
+                SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
+            store
+                .insert_sample_rollups(Tier::TenSec, &[v5_row(&dev, 10_000, 7)])
+                .unwrap();
+            store
+                .insert_sample_rollups(Tier::OneMin, &[v5_row(&dev, 0, 7)])
+                .unwrap();
+        }
+        let drop_v5 = || {
+            let conn = rusqlite::Connection::open(&scratch.path).unwrap();
+            for table in ["samples_10s", "samples_1m"] {
+                for c in V5_SAMPLE_COLS {
+                    conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {c}"))
+                        .unwrap();
+                }
+            }
+            conn.pragma_update(None, "user_version", 4u32).unwrap();
+        };
+        drop_v5();
+        // Read-only first: no migration may run, and the query must not fail.
+        {
+            let ro = SqliteStore::open_readonly(&scratch.path).unwrap();
+            let rows = ro.samples_between(&dev, 0, 100_000, Tier::TenSec).unwrap();
+            assert_eq!(rows.len(), 1, "a v4 recording still replays");
+            assert_eq!(rows[0].util_avg, Some(10.0));
+            assert_eq!(
+                rows[0].extra,
+                SampleExtras::default(),
+                "not recorded = None"
+            );
+            let out = scratch.path.with_extension("v4.gpvr");
+            let _ = std::fs::remove_file(&out);
+            let counts = ro.export_to(&out, 0, 100_000, false).unwrap();
+            assert_eq!((counts.samples_10s, counts.samples_1m), (1, 1));
+            let gpvr = SqliteStore::open_readonly(&out).unwrap();
+            let rows = gpvr
+                .samples_between(&dev, 0, 100_000, Tier::TenSec)
+                .unwrap();
+            assert_eq!(rows[0].extra, SampleExtras::default());
+            drop(gpvr);
+            let _ = std::fs::remove_file(&out);
+        }
+        assert!(
+            !has_column(
+                &rusqlite::Connection::open(&scratch.path).unwrap(),
+                "main",
+                "samples_10s",
+                V5_SAMPLE_COLS[0]
+            ),
+            "a read-only open never migrates"
+        );
+        // A write open migrates: the old row survives with unknown maxima, new rows
+        // carry them, and the file is stamped v5.
+        let (mut store, was_reset) =
+            SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
+        assert!(!was_reset, "a v4 file is old, not corrupt");
+        store
+            .insert_sample_rollups(Tier::TenSec, &[v5_row(&dev, 20_000, 1)])
+            .unwrap();
+        let rows = store
+            .samples_between(&dev, 0, 100_000, Tier::TenSec)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].extra, SampleExtras::default());
+        assert_eq!(rows[1].extra, v5_row(&dev, 0, 1).extra);
+        let v: u32 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 5);
+    }
+
+    /// A hostile v5 cell (negative, past the bound, wrong type) reads as unknown, never
+    /// as a wrapped count — the decode rules for every other metric apply here too.
+    #[test]
+    fn hostile_v5_cells_read_as_unknown() {
+        let scratch = Scratch::new();
+        let dev = DeviceId("gpu0".into());
+        let (mut store, _) = SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
+        store
+            .insert_sample_rollups(Tier::TenSec, &[v5_row(&dev, 10_000, 1)])
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "UPDATE samples_10s SET ecc_uncorr_max = -1, ecc_corr_max = 9.2e18, \
+                 retired_pages_max = 'many', bar1_used_max = 1e300",
+            )
+            .unwrap();
+        let rows = store
+            .samples_between(&dev, 0, 100_000, Tier::TenSec)
+            .unwrap();
+        let x = rows[0].extra;
+        assert_eq!(
+            (
+                x.ecc_uncorr_max,
+                x.ecc_corr_max,
+                x.retired_pages_max,
+                x.bar1_used_max
+            ),
+            (None, None, None, None)
+        );
+        assert_eq!(x.remapped_rows_max, Some(4), "the sound cells still read");
     }
 
     /// GREATER than this build's `SCHEMA_VERSION` — written by a newer gpuviewer — is

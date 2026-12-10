@@ -384,12 +384,12 @@ pub fn replay_bar(app: &App, at: u64) -> El<'_> {
             mono_b(fmt::day_clock(at), 15.0, pal.text),
             t(span, 12.0, pal.muted),
             Space::new().width(Length::Fill),
-            step("◀ event", Message::ReplayEvent(false)),
+            step("← event", Message::ReplayEvent(false)),
             step("−1m", Message::ReplayStep(-60_000)),
             step("−10s", Message::ReplayStep(-10_000)),
             step("+10s", Message::ReplayStep(10_000)),
             step("+1m", Message::ReplayStep(60_000)),
-            step("event ▶", Message::ReplayEvent(true)),
+            step("event →", Message::ReplayEvent(true)),
             button(semi("Back to live", 13.0, pal.bg))
                 .padding([6, 12])
                 .style(pal.primary_btn())

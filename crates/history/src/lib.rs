@@ -25,8 +25,8 @@ mod writer;
 pub use writer::{BackgroundRecorder, WriterLimits, WriterStats, WRITER_DRAIN_GRACE};
 
 pub use store::{
-    DataSource, DeviceRow, ExportCounts, ProcessRollup, SampleRollup, SqliteStore, StoreError,
-    Tier, RETAIN_10S_MS, RETAIN_1M_MS, RETAIN_EVENTS_MS, SCHEMA_VERSION,
+    DataSource, DeviceRow, ExportCounts, ProcessRollup, SampleExtras, SampleRollup, SqliteStore,
+    StoreError, Tier, RETAIN_10S_MS, RETAIN_1M_MS, RETAIN_EVENTS_MS, SCHEMA_VERSION,
 };
 
 /// `v.clamp(lo, hi)` that cannot panic. `u64::clamp` asserts `lo <= hi`, and a replay or
@@ -188,6 +188,16 @@ struct SampleAccum {
     throttle_power_n: u32,
     throttle_hw_n: u32,
     throttle_observed_n: u32,
+    /// Schema v5's maxima (`store::SampleExtras`), folded with [`max_opt`].
+    extra: store::SampleExtras,
+}
+
+/// The larger of a running max and a new reading; `None` only while neither was seen.
+fn max_opt(cur: Option<u64>, v: Option<u64>) -> Option<u64> {
+    match (cur, v) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 impl SampleAccum {
@@ -199,6 +209,17 @@ impl SampleAccum {
         self.temp.push(s.temp_c.map(|v| v as f64));
         self.fan.push(s.fan_pct.map(|v| v as f64));
         self.sm_clock.push(s.sm_clock_mhz.map(|v| v as f64));
+        let x = &mut self.extra;
+        x.ecc_uncorr_max = max_opt(x.ecc_uncorr_max, s.ecc_uncorrected);
+        x.ecc_corr_max = max_opt(x.ecc_corr_max, s.ecc_corrected);
+        x.retired_pages_max = max_opt(x.retired_pages_max, s.retired_pages);
+        x.remapped_rows_max = max_opt(
+            x.remapped_rows_max,
+            s.remapped_rows
+                .map(|r| u64::from(r.correctable) + u64::from(r.uncorrectable)),
+        );
+        x.bar1_used_max = max_opt(x.bar1_used_max, s.bar1_used_bytes);
+        x.gtt_used_max = max_opt(x.gtt_used_max, s.gtt_used_bytes);
         // `throttle: None` (source cannot observe — §5.4) increments nothing: the
         // counters are counts of *observed-active* frames, so an unobservable source
         // recording all day still reports zero — a gap, not an asserted "never
@@ -239,6 +260,7 @@ impl SampleAccum {
             throttle_power_n: self.throttle_power_n,
             throttle_hw_n: self.throttle_hw_n,
             throttle_observed_n: self.throttle_observed_n,
+            extra: self.extra,
         })
     }
 
@@ -1242,6 +1264,7 @@ mod tests {
             sm_clock_max: None,
             throttle_n: 0,
             throttle_observed_n: 1,
+            extra: Default::default(),
             throttle_thermal_n: 0,
             throttle_power_n: 0,
             throttle_hw_n: 0,
@@ -1876,6 +1899,7 @@ mod tests {
             sm_clock_max: None,
             throttle_n: 0,
             throttle_observed_n: 1,
+            extra: Default::default(),
             throttle_thermal_n: 0,
             throttle_power_n: 0,
             throttle_hw_n: 0,
@@ -1916,6 +1940,7 @@ mod tests {
             sm_clock_max: None,
             throttle_n: 0,
             throttle_observed_n: 1,
+            extra: Default::default(),
             throttle_thermal_n: 0,
             throttle_power_n: 0,
             throttle_hw_n: 0,
@@ -2379,6 +2404,46 @@ mod tests {
     // prune cutoffs, and environment errors mistaken for corruption.
     // ===================================================================================
 
+    /// Schema v5: the Recorder folds the vendor health/memory readings into per-bucket
+    /// maxima in BOTH tiers; a reading absent on some frames never erases one seen on
+    /// others, and remapped rows count correctable + uncorrectable.
+    #[test]
+    fn recorder_folds_vendor_maxima_into_both_tiers() {
+        let scratch = Scratch::new();
+        let d = dev("v5");
+        {
+            let (store, _) = SqliteStore::open(&scratch.path).unwrap();
+            let mut rec = Recorder::new(store);
+            let mut a = full_sample(61_000, 10.0, 1 << 30, None);
+            a.ecc_uncorrected = Some(2);
+            a.ecc_corrected = Some(40);
+            a.bar1_used_bytes = Some(9 << 20);
+            a.remapped_rows = Some(gpuviewer_core::RemappedRows {
+                correctable: 3,
+                uncorrectable: 1,
+                ..Default::default()
+            });
+            let mut b = full_sample(62_000, 10.0, 1 << 30, None);
+            b.ecc_uncorrected = Some(5);
+            b.gtt_used_bytes = Some(1 << 30);
+            rec.observe(&d, &a, &[]);
+            rec.observe(&d, &b, &[]);
+            rec.flush();
+        }
+        let (store, _) = SqliteStore::open(&scratch.path).unwrap();
+        for tier in [Tier::TenSec, Tier::OneMin] {
+            let rows = store.samples_between(&d, 0, 200_000, tier).unwrap();
+            assert_eq!(rows.len(), 1, "{tier:?}");
+            let x = rows[0].extra;
+            assert_eq!(x.ecc_uncorr_max, Some(5), "{tier:?}: the counter's max");
+            assert_eq!(x.ecc_corr_max, Some(40), "{tier:?}: absent later ≠ erased");
+            assert_eq!(x.remapped_rows_max, Some(4), "{tier:?}");
+            assert_eq!(x.bar1_used_max, Some(9 << 20), "{tier:?}");
+            assert_eq!(x.gtt_used_max, Some(1 << 30), "{tier:?}");
+            assert_eq!(x.retired_pages_max, None, "{tier:?}: never read = unknown");
+        }
+    }
+
     /// Two sessions sharing one 1m (and 10s) bucket across a restart: the second write
     /// used to REPLACE the first, so `--json --once` run three times in a minute left a
     /// row claiming n=1. Both sessions' samples must survive, merged exactly.
@@ -2496,6 +2561,7 @@ mod tests {
             throttle_power_n: 0,
             throttle_hw_n: 0,
             throttle_observed_n: 0,
+            extra: Default::default(),
         };
         store
             .insert_sample_rollups(Tier::TenSec, &[mk(day_old)])

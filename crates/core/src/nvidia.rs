@@ -1046,6 +1046,14 @@ impl GpuBackend for NvidiaBackend {
             }
         }
 
+        // Windows has no /proc: the start time comes from the process handle
+        // (`proc_signal::start_ms`, the unit its recycled-pid guard compares against),
+        // so ending a process from the GUI/TUI can refuse a pid reused since the row.
+        #[cfg(target_os = "windows")]
+        for (pid, p) in by_pid.iter_mut() {
+            p.start_ms = crate::proc_signal::start_ms(*pid);
+        }
+
         Ok(by_pid.into_values().collect())
     }
 }

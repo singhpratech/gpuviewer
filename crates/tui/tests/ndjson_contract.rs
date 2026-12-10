@@ -693,10 +693,10 @@ fn schema_validator_rejects_contract_violations() {
     );
 }
 
-/// The 0.3.1 additive sample fields: every key present on a real frame (null when
+/// The 0.3.0 additive sample fields: every key present on a real frame (null when
 /// unobserved — never 0, never `[]`), every shape the backends can produce validates
 /// against ndjson-v1.schema.json when spliced into a real frame, the observed-cause map
-/// travels as `{field: code}`, pre-0.3.1 lines still parse, and the spec documents every
+/// travels as `{field: code}`, pre-0.3.0 lines still parse, and the spec documents every
 /// field and every cause code this build can emit.
 #[test]
 fn v031_additive_fields_validate_and_are_documented() {
@@ -721,7 +721,7 @@ fn v031_additive_fields_validate_and_are_documented() {
         "mig",
         "nvlink",
         "absence",
-        // Re-documented in 0.3.1 (AMD fills them now): still present on every sample.
+        // Re-documented in 0.3.0 (AMD fills them now): still present on every sample.
         "pcie_gen",
         "ecc_uncorrected",
     ];
@@ -813,7 +813,7 @@ fn v031_additive_fields_validate_and_are_documented() {
         let mut f = frame.clone();
         f["devices"][0]["sample"] = sample;
         if let Err(errs) = schema.validate(&f) {
-            panic!("0.3.1 sample violates the schema: {errs:#?}");
+            panic!("0.3.0 sample violates the schema: {errs:#?}");
         }
     }
     // A shape the schema must REFUSE (rc6 over 100) proves the new property is checked.

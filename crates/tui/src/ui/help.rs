@@ -84,7 +84,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             ("PgUp/PgDn A/D", "cursor ten columns"),
             ("Home/End g/G", "window edges"),
             ("Enter", "drill into replay at the cursor"),
-            ("Tab ⇧Tab [ ] 0-9", "switch GPU (no panes to focus)"),
+            ("Tab [ ] 0-9", "switch GPU (⇧Tab back; no panes)"),
             ("q", "quit"),
         ],
     },
@@ -93,7 +93,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         rows: &[
             ("↑↓ j/k", "select a process row (↑↓: focused)"),
             ("S", "sort: mem/util/cpu/pid/name/runtime"),
-            ("R", "reverse the sort (unknown stays last)"),
+            ("R", "reverse sort (unknown stays last)"),
             ("T", "process tree by parent pid (live)"),
             ("K", "end YOUR selected process (confirm)"),
             ("/", "filter; Enter keeps, Esc clears"),
@@ -256,5 +256,19 @@ mod tests {
             !keys.iter().any(|k| k.contains("1-9")),
             "digits are 0-9, not 1-9"
         );
+    }
+
+    /// Every row fits its column whole: a key shorter than the key column (a 16-char key
+    /// ran into its description: "0-9switch GPU") and a description that is not cut at
+    /// the column edge ("unknown stays las").
+    #[test]
+    fn every_help_row_fits_its_column() {
+        for s in SECTIONS {
+            for (k, what) in s.rows {
+                assert!(k.chars().count() < super::KEY_W, "key too wide: {k:?}");
+                let w = 2 + super::KEY_W + what.chars().count();
+                assert!(w <= usize::from(super::COL_W), "{k:?} {what:?} is {w} wide");
+            }
+        }
     }
 }

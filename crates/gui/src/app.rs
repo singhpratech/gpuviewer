@@ -44,17 +44,6 @@ pub enum Range {
 impl Range {
     pub const ALL: [Range; 5] = [Range::M1, Range::M5, Range::M15, Range::H1, Range::H24];
 
-    /// The next preset narrower (`wider = false`) or wider — the TUI's `[`/`]`.
-    pub fn step(self, wider: bool) -> Range {
-        let i = Range::ALL.iter().position(|&r| r == self).unwrap_or(2);
-        let j = if wider {
-            (i + 1).min(Range::ALL.len() - 1)
-        } else {
-            i.saturating_sub(1)
-        };
-        Range::ALL[j]
-    }
-
     pub fn ms(self) -> u64 {
         match self {
             Range::M1 => 60_000,
@@ -990,6 +979,20 @@ impl App {
         });
     }
 
+    /// The next/previous GPU (wrapping), in the screen's own device list.
+    fn step_device(&mut self, delta: isize) -> Task<Message> {
+        let (n, cur) = if self.screen == Screen::Replay {
+            (self.replay.devices.len(), self.replay.sel)
+        } else {
+            (self.model.devices.len(), self.sel)
+        };
+        if n == 0 {
+            return Task::none();
+        }
+        let next = (cur.min(n - 1) + n).saturating_add_signed(delta) % n;
+        self.update(Message::SelectDevice(next))
+    }
+
     /// A chart gesture on the current screen's main chart.
     fn on_gesture(&mut self, g: Gesture) {
         match self.screen {
@@ -1412,8 +1415,19 @@ impl App {
                 "-" if self.screen == Screen::Timeline => {
                     return self.update(Message::TlZoom(self.timeline.zoom + 1));
                 }
-                "[" | "]" if self.screen == Screen::Live => {
-                    return self.update(Message::Range(self.range.step(c == "]")));
+                // As in the TUI: `[` / `]` step through the GPUs in every dashboard mode
+                // (the range presets are their buttons; +/− zoom the chart).
+                "[" | "]" if dash => return self.step_device(if c == "]" { 1 } else { -1 }),
+                // j/k always move the process selection, w/s the events (TUI parity).
+                "j" | "k" if dash => {
+                    let keys = crate::view::procs::visible_keys(self);
+                    self.sel_proc = step_sel(&keys, self.sel_proc.as_ref(), c == "j");
+                    self.focus = Focus::Procs;
+                }
+                "w" | "s" if dash => {
+                    let keys = crate::view::feed::visible_keys(self);
+                    self.sel_event = step_sel(&keys, self.sel_event.as_ref(), c == "s");
+                    self.focus = Focus::Events;
                 }
                 "K" if self.screen == Screen::Live => match self.sel_proc.clone() {
                     Some(key) => self.ask_kill(key, Sig::Term),
@@ -1483,6 +1497,13 @@ impl App {
             }
             Key::Named(Named::ArrowRight) if self.screen == Screen::Replay => {
                 return self.update(Message::ReplayStep(10_000));
+            }
+            // Live: ←/→ switch GPU, as in the TUI.
+            Key::Named(Named::ArrowLeft) if self.screen == Screen::Live => {
+                return self.step_device(-1);
+            }
+            Key::Named(Named::ArrowRight) if self.screen == Screen::Live => {
+                return self.step_device(1);
             }
             _ => {}
         }
@@ -1805,20 +1826,26 @@ impl App {
 /// Every keyboard shortcut, as the `?` overlay lists them — keys first. Kept beside the
 /// handlers ([`App::on_key`], [`shortcut`]) so the list cannot drift from what is bound.
 pub const SHORTCUTS: &[(&str, &str)] = &[
-    ("0 – 9", "select a GPU by its index (as in the TUI)"),
+    (
+        "0 – 9  ·  [ ]",
+        "select a GPU by its index · previous / next GPU",
+    ),
+    ("← →", "previous / next GPU (Live) · step 10 s (Replay)"),
     ("Tab", "focus processes ↔ events"),
     ("↑ ↓", "select in the focused pane"),
+    (
+        "j k  ·  w s",
+        "select a process · select an event (any focus)",
+    ),
     ("Enter", "open the process record / rewind to the event"),
     ("K", "end the selected process (y = SIGTERM, K = SIGKILL)"),
     (
         "+ −  ·  Ctrl+0",
         "zoom the chart · reset (also: wheel, drag, double-click)",
     ),
-    ("[ ]", "narrower / wider range preset (Live)"),
     ("t · r · o", "timeline · replay · all-GPUs overview"),
     ("Ctrl+1 · 2 · 3 · 4", "Live · Timeline · Replay · Report"),
     ("Ctrl+,  (Cmd+, on macOS)", "Settings"),
-    ("← →", "step 10 s (Replay)"),
     ("Esc", "close / back / clear the filter"),
     ("?", "this list"),
 ];

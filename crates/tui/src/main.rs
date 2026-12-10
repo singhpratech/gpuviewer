@@ -1047,6 +1047,80 @@ struct ReportDevice {
     /// samples. A consumer comparing against a 10s timeline needs this — 3 one-minute
     /// buckets are not 3 ten-second ones.
     bucket_s: Option<u64>,
+    /// Schema v5's vendor health and memory readings over the window (each `null` when
+    /// never recorded in it — an older recording, or a source without the reading).
+    /// The ECC values are the driver's cumulative counters: `_first` is the earliest
+    /// recorded value in the window, `_max` the highest, so a rise is a fact.
+    ecc_uncorrected_first: Option<u64>,
+    ecc_uncorrected_max: Option<u64>,
+    ecc_corrected_first: Option<u64>,
+    ecc_corrected_max: Option<u64>,
+    retired_pages_max: Option<u64>,
+    remapped_rows_max: Option<u64>,
+    bar1_used_max_bytes: Option<u64>,
+    gtt_used_max_bytes: Option<u64>,
+}
+
+/// The window's v5 vendor readings: first/max of the cumulative ECC counters and the
+/// peaks of the rest, over chronological rollups. `None` wherever nothing was recorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HealthSummary {
+    ecc_uncorr: Option<(u64, u64)>,
+    ecc_corr: Option<(u64, u64)>,
+    retired_pages: Option<u64>,
+    remapped_rows: Option<u64>,
+    bar1_peak: Option<u64>,
+    gtt_peak: Option<u64>,
+}
+
+fn health_summary(rows: &[gpuviewer_history::SampleRollup]) -> HealthSummary {
+    let first_max = |f: fn(&gpuviewer_history::SampleExtras) -> Option<u64>| {
+        let first = rows.iter().find_map(|r| f(&r.extra))?;
+        Some((first, rows.iter().filter_map(|r| f(&r.extra)).max()?))
+    };
+    let peak = |f: fn(&gpuviewer_history::SampleExtras) -> Option<u64>| {
+        rows.iter().filter_map(|r| f(&r.extra)).max()
+    };
+    HealthSummary {
+        ecc_uncorr: first_max(|x| x.ecc_uncorr_max),
+        ecc_corr: first_max(|x| x.ecc_corr_max),
+        retired_pages: peak(|x| x.retired_pages_max),
+        remapped_rows: peak(|x| x.remapped_rows_max),
+        bar1_peak: peak(|x| x.bar1_used_max),
+        gtt_peak: peak(|x| x.gtt_used_max),
+    }
+}
+
+impl HealthSummary {
+    /// The text digest's tail: only the readings that were recorded, so a source without
+    /// them adds nothing (an absent ECC counter is not "0 errors").
+    fn text(&self) -> String {
+        let counter = |label: &str, v: Option<(u64, u64)>| {
+            v.map(|(first, max)| {
+                if max > first {
+                    format!(", {label} {first}→{max} (+{})", max - first)
+                } else {
+                    format!(", {label} {max}")
+                }
+            })
+            .unwrap_or_default()
+        };
+        let mut out = counter("ECC uncorr.", self.ecc_uncorr);
+        out.push_str(&counter("ECC corr.", self.ecc_corr));
+        if let Some(n) = self.retired_pages {
+            out.push_str(&format!(", retired pages {n}"));
+        }
+        if let Some(n) = self.remapped_rows {
+            out.push_str(&format!(", remapped rows {n}"));
+        }
+        if let Some(b) = self.bar1_peak {
+            out.push_str(&format!(", BAR1 peak {}", fmt_mem(Some(b))));
+        }
+        if let Some(b) = self.gtt_peak {
+            out.push_str(&format!(", GTT peak {}", fmt_mem(Some(b))));
+        }
+        out
+    }
 }
 
 /// `(throttled buckets, observable buckets)` over a window's rollups. A bucket is
@@ -1096,7 +1170,16 @@ fn build_report_json(store: &SqliteStore, from: u64, to: u64) -> Result<String> 
                 .samples_between(&d.device_id, from, to, tier)
                 .unwrap_or_default();
         }
+        let health = health_summary(&rows);
         out_devices.push(ReportDevice {
+            ecc_uncorrected_first: health.ecc_uncorr.map(|v| v.0),
+            ecc_uncorrected_max: health.ecc_uncorr.map(|v| v.1),
+            ecc_corrected_first: health.ecc_corr.map(|v| v.0),
+            ecc_corrected_max: health.ecc_corr.map(|v| v.1),
+            retired_pages_max: health.retired_pages,
+            remapped_rows_max: health.remapped_rows,
+            bar1_used_max_bytes: health.bar1_peak,
+            gtt_used_max_bytes: health.gtt_peak,
             bucket_s: (!rows.is_empty()).then_some(tier.width_ms() / 1000),
             id: d.device_id.clone(),
             name: d.name.clone(),
@@ -1205,12 +1288,13 @@ fn build_report(store: &SqliteStore, from: u64, to: u64) -> Result<String> {
         };
 
         out.push_str(&format!(
-            "{short} ({}): util avg {} / max {}, temp max {}, mem max {}, {throttle}\n",
+            "{short} ({}): util avg {} / max {}, temp max {}, mem max {}, {throttle}{}\n",
             d.name,
             fmt_pct(util_avg),
             fmt_pct(util_max),
             fmt_temp(temp_max),
             fmt_mem(mem_max),
+            health_summary(&rows).text(),
         ));
     }
 
@@ -1862,5 +1946,52 @@ mod tests {
         let d = &json["devices"][0];
         assert_eq!(d["throttle_buckets"], 0);
         assert!(d["throttle_observed_buckets"].as_u64().unwrap() > 0);
+    }
+
+    /// Schema v5 after the fact: a recorded ECC rise and the BAR1 peak reach both report
+    /// renderings; a source that never read them adds nothing to the text and `null`s to
+    /// the JSON (an absent ECC counter is not "0 errors").
+    #[test]
+    fn report_carries_recorded_ecc_and_bar1_and_omits_what_was_never_read() {
+        let path = scratch_path();
+        let (store, _) = SqliteStore::open(&path).unwrap();
+        let dev = DeviceId("0000:01:00.0".into());
+        let mut rec = Recorder::new(store);
+        rec.store_mut()
+            .register_device(&dev, "Test GPU", Vendor::Nvidia, Some(24 << 30))
+            .unwrap();
+        // Three minutes: the report prefers the 1m tier, whose buckets keep the max.
+        for (ts, ecc) in [(1_000, 2), (61_000, 2), (121_000, 5)] {
+            let mut s = full_sample(ts, 50.0, None);
+            s.ecc_uncorrected = Some(ecc);
+            s.bar1_used_bytes = Some(9 << 20);
+            rec.observe(&dev, &s, &[]);
+        }
+        rec.flush();
+        let text = build_report(rec.store(), 0, 180_000).unwrap();
+        assert!(text.contains(", ECC uncorr. 2→5 (+3)"), "{text}");
+        assert!(text.contains(", BAR1 peak 9 MiB"), "{text}");
+        assert!(
+            !text.contains("GTT") && !text.contains("ECC corr."),
+            "{text}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&build_report_json(rec.store(), 0, 180_000).unwrap()).unwrap();
+        let d = &json["devices"][0];
+        assert_eq!(
+            (
+                d["ecc_uncorrected_first"].clone(),
+                d["ecc_uncorrected_max"].clone()
+            ),
+            (2.into(), 5.into())
+        );
+        assert_eq!(d["bar1_used_max_bytes"], 9u64 << 20);
+        assert!(d["gtt_used_max_bytes"].is_null() && d["ecc_corrected_max"].is_null());
+        drop(rec);
+        cleanup(&path);
+        // A source without the readings: no tail at all.
+        let (text, json) = report_with_throttle(None);
+        assert!(!text.contains("ECC") && !text.contains("BAR1"), "{text}");
+        assert!(json["devices"][0]["ecc_uncorrected_max"].is_null());
     }
 }

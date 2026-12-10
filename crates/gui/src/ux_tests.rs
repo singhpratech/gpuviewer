@@ -250,18 +250,22 @@ fn chart_zoom_and_pan_reach_into_the_recording() {
     // Ctrl+0 resets, as does picking a preset.
     let _ = app.update(crate::app::shortcut(
         Key::Character("0".into()),
-        Modifiers::CTRL,
+        Modifiers::COMMAND,
     ));
     assert!(app.live_zoom.is_none());
     let _ = app.update(Message::Chart(Gesture::Select(t0, t0 + 60_000)));
     assert!(app.live_zoom.is_some());
     let _ = app.update(Message::Range(crate::app::Range::H1));
     assert!(app.live_zoom.is_none());
-    // `[`/`]` step through the presets, like the TUI's live zoom.
-    let _ = app.update(ch("["));
-    assert_eq!(app.range, crate::app::Range::M15);
+    // `[`/`]` switch GPU, as in the TUI — the range is untouched.
+    assert_eq!(app.sel, 0);
     let _ = app.update(ch("]"));
-    assert_eq!(app.range, crate::app::Range::H1);
+    assert_eq!((app.sel, app.range), (1, crate::app::Range::H1));
+    let _ = app.update(ch("["));
+    let _ = app.update(ch("["));
+    assert_eq!(app.sel, 2, "wraps like the TUI's step_gpu");
+    let _ = app.update(named(Named::ArrowRight));
+    assert_eq!(app.sel, 0, "→ is next GPU on Live");
     // Zooming back out to the newest frame follows it again.
     let _ = app.update(Message::Chart(Gesture::Zoom {
         at: app.live_edge(),
@@ -342,10 +346,15 @@ fn ending_a_process_goes_through_a_confirm() {
         .spawn()
         .expect("spawn a sleeper");
     let pid = child.id();
-    #[cfg(target_os = "linux")]
-    let start = gpuviewer_core::proc_meta::ProcIdentity::new().lookup(pid).1;
-    #[cfg(not(target_os = "linux"))]
-    let start = None;
+    // The row's start time as every backend now fills it (Linux /proc, the Windows
+    // process handle, macOS proc_pidinfo) — the unit `send` checks against.
+    let start = gpuviewer_core::proc_signal::start_ms(pid);
+    if gpuviewer_core::proc_signal::guard() != gpuviewer_core::proc_signal::Guard::Unavailable {
+        assert!(
+            start.is_some(),
+            "a live child's start time is readable here"
+        );
+    }
     let mut app = real_app(pid, start);
     let key = crate::view::procs::visible_keys(&app)[0].clone();
     assert_eq!(key.pid, pid);
@@ -385,18 +394,19 @@ fn ending_a_process_goes_through_a_confirm() {
     let _ = app.update(Message::ProcMenu(key.clone()));
     {
         let mut sim = simulator(SNAP_SIZE, view::view(&app));
-        for n in [
-            "Open record",
-            "End process (SIGTERM)…",
-            "Force kill (SIGKILL)…",
-        ] {
+        let items = crate::view::procs::signal_items();
+        assert!(has_text(&mut sim, "Open record"));
+        for (n, _) in &items {
             assert!(has_text(&mut sim, n), "{n}");
         }
-        if cfg!(target_os = "linux") {
-            sim.click("End process (SIGTERM)…").unwrap();
+        // Enabled wherever the core module can end a process safely (Linux, Windows,
+        // macOS) — the first item asks for its signal.
+        if gpuviewer_core::proc_signal::guard() != gpuviewer_core::proc_signal::Guard::Unavailable {
+            let (label, sig) = items[0];
+            sim.click(label).unwrap();
             assert!(sim
                 .into_messages()
-                .any(|m| matches!(m, Message::AskKill(_, Sig::Term))));
+                .any(|m| matches!(m, Message::AskKill(_, s) if s == sig)));
         }
     }
     let _ = app.update(Message::AskKill(key.clone(), Sig::Term));
@@ -408,7 +418,7 @@ fn ending_a_process_goes_through_a_confirm() {
         for n in [
             "End this process?",
             "Before sending",
-            "End process (SIGTERM)",
+            crate::view::procs::signal_words(Sig::Term).2,
             "Cancel",
         ] {
             assert!(has_text(&mut sim, n), "{n}");
@@ -429,10 +439,19 @@ fn ending_a_process_goes_through_a_confirm() {
         assert!(child.try_wait().unwrap().is_none(), "refused: untouched");
         let _ = child.kill();
     } else {
+        assert!(notice.contains(&pid.to_string()), "{notice}");
         assert!(
-            notice.contains("SIGTERM") && notice.contains(&pid.to_string()),
+            notice.contains(if cfg!(windows) {
+                "TerminateProcess"
+            } else {
+                "SIGTERM"
+            }),
             "{notice}"
         );
+    }
+    // Where the module can act, our own sleeper is ended — not merely "refused".
+    if gpuviewer_core::proc_signal::guard() != gpuviewer_core::proc_signal::Guard::Unavailable {
+        assert!(!err, "our own child must be signalled: {notice}");
     }
     let _ = child.wait();
     // Refused before any dialog: a process that already left…
@@ -619,8 +638,34 @@ fn the_header_width_and_auto_dpi_follow_the_scale() {
 #[test]
 fn the_shortcut_list_names_the_new_keys() {
     let keys: Vec<&str> = crate::app::SHORTCUTS.iter().map(|(k, _)| *k).collect();
-    for k in ["0 – 9", "Tab", "K", "[ ]", "Ctrl+1 · 2 · 3 · 4"] {
-        assert!(keys.contains(&k), "{k} missing from {keys:?}");
+    // Each entry may list several keys ("0 – 9  ·  [ ]"): match any part.
+    let has = |k: &str| keys.iter().any(|e| e.split("  ·  ").any(|p| p == k));
+    for k in [
+        "0 – 9",
+        "[ ]",
+        "← →",
+        "Tab",
+        "j k",
+        "w s",
+        "K",
+        "Ctrl+1 · 2 · 3 · 4",
+    ] {
+        assert!(has(k), "{k} missing from {keys:?}");
     }
     let _ = EvKey::of;
+}
+
+/// The confirm dialog states the guards this row really gets: the start-time check only
+/// when the row knew its start time — a row without one says only existence and
+/// ownership are checked, instead of promising a check that cannot run.
+#[test]
+fn the_confirm_states_the_guards_this_row_gets() {
+    let with = crate::view::procs::guard_words(42, true);
+    assert!(
+        with.contains("still this process (its start time)"),
+        "{with}"
+    );
+    let without = crate::view::procs::guard_words(42, false);
+    assert!(without.contains("no start time"), "{without}");
+    assert!(!without.contains("its start time)"), "{without}");
 }

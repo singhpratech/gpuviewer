@@ -811,6 +811,7 @@ mod tests {
             throttle_power_n: 0,
             throttle_hw_n: 0,
             throttle_observed_n: 0,
+            extra: Default::default(),
         }
     }
 

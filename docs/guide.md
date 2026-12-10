@@ -224,15 +224,22 @@ and an existing output file is never overwritten.
   with N processes", Rewind, Export .gpvr;
 - the report and settings.
 
-The keys follow the TUI where the two overlap: `0`–`9` pick a GPU, Tab moves focus
-between the processes and the events, ↑/↓ select and Enter opens (a process's record, or
-replay at an event), `[`/`]` step the range presets, `t`/`r`/`o` open the timeline,
+The keys follow the TUI where the two overlap: `0`–`9` pick a GPU and `[`/`]` (or ←/→
+on Live) step to the previous/next one, Tab moves focus between the processes and the
+events, ↑/↓ select in the focused pane while `j`/`k` always move the process selection and
+`w`/`s` the event selection, Enter opens (a process's record, or replay at an event), the
+range presets are their buttons, `t`/`r`/`o` open the timeline,
 replay and overview, and Ctrl+1–4 switch screens (`?` lists them all). The main chart
 zooms with the wheel (at the cursor) or `+`/`-`, drag selects a span, shift- or
 middle-drag pans, and a double-click or Ctrl+0 resets; a window older than this session
 reads the recording's rollups. A process row's right-click menu (or **Actions…**, or `K`)
-ends a process after a confirm — SIGTERM or SIGKILL, Linux only, refused for a
-simulated, exited, recycled or foreign process. On a 4K monitor the OS leaves unscaled,
+ends a process after a confirm — SIGTERM or SIGKILL on Linux and macOS,
+TerminateProcess on Windows (it has no polite signal, and the confirm says so) — refused
+for a simulated, exited, recycled or foreign process. The confirm states exactly which
+guards that row gets: the start-time check only when the row knew its start time.
+Below the chart, a details row carries the vendor readings (clocks, PCIe traffic, BAR1,
+GTT, ECC, media engines, RC6 …) for the selected GPU — each "—" says why on hover — and in
+replay the peaks the recording kept for that bucket (schema v5). On a 4K monitor the OS leaves unscaled,
 the interface scales itself (Settings → Automatic scaling, combined with Interface scale).
 While the GPUs are quiet the dashboard redraws every few seconds instead of every frame,
 and says so under the chart; nothing is dropped.

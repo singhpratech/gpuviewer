@@ -108,6 +108,9 @@ pub struct Dash {
     pub sel: usize,
     pub why: Option<Why>,
     pub readings: Vec<Reading>,
+    /// The vendor readings (BAR1, GTT, ECC, clocks, …; replay: what the recording kept),
+    /// drawn as a details row UNDER the chart so they never push it down.
+    pub details: Vec<Reading>,
     pub tracks: Vec<Track>,
     pub t0: u64,
     pub t1: u64,
@@ -129,6 +132,7 @@ impl Dash {
             sel: 0,
             why: None,
             readings: Vec::new(),
+            details: Vec::new(),
             tracks: Vec::new(),
             t0: 0,
             t1: 1,
@@ -146,17 +150,117 @@ impl Dash {
     }
 }
 
-/// Why a live reading is "—": the source's structural reason from
-/// `gpuviewer_core::absence` (shared with `doctor` and the TUI info panel), naming the
-/// metric (`key` is the absence table's name for it).
-fn na_why(backend: Option<&str>, metric: &str, key: &str, caveat: Option<&str>) -> String {
-    let reason = gpuviewer_core::absence::why_absent(backend.unwrap_or(""), key);
+/// Why a live reading is "—", from `gpuviewer_core::absence` (shared with `doctor` and
+/// the TUI info panel), naming the metric (`key` is the absence table's name for it):
+/// the cause the backend OBSERVED this tick when the sample carries one (an Intel GT
+/// asleep in RC6, a needed privilege, an opt-in left off), else the source's structural
+/// reason — never a cause the source could not know.
+pub(crate) fn na_why(
+    backend: Option<&str>,
+    metric: &str,
+    key: &str,
+    caveat: Option<&str>,
+    sample: Option<&DynamicSample>,
+) -> String {
+    let backend = backend.unwrap_or("");
+    let reason = match sample {
+        Some(s) => gpuviewer_core::absence::why_absent_in(backend, key, s),
+        None => gpuviewer_core::absence::why_absent(backend, key),
+    };
     let mut s = format!("No {metric} reading: {reason}.");
     if let Some(c) = caveat {
         s.push(' ');
         s.push_str(c);
     }
     s
+}
+
+/// The vendor readings for a live device, from the same rows the TUI's info panel draws
+/// (`gpuviewer_core::readings`): the common ones always (a "—" says why, with the cause
+/// observed this tick), the rare-hardware ones (MIG, NVLink, page retirement, row
+/// remapping) only once the board reports them.
+fn vendor_readings(
+    d: &Device,
+    s: &DynamicSample,
+    has: bool,
+    units: Units,
+    pal: Pal,
+) -> Vec<Reading> {
+    let caveat = d.info.source_caveat.as_deref();
+    let backend = d.info.backend.as_deref();
+    let bytes = |b| units.bytes(b);
+    let mut out = Vec::new();
+    let scope = gpuviewer_core::readings::scope_backend(backend.unwrap_or(""), d.info.vendor());
+    for r in gpuviewer_core::readings::vendor_rows(scope, s, &bytes) {
+        let value = r.value.filter(|_| has);
+        if r.rare && value.is_none() {
+            continue;
+        }
+        out.push(Reading {
+            metric: None,
+            label: r.label,
+            value,
+            sub: if d.is_lost() {
+                format!("LOST · frozen · {}", r.note)
+            } else {
+                r.note.into()
+            },
+            color: pal.muted,
+            why: na_why(backend, r.label, r.key, caveat, Some(s)),
+            area: false,
+            hot: false,
+        });
+    }
+    out
+}
+
+/// The replay chips for what schema v5 keeps per bucket (the ECC counters, retired pages,
+/// remapped rows, BAR1/GTT peaks) — only the ones the bucket actually holds: a pre-v5
+/// recording or a source without them adds no chip (never a zero for "not recorded").
+fn recorded_readings(row: Option<&SampleRollup>, units: Units, pal: Pal) -> Vec<Reading> {
+    let Some(x) = row.map(|r| r.extra) else {
+        return Vec::new();
+    };
+    let chip = |label: &'static str, value: String, sub: &str| Reading {
+        metric: None,
+        label,
+        value: Some(value),
+        sub: sub.into(),
+        color: pal.muted,
+        why: String::new(),
+        area: false,
+        hot: false,
+    };
+    let mut out = Vec::new();
+    if x.ecc_uncorr_max.is_some() || x.ecc_corr_max.is_some() {
+        let n = |v: Option<u64>| v.map_or_else(|| NA.to_string(), |n| n.to_string());
+        out.push(chip(
+            "ECC",
+            format!(
+                "uncorr {} · corr {}",
+                n(x.ecc_uncorr_max),
+                n(x.ecc_corr_max)
+            ),
+            "since driver load · 10s max",
+        ));
+    }
+    if let Some(n) = x.retired_pages_max {
+        out.push(chip("Retired pages", n.to_string(), "10s max"));
+    }
+    if let Some(n) = x.remapped_rows_max {
+        out.push(chip("Remapped rows", n.to_string(), "10s max"));
+    }
+    if let Some(b) = x.bar1_used_max {
+        out.push(chip(
+            "BAR1",
+            units.bytes(b),
+            "peak in the bucket · not VRAM",
+        ));
+    }
+    if let Some(b) = x.gtt_used_max {
+        out.push(chip("GTT", units.bytes(b), "peak in the bucket · not VRAM"));
+    }
+    out
 }
 
 /// A temperature number without its unit ("91"), in the user's unit.
@@ -428,6 +532,7 @@ pub fn live(app: &App) -> Dash {
     let s = d.latest().cloned().unwrap_or_default();
     let has = d.latest().is_some();
     let readings = live_readings(d, &s, has, units, pal);
+    let details = vendor_readings(d, &s, has, units, pal);
 
     // ---- window: live samples, with the recording filling anything older ----
     let (t0, t1) = app.live_window();
@@ -585,6 +690,7 @@ pub fn live(app: &App) -> Dash {
         sel,
         why: (has || d.is_lost()).then_some(w),
         readings,
+        details,
         tracks,
         t0,
         t1,
@@ -612,7 +718,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 None => "duty cycle".into(),
             },
             color: pal.util,
-            why: na_why(backend, "utilization", "util", caveat),
+            why: na_why(backend, "utilization", "util", caveat, Some(s)),
             area: false,
             hot: false,
         },
@@ -641,7 +747,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 }
             },
             color: pal.vram,
-            why: na_why(backend, "memory use", "vram used", caveat),
+            why: na_why(backend, "memory use", "vram used", caveat, Some(s)),
             area: true,
             hot: false,
         },
@@ -655,7 +761,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 _ => "limit not reported".into(),
             },
             color: pal.amber,
-            why: na_why(backend, "board power", "power", caveat),
+            why: na_why(backend, "board power", "power", caveat, Some(s)),
             area: false,
             hot: false,
         },
@@ -679,7 +785,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 v.join(" · ")
             },
             color: pal.red_text,
-            why: na_why(backend, "temperature", "temp", caveat),
+            why: na_why(backend, "temperature", "temp", caveat, Some(s)),
             area: false,
             hot: matches!((s.temp_c, d.info.temp_slowdown_c), (Some(c), Some(sd)) if c >= sd - 5.0),
         },
@@ -698,7 +804,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 v.join(" · ")
             },
             color: pal.purple,
-            why: na_why(backend, "the shader clock", "sm clock", caveat),
+            why: na_why(backend, "the shader clock", "sm clock", caveat, Some(s)),
             area: false,
             hot: false,
         },
@@ -717,7 +823,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 _ => String::new(),
             },
             color: pal.cyan,
-            why: na_why(backend, "fan", "fan", None),
+            why: na_why(backend, "fan", "fan", None, Some(s)),
             area: false,
             hot: false,
         },
@@ -736,9 +842,7 @@ fn live_readings(d: &Device, s: &DynamicSample, has: bool, units: Units, pal: Pa
                 _ => "max not reported · width not judged".into(),
             },
             color: pal.muted,
-            why: "Only NVML reports the slot link; AMD/Intel sysfs link files describe the card's \
-                  internal switch, so they are not shown."
-                .into(),
+            why: na_why(backend, "the PCIe link", "pcie gen", caveat, Some(s)),
             area: false,
             hot: false,
         },
@@ -817,7 +921,7 @@ pub fn replay(app: &App) -> Dash {
     // this source" rather than a guessed driver.
     let why_of = |m: &str, key: &str| {
         if row.is_some() {
-            na_why(None, m, key, None)
+            na_why(None, m, key, None, None)
         } else {
             not_rec.into()
         }
@@ -928,6 +1032,7 @@ pub fn replay(app: &App) -> Dash {
             hot: false,
         },
     ];
+    let details = recorded_readings(row.as_ref(), units, pal);
     let why = Some(replay_why(row.as_ref(), at));
     let (t0, t1) = r.window;
     let opt = |v: Option<String>| v.unwrap_or_else(|| NA.into());
@@ -970,6 +1075,7 @@ pub fn replay(app: &App) -> Dash {
         sel,
         why,
         readings,
+        details,
         tracks,
         t0,
         t1,
@@ -1087,6 +1193,16 @@ pub fn hero_chart_height(body_h: f32) -> f32 {
     (window_h * HERO_SHARE - 130.0).clamp(160.0, 1400.0)
 }
 
+/// About how tall the details row will draw at `body_w`: one 34 px line per ~170 px
+/// chips' worth of width (they wrap). 0 without details.
+pub fn details_height(n: usize, body_w: f32) -> f32 {
+    if n == 0 {
+        return 0.0;
+    }
+    let per_line = ((body_w - RAIL_W - 64.0) / 170.0).floor().max(1.0);
+    (n as f32 / per_line).ceil() * 34.0
+}
+
 /// The compact layout's chart height: what is left of the body under the device line
 /// (and the padding), never below 72 px.
 pub fn compact_chart_height(body_h: f32) -> f32 {
@@ -1118,7 +1234,11 @@ fn body<'a>(app: &'a App, d: &Dash, size: Size) -> El<'a> {
         main = main.push(if compact {
             hero_compact(app, d, compact_chart_height(size.height))
         } else {
-            hero(app, d, hero_chart_height(size.height), size.width < 1280.0)
+            // The details row lives inside the hero's share: the chart gives up its
+            // height, so the drawer below never moves for it.
+            let h = (hero_chart_height(size.height) - details_height(d.details.len(), size.width))
+                .max(160.0);
+            hero(app, d, h, size.width < 1280.0)
         });
     } else if d.replay_at.is_none() {
         main = main.push(waiting(app));
@@ -1226,6 +1346,7 @@ fn hero_compact<'a>(app: &'a App, d: &Dash, chart_h: f32) -> El<'a> {
             .push(why)
             .push(range_row(app, d))
             .push(row(chips).spacing(6).wrap().vertical_spacing(6))
+            .push(details_row(app, d))
             .spacing(8),
     )
     .padding(8)
@@ -1547,6 +1668,9 @@ fn hero<'a>(app: &'a App, d: &Dash, chart_h: f32, compact: bool) -> El<'a> {
         .spacing(12),
     );
     col = col.push(sparks(app, d));
+    if let Some(row) = details_row(app, d) {
+        col = col.push(row);
+    }
     container(col)
         .padding([14, 16])
         .width(Length::Fill)
@@ -1559,6 +1683,31 @@ fn swatch<'a>(c: Color, area: bool, on: bool) -> El<'a> {
     container(Space::new().width(12).height(if area { 10 } else { 3 }))
         .style(Pal::bar_fill(c))
         .into()
+}
+
+/// The details row under the chart: the vendor readings as small read-only chips, each
+/// "—" with its reason on hover. `None` when the source has none.
+fn details_row<'a>(app: &'a App, d: &Dash) -> Option<El<'a>> {
+    if d.details.is_empty() {
+        return None;
+    }
+    let pal = app.pal();
+    // One tooltip per chip: the reason for a "—", else what the number is.
+    let chips = d.details.iter().map(|r| {
+        let (value, hover) = match &r.value {
+            Some(v) => (mono_b(v.clone(), 12.0, pal.text), r.sub.clone()),
+            None => (mono_b(NA, 12.0, pal.muted), r.why.clone()),
+        };
+        let body = row![t(r.label, 11.0, pal.muted), value]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        tip(
+            container(body).padding([4, 8]).style(pal.sunken()),
+            hover,
+            pal,
+        )
+    });
+    Some(row(chips).spacing(6).wrap().vertical_spacing(6).into())
 }
 
 /// Legend-as-readings: each chip shows its series' value now and its context; clicking
@@ -1819,5 +1968,53 @@ mod tests {
         assert_eq!(c.dot(pal), pal.muted);
         c.badge = Some(("THERMAL THROTTLE".into(), Level::Critical));
         assert_eq!(c.dot(pal), pal.red);
+    }
+
+    /// A "—" tooltip names the cause the backend OBSERVED this tick (shipped over NDJSON
+    /// in the sample's `absence` map) — an Intel GT asleep in RC6 is not "no clock file
+    /// on this kernel" — and falls back to the structural reason without one.
+    #[test]
+    fn dash_tooltips_use_the_observed_cause() {
+        let mut s = DynamicSample::default();
+        s.note_absent("sm_clock_mhz", gpuviewer_core::absence::cause::GT_ASLEEP);
+        let observed = na_why(
+            Some("intel"),
+            "the shader clock",
+            "sm clock",
+            None,
+            Some(&s),
+        );
+        assert!(observed.contains("RC6"), "{observed}");
+        let structural = na_why(
+            Some("intel"),
+            "the shader clock",
+            "sm clock",
+            None,
+            Some(&DynamicSample::default()),
+        );
+        assert!(
+            structural.contains("actual-frequency file") && !structural.contains("RC6"),
+            "{structural}"
+        );
+    }
+
+    /// The vendor readings reach the dashboard: the mock NVIDIA device's BAR1 and clocks
+    /// (from the same rows as the TUI info panel), each a read-only details chip; a
+    /// rare-hardware reading it does not report (MIG, NVLink) adds no "—" chip.
+    #[test]
+    fn vendor_readings_are_legend_chips() {
+        let app = crate::snapshots::app_on(Screen::Live, false);
+        let d = live(&app);
+        let chip = |l: &str| d.details.iter().find(|r| r.label == l);
+        let bar1 = chip("BAR1").expect("the BAR1 chip");
+        assert!(bar1.metric.is_none() && bar1.value.is_some(), "{bar1:?}");
+        assert!(bar1.sub.contains("not VRAM"));
+        assert!(chip("clocks").and_then(|r| r.value.clone()).is_some());
+        assert!(chip("MIG").is_none() && chip("NVLink").is_none());
+        // The legend keeps the core seven (the cards index into them); the vendor
+        // readings sit in the details row under the chart, never pushing it down.
+        assert_eq!(d.readings.len(), 7);
+        assert_eq!(d.readings[0].label, "Util");
+        assert_eq!(d.readings[5].label, "Fan");
     }
 }

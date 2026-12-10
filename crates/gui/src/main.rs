@@ -33,6 +33,8 @@ mod why;
 mod wire;
 
 #[cfg(test)]
+mod glyphs;
+#[cfg(test)]
 mod goldens;
 #[cfg(test)]
 mod snapshots;

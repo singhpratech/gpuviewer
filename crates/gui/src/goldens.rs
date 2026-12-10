@@ -87,12 +87,14 @@ fn gui_goldens_child() {
         }
         checked += 1;
         if !snap.matches_hash(&stem).unwrap() {
-            let out = std::env::temp_dir().join(format!("gpuviewer-gui-golden-{name}.png"));
-            let _ = std::fs::remove_file(&out);
-            let _ = snap.matches_image(&out);
+            let (stem, png) = render_paths(&std::env::temp_dir(), name);
+            // iced_test only WRITES a missing image (an existing one is compared): remove
+            // the file it really writes, or the PNG left to look at is a stale render.
+            let _ = std::fs::remove_file(&png);
+            let _ = snap.matches_image(&stem);
             failures.push(format!(
-                "{name}: pixels changed (render written next to {})",
-                out.display()
+                "{name}: pixels changed (render written to {})",
+                png.display()
             ));
         }
     }
@@ -102,6 +104,25 @@ fn gui_goldens_child() {
         failures.join("\n")
     );
     eprintln!("GUI goldens: {checked} screen(s) compared on {arch}");
+}
+
+/// `(stem handed to iced_test, the PNG it actually writes)` for a mismatching screen:
+/// iced_test appends `-<renderer>` to the stem.
+fn render_paths(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    (
+        dir.join(format!("gpuviewer-gui-golden-{name}.png")),
+        dir.join(format!("gpuviewer-gui-golden-{name}-tiny-skia.png")),
+    )
+}
+
+/// The mismatch render is removed at the path iced_test writes (the stem plus
+/// `-tiny-skia`), so a second mismatch never leaves the FIRST render behind to inspect.
+#[test]
+fn a_mismatch_render_path_is_the_one_iced_test_writes() {
+    let (stem, png) = render_paths(Path::new("/x"), "dashboard");
+    let stem = stem.to_string_lossy().into_owned();
+    let written = format!("{}-tiny-skia.png", stem.trim_end_matches(".png"));
+    assert_eq!(png.to_string_lossy(), written);
 }
 
 #[test]
@@ -135,6 +156,12 @@ fn gui_goldens_match() {
         cmd.env("FONTCONFIG_FILE", &conf);
     }
     let out = cmd.output().expect("spawn the golden child");
+    // The empty-fonts scratch dir is per run: remove it (it used to pile up in /tmp).
+    if cfg!(target_os = "linux") {
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("gpuviewer-gui-goldens-{}", std::process::id())),
+        );
+    }
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),

@@ -1357,7 +1357,7 @@ fn garbage_sysfs_values_read_as_unavailable_never_as_numbers() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-// ---- 0.3.1 metrics: GTT, combined VCN media, RAS ECC, slot link ----------------------
+// ---- 0.3.0 metrics: GTT, combined VCN media, RAS ECC, slot link ----------------------
 
 use gpuviewer_core::absence::{cause, why_absent_in};
 use gpuviewer_core::amd::{decode_gpu_metrics_media, parse_ras_err_count, pcie_gen_of, slot_link};

@@ -266,7 +266,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Current PCIe link generation. Drops at idle by design (link power management). Reported by NVML, and (0.3.1) for AMD discrete boards from the slot-side bridge above the card's internal switch; null elsewhere (Intel, AMD APUs, unwalkable topologies)."
+          "description": "Current PCIe link generation. Drops at idle by design (link power management). Reported by NVML, and (0.3.0) for AMD discrete boards from the slot-side bridge above the card's internal switch; null elsewhere (Intel, AMD APUs, unwalkable topologies)."
         },
         "pcie_width": {
           "type": [
@@ -282,7 +282,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Uncorrectable ECC memory errors since the driver loaded (NVML volatile counter; AMD RAS umc block 'ue' since 0.3.1). null on parts without ECC or with it disabled \u2014 never 0 for 'no ECC'."
+          "description": "Uncorrectable ECC memory errors since the driver loaded (NVML volatile counter; AMD RAS umc block 'ue' since 0.3.0). null on parts without ECC or with it disabled \u2014 never 0 for 'no ECC'."
         },
         "mem_bw_util_pct": {
           "type": [
@@ -358,7 +358,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Corrected (single-bit) ECC memory errors since the driver loaded \u2014 NVML volatile counter, or the AMD RAS umc block's 'ce'. null where ECC is absent/disabled \u2014 never 0 for 'no ECC'. Additive (0.3.1)."
+          "description": "Corrected (single-bit) ECC memory errors since the driver loaded \u2014 NVML volatile counter, or the AMD RAS umc block's 'ce'. null where ECC is absent/disabled \u2014 never 0 for 'no ECC'. Additive (0.3.0)."
         },
         "retired_pages": {
           "type": [
@@ -366,14 +366,14 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Pages retired so far, single-bit plus double-bit causes (NVML, pre-Ampere datacenter boards). null where the board has no page retirement. Additive (0.3.1)."
+          "description": "Pages retired so far, single-bit plus double-bit causes (NVML, pre-Ampere datacenter boards). null where the board has no page retirement. Additive (0.3.0)."
         },
         "retired_pages_pending": {
           "type": [
             "boolean",
             "null"
           ],
-          "description": "true when a page retirement waits for the next driver reload. null where unexposed. Additive (0.3.1)."
+          "description": "true when a page retirement waits for the next driver reload. null where unexposed. Additive (0.3.0)."
         },
         "remapped_rows": {
           "oneOf": [
@@ -384,7 +384,7 @@
               "type": "null"
             }
           ],
-          "description": "NVML row-remapping state (Ampere+ datacenter boards). null where unsupported. Additive (0.3.1)."
+          "description": "NVML row-remapping state (Ampere+ datacenter boards). null where unsupported. Additive (0.3.0)."
         },
         "bar1_used_bytes": {
           "type": [
@@ -392,7 +392,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "BAR1 (CPU-visible VRAM aperture) in use, bytes (NVML). Not VRAM usage. Additive (0.3.1)."
+          "description": "BAR1 (CPU-visible VRAM aperture) in use, bytes (NVML). Not VRAM usage. Additive (0.3.0)."
         },
         "bar1_total_bytes": {
           "type": [
@@ -400,7 +400,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "BAR1 aperture size, bytes (256 MiB without Resizable BAR). Additive (0.3.1)."
+          "description": "BAR1 aperture size, bytes (256 MiB without Resizable BAR). Additive (0.3.0)."
         },
         "gtt_used_bytes": {
           "type": [
@@ -408,7 +408,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "AMD GTT (system memory mapped for the GPU) in use, bytes. Never added to mem_used_bytes. Additive (0.3.1)."
+          "description": "AMD GTT (system memory mapped for the GPU) in use, bytes. Never added to mem_used_bytes. Additive (0.3.0)."
         },
         "gtt_total_bytes": {
           "type": [
@@ -416,7 +416,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "AMD GTT size, bytes. Additive (0.3.1)."
+          "description": "AMD GTT size, bytes. Additive (0.3.0)."
         },
         "graphics_clock_mhz": {
           "type": [
@@ -424,7 +424,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Graphics-domain clock, MHz (NVML GRAPHICS), read from its own domain \u2014 never sm_clock_mhz relabeled. Additive (0.3.1)."
+          "description": "Graphics-domain clock, MHz (NVML GRAPHICS), read from its own domain \u2014 never sm_clock_mhz relabeled. Additive (0.3.0)."
         },
         "video_clock_mhz": {
           "type": [
@@ -432,7 +432,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Video (encode/decode) clock, MHz (NVML VIDEO). Additive (0.3.1)."
+          "description": "Video (encode/decode) clock, MHz (NVML VIDEO). Additive (0.3.0)."
         },
         "pcie_tx_kb_s": {
           "type": [
@@ -440,7 +440,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "PCIe transmit throughput, KB/s (NVML; a 20 ms device-side sample). OPT-IN: null unless gpuviewer runs with --pcie-throughput / pcie_throughput = true, because each read blocks ~20 ms. Additive (0.3.1)."
+          "description": "PCIe transmit throughput, KB/s (NVML; a 20 ms device-side sample). OPT-IN: null unless gpuviewer runs with --pcie-throughput / pcie_throughput = true, because each read blocks ~20 ms. Additive (0.3.0)."
         },
         "pcie_rx_kb_s": {
           "type": [
@@ -448,7 +448,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "PCIe receive throughput, KB/s. Same opt-in as pcie_tx_kb_s. Additive (0.3.1)."
+          "description": "PCIe receive throughput, KB/s. Same opt-in as pcie_tx_kb_s. Additive (0.3.0)."
         },
         "media_pct": {
           "type": [
@@ -456,7 +456,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Combined video (VCN/multimedia) engine busy percent where the source cannot split encode from decode (AMD gpu_metrics average_mm_activity / busiest vcn_activity instance). encoder_pct/decoder_pct stay null beside it. Additive (0.3.1)."
+          "description": "Combined video (VCN/multimedia) engine busy percent where the source cannot split encode from decode (AMD gpu_metrics average_mm_activity / busiest vcn_activity instance). encoder_pct/decoder_pct stay null beside it. Additive (0.3.0)."
         },
         "rc6_pct": {
           "type": [
@@ -465,7 +465,7 @@
           ],
           "minimum": 0,
           "maximum": 100,
-          "description": "Percent of the last interval the Intel GT spent in RC6 (power-gated sleep): i915 per-GT rc6_residency_ms, xe gtidle idle_residency_ms. null on the first sample and on other vendors. Additive (0.3.1)."
+          "description": "Percent of the last interval the Intel GT spent in RC6 (power-gated sleep): i915 per-GT rc6_residency_ms, xe gtidle idle_residency_ms. null on the first sample and on other vendors. Additive (0.3.0)."
         },
         "mig": {
           "oneOf": [
@@ -476,7 +476,7 @@
               "type": "null"
             }
           ],
-          "description": "NVIDIA MIG mode, device-level only. null where MIG is unsupported (every GeForce board). Additive (0.3.1)."
+          "description": "NVIDIA MIG mode, device-level only. null where MIG is unsupported (every GeForce board). Additive (0.3.0)."
         },
         "nvlink": {
           "oneOf": [
@@ -490,14 +490,14 @@
               "type": "null"
             }
           ],
-          "description": "Per-link NVLink up/down. null on boards without NVLink \u2014 never [] for 'none'. Additive (0.3.1)."
+          "description": "Per-link NVLink up/down. null on boards without NVLink \u2014 never [] for 'none'. Additive (0.3.0)."
         },
         "absence": {
           "type": [
             "object",
             "null"
           ],
-          "description": "Observed cause for metrics that are null THIS sample: sample field name -> cause code (open set, e.g. 'gt_asleep', 'needs_privilege', 'no_clients', 'kernel_too_old', 'opt_in', 'driver_too_old'). Present only where the backend saw WHY; a field missing here falls back to the structural per-source reason. Additive (0.3.1)."
+          "description": "Observed cause for metrics that are null THIS sample: sample field name -> cause code (open set, e.g. 'gt_asleep', 'needs_privilege', 'no_clients', 'kernel_too_old', 'opt_in', 'driver_too_old'). Present only where the backend saw WHY; a field missing here falls back to the structural per-source reason. Additive (0.3.0)."
         }
       }
     },
@@ -981,6 +981,70 @@
             60,
             null
           ]
+        },
+        "ecc_uncorrected_first": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Earliest recorded volatile uncorrected ECC count in the window (cumulative driver counter). null when never recorded. Additive (schema v5 recordings)."
+        },
+        "ecc_uncorrected_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest recorded volatile uncorrected ECC count in the window. null when never recorded. Additive."
+        },
+        "ecc_corrected_first": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Earliest recorded corrected ECC count in the window. null when never recorded. Additive."
+        },
+        "ecc_corrected_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest recorded corrected ECC count in the window. null when never recorded. Additive."
+        },
+        "retired_pages_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest retired-page count recorded in the window. null when never recorded. Additive."
+        },
+        "remapped_rows_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest remapped-row count (correctable + uncorrectable) recorded in the window. null when never recorded. Additive."
+        },
+        "bar1_used_max_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Peak BAR1 aperture use recorded in the window, bytes. null when never recorded. Additive."
+        },
+        "gtt_used_max_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Peak GTT use recorded in the window, bytes. null when never recorded. Additive."
         }
       }
     },

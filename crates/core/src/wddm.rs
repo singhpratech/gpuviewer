@@ -1352,7 +1352,9 @@ mod backend_impl {
                         container: None,
                         cmdline: None,
                         user: None,
-                        start_ms: None,
+                        // From the process handle — the unit proc_signal's recycled-pid
+                        // guard compares against.
+                        start_ms: crate::proc_signal::start_ms(pid),
                         ppid: None,
                         host_mem_bytes: None,
                         enc_pct: None,

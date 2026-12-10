@@ -25,6 +25,9 @@ pub(crate) const MAX_TS_MS: u64 = 253_402_300_799_999;
 /// Largest memory figure accepted: 1 PiB. No single GPU or host comes within orders of
 /// magnitude; a wrapped or hostile value does.
 pub(crate) const MAX_MEM_BYTES: u64 = 1 << 50;
+/// Largest error/page/row counter accepted: the counters are u32/u64 in the drivers, but
+/// no real board reports anywhere near 2^40 events; a wrapped or hostile value does.
+pub(crate) const MAX_COUNTER: u64 = 1 << 40;
 /// Largest power figure accepted, milliwatts: 100 kW.
 pub(crate) const MAX_POWER_MW: u64 = 100_000_000;
 /// Largest clock accepted, MHz.

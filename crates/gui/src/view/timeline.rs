@@ -48,8 +48,8 @@ pub fn view(app: &App) -> El<'_> {
             pal.muted
         ),
         Space::new().width(Length::Fill),
-        nav("◀ earlier", Message::TlPan(-1)),
-        nav("later ▶", Message::TlPan(1)),
+        nav("← earlier", Message::TlPan(-1)),
+        nav("later →", Message::TlPan(1)),
         nav("now", Message::TlNow),
         container(zooms).padding(2).style(pal.sunken()),
     ]

@@ -84,7 +84,7 @@ fn remapped_rows_and_retired_pages_need_a_readable_ecc_counter() {
     );
     assert_eq!((s.retired_pages, s.retired_pages_pending), (None, None));
     assert!(why_absent_in("nvidia", "remapped rows", &s).contains("needs ECC"));
-    // The ECC-equipped stub still reports them (see the 0.3.1 mapping test).
+    // The ECC-equipped stub still reports them (see the 0.3.0 mapping test).
     let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
     let dev = b.devices().remove(0);
     assert!(b.refresh_dynamic(&dev).unwrap().remapped_rows.is_some());
@@ -188,7 +188,7 @@ fn backend_maps_new_metrics_through_a_partial_nvml() {
     assert_eq!(s.throttle, None, "unobservable, never asserted quiet");
 }
 
-/// The 0.3.1 NVML readings and their observed absence causes against the stub: the raw
+/// The 0.3.0 NVML readings and their observed absence causes against the stub: the raw
 /// (unwrapped) remapped-rows call, BAR1, per-domain clocks, MIG NOT_SUPPORTED, missing
 /// NVLink and PCIe-throughput symbols, and the opt-in switch.
 #[test]

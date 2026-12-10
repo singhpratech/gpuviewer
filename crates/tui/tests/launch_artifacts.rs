@@ -1310,6 +1310,7 @@ fn sample_rollup(dev: &DeviceId, bucket_ms: u64) -> gpuviewer_history::SampleRol
         // n=10 frames, all of which could read the bitmask: an observed all-clear, which
         // must survive export/view as distinct from "never observable".
         throttle_observed_n: 10,
+        extra: Default::default(),
         throttle_thermal_n: 0,
         throttle_power_n: 0,
         throttle_hw_n: 0,

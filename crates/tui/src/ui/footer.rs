@@ -140,15 +140,32 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
         f.render_widget(line, area);
         return;
     }
-    let text = format!("{text}{}", context_hint(app));
+    let text = with_hints(&text, context_hint(app), usize::from(area.width));
     let line = Line::from(text)
         .style(Style::default().fg(Color::DarkGray))
         .alignment(Alignment::Left);
     f.render_widget(line, area);
 }
 
+/// `text` plus as many WHOLE `" · "`-separated hint segments as fit in `width` columns:
+/// a hint is either shown entire or not at all ("Tab → st" read as a broken key).
+fn with_hints(text: &str, hints: &str, width: usize) -> String {
+    let mut out = text.to_string();
+    let mut used = out.chars().count();
+    for seg in hints.split(" · ").filter(|s| !s.is_empty()) {
+        let add = format!(" · {}", seg.trim());
+        let n = add.chars().count();
+        if used + n > width {
+            break;
+        }
+        used += n;
+        out.push_str(&add);
+    }
+    out
+}
+
 /// What the keys do for the thing that is selected right now — appended last, so a
-/// narrow terminal cuts these before any state label.
+/// narrow terminal cuts these before any state label (whole segments only).
 pub(super) fn context_hint(app: &App) -> &'static str {
     if app.mode == Mode::Timeline {
         return "";
@@ -163,5 +180,23 @@ pub(super) fn context_hint(app: &App) -> &'static str {
             " · ↑↓ move · Enter detail · S/R sort · / filter · K end · Tab → story"
         }
         Focus::Procs => " · ↑↓ select a process · Tab → story",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_hints;
+
+    /// A hint that does not fit is dropped whole — never cut mid-word ("Tab → st").
+    #[test]
+    fn hints_are_whole_or_absent() {
+        let hints = " · ↑↓ move · Enter detail · K end · Tab → story";
+        assert_eq!(
+            with_hints("STATE", hints, 200),
+            "STATE · ↑↓ move · Enter detail · K end · Tab → story"
+        );
+        let cut = with_hints("STATE", hints, 32);
+        assert_eq!(cut, "STATE · ↑↓ move · Enter detail");
+        assert_eq!(with_hints("STATE", hints, 5), "STATE");
     }
 }
