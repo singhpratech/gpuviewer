@@ -4,6 +4,13 @@
 use super::*;
 
 impl App {
+    /// "Now" for rendering: the pinned clock in golden snapshots, else the wall clock.
+    /// Every live-relative window, age and staleness label reads this, so a golden of
+    /// the live screens is the same bytes at any time of day.
+    pub(crate) fn now(&self) -> u64 {
+        self.fixed_now.unwrap_or_else(now_ms)
+    }
+
     /// Enter replay at `cursor` (an event's ts), or at the newest recorded bucket when
     /// `None` ('r'). Public because `gpuviewer demo` opens the session already scrolled
     /// back to the last throttle onset — the user's first sight is the answer to "why did
