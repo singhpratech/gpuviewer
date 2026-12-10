@@ -611,7 +611,8 @@
         <h3>Live</h3>
         <p class="q">“What is it doing right now?”</p>
         <p class="d">The ordinary monitor view — and it is recording the other two while you
-        watch. Idle cadence backs off automatically so polling does not keep the GPU awake.</p>
+        watch. After a minute idle, GPUs are read 5× less often (every 5 s at the default
+        interval) to cut the wakeups polling causes.</p>
       </div>
     </div>
 

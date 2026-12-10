@@ -153,8 +153,8 @@ pub(super) fn help_text() -> String {
       --mock          use ONLY the simulated GPUs (deterministic; also the fallback when no\n                  \
                       GPU is found). Records to a SEPARATE history-mock.db, never real history\n  \
       --interval <ms> sampling interval, default 1000, minimum 100\n  \
-      --no-backoff    disable the adaptive low-power cadence (idle GPUs are normally polled\n                  \
-                      slower so polling does not keep them awake)\n  \
+      --no-backoff    disable the adaptive idle cadence (after a minute idle, GPUs are\n                  \
+                      normally read 5x less often, at most 10 s apart, to cut wakeups)\n  \
       --pcie-throughput  sample NVIDIA PCIe TX/RX throughput (off by default: NVML blocks\n                  \
                       ~20 ms per direction per GPU per tick to measure it)\n  \
       --no-persist    do not record history (replay still reads what is already recorded)\n  \

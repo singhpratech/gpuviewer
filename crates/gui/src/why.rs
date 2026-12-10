@@ -332,10 +332,10 @@ pub fn assess_live<'e>(
             kind: WhyKind::IdleBackoff,
             level: Level::Info,
             basis: Basis::Fact,
-            headline: format!("Idle — sampling every {} to save power", fmt::dur(c)),
+            headline: format!("Idle — sampling every {} to cut wakeups", fmt::dur(c)),
             short: format!("Idle · sampling every {}", fmt::dur(c)),
             detail: "Every GPU has been idle for a minute, so the collector stretched its \
-                     cadence (polling keeps GPUs awake). Any activity snaps it back."
+                     cadence to read them less often. Any activity snaps it back."
                 .into(),
             chip: "FACT · observed cadence".into(),
             onset_ms: None,
