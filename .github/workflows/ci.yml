@@ -217,9 +217,11 @@ jobs:
           # grading cycle 2: the real i915 capture (intel-i915-rpl-p-captured-kernel7.0).
           # Cycle-2 merge (2026-12-10): amd 50 (+ redacted process names, crit/shutdown
           # thresholds), intel 63 (+ redacted process names, iGPU system-RAM memory).
-          check_floor amd_fixtures 50
-          check_floor intel_fixtures 63
-          check_floor nvml_stub_loader 5
+          # Cycle-3 (metrics honesty): amd 53 (+ energy accumulator, pci.ids name), intel 70
+          # (+ frequency table, requested clock, limiter names, energy cause, pci.ids), stub 7.
+          check_floor amd_fixtures 53
+          check_floor intel_fixtures 70
+          check_floor nvml_stub_loader 7
           check_floor registry_dedupe 7
 
   # The MSRV is a promise (rust-version = 1.95 in the workspace manifest, forced by

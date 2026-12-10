@@ -202,6 +202,14 @@ impl GpuBackend for AppleBackend {
             encoder_fps: None,
             encoder_latency_us: None,
             clocks_event: None,
+            throttle_detail: None,
+            mem_reserved_bytes: None,
+            temp_margin_c: None,
+            pcie_replay_count: None,
+            fbc_sessions: None,
+            fbc_fps: None,
+            fbc_latency_us: None,
+            requested_clock_mhz: None,
             absence: None,
         };
         // Name the tier that did not answer — never "the tier is off" while it is live.

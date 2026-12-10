@@ -957,6 +957,63 @@ impl SqliteStore {
         Ok(crate::decode::ts_from_i64(v))
     }
 
+    /// How much of `[from_ms, to_ms)` is actually recorded: the distinct 10s buckets any
+    /// device has there × 10 s, plus — for the stretch before the window's first 10s
+    /// bucket, whose 10s rows were pruned — the distinct 1m buckets × 60 s. The `bool`
+    /// is `true` when that minute-granular part counted anything: a minute holding one
+    /// frame counts whole, so the total is then an upper bound ("≤"), never exact. Gaps
+    /// between sessions count as nothing — the span `to − from` is what the caller
+    /// compares this against. A bucket straddling `from_ms` counts (its key is floored
+    /// to the tier); the total is capped at the span.
+    pub fn recorded_ms_between(&self, from_ms: u64, to_ms: u64) -> Result<(u64, bool), StoreError> {
+        if to_ms <= from_ms {
+            return Ok((0, false));
+        }
+        let floor = |ms: u64, w: u64| sql_ms(ms - ms % w);
+        let lo10 = floor(from_ms, Tier::TenSec.width_ms());
+        let lo1m = floor(from_ms, Tier::OneMin.width_ms());
+        let hi = sql_ms(to_ms);
+        let valid = "typeof(bucket_ms) = 'integer' AND bucket_ms >= ?1 AND bucket_ms < ?2";
+        let (n10, first10): (i64, Option<i64>) = self.conn.query_row(
+            &format!(
+                "SELECT COUNT(DISTINCT bucket_ms), MIN(bucket_ms) FROM samples_10s WHERE {valid}"
+            ),
+            rusqlite::params![lo10, hi],
+            |r| {
+                Ok((
+                    crate::decode::int(r, 0).unwrap_or(0),
+                    crate::decode::int(r, 1),
+                ))
+            },
+        )?;
+        // Minutes wholly before the first 10s bucket (or the whole window when there is
+        // none): only there is the 1m tier the sole record.
+        let minute_end = match first10 {
+            Some(f) => f - f.rem_euclid(60_000),
+            None => hi,
+        };
+        let n1m: i64 = if minute_end > lo1m {
+            self.conn.query_row(
+                &format!("SELECT COUNT(DISTINCT bucket_ms) FROM samples_1m WHERE {valid}"),
+                rusqlite::params![lo1m, minute_end],
+                |r| Ok(crate::decode::int(r, 0).unwrap_or(0)),
+            )?
+        } else {
+            0
+        };
+        let (n10, n1m) = (n10.max(0) as u64, n1m.max(0) as u64);
+        // A 10s bucket straddling `from_ms` counts only its part inside the window.
+        let straddle = match first10 {
+            Some(f) if f == lo10 && n1m == 0 => from_ms % Tier::TenSec.width_ms(),
+            _ => 0,
+        };
+        let total = n10
+            .saturating_mul(Tier::TenSec.width_ms())
+            .saturating_add(n1m.saturating_mul(Tier::OneMin.width_ms()))
+            .saturating_sub(straddle);
+        Ok((total.min(to_ms - from_ms), n1m > 0))
+    }
+
     /// Newest bucket across both sample tiers, or `None` if empty.
     pub fn latest_bucket_ms(&self) -> Result<Option<u64>, StoreError> {
         self.bucket_extreme("MAX")

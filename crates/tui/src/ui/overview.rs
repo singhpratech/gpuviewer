@@ -242,6 +242,7 @@ fn history_line(
     samples: &[&DynamicSample],
     now_ms: u64,
     width: u16,
+    shared_ram: bool,
 ) -> Vec<Span<'static>> {
     // indent 5 + "util " 5 + "   vram " 8 + "   last 5m" 10 = 28 cells of labels.
     let w = (usize::from(width).saturating_sub(28) / 2).clamp(4, 60);
@@ -267,6 +268,9 @@ fn history_line(
                 Style::default().fg(Color::Magenta),
             ));
         }
+        // An iGPU has no VRAM to chart: say so, rather than "no total reported" (which
+        // reads as a reading that failed).
+        None if shared_ram => v.push(dim(format!("{:<w$}", "— iGPU: shares system RAM"))),
         None => v.push(dim(format!("{:<w$}", "— no total reported"))),
     }
     v.push(dim("   last 5m"));
@@ -275,6 +279,17 @@ fn history_line(
 
 fn dim(s: impl Into<String>) -> Span<'static> {
     Span::styled(s.into(), Style::default().fg(Color::DarkGray))
+}
+
+/// The device's VRAM is absent because it is an integrated GPU sharing system RAM (the
+/// backend's observed cause) — not a reading that failed or a total never reported.
+fn shares_system_ram(info: &StaticInfo, s: Option<&DynamicSample>) -> bool {
+    info.mem_total_bytes.is_none()
+        && s.is_some_and(|s| {
+            s.mem_used_bytes.is_none()
+                && s.absence_cause("mem_used_bytes")
+                    == Some(gpuviewer_core::absence::cause::INTEGRATED)
+        })
 }
 
 /// The fields of one card's metric lines: (util+vram spans, rest spans).
@@ -294,16 +309,22 @@ fn card_metrics(
     let used = s.and_then(|s| s.mem_used_bytes);
     let total = info.mem_total_bytes.filter(|t| *t > 0);
     a.push(dim("   vram "));
-    // No reported total = no scale: the bar stays empty rather than inventing one.
-    a.extend(bar(
-        used.zip(total).map(|(u, t)| u as f64 / t as f64),
-        Color::Magenta,
-    ));
-    a.push(Span::raw(format!(
-        " {} / {}",
-        used.map(fmt_bytes).unwrap_or_else(|| "—".into()),
-        total.map(fmt_bytes).unwrap_or_else(|| "?".into())
-    )));
+    if shares_system_ram(info, s) {
+        // "— / ?" read as two failed readings; an iGPU simply has no VRAM of its own.
+        a.extend(bar(None, Color::Magenta));
+        a.push(dim(" iGPU: shares system RAM"));
+    } else {
+        // No reported total = no scale: the bar stays empty rather than inventing one.
+        a.extend(bar(
+            used.zip(total).map(|(u, t)| u as f64 / t as f64),
+            Color::Magenta,
+        ));
+        a.push(Span::raw(format!(
+            " {} / {}",
+            used.map(fmt_bytes).unwrap_or_else(|| "—".into()),
+            total.map(fmt_bytes).unwrap_or_else(|| "?".into())
+        )));
+    }
 
     let temp = s
         .and_then(|s| s.temp_c)
@@ -477,7 +498,14 @@ pub(super) fn render_overview(f: &mut Frame, app: &App, shared: &Shared) {
             .device(&info.id)
             .map(|h| h.iter().collect())
             .unwrap_or_default();
-        lines.push(Line::from(history_line(info, &ring, now, inner.width)));
+        let shared_ram = shares_system_ram(info, s);
+        lines.push(Line::from(history_line(
+            info,
+            &ring,
+            now,
+            inner.width,
+            shared_ram,
+        )));
     }
     if scrolling && end < n {
         // Pad to the bottom row so the marker sits on the frame's last inner line.
@@ -528,7 +556,7 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
     use ratatui::Terminal;
 
-    use super::{card_height, visible_cards, why_badge, BadgeKind};
+    use super::{card_height, card_metrics, history_line, visible_cards, why_badge, BadgeKind};
     use crate::app::{App, KeyOutcome, Mode};
     use crate::collector::{test_collector, Collector, Shared};
 
@@ -583,6 +611,42 @@ mod tests {
 
     fn text(b: Option<super::WhyBadge>) -> Option<String> {
         b.map(|b| b.text)
+    }
+
+    /// Cycle-3 regression: an iGPU's card read "vram — / ?" and its history "— no total
+    /// reported", as if two readings had failed. With the backend's observed cause
+    /// (integrated: shares system RAM) the card says that instead; a discrete card whose
+    /// total is merely unreported keeps the honest "?".
+    #[test]
+    fn igpu_card_says_it_shares_system_ram() {
+        let text = |v: Vec<ratatui::text::Span<'static>>| -> String {
+            v.iter().map(|s| s.content.as_ref()).collect()
+        };
+        let igpu = StaticInfo {
+            mem_total_bytes: None,
+            ..info(0)
+        };
+        let mut s = DynamicSample {
+            mem_used_bytes: None,
+            ..sample(5.0)
+        };
+        s.note_absent("mem_used_bytes", gpuviewer_core::absence::cause::INTEGRATED);
+        let (a, _) = card_metrics(&igpu, Some(&s), 0);
+        let a = text(a);
+        assert!(a.contains("iGPU: shares system RAM"), "{a}");
+        assert!(!a.contains('?'), "{a}");
+        let h = text(history_line(&igpu, &[&s], NOW, 100, true));
+        assert!(
+            h.contains("shares system RAM") && !h.contains("no total"),
+            "{h}"
+        );
+        // No such cause: the unreported total stays "?" — not explained away.
+        let plain = DynamicSample {
+            mem_used_bytes: None,
+            ..sample(5.0)
+        };
+        let (a, _) = card_metrics(&igpu, Some(&plain), 0);
+        assert!(text(a).contains("— / ?"));
     }
 
     /// A badge's "still holds now" premise flips exactly at the event engine's own

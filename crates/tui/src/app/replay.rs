@@ -134,6 +134,20 @@ impl App {
             })
             .collect();
         let events = store.events_between(from_ms, to_ms).unwrap_or_default();
+        let (mut covered, upper_bound) = store
+            .recorded_ms_between(recorded_from_ms, to_ms)
+            .unwrap_or((0, false));
+        // Live only: the bucket being folded right now is not written until it closes,
+        // so up to two 10s buckets behind "now" are recording, not a hole. A recording
+        // that stopped longer ago than that keeps its trailing gap.
+        if self.view_file.is_none() {
+            if let Some(end) = range.map(|(_, latest)| latest + Tier::TenSec.width_ms()) {
+                let tail = to_ms.saturating_sub(end.max(recorded_from_ms));
+                if tail <= 2 * Tier::TenSec.width_ms() {
+                    covered = (covered + tail).min(to_ms.saturating_sub(recorded_from_ms));
+                }
+            }
+        }
         self.timeline_cursor_ms =
             gpuviewer_history::clamp_ms(cursor.unwrap_or(to_ms), from_ms, to_ms);
         self.timeline_built_seq = seq;
@@ -143,6 +157,7 @@ impl App {
             tier: zoom.tier,
             clamped,
             recorded_from_ms,
+            recorded_ms: (covered, upper_bound),
             samples,
             events,
             // The first recorded bucket, like the footer's "(N recorded)" — not the

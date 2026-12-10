@@ -135,6 +135,8 @@ pub struct ProcRow {
     /// Per-process video encoder / decoder share (NVML on Linux only).
     pub enc: Option<f32>,
     pub dec: Option<f32>,
+    /// Its share of the memory controller's busy time (NVML `memUtil`, Linux only).
+    pub mem_bw: Option<f32>,
     /// Tree view: nesting depth under another listed GPU process (0 = a root).
     pub depth: u16,
     /// `m` marked it for a multi-process `K` (live only).
@@ -164,6 +166,7 @@ impl ProcRow {
             sysmem: p.gpu_sysmem_bytes,
             enc: p.enc_pct,
             dec: p.dec_pct,
+            mem_bw: p.mem_bw_util_pct,
             depth: 0,
             marked: false,
         }
@@ -206,6 +209,7 @@ impl ProcRow {
             sysmem: None,
             enc: None,
             dec: None,
+            mem_bw: None,
             depth: 0,
             marked: false,
         }
@@ -771,6 +775,7 @@ mod tests {
             sysmem: None,
             enc: None,
             dec: None,
+            mem_bw: None,
             depth: 0,
             marked: false,
         }

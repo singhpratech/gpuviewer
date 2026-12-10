@@ -808,6 +808,17 @@ pub(super) fn detail_lines(d: &ProcDetail, inner_w: u16, now: u64) -> Vec<Line<'
         )
     };
     lines.push(Line::from(vec![label("video"), Span::raw(video)]));
+    // NVML's per-process memUtil: the process's share of the memory controller's busy
+    // time over the sample — a duty-cycle share, not bandwidth and not VRAM.
+    let mem_busy = if d.replay {
+        unrecorded()
+    } else {
+        format!(
+            "{} of the memory controller's busy time",
+            fmt_opt_pct(r.mem_bw)
+        )
+    };
+    lines.push(Line::from(vec![label("mem busy"), Span::raw(mem_busy)]));
     let parent = match r.ppid {
         Some(p) => format!("pid {p}"),
         None if d.replay => unrecorded(),
@@ -1075,6 +1086,7 @@ mod tests {
             sysmem: None,
             enc: None,
             dec: None,
+            mem_bw: None,
             depth: 0,
             marked: false,
         }
@@ -1193,6 +1205,7 @@ mod tests {
         let mut d = detail();
         d.row.host_mem = Some(3 << 30);
         d.row.enc = Some(7.0);
+        d.row.mem_bw = Some(23.0);
         d.row.ppid = Some(4242);
         d.row.cpu = Some(250.0);
         d.mem_series = vec![Some(1 << 30), Some(2 << 30)];
@@ -1211,6 +1224,7 @@ mod tests {
         for want in [
             "host mem now 3.0 GiB · peak 3.0 GiB (CPU-side RAM, not VRAM)",
             "video    encoder 7% · decoder —",
+            "mem busy 23% of the memory controller's busy time",
             "parent   pid 4242",
             "0–300% (100% = one core)",
             "0–peak 3.0 GiB",
@@ -1237,8 +1251,8 @@ mod tests {
             .iter()
             .map(|l| l.to_string() + "\n")
             .collect();
-        // started, host mem (line + chart), video, parent.
-        assert_eq!(text.matches("— (not recorded)").count(), 5, "{text}");
+        // started, host mem (line + chart), video, mem busy, parent.
+        assert_eq!(text.matches("— (not recorded)").count(), 6, "{text}");
         assert!(text.contains("0–100% (100% = one core)"), "{text}");
     }
 

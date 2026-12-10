@@ -422,7 +422,7 @@ fn process_columns(backend: &str, p: &[ProcessSample]) -> String {
     let n = p.len();
     let count = |f: fn(&ProcessSample) -> bool| p.iter().filter(|x| f(x)).count();
     let applies = |f: &str| gpuviewer_core::absence::proc_applies(backend, f);
-    let cols: [(&str, usize, bool); 11] = [
+    let cols: [(&str, usize, bool); 12] = [
         ("vram", count(|x| x.mem_bytes.is_some()), true),
         (
             "gpu mem (system RAM)",
@@ -438,6 +438,11 @@ fn process_columns(backend: &str, p: &[ProcessSample]) -> String {
         ("host mem", count(|x| x.host_mem_bytes.is_some()), true),
         ("enc", count(|x| x.enc_pct.is_some()), applies("enc_pct")),
         ("dec", count(|x| x.dec_pct.is_some()), applies("dec_pct")),
+        (
+            "mem busy",
+            count(|x| x.mem_bw_util_pct.is_some()),
+            applies("mem_bw_util_pct"),
+        ),
     ];
     cols.iter()
         .filter(|c| c.2)
@@ -913,5 +918,54 @@ mod tests {
         assert_eq!(dev0["limits"]["temp_target_c"], 83.0);
         assert!(dev0["process_absent"].is_array(), "{dev0}");
         assert!(dev0["limits_absent"].is_array(), "{dev0}");
+    }
+
+    /// Cycle-3 grading, doctor-level: the owner's real i915 iGPU (the committed capture,
+    /// no hwmon at all) printed "energy counter: the hwmon energy counter is turned into
+    /// power on one channel's scope" — a counter that does not exist there. Doctor's
+    /// device section over that capture must not describe any hwmon reading as present,
+    /// must explain the energy counter as the iGPU's, and must print the frequency table
+    /// the GT exposes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn doctor_over_the_captured_igpu_never_describes_an_hwmon_it_lacks() {
+        use gpuviewer_core::intel::IntelBackend;
+        use gpuviewer_core::GpuBackend;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/intel-i915-rpl-p-captured-kernel7.0");
+        let mut b = IntelBackend::with_root(root).unwrap();
+        let dev = b.devices().remove(0);
+        let info = b.static_info(&dev).unwrap();
+        let fd = FrameDevice {
+            id: dev.clone(),
+            name: info.name.clone(),
+            mem_total_bytes: info.mem_total_bytes,
+            sample: Some(b.refresh_dynamic(&dev).unwrap()),
+            processes: Some(b.refresh_processes(&dev).unwrap()),
+        };
+        let mut out = String::new();
+        device_section(&mut out, 0, &info, &fd, &[]).unwrap();
+        assert!(
+            !out.contains("hwmon energy counter") && !out.contains("one channel's scope"),
+            "{out}"
+        );
+        assert!(
+            out.lines().any(|l| l.contains("energy counter")
+                && l.contains("integrated GPU: no hwmon of its own")),
+            "{out}"
+        );
+        assert!(
+            out.contains("clock floor 100 MHz")
+                && out.contains("efficient clock 300 MHz")
+                && out.contains("max clock cap 1500 MHz")
+                && out.contains("boost clock 1500 MHz"),
+            "{out}"
+        );
+        // Asleep at capture: the requested clock is absent and says so.
+        assert!(
+            out.lines()
+                .any(|l| l.contains("requested clock") && l.contains("why")),
+            "{out}"
+        );
     }
 }

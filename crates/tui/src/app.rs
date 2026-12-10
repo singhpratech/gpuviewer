@@ -304,6 +304,11 @@ pub struct TimelineWindow {
     /// aligned start can sit up to 50 s before anything was recorded at the 1m tier, and
     /// counting that slack as "recorded" overstated the coverage.
     pub recorded_from_ms: u64,
+    /// How much of `[recorded_from_ms, to_ms)` is actually recorded — the buckets
+    /// summed, so a hole between two sessions counts as nothing — and whether a
+    /// minute-granular (pruned 10s) stretch made that an upper bound. The footer says
+    /// "N recorded of M" whenever N falls short of the span.
+    pub recorded_ms: (u64, bool),
     /// Rollups per device across `[from_ms, to_ms]`, oldest first; indexed like
     /// `Shared::infos`.
     pub samples: Vec<Vec<SampleRollup>>,

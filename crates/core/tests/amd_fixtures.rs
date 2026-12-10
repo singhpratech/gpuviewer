@@ -1622,3 +1622,140 @@ fn rx7900xtx_thresholds_are_named_crit_and_shutdown_never_slowdown() {
     let info = b.static_info(&dev).unwrap();
     assert_eq!(info.limits, gpuviewer_core::DeviceLimits::default());
 }
+
+// ---- cycle-3 grading: gpu_metrics' energy accumulator, and the pci.ids name ----
+
+/// The energy accumulator's offset per revision, as LITERALS from the kernel structs
+/// (kgd_pp_interface.h, natural alignment): v1_0 u32 @36 (behind its own
+/// system_clock_counter prefix), v1_1..v1_3 u64 @24, v1_5 (MI300) u64 @88 behind the
+/// VCN/JPEG activity arrays. Each blob is 0xAB-poisoned everywhere else, so an
+/// off-by-anything read lands in poison and classifies wrong; the 0xFF memset sentinel
+/// and a 0 are "unset", any APU v2_x has no field, and an unknown revision is unknown.
+#[test]
+fn energy_accumulator_is_classified_at_each_revisions_literal_offset() {
+    use gpuviewer_core::amd::{decode_gpu_metrics_energy, EnergyAccumulator as E};
+    // (layout name, offset, width in bytes)
+    let at: [(&str, usize, usize); 5] = [
+        ("v1_0", 36, 4),
+        ("v1_1", 24, 8),
+        ("v1_2", 24, 8),
+        ("v1_3", 24, 8),
+        ("v1_5", 88, 8),
+    ];
+    for (name, off, width) in at {
+        let l = KERNEL_LAYOUTS.iter().find(|l| l.name == name).unwrap();
+        let with = |v: u64, fill: u8| {
+            let mut b = build_at_literals(l, fill, None, None);
+            b[off..off + width].copy_from_slice(&v.to_le_bytes()[..width]);
+            b
+        };
+        assert_eq!(
+            decode_gpu_metrics_energy(&with(0x0123_4567, 0xAB)),
+            Some(E::Unconverted),
+            "{name}"
+        );
+        assert_eq!(
+            decode_gpu_metrics_energy(&with(0, 0xAB)),
+            Some(E::Unset),
+            "{name}"
+        );
+        let ones = if width == 4 {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        assert_eq!(
+            decode_gpu_metrics_energy(&with(ones, 0xAB)),
+            Some(E::Unset),
+            "{name}"
+        );
+        // A 0-filled blob with the counter written reads as written: the poison test
+        // above already proved the offset, this proves no neighbour is consulted.
+        assert_eq!(
+            decode_gpu_metrics_energy(&with(7, 0x00)),
+            Some(E::Unconverted),
+            "{name}"
+        );
+        // A lying structure_size is no blob at all.
+        let mut bad = with(7, 0xAB);
+        bad[0] ^= 0x01;
+        assert_eq!(decode_gpu_metrics_energy(&bad), None, "{name}");
+    }
+    for l in KERNEL_LAYOUTS.iter().filter(|l| l.format == 2) {
+        let b = build_at_literals(l, 0xAB, None, None);
+        assert_eq!(
+            decode_gpu_metrics_energy(&b),
+            Some(E::NoField),
+            "{}",
+            l.name
+        );
+    }
+    assert_eq!(decode_gpu_metrics_energy(&[]), None);
+}
+
+/// Through the backend: the committed trees' counters (Vega20 0x123456, MI300
+/// 0x0abcdef0) are present but NOT converted — `energy_mj` stays None and the reason
+/// says the unit is undocumented, never "amdgpu has no energy counter"; the RX 7900
+/// XTX blob's zeroed counter is unset; an APU revision has none; no node at all keeps
+/// the structural reason.
+#[test]
+fn energy_counter_reason_names_what_gpu_metrics_carries() {
+    use gpuviewer_core::absence::{cause, why_absent_in};
+    let sample = |tree: &str| {
+        let mut b = AmdBackend::with_root(fixture(tree)).unwrap();
+        let dev = b.devices().remove(0);
+        b.refresh_dynamic(&dev).unwrap()
+    };
+    for tree in ["amd-vega20-radeonvii-kernel6.8", "amd-mi300-kernel6.12"] {
+        let s = sample(tree);
+        assert_eq!(s.energy_mj, None, "{tree}: never a guessed unit");
+        assert_eq!(
+            s.absence_cause("energy_mj"),
+            Some(cause::UNIT_UNDOCUMENTED),
+            "{tree}"
+        );
+        let why = why_absent_in("amd", "energy counter", &s);
+        assert!(why.contains("unit is undocumented"), "{tree}: {why}");
+    }
+    for tree in ["amd-rx7900xtx-kernel6.8", "amd-phoenix-apu-kernel6.8"] {
+        let s = sample(tree);
+        assert_eq!(
+            s.absence_cause("energy_mj"),
+            Some(cause::KEY_ABSENT),
+            "{tree}"
+        );
+        let why = why_absent_in("amd", "energy counter", &s);
+        assert!(
+            why.contains("carries no energy accumulator"),
+            "{tree}: {why}"
+        );
+    }
+    let s = sample("amd-igpu-minimal");
+    assert_eq!(s.absence_cause("energy_mj"), None);
+    assert!(why_absent_in("amd", "energy counter", &s).contains("no decodable gpu_metrics"));
+}
+
+/// Cycle-3 regression: with no libdrm name, an AMD GPU was "AMD GPU [1002:15bf]" though
+/// pci.ids names it. 15bf is ALSO an Intel Thunderbolt controller in the real database:
+/// the lookup is scoped to the vendor.
+#[test]
+fn unnamed_amd_gpu_is_named_from_pci_ids_scoped_to_its_vendor() {
+    let scratch = std::env::temp_dir().join(format!("gpuviewer-amd-pciids-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    copy_tree(&fixture("amd-igpu-minimal"), &scratch);
+    let hw = scratch.join("usr/share/hwdata");
+    std::fs::create_dir_all(&hw).unwrap();
+    std::fs::write(
+        hw.join("pci.ids"),
+        "1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t15bf  Phoenix1\n\
+         8086  Intel Corporation\n\t15bf  JHL6240 Thunderbolt 3 NHI (Low Power)\n",
+    )
+    .unwrap();
+    let mut b = AmdBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(
+        b.static_info(&dev).unwrap().name,
+        "AMD Phoenix1 [1002:15bf]"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}

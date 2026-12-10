@@ -186,6 +186,14 @@ impl GpuBackend for WddmBackend {
             encoder_fps: None,
             encoder_latency_us: None,
             clocks_event: None,
+            throttle_detail: None,
+            mem_reserved_bytes: None,
+            temp_margin_c: None,
+            pcie_replay_count: None,
+            fbc_sessions: None,
+            fbc_fps: None,
+            fbc_latency_us: None,
+            requested_clock_mhz: None,
             absence: None,
         };
         for (field, code) in perf.causes {
@@ -241,6 +249,7 @@ impl GpuBackend for WddmBackend {
                     host_mem_bytes: None,
                     enc_pct: None,
                     dec_pct: None,
+                    mem_bw_util_pct: None,
                     gpu_sysmem_bytes: None,
                     absence: None,
                 }

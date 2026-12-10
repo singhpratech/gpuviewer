@@ -64,7 +64,9 @@ nearest recorded event.
 
 The timeline zooms from 1h to 7d (`+`/`-`). Each column is the recorded peak, and time
 that was not recorded stays blank, never painted as zero. The footer says exactly how much
-of the window is real: "12h (8h recorded)".
+of the window is real, summing the recorded buckets so a gap between sessions never counts:
+"12h (8h recorded)" for a young recording, "6h (2h10m recorded of 6h)" for one with holes
+(a "≤" marks a stretch only the 1m tier still holds).
 
 <p align="center">
   <img src="assets/timeline.svg" width="920" alt="gpuviewer timeline view: hours of utilization and VRAM history as solid strips with an event lane and time cursor">

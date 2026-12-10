@@ -57,9 +57,12 @@ use nvml_wrapper::Nvml;
 use crate::absence::cause;
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
-    now_ms, ClocksEventTime, DeviceId, DeviceLimits, DynamicSample, MigInstance, MigState,
-    NvLinkState, ProcessKind, ProcessSample, RemappedRows, StaticInfo, ThrottleReasons, Vendor,
+    now_ms, ClocksEventTime, DeviceId, DeviceLimits, DynamicSample, EngineUtil, MigInstance,
+    MigState, NvLinkState, ProcessKind, ProcessSample, RemappedRows, StaticInfo, ThrottleReasons,
+    Vendor,
 };
+
+mod extras;
 
 /// Map any per-metric NVML error to `None` — absence is a normal outcome.
 fn opt<T, E>(r: Result<T, E>) -> Option<T> {
@@ -885,8 +888,10 @@ impl GpuBackend for NvidiaBackend {
             }
             Err(e) => causes.got("util_pct", Err(e)),
         };
-        // Pre-R510: FailedToLoadSymbol → None, same floor as static_info.
-        let nvml_mem_used = opt(d.memory_info()).map(|m| m.used);
+        // Pre-R510: FailedToLoadSymbol → None, same floor as static_info. The same
+        // _v2 struct carries the driver's reserved carve-out (neither used nor free).
+        let nvml_mem = causes.got("mem_reserved_bytes", d.memory_info());
+        let nvml_mem_used = nvml_mem.as_ref().map(|m| m.used);
         // §2.3: under WDDM, NVML's `used` is the driver's view of a *virtualized* space
         // (VidMm can page VRAM to system RAM) and can diverge from the OS's number. The
         // PDH adapter-level Dedicated Usage (the VidMm truth — KB4490156) is the primary
@@ -908,9 +913,11 @@ impl GpuBackend for NvidiaBackend {
         // NEVER the all-false default: that would assert "not throttling" as a fact this
         // tick did not observe (§5.4 — the fabricated negative the model change exists
         // to make unrepresentable).
-        let throttle = causes
-            .got("throttle", d.current_throttle_reasons())
-            .map(map_throttle);
+        let throttle_bits = causes.got("throttle", d.current_throttle_reasons());
+        let throttle = throttle_bits.map(map_throttle);
+        // The same bits in the driver's own terms: "applications clocks setting" is a
+        // readable, specific cause the `other` bucket would otherwise hide.
+        let throttle_detail = throttle_bits.map(extras::throttle_names);
         let bar1 = causes.got("bar1_used_bytes", d.bar1_memory_info());
         // NOT_SUPPORTED on non-ECC parts and when ECC is disabled → None, never 0.
         let ecc_uncorrected = causes.got(
@@ -951,6 +958,53 @@ impl GpuBackend for NvidiaBackend {
             (None, None)
         };
         let nvlink = nvlink_states(|l| d.link_wrapper_for(l).is_active().ok());
+        // The per-engine readings NVML has beyond the separate encoder/decoder figures:
+        // the JPEG and optical-flow engines. Neither answering leaves `engines` None
+        // with the cause the driver actually returned (NOT_SUPPORTED named as such).
+        let mut engine_err: Option<NvmlError> = None;
+        let engine_list: Vec<EngineUtil> = [extras::Engine::Jpeg, extras::Engine::Ofa]
+            .into_iter()
+            .filter_map(|e| match extras::engine_util_pct(&self.nvml, &d, e) {
+                Ok(pct) => pct.map(|pct| EngineUtil {
+                    name: e.name().into(),
+                    pct,
+                }),
+                Err(err) => {
+                    // A NOT_SUPPORTED from either engine is the one worth naming.
+                    if !matches!(engine_err, Some(NvmlError::NotSupported)) {
+                        engine_err = Some(err);
+                    }
+                    None
+                }
+            })
+            .collect();
+        let engines = if engine_list.is_empty() {
+            match &engine_err {
+                Some(NvmlError::NotSupported) => causes.note("engines", cause::NOT_SUPPORTED),
+                Some(e) => {
+                    if let Some(c) = error_cause(e) {
+                        causes.note("engines", c);
+                    }
+                }
+                None => {}
+            }
+            None
+        } else {
+            Some(engine_list)
+        };
+        let temp_margin_c = causes
+            .got(
+                "temp_margin_c",
+                extras::margin_temperature_c(&self.nvml, &d),
+            )
+            .flatten();
+        let pcie_replay_count = causes
+            .got("pcie_replay_count", d.pcie_replay_counter())
+            .map(u64::from);
+        // Frame-buffer capture: 0 sessions is an observed "none", and then the averages
+        // are "nothing to average" — `None`, never a 0-fps reading.
+        let fbc = causes.got("fbc_sessions", d.fbc_stats());
+        let fbc_running = fbc.as_ref().filter(|f| f.sessions_count > 0);
 
         // NVML's own fan count: 0 is an OBSERVED "no fan" (laptops, passive datacenter
         // boards) and saves two calls a tick; an error (older driver, no symbol) leaves
@@ -1045,8 +1099,9 @@ impl GpuBackend for NvidiaBackend {
             temp_mem_c: memory_temp_c(&d),
             // No voltage query in NVML's public API.
             voltage_mv: None,
-            // NVML has no per-engine busy split beyond the separate enc/dec numbers.
-            engines: None,
+            // JPEG / OFA (see above) — never a complete split: graphics/compute is the
+            // one device duty-cycle in `util_pct`.
+            engines,
             // Same volatile counter family as ecc_uncorrected: None on non-ECC parts.
             ecc_corrected: causes.got(
                 "ecc_corrected",
@@ -1079,6 +1134,15 @@ impl GpuBackend for NvidiaBackend {
             encoder_fps: enc_running.map(|e| e.average_fps),
             encoder_latency_us: enc_running.map(|e| e.average_latency),
             clocks_event,
+            throttle_detail,
+            mem_reserved_bytes: nvml_mem.as_ref().map(|m| m.reserved),
+            temp_margin_c,
+            pcie_replay_count,
+            fbc_sessions: fbc.as_ref().map(|f| f.sessions_count),
+            fbc_fps: fbc_running.map(|f| f.average_fps),
+            fbc_latency_us: fbc_running.map(|f| f.average_latency),
+            // An Intel reading (the GT's requested frequency).
+            requested_clock_mhz: None,
             absence: None,
         };
         causes.apply(&mut sample);
@@ -1158,6 +1222,7 @@ impl GpuBackend for NvidiaBackend {
                         host_mem_bytes: None,
                         enc_pct: None,
                         dec_pct: None,
+                        mem_bw_util_pct: None,
                         gpu_sysmem_bytes: None,
                         absence: None,
                     });
@@ -1187,6 +1252,9 @@ impl GpuBackend for NvidiaBackend {
                             // The same sample carries the video engines: nvtop's ENC/DEC.
                             p.enc_pct = Some(s.enc_util as f32);
                             p.dec_pct = Some(s.dec_util as f32);
+                            // …and the memory controller: this process's share of the
+                            // device's memory-busy duty-cycle.
+                            p.mem_bw_util_pct = Some(s.mem_util as f32);
                         }
                     }
                     self.last_util_ts.insert(i, newest);
@@ -1197,7 +1265,7 @@ impl GpuBackend for NvidiaBackend {
                 Err(e) => error_cause(&e).unwrap_or(cause::QUERY_FAILED),
             };
             for p in by_pid.values_mut().filter(|p| p.util_pct.is_none()) {
-                for f in ["util_pct", "enc_pct", "dec_pct"] {
+                for f in ["util_pct", "enc_pct", "dec_pct", "mem_bw_util_pct"] {
                     p.note_absent(f, missing);
                 }
             }
@@ -1272,6 +1340,7 @@ impl GpuBackend for NvidiaBackend {
                             host_mem_bytes: None,
                             enc_pct: None,
                             dec_pct: None,
+                            mem_bw_util_pct: None,
                             gpu_sysmem_bytes: None,
                             absence: None,
                         },

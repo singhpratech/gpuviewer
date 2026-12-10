@@ -66,17 +66,7 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
                 .map(|file| format!("  viewing {file} (read-only)"))
                 .unwrap_or_default();
             let zoom = TIMELINE_ZOOMS[app.timeline_zoom].label;
-            // A recording younger than the zoom window: say what is actually on screen.
-            let span_note = app
-                .timeline_window()
-                .filter(|w| w.clamped)
-                .map(|w| {
-                    format!(
-                        " ({} recorded)",
-                        fmt_span(w.to_ms.saturating_sub(w.recorded_from_ms))
-                    )
-                })
-                .unwrap_or_default();
+            let span_note = app.timeline_window().map(span_note).unwrap_or_default();
             format!(
                 " TIMELINE {zoom}{span_note}{viewing}{mock_tag}  ? help · t/esc {back} · \
                  +/- zoom · ←→ move · enter drill"
@@ -145,6 +135,27 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
 /// a hint is either shown entire or not at all ("Tab → st" read as a broken key).
 /// The `K` confirm line: who, then the keys that act — the primary three, `m` for more
 /// signals, and once that is open the extra ones by key.
+/// What the timeline window really holds. A recording younger than the zoom says its
+/// span; any window whose buckets do not cover its span says "N recorded of M" — the
+/// first-to-last span alone counted the hole between two sessions as recorded. "≤" when
+/// part of N is minute-granular (pruned 10s rows: a minute with one frame counts whole).
+pub(crate) fn span_note(w: &crate::app::TimelineWindow) -> String {
+    let span = w.to_ms.saturating_sub(w.recorded_from_ms);
+    let (covered, upper_bound) = w.recorded_ms;
+    let n = format!(
+        "{}{}",
+        if upper_bound { "≤" } else { "" },
+        fmt_span(covered)
+    );
+    if covered < span {
+        format!(" ({n} recorded of {})", fmt_span(span))
+    } else if w.clamped {
+        format!(" ({n} recorded)")
+    } else {
+        String::new()
+    }
+}
+
 pub(super) fn signal_prompt(c: &crate::app::SignalConfirm) -> String {
     use gpuviewer_core::proc_signal::{confirm_choices, more_choices, more_signals};
     let who = match c.targets.as_slice() {

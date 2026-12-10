@@ -478,7 +478,10 @@ fn throttle_events(
             severity: severity_for(&throttle),
             confidence: Confidence::Fact,
             title: format!("{name} began throttling ({labels}){clocks}"),
-            evidence: format!("throttle bits: [{labels}]{temp_part}"),
+            evidence: format!(
+                "throttle bits: [{labels}]{}{temp_part}",
+                detail_part(sample)
+            ),
         });
     } else if prev_any && now_any {
         st.throttle_peak_clock = st.throttle_peak_clock.max(sample.sm_clock_mhz);
@@ -519,6 +522,16 @@ fn throttle_events(
             title: format!("{name} stopped throttling{dur}"),
             evidence: format!("throttle bits cleared{clocks}"),
         });
+    }
+}
+
+/// The limiters in the source's own terms (NVML clocks-event names, Intel reason files)
+/// — finer than the model's buckets, which fold PL1/PL2/PL4 into "power cap" and RATL/VR
+/// into "other". Empty when the source names none.
+fn detail_part(sample: &DynamicSample) -> String {
+    match sample.throttle_detail.as_deref() {
+        Some(d) if !d.is_empty() => format!("; driver reasons: {}", d.join(", ")),
+        _ => String::new(),
     }
 }
 

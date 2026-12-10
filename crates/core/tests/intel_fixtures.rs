@@ -1874,3 +1874,190 @@ fn captured_i915_igpu_reads_as_the_real_machine_did() {
     let procs = b.refresh_processes(&devs[0]).unwrap();
     assert!(procs.is_empty(), "no DRM client at capture time: {procs:?}");
 }
+
+// ---- cycle-3 grading: the frequency table, the requested clock, named limiters, the
+// energy counter's true cause, and the pci.ids name ----
+
+/// The captured RPL-P iGPU's frequency table (gt_RPn 100, gt_RP1 300, gt_min 100,
+/// gt_max 1500, gt_boost 1500 — all 0444 on the owner's machine) is read into `limits`,
+/// and doctor's limits line has something to print. The GT was asleep at capture
+/// (gt_act 0, gt_cur 0): no requested clock is claimed, and the cause says asleep.
+#[test]
+fn captured_i915_reads_the_frequency_table_and_no_request_while_asleep() {
+    use gpuviewer_core::absence::{cause, static_absent_with_reasons};
+    let mut b = IntelBackend::with_root(fixture(CAPTURED)).unwrap();
+    let dev = b.devices().remove(0);
+    let info = b.static_info(&dev).unwrap();
+    let l = &info.limits;
+    assert_eq!(l.clock_floor_mhz, Some(100), "gt_RPn_freq_mhz");
+    assert_eq!(l.clock_efficient_mhz, Some(300), "gt_RP1_freq_mhz");
+    assert_eq!(l.clock_min_cap_mhz, Some(100), "gt_min_freq_mhz");
+    assert_eq!(l.clock_max_cap_mhz, Some(1500), "gt_max_freq_mhz");
+    assert_eq!(l.clock_boost_mhz, Some(1500), "gt_boost_freq_mhz");
+    // Only "slowdown at" is left absent, with its own reason.
+    let absent: Vec<&str> = static_absent_with_reasons("intel", &info)
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect();
+    assert_eq!(absent, ["slowdown at"]);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.requested_clock_mhz, None);
+    assert_eq!(
+        s.absence_cause("requested_clock_mhz"),
+        Some(cause::GT_ASLEEP)
+    );
+}
+
+/// Cycle-3 regression (false cause, observed on the owner's machine): the iGPU has no
+/// hwmon at all, yet doctor explained its energy counter with "the hwmon energy counter
+/// is turned into power on one channel's scope". Every absence reason this device
+/// produces is checked: none may describe an hwmon counter that does not exist.
+#[test]
+fn captured_igpu_never_blames_an_hwmon_it_does_not_have() {
+    use gpuviewer_core::absence::{absent_with_reasons, cause, why_absent_in};
+    let mut b = IntelBackend::with_root(fixture(CAPTURED)).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.absence_cause("energy_mj"), Some(cause::INTEGRATED));
+    let why = why_absent_in("intel", "energy counter", &s);
+    assert!(why.starts_with("integrated GPU: no hwmon"), "{why}");
+    for (metric, why) in absent_with_reasons("intel", &s) {
+        assert!(
+            !why.contains("hwmon energy counter") && !why.contains("one channel's scope"),
+            "{metric}: {why}"
+        );
+    }
+}
+
+/// A discrete card WITH an hwmon energy counter says what really happens to it (read as
+/// power on its channel's scope); one whose hwmon lacks the file says that instead.
+#[test]
+fn energy_counter_cause_follows_what_the_hwmon_has() {
+    use gpuviewer_core::absence::{cause, why_absent_in};
+    let mut b = IntelBackend::with_root(fixture("intel-i915-kernel6.12-arc")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.absence_cause("energy_mj"), Some(cause::ENERGY_AS_POWER));
+    assert!(why_absent_in("intel", "energy counter", &s).contains("shown as power"));
+
+    let scratch = scratch_copy("no-energy-file", "intel-i915-kernel6.12-arc");
+    std::fs::remove_file(scratch.join("sys/class/drm/card1/device/hwmon/hwmon5/energy1_input"))
+        .unwrap();
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.absence_cause("energy_mj"), Some(cause::KEY_ABSENT));
+    let why = why_absent_in("intel", "energy counter", &s);
+    assert!(why.contains("no energy<N>_input"), "{why}");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// The requested frequency is shown beside the measured one while the GT is awake
+/// (gt_cur 2100 vs gt_act 1850 in this tree), never in place of it.
+#[test]
+fn requested_clock_is_read_only_while_awake() {
+    let mut b = IntelBackend::with_root(fixture("intel-i915-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.sm_clock_mhz, Some(1850), "measured");
+    assert_eq!(s.requested_clock_mhz, Some(2100), "requested");
+    // Without the actual-frequency file the request already stands in as the clock: it
+    // is not repeated under a second name.
+    let scratch = scratch_copy("no-act", "intel-i915-kernel6.8");
+    std::fs::remove_file(scratch.join("sys/class/drm/card1/gt_act_freq_mhz")).unwrap();
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!((s.sm_clock_mhz, s.requested_clock_mhz), (Some(2100), None));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// xe: the table comes from freq0/{rpn,rpe,min,max}_freq; xe has no boost file, and
+/// the absent ones carry reasons naming the files.
+#[test]
+fn xe_frequency_table_and_its_absences() {
+    use gpuviewer_core::absence::why_static_absent_in;
+    let scratch = scratch_copy("xe-freq", "intel-xe-kernel6.11");
+    let freq = scratch.join("sys/class/drm/card0/device/tile0/gt0/freq0");
+    std::fs::write(freq.join("rpn_freq"), "400\n").unwrap();
+    std::fs::write(freq.join("rpe_freq"), "1200\n").unwrap();
+    std::fs::write(freq.join("min_freq"), "400\n").unwrap();
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let l = b.static_info(&dev).unwrap().limits;
+    assert_eq!(
+        (
+            l.clock_floor_mhz,
+            l.clock_efficient_mhz,
+            l.clock_min_cap_mhz
+        ),
+        (Some(400), Some(1200), Some(400))
+    );
+    assert_eq!(l.clock_max_cap_mhz, Some(2600), "freq0/max_freq");
+    assert_eq!(l.clock_boost_mhz, None, "xe has no boost file");
+    assert!(why_static_absent_in("intel", "boost clock", &l).contains("xe has none"));
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(
+        (s.sm_clock_mhz, s.requested_clock_mhz),
+        (Some(2400), Some(2700))
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Cycle-3 regression: the throttle reason files were folded into buckets (PL1/PL2/PL4
+/// → power cap; RATL/VR → "other") and the specific name was lost. It now rides beside
+/// the buckets in the driver's own terms.
+#[test]
+fn throttle_detail_names_the_reason_files_that_are_set() {
+    let scratch = scratch_copy("detail", "intel-i915-kernel6.8");
+    std::fs::write(i915_throttle(&scratch, "status"), "1\n").unwrap();
+    std::fs::write(i915_throttle(&scratch, "pl2"), "1\n").unwrap();
+    std::fs::write(i915_throttle(&scratch, "ratl"), "1\n").unwrap();
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    let t = s.throttle.unwrap();
+    assert!(t.power_cap && t.other);
+    assert_eq!(
+        s.throttle_detail.unwrap(),
+        [
+            "PL2 (burst power limit)",
+            "RATL (running-average thermal limit)"
+        ]
+    );
+    // status 0: an observed "none active", never an absent list.
+    std::fs::write(i915_throttle(&scratch, "status"), "0\n").unwrap();
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.throttle_detail, Some(Vec::new()));
+    // No status file: unobservable — no detail either.
+    std::fs::remove_file(i915_throttle(&scratch, "status")).unwrap();
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!((s.throttle, s.throttle_detail), (None, None));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Cycle-3 regression: an Intel iGPU was named "Intel GPU [8086:a7a0]" although the
+/// world-readable pci.ids names it. The name comes from pci.ids under the backend root,
+/// the PCI id kept beside it; without a database the bare-id fallback stays.
+#[test]
+fn igpu_is_named_from_pci_ids_with_its_id_kept() {
+    let scratch = scratch_copy("pciids", CAPTURED);
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(b.static_info(&dev).unwrap().name, "Intel GPU [8086:a7a0]");
+    let misc = scratch.join("usr/share/misc");
+    std::fs::create_dir_all(&misc).unwrap();
+    std::fs::write(
+        misc.join("pci.ids"),
+        "1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\ta7a0  decoy under another vendor\n\
+         8086  Intel Corporation\n\ta7a0  Raptor Lake-P [Iris Xe Graphics]\n",
+    )
+    .unwrap();
+    let mut b = IntelBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(
+        b.static_info(&dev).unwrap().name,
+        "Intel Raptor Lake-P [Iris Xe Graphics] [8086:a7a0]"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}

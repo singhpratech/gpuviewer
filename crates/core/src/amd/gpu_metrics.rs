@@ -446,6 +446,52 @@ pub fn decode_gpu_metrics_media(buf: &[u8]) -> Option<f32> {
     }
 }
 
+/// What a `gpu_metrics` blob says about its cumulative `energy_accumulator`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnergyAccumulator {
+    /// The revision carries the field and the firmware wrote it. It is NOT converted to
+    /// millijoules: its unit is not documented in the kernel header and differs by ASIC
+    /// (a raw SMU counter on some, Q10-rounded on others), so any conversion would be a
+    /// guess — `energy_mj` stays `None` with this as the observed cause.
+    Unconverted,
+    /// The revision carries the field but the firmware left it unset (the 0xFF memset
+    /// sentinel, or 0 — a real counter is never 0 on a running GPU).
+    Unset,
+    /// The revision has no such field (every APU v2_x struct).
+    NoField,
+}
+
+/// Classify the energy accumulator of a `gpu_metrics` blob, per revision (offsets from
+/// the same natural-alignment walk as [`throttle_layout`], same size gate):
+/// - v1_0 (Vega20): `energy_accumulator` u32 @36;
+/// - v1_1..v1_3 (dGPU): u64 @24;
+/// - v1_5 (MI300): u64 @88;
+/// - v2_0..v2_4 (APU): no field.
+///
+/// `None` for a blob that fails the gate or a revision this table does not describe
+/// (v3_0, v1_7+, future ones) — unknown, never claimed either way.
+pub fn decode_gpu_metrics_energy(buf: &[u8]) -> Option<EnergyAccumulator> {
+    if buf.len() < HEADER_LEN {
+        return None;
+    }
+    let structure_size = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+    let (format, content) = (buf[2], buf[3]);
+    if buf.len() < structure_size || throttle_layout(format, content)?.size != structure_size {
+        return None;
+    }
+    let value = match (format, content) {
+        (1, 0) => read_u32_le(buf, 36).map(|v| (u64::from(v), v == u32::MAX))?,
+        (1, 1..=3) => read_u64_le(buf, 24).map(|v| (v, v == u64::MAX))?,
+        (1, 5) => read_u64_le(buf, 88).map(|v| (v, v == u64::MAX))?,
+        (2, _) => return Some(EnergyAccumulator::NoField),
+        _ => return None,
+    };
+    Some(match value {
+        (0, _) | (_, true) => EnergyAccumulator::Unset,
+        _ => EnergyAccumulator::Unconverted,
+    })
+}
+
 /// End of the v1_7/v1_8 residency block: `hbm_thm_residency_acc` u32 @60 → 64.
 pub(super) const RESIDENCY_PREFIX_LEN: usize = 64;
 

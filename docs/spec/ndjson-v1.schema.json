@@ -516,6 +516,71 @@
           "minimum": 0,
           "description": "Average encode latency across the active sessions, microseconds. null when no session runs. Additive (0.3.1)."
         },
+        "throttle_detail": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "The source's own names for the limiters active now, finer than the throttle buckets (Intel PL1/PL2/PL4/RATL/VR/PROCHOT reason files; NVIDIA clocks-event bit names). [] is an observed 'none active'; null where throttle is null or the source names nothing finer. Additive (0.3.2)."
+        },
+        "mem_reserved_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "NVIDIA framebuffer memory the driver reserves (NVML nvmlMemory_v2_t reserved), bytes: neither used nor free. Additive (0.3.2)."
+        },
+        "temp_margin_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "NVIDIA distance to the nearest thermal slowdown threshold, degC (nvmlDeviceGetMarginTemperature, nvidia-smi 'T.Limit'). Negative past it. Additive (0.3.2)."
+        },
+        "pcie_replay_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "NVIDIA PCIe replay (retransmission) counter since driver load. A rising count is link trouble. Additive (0.3.2)."
+        },
+        "fbc_sessions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "NVIDIA active frame-buffer-capture (NvFBC) sessions. 0 is an observed 'none'. Additive (0.3.2)."
+        },
+        "fbc_fps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Average capture fps across the active FBC sessions; null when none runs (never 0). Additive (0.3.2)."
+        },
+        "fbc_latency_us": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Average capture latency across the active FBC sessions, microseconds; null when none runs. Additive (0.3.2)."
+        },
+        "requested_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel: the frequency the driver requests for the GT (i915 gt_cur_freq_mhz, xe cur_freq), MHz, beside the measured sm_clock_mhz. Only while the GT is awake (cause gt_asleep otherwise). Additive (0.3.2)."
+        },
         "clocks_event": {
           "oneOf": [
             {
@@ -696,6 +761,15 @@
           ],
           "minimum": 0,
           "description": "Per-process video decoder share, percent (NVML, Linux). Additive (0.3.0)."
+        },
+        "mem_bw_util_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "This process's share of the memory controller's busy time, percent (NVML per-process memUtil, Linux only). Same weak semantics under concurrency as util_pct. Additive (0.3.2)."
         },
         "gpu_sysmem_bytes": {
           "type": [
@@ -1027,6 +1101,46 @@
             "null"
           ],
           "description": "NVIDIA persistence mode (Linux)."
+        },
+        "clock_floor_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel hardware frequency floor RPn (i915 gt_RPn_freq_mhz, xe rpn_freq), MHz. Additive (0.3.2)."
+        },
+        "clock_efficient_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel efficient frequency RP1/RPe (i915 gt_RP1_freq_mhz, xe rpe_freq), MHz. Additive (0.3.2)."
+        },
+        "clock_min_cap_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel user-set minimum frequency cap (gt_min_freq_mhz / min_freq), MHz. Additive (0.3.2)."
+        },
+        "clock_max_cap_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel user-set maximum frequency cap (gt_max_freq_mhz / max_freq), MHz; below RP0 it caps the GPU. Additive (0.3.2)."
+        },
+        "clock_boost_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel i915 boost frequency (gt_boost_freq_mhz), MHz; xe has none. Additive (0.3.2)."
         },
         "compute_mode": {
           "type": [

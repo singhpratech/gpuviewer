@@ -149,6 +149,7 @@ fn ghost_proc() -> ProcessSample {
         host_mem_bytes: None,
         enc_pct: None,
         dec_pct: None,
+        mem_bw_util_pct: None,
         gpu_sysmem_bytes: None,
         absence: None,
     }
@@ -1045,8 +1046,9 @@ fn viewer_timeline_keeps_final_minute_when_file_ends_at_minute_start() {
         "the file's final minute must render under the End cursor, not vanish:\n{screen}"
     );
     assert!(
-        screen.contains("(1m10s recorded)"),
-        "the clamped span states the full recorded coverage:\n{screen}"
+        screen.contains("(20s recorded of 1m10s)"),
+        "two frames a minute apart fill two 10s buckets — the 50 s between them is \
+         not recorded, and the footer says so:\n{screen}"
     );
     cleanup(&path);
 }
@@ -1081,9 +1083,44 @@ fn timeline_recorded_span_starts_at_the_first_recorded_bucket_not_the_tier_floor
     );
     let screen = draw(&app);
     assert!(
-        screen.contains("(30s recorded)") && !screen.contains("(1m10s recorded)"),
-        "40s..70s is 30s of recording, not the aligned 1m10s:\n{screen}"
+        screen.contains("(20s recorded of 30s)") && !screen.contains("1m10s"),
+        "40s..70s spans 30s, not the aligned 1m10s — and its two frames fill two of \
+         its three buckets:\n{screen}"
     );
+    cleanup(&path);
+}
+
+/// Cycle-3 regression: two short sessions 3 h apart read "(3h00m recorded)" — the
+/// footer measured first-to-last and counted the hole between them as recorded. It
+/// now sums the recorded buckets and states the span beside it.
+#[test]
+fn timeline_footer_never_counts_the_hole_between_sessions() {
+    let path = scratch_path();
+    let dev = DeviceId("0000:09:00.0".into());
+    const H: u64 = 3_600_000;
+    {
+        let (store, _) = SqliteStore::open(&path).unwrap();
+        let mut rec = Recorder::new(store);
+        rec.store_mut()
+            .register_device(&dev, "Seeded GPU", Vendor::Unknown, Some(24 << 30))
+            .unwrap();
+        // Session 1: 30 s (three 10s buckets). Session 2, three hours later: 20 s.
+        for t in [0, 10_000, 20_000, 3 * H, 3 * H + 10_000] {
+            rec.observe(&dev, &full_sample(BASE + t + 1_000, 50.0), &[]);
+        }
+        rec.flush();
+    }
+    let mut app = viewer_over(&path, &dev);
+    app.handle_key(KeyCode::Char('t'));
+    let w = app.timeline_window().expect("viewer builds a window");
+    assert!(w.clamped, "3h of history inside the 6h rung");
+    assert_eq!(w.recorded_ms, (50_000, false));
+    let screen = draw(&app);
+    assert!(
+        screen.contains("(50s recorded of 3h)"),
+        "the recorded buckets, then the span:\n{screen}"
+    );
+    assert!(!screen.contains("(3h00m recorded)"), "{screen}");
     cleanup(&path);
 }
 
@@ -2751,4 +2788,25 @@ fn e_in_the_detail_shows_the_redacted_environment() {
     sim.handle_key(KeyCode::Char('e'));
     let env = sim.procs.popup.as_ref().unwrap().env.clone().unwrap();
     assert!(env.lines.unwrap_err().contains("simulated"));
+}
+
+/// Cycle-3 regression: under `--no-persist` the empty story promised "(r replays the
+/// recording)" while `r` only printed "replay needs persistence" in the footer. The hint
+/// now follows the session: no db path, no replay promise.
+#[test]
+fn empty_story_never_promises_a_replay_without_a_recording() {
+    use crate::ui::story::empty_story_text;
+    let app = App::new(test_collector(None));
+    {
+        let sh = app.collector.shared.lock().unwrap();
+        let text = empty_story_text(&app, &sh);
+        assert!(!text.contains("r replays"), "{text}");
+        assert!(text.contains("records nothing to replay"), "{text}");
+    }
+    let (app, path) = seeded_app();
+    {
+        let sh = app.collector.shared.lock().unwrap();
+        assert!(empty_story_text(&app, &sh).contains("r replays the recording"));
+    }
+    cleanup(&path);
 }

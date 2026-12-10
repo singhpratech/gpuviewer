@@ -143,6 +143,25 @@ pub struct DeviceLimits {
     /// "prohibited" (who may create a compute context).
     #[serde(default)]
     pub compute_mode: Option<String>,
+    /// Intel: the GT's hardware floor, RPn (i915 `gt_RPn_freq_mhz`, xe `rpn_freq`), MHz.
+    /// (RP0, the hardware ceiling, is [`StaticInfo::max_sm_clock_mhz`].) (0.3.2, additive.)
+    #[serde(default)]
+    pub clock_floor_mhz: Option<u32>,
+    /// Intel: the efficient frequency — i915 `gt_RP1_freq_mhz`, xe `rpe_freq` (RPe), MHz.
+    #[serde(default)]
+    pub clock_efficient_mhz: Option<u32>,
+    /// Intel: the user-settable minimum cap the driver holds the GT above (i915
+    /// `gt_min_freq_mhz`, xe `min_freq`), MHz — a setting, not a hardware limit.
+    #[serde(default)]
+    pub clock_min_cap_mhz: Option<u32>,
+    /// Intel: the user-settable maximum cap (i915 `gt_max_freq_mhz`, xe `max_freq`), MHz.
+    /// Below RP0 it is a quiet cause of a slower GPU.
+    #[serde(default)]
+    pub clock_max_cap_mhz: Option<u32>,
+    /// Intel i915: the boost frequency the driver requests when a client waits on the GPU
+    /// (`gt_boost_freq_mhz`), MHz. xe has no such file.
+    #[serde(default)]
+    pub clock_boost_mhz: Option<u32>,
     /// Observed causes for absent limits: field name → [`crate::absence::cause`] code,
     /// like [`DynamicSample::absence`]. `None` when nothing was observed.
     #[serde(default)]
@@ -232,12 +251,13 @@ impl ThrottleReasons {
     }
 }
 
-/// One engine's busy share, for sources that expose per-engine utilization. TODAY only
-/// the Intel backend fills it (render/video/video-enhance/compute/copy, both the i915
-/// and xe dialects; the mock simulates one Intel device with it). NVIDIA, AMD, WDDM and
-/// Apple emit `None` — not because the hardware has no engines, but because this build
-/// does not read a per-engine split from those sources yet. Like the headline
-/// `util_pct`, `pct` is a duty-cycle (time the engine had work), not capacity.
+/// One engine's busy share, for sources that expose per-engine utilization: Intel
+/// (render/video/video-enhance/compute/copy, both the i915 and xe dialects — a complete
+/// split), Apple Tier B, and NVIDIA's JPEG and OFA (optical-flow) engines, which NVML
+/// reports per engine beside the separate encoder/decoder figures (graphics/compute is
+/// one device duty-cycle there, `util_pct`, so the NVIDIA list is never a complete
+/// split). AMD and WDDM emit `None`. Like the headline `util_pct`, `pct` is a duty-cycle
+/// (time the engine had work), not capacity.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EngineUtil {
     /// The engine's name as the source reports it ("render", "video", "3D", "Copy"…) —
@@ -423,6 +443,44 @@ pub struct DynamicSample {
     /// [`ClocksEventTime`]). `None` where no counter is readable.
     #[serde(default)]
     pub clocks_event: Option<ClocksEventTime>,
+    /// The source's OWN names for the limiters active right now, finer than the
+    /// [`ThrottleReasons`] buckets: Intel's `PL1`/`PL2`/`PL4`/`RATL`/`VR TDC`/`VR thermal
+    /// alert`/`PROCHOT`/`thermal`, NVIDIA's clocks-event bits (`SW power cap`,
+    /// `applications clocks setting`, …). `Some([])` is an observed "none active";
+    /// `None` where `throttle` is `None` or the source names no finer reason. (0.3.2.)
+    #[serde(default)]
+    pub throttle_detail: Option<Vec<String>>,
+    /// NVIDIA: framebuffer memory the driver reserves for itself, bytes (NVML
+    /// `nvmlMemory_v2_t::reserved`). Neither used by a process nor free: total minus used
+    /// overstates free VRAM by this much. `None` where unexposed. (0.3.2, additive.)
+    #[serde(default)]
+    pub mem_reserved_bytes: Option<u64>,
+    /// NVIDIA: how far the GPU is from its nearest thermal slowdown threshold, °C (NVML
+    /// `nvmlDeviceGetMarginTemperature` — nvidia-smi's "GPU T.Limit Temp"). Negative past
+    /// the threshold. `None` where unexposed (older drivers lack the call).
+    #[serde(default)]
+    pub temp_margin_c: Option<f32>,
+    /// NVIDIA: PCIe link-level replays (retransmissions) since the driver loaded
+    /// (`nvmlDeviceGetPcieReplayCounter`). A count that keeps rising is a link-health
+    /// problem (riser, slot, signal integrity). `None` where unexposed.
+    #[serde(default)]
+    pub pcie_replay_count: Option<u64>,
+    /// NVIDIA: active frame-buffer-capture (NvFBC) sessions (`nvmlDeviceGetFBCStats`).
+    /// `Some(0)` is an observed "none". `None` where unexposed.
+    #[serde(default)]
+    pub fbc_sessions: Option<u32>,
+    /// Average capture rate across the active FBC sessions; `None` while none runs
+    /// (nothing to average, never "0 fps").
+    #[serde(default)]
+    pub fbc_fps: Option<u32>,
+    /// Average capture latency across the active FBC sessions, µs; `None` like `fbc_fps`.
+    #[serde(default)]
+    pub fbc_latency_us: Option<u32>,
+    /// Intel: the frequency the driver is REQUESTING for the GT (i915 `gt_cur_freq_mhz`,
+    /// xe `cur_freq`), MHz — beside the measured `sm_clock_mhz`. Only while the GT is
+    /// awake: a request to a power-gated GT is not a clock. `None` otherwise. (0.3.2.)
+    #[serde(default)]
+    pub requested_clock_mhz: Option<u32>,
     /// Why some absent metrics of THIS sample are absent, as the backend observed it at
     /// runtime: sample field name (`"sm_clock_mhz"`) → cause code (`"gt_asleep"`). Only
     /// causes a backend actually observed are listed; a metric missing here falls back to
@@ -583,6 +641,12 @@ pub struct ProcessSample {
     /// Video DECODER share, percent — same source and caveats as `enc_pct`.
     #[serde(default)]
     pub dec_pct: Option<f32>,
+    /// This process's share of the memory controller, percent (NVML per-process
+    /// utilization samples' `memUtil`, Linux) — the per-process half of the device's
+    /// `mem_bw_util_pct`. Same weak semantics under concurrency as `util_pct`. `None`
+    /// where no source attributes it (every backend but NVIDIA on Linux). (0.3.2.)
+    #[serde(default)]
+    pub mem_bw_util_pct: Option<f32>,
     /// GPU buffers this process has resident in SYSTEM RAM, bytes — Intel fdinfo
     /// `drm-resident-system0` (kernel 6.8+). On an integrated GPU that is where all of
     /// its GPU memory lives. NEVER VRAM and never summed into `mem_bytes`: it is shown

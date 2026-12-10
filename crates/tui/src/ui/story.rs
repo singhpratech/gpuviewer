@@ -12,6 +12,21 @@ use super::{fmt_clock, severity_marker};
 use crate::app::{App, Focus, ReplayWindow};
 use crate::collector::Shared;
 
+/// What an empty live feed says. The replay hint only where there is a recording to
+/// replay: with no db path at all (`--no-persist`), `r` only prints "replay needs
+/// persistence", so promising a replay here contradicted the footer.
+pub(crate) fn empty_story_text(app: &App, shared: &Shared) -> &'static str {
+    if app.story_filter.label().is_some() {
+        "no events match this filter — f cycles it"
+    } else if shared.db_path.is_none() {
+        "no events yet — throttling, VRAM pressure, process starts/exits and stalls are \
+         narrated here as they happen (this session records nothing to replay)"
+    } else {
+        "no events yet — throttling, VRAM pressure, process starts/exits and stalls are \
+         narrated here as they happen (r replays the recording)"
+    }
+}
+
 pub(super) fn render_story(f: &mut Frame, area: Rect, app: &App, shared: &Shared) {
     let cap = area.height.saturating_sub(2) as usize;
     let sel = app.story_selected;
@@ -37,12 +52,7 @@ pub(super) fn render_story(f: &mut Frame, area: Rect, app: &App, shared: &Shared
     // Cold start: an empty feed says what will appear here and why it is empty, rather
     // than a blank box that reads as "broken".
     let items = if items.is_empty() {
-        let text = if app.story_filter.label().is_some() {
-            "no events match this filter — f cycles it"
-        } else {
-            "no events yet — throttling, VRAM pressure, process starts/exits and stalls \
-             are narrated here as they happen (r replays the recording)"
-        };
+        let text = empty_story_text(app, shared);
         vec![ListItem::new(Line::styled(
             text,
             Style::default().fg(Color::DarkGray).italic(),
