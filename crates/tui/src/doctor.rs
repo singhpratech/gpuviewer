@@ -246,6 +246,29 @@ pub fn report(mock: bool, db: Option<std::path::PathBuf>) -> Result<String> {
     Ok(out)
 }
 
+/// The `pcie max` row: the reported link maximum the degraded-link check judges against.
+/// An integrated GPU — the backend observed the `integrated` cause on the PCIe metrics —
+/// has no link at all, so "unknown" there contradicted the `why … integrated GPU: on-die,
+/// no PCIe link of its own` line above it (grading cycle 3, row 8).
+fn pcie_baseline(info: &StaticInfo, sample: Option<&gpuviewer_core::DynamicSample>) -> String {
+    use gpuviewer_core::absence::{cause, field_of};
+    match (info.pcie_max_gen, info.pcie_max_width) {
+        (Some(g), Some(w)) => format!(
+            "Gen{g} x{w} as reported — the generation is judged under load, the width is not \
+             (laptops wire x8 boards that report x16)"
+        ),
+        _ if sample.is_some_and(|s| {
+            field_of("pcie gen").and_then(|f| s.absence_cause(f)) == Some(cause::INTEGRATED)
+        }) =>
+        {
+            "not applicable — integrated GPU, on-die with no PCIe link of its own (no \
+             degraded-link check)"
+                .into()
+        }
+        _ => "unknown — the degraded-link check is off for this device".into(),
+    }
+}
+
 fn device_section(
     out: &mut String,
     i: usize,
@@ -305,14 +328,11 @@ fn device_section(
             "        sample        FAILED — the device did not answer its probe"
         )?,
     }
-    let link_baseline = match (info.pcie_max_gen, info.pcie_max_width) {
-        (Some(g), Some(w)) => format!(
-            "Gen{g} x{w} as reported — the generation is judged under load, the width is not \
-             (laptops wire x8 boards that report x16)"
-        ),
-        _ => "unknown — the degraded-link check is off for this device".into(),
-    };
-    writeln!(out, "        pcie max      {link_baseline}")?;
+    writeln!(
+        out,
+        "        pcie max      {}",
+        pcie_baseline(info, fd.sample.as_ref())
+    )?;
     // The once-read limits / thresholds this source reports, then why the rest are "—".
     let limits: Vec<String> = gpuviewer_core::readings::limit_rows(&scoped(info), &info.limits)
         .into_iter()
@@ -879,6 +899,49 @@ mod tests {
         for k in ["session", "tray", "recording", "gui", "tray_program"] {
             assert!(j["desktop"][k].is_string(), "desktop.{k}: {}", j["desktop"]);
         }
+    }
+
+    /// Grading cycle 3, row 8: on the real i915 iGPU doctor printed "pcie max  unknown —
+    /// the degraded-link check is off" right under "why  pcie gen, pcie width:
+    /// integrated GPU: on-die, no PCIe link of its own". The baseline row follows the
+    /// observed cause.
+    #[test]
+    fn pcie_max_on_an_integrated_gpu_is_not_applicable_not_unknown() {
+        let info = StaticInfo {
+            id: gpuviewer_core::DeviceId("0000:00:02.0".into()),
+            vendor: Vendor::Intel,
+            name: "Intel GPU".into(),
+            backend: "intel".into(),
+            mem_total_bytes: None,
+            power_limit_mw: None,
+            max_sm_clock_mhz: None,
+            temp_slowdown_c: None,
+            driver_version: None,
+            process_hint: None,
+            source_caveat: None,
+            pcie_max_gen: None,
+            pcie_max_width: None,
+            limits: Default::default(),
+        };
+        let mut igpu = gpuviewer_core::DynamicSample::default();
+        igpu.note_absent(
+            gpuviewer_core::absence::field_of("pcie gen").unwrap(),
+            gpuviewer_core::absence::cause::INTEGRATED,
+        );
+        let row = pcie_baseline(&info, Some(&igpu));
+        assert!(row.starts_with("not applicable — integrated GPU"), "{row}");
+        assert!(!row.contains("unknown"), "{row}");
+        // A discrete board that did not report its link stays "unknown"…
+        let row = pcie_baseline(&info, Some(&gpuviewer_core::DynamicSample::default()));
+        assert!(row.starts_with("unknown"), "{row}");
+        assert!(pcie_baseline(&info, None).starts_with("unknown"));
+        // …and a reported link is printed as reported.
+        let linked = StaticInfo {
+            pcie_max_gen: Some(4),
+            pcie_max_width: Some(16),
+            ..info.clone()
+        };
+        assert!(pcie_baseline(&linked, Some(&igpu)).starts_with("Gen4 x16 as reported"));
     }
 
     #[test]

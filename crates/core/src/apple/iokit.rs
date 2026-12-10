@@ -126,29 +126,31 @@ pub(super) fn find_accelerator() -> Option<Entry> {
 /// decoded by [`super::parse::parse_voltage_states`]. Empty when any step is missing
 /// (paravirt guest, Intel Mac, renamed property) — the clock then stays `None`.
 pub(super) fn gpu_dvfs_mhz() -> Vec<u32> {
-    let Some(pmgr) = matching("AppleARMIODevice")
+    gpu_dvfs_raw()
+        .map(|bytes| super::parse::parse_voltage_states(&bytes))
+        .unwrap_or_default()
+}
+
+/// The raw `voltage-states9` bytes [`gpu_dvfs_mhz`] decodes — also what `doctor
+/// --capture` writes as the DVFS fixture. `None` when any step is missing.
+pub(super) fn gpu_dvfs_raw() -> Option<Vec<u8>> {
+    let pmgr = matching("AppleARMIODevice")
         .into_iter()
-        .find(|e| e.name().as_deref() == Some("pmgr"))
-    else {
-        return Vec::new();
-    };
-    let Some(data) = pmgr.property("voltage-states9") else {
-        return Vec::new();
-    };
+        .find(|e| e.name().as_deref() == Some("pmgr"))?;
+    let data = pmgr.property("voltage-states9")?;
     let p = data.as_CFTypeRef();
     // SAFETY: type-checked as CFData before reading; the byte pointer is valid for
     // `len` bytes while `data` is alive, and we copy out before it drops.
     unsafe {
         if !cf::is_type(p, CFDataGetTypeID()) {
-            return Vec::new();
+            return None;
         }
         let d = p as CFDataRef;
         let len = CFDataGetLength(d);
         let ptr = CFDataGetBytePtr(d);
         if ptr.is_null() || !(1..=65_536).contains(&len) {
-            return Vec::new();
+            return None;
         }
-        let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-        super::parse::parse_voltage_states(&bytes)
+        Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
     }
 }

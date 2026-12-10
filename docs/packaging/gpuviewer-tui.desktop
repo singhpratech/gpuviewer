@@ -5,7 +5,7 @@
 Type=Application
 Name=gpuviewer (terminal)
 GenericName=GPU Monitor
-Comment=GPU flight recorder in the terminal
+Comment=GPU task manager that remembers, in the terminal: history, narrated events, per-process telemetry
 Exec=gpuviewer
 Icon=gpuviewer
 Terminal=true

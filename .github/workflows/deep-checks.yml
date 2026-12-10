@@ -33,7 +33,7 @@ permissions:
   contents: read
 
 jobs:
-  # ~5 minutes of libFuzzer across all 16 targets (fuzz/run-all.sh: 20 s each), seeded from
+  # ~5 minutes of libFuzzer across all 17 targets (fuzz/run-all.sh: 20 s each), seeded from
   # the committed fixtures plus a real NDJSON stream, report and exported .gpvr
   # (fuzz/seed-corpora.sh). A crash fails the job and uploads nothing secret: the
   # crashing input is printed by libFuzzer (base64 for short inputs) in the log.

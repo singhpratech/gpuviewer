@@ -890,6 +890,17 @@ fn hardware_report_form_asks_for_a_capture_and_the_tray_promise() {
     let t = read(".github/ISSUE_TEMPLATE/hardware-report.yml");
     assert!(t.contains("id: capture"));
     assert!(t.contains("gpuviewer doctor --capture"));
+    // Grading cycle 3: the capture was Linux-only, so the Apple Silicon reporter (the
+    // platform labeled "live but unverified") could hand back no fixture. The form asks
+    // every OS, and the code behind each OS's line exists.
+    let cap = &t[t.find("id: capture").unwrap()..];
+    let cap = &cap[..cap.find("  - type:").unwrap_or(cap.len())];
+    for os in ["Linux AMD / Intel", "macOS (Apple Silicon)", "Windows"] {
+        assert!(cap.contains(os), "capture section lacks {os}");
+    }
+    assert!(read("crates/core/src/apple/capture.rs").contains("pub fn live_files()"));
+    assert!(read("crates/core/src/wddm/capture.rs").contains("pub fn live_files()"));
+    assert!(!read("crates/tui/src/subcommands.rs").contains("--capture copies Linux"));
     assert!(t.contains("recording continued after closing the window"));
     assert!(t.contains("recording did NOT continue after closing the window"));
     // The doctor section it points at exists.
@@ -934,11 +945,20 @@ fn deep_checks_run_on_pull_requests_before_the_release_merges() {
         "`deep-checks.yml` (fuzz, Miri, ASan, the 30-minute soak) is green on\n  the release PR"
     ));
     assert!(!checklist.contains("ran once on it by `workflow_dispatch`"));
-    for d in ["docs/launch/reddit-rust.md", "docs/launch/urlo-update.md"] {
-        assert!(
-            read(d).contains("DEEP-CHECKS RUN URL"),
-            "{d} must cite the run"
-        );
+    // Grading cycle 3, row 16: the drafts carried an unfilled `<DEEP-CHECKS RUN URL — fill
+    // in…>` citing a run that had never happened. A draft cites no run until one exists:
+    // no angle-bracket placeholder survives in any launch draft.
+    assert!(checklist.contains("CI run on the release SHA: <url>"));
+    for e in std::fs::read_dir(repo().join("docs/launch")).unwrap() {
+        let p = e.unwrap().path();
+        let t = std::fs::read_to_string(&p).unwrap();
+        for bad in ["RUN URL", "fill in", "<TODO", "TODO>"] {
+            assert!(
+                !t.contains(bad),
+                "{} carries an unfilled placeholder ({bad})",
+                p.display()
+            );
+        }
     }
 }
 
@@ -989,6 +1009,88 @@ fn release_jobs_ship_notices_and_run_their_assets_before_checksumming() {
     let ps1 = read("install.ps1");
     assert!(ps1.contains("[string]$BaseUrl = $env:GPUVIEWER_BASE_URL"));
     assert!(read("install.sh").contains("GPUVIEWER_BASE_URL"));
+}
+
+/// Grading cycle 3, rows 9 + 10: the desktop binaries are LAUNCHED as users get them.
+/// launch-smoke built debug exes (console-subsystem on Windows — the shipped
+/// `windows_subsystem = "windows"` + CREATE_NO_WINDOW path never ran), ended the Windows
+/// window-started tray with `taskkill /F` (no stop mark checked), and the release jobs
+/// only asked the packaged binaries for `--version` — never the rpm, the AppImage's GUI
+/// and `--tray` routes, or a shipped window/tray.
+#[test]
+fn shipped_desktop_binaries_are_launched_in_release_builds() {
+    let ci = read(".github/workflows/ci.yml");
+    let at = ci.find("\n  launch-smoke:").expect("launch-smoke job");
+    let smoke = &ci[at..];
+    let smoke = &smoke[..smoke[1..].find("\n  # ").map_or(smoke.len(), |e| e + 1)];
+    assert!(smoke.contains(
+        "cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui"
+    ));
+    assert!(
+        !smoke.contains("target/debug"),
+        "launch-smoke must run release builds"
+    );
+    assert!(smoke.contains("tools/smoke-launch.sh target/release"));
+    assert!(smoke.contains("tools/smoke-launch-native.sh target/release"));
+    assert!(
+        !smoke.contains("taskkill"),
+        "the tray must quit cleanly, not be killed"
+    );
+
+    let native = read("tools/smoke-launch-native.sh");
+    assert!(native.contains("--smoke-tray-exit-after"));
+    assert!(
+        native.contains("[ \"$after\" -gt \"$before\" ]"),
+        "stop marks are counted"
+    );
+    assert!(native.contains("grep \"tray icon created\""));
+    assert!(native.contains("smoke OK: window opened: yes; live source: live via tray"));
+    // The only taskkill is the cleanup after a FAILED clean quit.
+    for line in native.lines().filter(|l| l.contains("taskkill")) {
+        assert!(
+            line.trim_start()
+                .starts_with("[ \"$windows\" = 1 ] && taskkill"),
+            "{line}"
+        );
+    }
+    let gui_cli = read("crates/gui/src/cli.rs");
+    assert!(gui_cli.contains("\"--smoke-tray-exit-after\" =>"));
+
+    let rel = read(".github/workflows/release.yml");
+    let jobs = [
+        "\n  linux:",
+        "\n  windows:",
+        "\n  macos:",
+        "\n  verify-assets:",
+    ];
+    for w in jobs.windows(2) {
+        let (a, b) = (rel.find(w[0]).expect(w[0]), rel.find(w[1]).expect(w[1]));
+        let body = &rel[a..b];
+        let launch = body.find("name: Launch the shipped GUI and tray");
+        let sums = body.find("name: Checksums");
+        assert!(
+            matches!((launch, sums), (Some(l), Some(c)) if l < c),
+            "{} must launch its shipped GUI and tray before checksumming",
+            w[0].trim()
+        );
+    }
+    assert!(rel.contains("tools/smoke-launch.sh \"$x/gpuviewer-$v-$TARGET\""));
+    assert!(rel.contains("tools/smoke-launch-appimage.sh \"dist/gpuviewer-$v-x86_64.AppImage\""));
+    assert_eq!(rel.matches("tools/smoke-launch-native.sh ").count(), 2);
+
+    let appimage = read("tools/smoke-launch-appimage.sh");
+    assert!(appimage.contains("\"$img\" --tray --mock --smoke-exit-after"));
+    assert!(appimage.contains("xdotool search --onlyvisible --class gpuviewer-gui"));
+    assert!(
+        !appimage.contains("pkill"),
+        "stop only what the script started"
+    );
+
+    let assets = read("tools/smoke-release-assets.sh");
+    assert!(assets.contains("rpm-ls.py\" --payload"));
+    assert!(assets.contains("runs \"$work/rpm/usr/bin\""));
+    let rpm_ls = read("tools/rpm-ls.py");
+    assert!(rpm_ls.contains("--payload") && rpm_ls.contains("--compressor"));
 }
 
 /// Grading cycle 2, row 10: the Homebrew tap's workflows (staged in packaging/homebrew-tap
@@ -1076,4 +1178,187 @@ fn forks_outside_the_lock_are_never_added() {
         unguarded.is_empty(),
         "tests forking without exec_serial(): {unguarded:?}"
     );
+}
+
+/// Grading cycle 3, row 8: the hardware-report form files under `hardware-report`, a
+/// label the repository never had (`gh label list` showed only GitHub's defaults), so
+/// every report from launch would have arrived unlabeled. Every template label is
+/// declared in .github/labels.tsv, which labels.yml creates on push to main.
+#[test]
+fn every_issue_template_label_is_created_by_the_repo() {
+    let declared: Vec<String> = read(".github/labels.tsv")
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            assert_eq!(f.len(), 3, "name<TAB>color<TAB>description: {l:?}");
+            assert!(
+                f[1].len() == 6 && f[1].chars().all(|c| c.is_ascii_hexdigit()),
+                "{l:?}"
+            );
+            f[0].to_string()
+        })
+        .collect();
+    let mut used = 0;
+    for e in std::fs::read_dir(repo().join(".github/ISSUE_TEMPLATE")).unwrap() {
+        let p = e.unwrap().path();
+        let t = std::fs::read_to_string(&p).unwrap();
+        for line in t.lines().filter(|l| l.starts_with("labels:")) {
+            let list = line["labels:".len()..].trim().trim_matches(['[', ']']);
+            for name in list.split(',').map(|s| s.trim().trim_matches('"')) {
+                if name.is_empty() {
+                    continue;
+                }
+                used += 1;
+                assert!(
+                    declared.iter().any(|d| d == name),
+                    "{} files under {name:?}, which .github/labels.tsv does not create",
+                    p.display()
+                );
+            }
+        }
+    }
+    assert!(used >= 3, "found only {used} template labels");
+    let wf = read(".github/workflows/labels.yml");
+    assert!(wf.contains("< .github/labels.tsv") && wf.contains("gh label create"));
+    assert!(wf.contains("issues: write") && wf.contains("branches: [main]"));
+}
+
+/// The six workspace crates, by directory — every one is published to crates.io.
+const CRATES: [&str; 6] = ["core", "history", "ipc", "tui", "tray", "gui"];
+
+/// Grading cycle 3, rows 10/11: `cargo install gpuviewer-tui` failed on Windows. A
+/// crates.io tarball carries only the crate's own directory, so
+/// `../../docs/assets/icon/gpuviewer.ico` does not exist there, and the tui build script
+/// handed that path to rc.exe and `.expect()`ed — the README's "any platform" cargo line
+/// was false on Windows (gui and tray already guarded it). Every build script that names
+/// a repo-relative file checks `is_file()` first, and CI's `package` job builds the
+/// packaged crates on windows-latest too.
+#[test]
+fn every_build_script_tolerates_the_missing_repo_icon() {
+    let mut scripts = 0;
+    for c in CRATES {
+        let path = repo().join("crates").join(c).join("build.rs");
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        scripts += 1;
+        assert!(
+            src.contains("../../"),
+            "crates/{c}/build.rs: expected the icon path"
+        );
+        let guard = src
+            .find("Path::new(&ico).is_file()")
+            .unwrap_or_else(|| panic!("crates/{c}/build.rs uses a repo path without is_file()"));
+        let call = src
+            .find("embed_icon(&ico)")
+            .unwrap_or_else(|| panic!("crates/{c}/build.rs: no embed_icon(&ico) call"));
+        assert!(
+            guard < call,
+            "crates/{c}/build.rs checks the icon after using it"
+        );
+        assert_eq!(
+            src.matches("embed_icon(&ico)").count(),
+            1,
+            "crates/{c}/build.rs: an unguarded second embed"
+        );
+        assert!(src.contains("building without the .exe icon"), "crates/{c}");
+    }
+    assert_eq!(scripts, 3, "tui, gui and tray embed the .exe icon");
+    let ci = read(".github/workflows/ci.yml");
+    let pkg = &ci[ci.find("\n  package:").expect("package job")..];
+    let pkg = &pkg[..pkg[1..].find("\n  # ").map_or(pkg.len(), |i| i + 1)];
+    assert!(pkg.contains("windows-latest"), "{pkg}");
+    assert!(
+        pkg.contains("cargo package --workspace --locked\n"),
+        "{pkg}"
+    );
+    assert!(
+        !pkg.contains("--no-verify"),
+        "verification builds the packaged crates"
+    );
+}
+
+/// Grading cycle 3, row 10: no crate tarball carried the MIT/Apache license texts (the
+/// project's own THIRD-PARTY-NOTICES insists those notices travel with copies), and a
+/// merge leftover (`src/snapshot.rs.orig`) shipped inside gpuviewer-tui. Each crate
+/// holds byte-identical copies of the root license files, and no merge/editor debris
+/// sits in any crate's src/ or tests/.
+#[test]
+fn every_crate_ships_the_license_texts_and_no_merge_debris() {
+    for lic in ["LICENSE-MIT", "LICENSE-APACHE"] {
+        let root = std::fs::read(repo().join(lic)).unwrap();
+        for c in CRATES {
+            let p = repo().join("crates").join(c).join(lic);
+            let copy = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            assert!(copy == root, "{} differs from the root {lic}", p.display());
+        }
+    }
+    fn walk(dir: &Path, bad: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                walk(&p, bad);
+            } else if [".orig", ".rej", ".bak", ".swp"]
+                .iter()
+                .any(|s| name.ends_with(s))
+                || name.ends_with('~')
+            {
+                bad.push(p);
+            }
+        }
+    }
+    let mut bad = Vec::new();
+    for c in CRATES {
+        for sub in ["src", "tests"] {
+            let d = repo().join("crates").join(c).join(sub);
+            if d.is_dir() {
+                walk(&d, &mut bad);
+            }
+        }
+    }
+    assert!(bad.is_empty(), "merge/editor debris would ship: {bad:?}");
+}
+
+/// Grading cycle 3, row 15: the terminal and tray launcher entries still said "GPU
+/// flight recorder" in every desktop menu, beside the GUI entry's tagline. Every shipped
+/// string a desktop shows — the three .desktop Comments, the AppImage's own entries, the
+/// tray's autostart entry and the systemd unit — carries the tagline's "task manager
+/// that remembers", and none of them (nor any crate description) the old pitch.
+#[test]
+fn shipped_launcher_text_carries_the_tagline_not_the_old_pitch() {
+    let core = "task manager that remembers";
+    assert!(gpuviewer_ipc::TAGLINE.contains(core));
+    let mut lines: Vec<(String, String)> = Vec::new();
+    for f in DESKTOP {
+        lines.push((f.to_string(), key(&desktop_entry(f), "Comment")));
+    }
+    for (f, prefix) in [
+        ("tools/make-appimage.sh", "Comment="),
+        ("crates/tray/src/autostart.rs", "Comment="),
+        ("docs/packaging/gpuviewer.service", "Description="),
+    ] {
+        let found: Vec<String> = read(f)
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(prefix))
+            .map(String::from)
+            .collect();
+        assert!(!found.is_empty(), "{f}: no {prefix} line");
+        lines.extend(found.into_iter().map(|l| (f.to_string(), l)));
+    }
+    for (f, l) in &lines {
+        assert!(l.contains(core), "{f}: {l}");
+        assert!(
+            !l.to_ascii_lowercase().contains("flight recorder"),
+            "{f}: {l}"
+        );
+    }
+    for c in CRATES {
+        let m = read(&format!("crates/{c}/Cargo.toml"));
+        for l in m.lines().filter(|l| l.starts_with("description")) {
+            assert!(!l.contains("flight recorder"), "crates/{c}: {l}");
+        }
+    }
 }

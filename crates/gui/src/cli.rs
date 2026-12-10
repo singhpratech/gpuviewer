@@ -20,6 +20,11 @@ pub struct Options {
     /// `--smoke-exit-after <secs>`: close the window cleanly after about this long (CI
     /// launch smoke tests on real desktops). Never forwarded to a child or the tray.
     pub smoke_exit_after_s: Option<u64>,
+    /// `--smoke-tray-exit-after <secs>`: forwarded to a tray THIS window starts as its
+    /// `--smoke-exit-after`, so CI can prove a window-started tray outlives the window
+    /// and then quits cleanly (stop mark) on Windows, which has no signal to ask with.
+    /// Reaches no other child.
+    pub smoke_tray_exit_after_s: Option<u64>,
     /// `--about`: open on the About box (the tray's "About gpuviewer" menu item). Never
     /// forwarded to a child or the tray.
     pub about: bool,
@@ -60,6 +65,8 @@ pub fn help_text() -> String {
          \x20 --about             open on the About box (version, author, credits)\n\
          \x20 --smoke-exit-after <secs>\n\
          \x20                     close cleanly after about <secs> (launch smoke tests)\n\
+         \x20 --smoke-tray-exit-after <secs>\n\
+         \x20                     a tray this window starts quits cleanly after <secs>\n\
          \x20 --version, -V       print version and exit\n\
          \x20 --help, -h          show this help",
         env!("CARGO_PKG_VERSION"),
@@ -91,6 +98,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
                     .parse::<u64>()
                     .map_err(|e| format!("--smoke-exit-after: invalid value {v:?}: {e}"))?;
                 o.smoke_exit_after_s = Some(secs);
+            }
+            "--smoke-tray-exit-after" => {
+                let v = value("--smoke-tray-exit-after")?;
+                let secs = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("--smoke-tray-exit-after: invalid value {v:?}: {e}"))?;
+                o.smoke_tray_exit_after_s = Some(secs);
             }
             "--help" | "-h" => return Ok(Parsed::Help),
             "--version" | "-V" => return Ok(Parsed::Version),
@@ -138,6 +152,10 @@ impl Options {
         if let Some(g) = gpuviewer {
             v.push("--gpuviewer".into());
             v.push(g.display().to_string());
+        }
+        if let Some(secs) = self.smoke_tray_exit_after_s {
+            v.push("--smoke-exit-after".into());
+            v.push(secs.to_string());
         }
         v
     }
@@ -320,6 +338,32 @@ mod tests {
         assert!(parse(["--smoke-exit-after".to_string(), "x".into()]).is_err());
         assert!(parse(["--smoke-exit-after".to_string()]).is_err());
         assert!(help_text().contains("--smoke-exit-after"));
+    }
+
+    /// Grading cycle 3, row 9: on Windows the launch smoke ended the window-started tray
+    /// with `taskkill /F` — its clean quit (and stop mark) was never exercised there.
+    /// `--smoke-tray-exit-after` reaches the tray this window starts, as the tray's own
+    /// `--smoke-exit-after`, and nothing else.
+    #[test]
+    fn smoke_tray_exit_after_reaches_only_the_tray() {
+        let o = opts(&["--mock", "--smoke-tray-exit-after", "60"]);
+        assert_eq!(o.smoke_tray_exit_after_s, Some(60));
+        assert_eq!(o.smoke_exit_after_s, None);
+        let tray = o.tray_args(None);
+        assert_eq!(
+            tray,
+            ["--mock", "--smoke-exit-after", "60"].map(String::from)
+        );
+        for args in [
+            o.child_args(1000, false),
+            o.report_args("1h"),
+            o.source_args(),
+        ] {
+            assert!(!args.iter().any(|a| a.contains("smoke")), "{args:?}");
+        }
+        assert!(parse(["--smoke-tray-exit-after".to_string(), "-1".into()]).is_err());
+        assert!(parse(["--smoke-tray-exit-after".to_string()]).is_err());
+        assert!(help_text().contains("--smoke-tray-exit-after"));
     }
 
     /// The tray's "About gpuviewer" item runs `gpuviewer-gui --about` (plus the source

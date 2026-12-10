@@ -45,6 +45,7 @@ pub mod model;
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 pub mod nvidia;
 pub mod options;
+pub mod os_capture;
 // Device names from the system's pci.ids, for Linux GPUs whose driver gives none.
 #[cfg(target_os = "linux")]
 pub mod pci_ids;

@@ -40,8 +40,7 @@ Rust bits that might be interesting:
   test; the sysfs parsers run against committed fixture trees; the NDJSON output has a
   conformance suite that runs the built binary. Before this release I did a break-it pass:
   fixed-seed fuzz tests over every parser plus `cargo-fuzz` (libFuzzer) targets for each
-  of them, Miri and AddressSanitizer jobs (green on the release PR:
-  <DEEP-CHECKS RUN URL — fill in from the release PR before posting>), torture tests that render every TUI and GUI
+  of them, Miri and AddressSanitizer jobs, torture tests that render every TUI and GUI
   screen from 1×1 up, CLI tests for signal storms, `ulimit -f` disk-full, a terminal
   hanging up, and an automated test that `kill -9`s the recorder at random points and
   checks the database and the next start. Each defect found got a regression test.

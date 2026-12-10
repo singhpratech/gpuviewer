@@ -165,6 +165,12 @@ const LONG_FILES: &[(&str, usize, &str)] = &[
         "one hermetic harness that runs the real binary; every CLI surface in one place",
     ),
     (
+        "tui/tests/packaging.rs",
+        1_400,
+        "every forking packaging test holds one in-file exec lock (the ETXTBSY race) and \
+         forks_outside_the_lock_are_never_added scans this one file for unguarded forks",
+    ),
+    (
         "core/tests/intel_fixtures.rs",
         2_150,
         "fixture-tree tests, one per i915/xe dialect case (CI floors count them)",

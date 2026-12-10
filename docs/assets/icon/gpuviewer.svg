@@ -23,7 +23,7 @@
   every earlier "texture" element rasterized to noise below 32px and was cut.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <title>gpuviewer — GPU flight recorder</title>
+  <title>gpuviewer — the GPU task manager that remembers</title>
 
   <!-- 1. Chip plate: at 16px this rasterizes to a 13x13 rounded square with a ~1px orange rim. -->
   <rect x="48" y="48" width="416" height="416" rx="64"

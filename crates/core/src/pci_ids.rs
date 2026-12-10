@@ -61,8 +61,13 @@ pub fn lookup(text: &str, vendor: &str, device: &str) -> Option<String> {
     None
 }
 
+/// The longest name accepted (the longest real `pci.ids` device name is well under 100
+/// bytes); anything longer is a corrupt or hostile file, printed into terminals and
+/// reports — refused, and the caller keeps the PCI-id form.
+pub const MAX_NAME_LEN: usize = 120;
+
 /// `"a7a0  Raptor Lake-P"` → `("a7a0", "Raptor Lake-P")`: a 4-hex-digit id, then
-/// whitespace, then the (trimmed, printable-checked) name.
+/// whitespace, then the (trimmed, printable- and length-checked) name.
 fn split_entry(s: &str) -> Option<(&str, &str)> {
     let id = s.get(..4)?;
     if !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -74,7 +79,7 @@ fn split_entry(s: &str) -> Option<(&str, &str)> {
     }
     let name = rest.trim();
     // A control character in a "name" is a corrupt or hostile file, not a device name.
-    (!name.chars().any(char::is_control)).then_some((id, name))
+    (name.len() <= MAX_NAME_LEN && !name.chars().any(char::is_control)).then_some((id, name))
 }
 
 #[cfg(test)]

@@ -324,10 +324,33 @@ pub struct PdhSnapshot {
     pub adapter_shared: Vec<(ParsedInstance, f64)>,
 }
 
+/// The five counter streams, by English wildcard path, in [`PdhSnapshot`] field order.
+/// `PdhAddEnglishCounterW` is the localization-safe entry point; the expansion fallback
+/// exists because wildcard-add is only proven on English Windows (§3.2). Public (and
+/// any-OS) because `doctor --capture` writes them and `wddm::capture` reads them back.
+pub const STREAM_PATHS: [&str; 5] = [
+    r"\GPU Engine(*)\Utilization Percentage",
+    r"\GPU Process Memory(*)\Dedicated Usage",
+    r"\GPU Process Memory(*)\Shared Usage",
+    r"\GPU Adapter Memory(*)\Dedicated Usage",
+    r"\GPU Adapter Memory(*)\Shared Usage",
+];
+
+/// One counter item exactly as PDH formatted it — the instance name unparsed and the
+/// per-item status unjudged — for `doctor --capture` (`wddm::capture`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawPdhItem {
+    /// Index into [`STREAM_PATHS`].
+    pub stream: usize,
+    pub instance: String,
+    pub cstatus: u32,
+    pub value: f64,
+}
+
 // ---- Shared process-wide query (Windows-only from here down) -----------------------
 
 #[cfg(target_os = "windows")]
-pub use windows_impl::{shared, SharedPdh};
+pub use windows_impl::{capture_items, shared, SharedPdh};
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
@@ -335,9 +358,9 @@ mod windows_impl {
 
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::System::Performance::{
-        PdhAddCounterW, PdhAddEnglishCounterW, PdhCollectQueryData, PdhExpandWildCardPathW,
-        PdhGetFormattedCounterArrayW, PdhOpenQueryW, PdhRemoveCounter, PDH_FMT,
-        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+        PdhAddCounterW, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+        PdhExpandWildCardPathW, PdhGetFormattedCounterArrayW, PdhOpenQueryW, PdhRemoveCounter,
+        PDH_FMT, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
     };
 
     /// `PDH_FMT_NOCAP100` (pdh.h) is missing from windows-rs 0.62.2's metadata, so
@@ -348,8 +371,8 @@ mod windows_impl {
 
     use super::{
         item_value_is_trustworthy, parse_instance, status_is_normal_absence, ParsedInstance,
-        PdhSnapshot, PDH_CSTATUS_NO_COUNTER, PDH_CSTATUS_NO_OBJECT, PDH_MORE_DATA, PDH_OK,
-        PDH_QUERY_PERF_DATA_TIMEOUT,
+        PdhSnapshot, RawPdhItem, PDH_CSTATUS_NO_COUNTER, PDH_CSTATUS_NO_OBJECT, PDH_MORE_DATA,
+        PDH_OK, PDH_QUERY_PERF_DATA_TIMEOUT, STREAM_PATHS,
     };
 
     /// Snapshot cache lifetime: the nvidia and wddm backends polling in the same
@@ -363,17 +386,6 @@ mod windows_impl {
     /// staleness (a new process appears in ≤2 s) and the cost (expansion walks the
     /// registry provider).
     const REEXPAND_MS: u64 = 2_000;
-
-    /// The five counter streams, by English wildcard path. `PdhAddEnglishCounterW` is
-    /// the localization-safe entry point; the expansion fallback below exists because
-    /// wildcard-add is only proven on English Windows (§3.2).
-    const STREAM_PATHS: [&str; 5] = [
-        r"\GPU Engine(*)\Utilization Percentage",
-        r"\GPU Process Memory(*)\Dedicated Usage",
-        r"\GPU Process Memory(*)\Shared Usage",
-        r"\GPU Adapter Memory(*)\Dedicated Usage",
-        r"\GPU Adapter Memory(*)\Shared Usage",
-    ];
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -632,6 +644,20 @@ mod windows_impl {
     /// value; an untrusted item is skipped (that item is None this tick), and an
     /// unparseable instance name is skipped (unattributed) — neither aborts the read.
     fn read_formatted_array(counter: PDH_HCOUNTER, out: &mut Vec<(ParsedInstance, f64)>) {
+        for_each_item(counter, |name, cstatus, value| {
+            if !item_value_is_trustworthy(cstatus) {
+                return;
+            }
+            if let Some(parsed) = parse_instance(name) {
+                out.push((parsed, value));
+            }
+        });
+    }
+
+    /// Every item of one counter's formatted array, unjudged: `(instance name, CStatus,
+    /// value)`. The value is only meaningful where the status is trustworthy — callers
+    /// decide ([`read_formatted_array`] skips, [`capture_items`] records the status).
+    fn for_each_item(counter: PDH_HCOUNTER, mut f: impl FnMut(&str, u32, f64)) {
         let fmt = PDH_FMT(PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100.0);
         let mut buf_bytes: u32 = 0;
         let mut count: u32 = 0;
@@ -659,21 +685,62 @@ mod windows_impl {
         // `buf`, which is aligned for the item type and still alive here.
         let items = unsafe { std::slice::from_raw_parts(items_ptr, count as usize) };
         for item in items {
-            if !item_value_is_trustworthy(item.FmtValue.CStatus) {
-                continue;
-            }
             // SAFETY: `szName` points into `buf` (PDH packs the strings after the
             // items) and is NUL-terminated; `buf` outlives this loop.
             let name = match unsafe { item.szName.to_string() } {
                 Ok(n) => n,
                 Err(_) => continue,
             };
-            if let Some(parsed) = parse_instance(&name) {
-                // SAFETY: PDH_FMT_DOUBLE was requested, so the union's doubleValue
-                // arm is the one PDH populated.
-                let value = unsafe { item.FmtValue.Anonymous.doubleValue };
-                out.push((parsed, value));
+            // SAFETY: PDH_FMT_DOUBLE was requested, so the union's doubleValue arm is
+            // the one PDH populated (read for an untrusted status too; the caller
+            // judges the status before using the value).
+            let value = unsafe { item.FmtValue.Anonymous.doubleValue };
+            f(&name, item.FmtValue.CStatus, value);
+        }
+    }
+
+    /// `doctor --capture`: one collection of the five GPU counter streams on a PRIVATE
+    /// query (the shared one and its cache are untouched), every item recorded raw —
+    /// instance names the parser would refuse and untrusted statuses included, because
+    /// those are exactly what a fixture from an unfamiliar driver must show. Rate
+    /// counters need two collections, `interval` apart. Empty when PDH cannot open.
+    pub fn capture_items(interval: std::time::Duration) -> Vec<RawPdhItem> {
+        let mut query = PDH_HQUERY::default();
+        // SAFETY: a null PCWSTR is the documented "live data" source, and `query` is a
+        // valid, writable out-param for the call's duration.
+        if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) } != PDH_OK {
+            return Vec::new();
+        }
+        let streams: Vec<StreamMode> = STREAM_PATHS
+            .iter()
+            .map(|path| add_stream(query, path))
+            .collect();
+        // SAFETY: `query` is open and owned by this function.
+        let _ = unsafe { PdhCollectQueryData(query) };
+        std::thread::sleep(interval);
+        let mut out = Vec::new();
+        // SAFETY: as above.
+        if unsafe { PdhCollectQueryData(query) } == PDH_OK {
+            for (stream, mode) in streams.iter().enumerate() {
+                let handles: &[PDH_HCOUNTER] = match mode {
+                    StreamMode::Wildcard(h) => std::slice::from_ref(h),
+                    StreamMode::Expanded { handles, .. } => handles,
+                    StreamMode::Absent => continue,
+                };
+                for &h in handles {
+                    for_each_item(h, |name, cstatus, value| {
+                        out.push(RawPdhItem {
+                            stream,
+                            instance: name.to_string(),
+                            cstatus,
+                            value,
+                        })
+                    });
+                }
             }
         }
+        // SAFETY: closes the query opened above exactly once (its counters with it).
+        let _ = unsafe { PdhCloseQuery(query) };
+        out
     }
 }

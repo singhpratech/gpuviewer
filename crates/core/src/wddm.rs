@@ -68,6 +68,10 @@ pub mod pdh;
 /// DXGI adapter enumeration + D3DKMT LUID→PCI identity (§3.1/§3.3).
 pub mod adapters;
 
+/// `doctor --capture` on Windows: the adapter list and one raw PDH collection as fixture
+/// text ([`crate::os_capture`]). Writers/readers pure (every OS); extraction Windows-only.
+pub mod capture;
+
 /// Trim a process image path to its basename — same rule as nvidia.rs (both separators,
 /// because NVML on Windows reports `C:\...\foo.exe` while other sources may use `/`).
 /// Pure so it unit-tests on any OS.

@@ -81,11 +81,18 @@ tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over on
   TUI-parity keys (`/ S R x u Space a d f e i p q`); the tray menu's "About gpuviewer".
 - An animated training manual (`docs/manual/`), rendered from the real app code over mock
   data.
-- `deny.toml` bans network crates (a CI `deny` job) and a runtime check that no binary
-  opens an inet socket; fuzz smoke, Miri and TSan jobs on every push; per-OS test-count
-  floors for every target.
+- `deny.toml` bans network crates (a CI `deny` job, which also fails on a yanked or
+  RUSTSEC-flagged crate in `Cargo.lock`) and a runtime check that no binary opens an inet
+  socket; fuzz smoke, Miri and TSan jobs on every pull request and push to main; per-OS
+  test-count floors for every target.
 
 ### Changed
+- **Upgrade note — one-way history upgrade.** The first 0.3.0 session that records into
+  `history.db` migrates it from schema v4 to v5 (new columns only; nothing recorded is
+  lost or rewritten). After that, a 0.2.x binary — an old `cargo install` copy, or a
+  downgrade — still monitors live and can still `report`/`export` the file, but refuses
+  to record into it ("its schema is v5, written by a newer gpuviewer"; the file is left
+  untouched). Upgrade every copy together, or point an old one at its own `--db`.
 - `--json` runs the same adaptive idle backoff as the TUI (`--no-backoff` disables it).
 - `report`: throttle on a source that cannot observe it prints "not observable on this
   source" (JSON `throttle_buckets: null`), never "0".
@@ -126,6 +133,10 @@ tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over on
 - The timeline's "(N recorded)" counts from the first recorded bucket.
 
 ### Security
+- SQLite 3.54.1 (rusqlite 0.41, libsqlite3-sys 0.39) for RUSTSEC-2026-0459 — a crafted
+  database plus a sibling `-wal` file could make reads return uninitialized memory (a
+  hostile `.gpvr` shared together with its `-wal` would be that pair); serde_json 1.0.157
+  for RUSTSEC-2026-0649/0650/0659.
 - History databases, locks, pid notes and logs are owner-only (`0600`) in `0700`
   directories; lock files refuse symlinks and foreign owners. The tray↔GUI endpoint checks
   the peer's uid (Unix) / the pipe owner's SID (Windows). See `SECURITY.md`.

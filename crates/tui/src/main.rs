@@ -33,6 +33,8 @@ mod doctor;
 mod goldens;
 #[cfg(test)]
 mod manual;
+#[cfg(any(not(target_os = "linux"), test))]
+mod os_capture;
 mod proc_ledger;
 mod proc_view;
 mod setup;

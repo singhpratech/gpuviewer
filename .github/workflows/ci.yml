@@ -114,7 +114,10 @@ jobs:
       # forward), GUI (+2) and added code_quality (unsafe inventory, line budget, no net);
       # then the break-it cases: TUI bin +2 (OS-version readers; Linux capture trees),
       # ipc +1 unix (take_raise vs hostile request files); core +1 and GUI +1 for the
-      # shared "why" verdict.
+      # shared "why" verdict. Cycle-3 lane merge (2026-12-10): Linux columns re-enumerated
+      # with `--list`; macOS core/ipc/tray re-counted by macro expansion (181/21/84);
+      # Windows = the lanes' cfg-reasoned increments (the windows-gnu expansion needs
+      # mingw's dlltool, absent here) — replace with the first CI run's counts.
       - name: Test-count floors (every target, every OS)
         shell: bash
         run: |
@@ -140,27 +143,27 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 289   196  173  -p gpuviewer-core --lib
+          floor 303   201  181  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
-          floor  62    59   62  -p gpuviewer-history --lib
+          floor  63    60   63  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
-          floor 274   261  262  -p gpuviewer-tui --bin gpuviewer
-          floor   6     6    6  -p gpuviewer-tui --test ndjson_contract
+          floor 290   275  276  -p gpuviewer-tui --bin gpuviewer
+          floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
           floor  28    23   25  -p gpuviewer-tui --test launch_artifacts
-          floor  28    17   27  -p gpuviewer-tui --test packaging
+          floor  33    22   32  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
           floor   3     3    3  -p gpuviewer-tui --test code_quality
-          floor  20    14   20  -p gpuviewer-ipc
+          floor  21    15   21  -p gpuviewer-ipc
           floor  84    68   84  -p gpuviewer-tray
-          floor 178   164  176  -p gpuviewer-gui --bin gpuviewer-gui
+          floor 194   180  192  -p gpuviewer-gui --bin gpuviewer-gui
           floor   3     -    -  -p gpuviewer-gui --test no_display
 
       # The Homebrew tap's bump script (staged in packaging/homebrew-tap until the owner
       # copies it into singhpratech/homebrew-tap): its unit tests run here too, so the
-      # bump path is exercised on every push of this repository, not only in the tap.
+      # bump path is exercised on every pull request and push to main of this repository, not only in the tap.
       - if: runner.os == 'Linux'
         name: Homebrew tap bump-script tests
         working-directory: packaging/homebrew-tap
@@ -234,9 +237,10 @@ jobs:
           # thresholds), intel 63 (+ redacted process names, iGPU system-RAM memory).
           # Cycle-3 (metrics honesty): amd 53 (+ energy accumulator, pci.ids name), intel 70
           # (+ frequency table, requested clock, limiter names, energy cause, pci.ids), stub 8
-          # (+ the per-process memory-bandwidth share read from the utilization sample).
+          # (+ the per-process memory-bandwidth share read from the utilization sample); intel
+          # 71 with the ship lane's system-pci.ids naming test.
           check_floor amd_fixtures 53
-          check_floor intel_fixtures 70
+          check_floor intel_fixtures 71
           check_floor nvml_stub_loader 8
           check_floor registry_dedupe 7
 
@@ -254,7 +258,8 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo check --workspace --all-targets --locked
 
-  # Coverage-guided fuzzing gates EVERY push, not only the nightly run: every cargo-fuzz
+  # Coverage-guided fuzzing gates every pull request and push to main, not only the
+  # nightly run: every cargo-fuzz
   # target (fuzz/fuzz_targets, 17) for 4 s each from the generated seed corpora — about a
   # minute of libFuzzer, enough to catch a parser that now panics on its own seeds or on
   # the first mutations. The long run (20 s/target) stays in deep-checks.yml.
@@ -281,7 +286,7 @@ jobs:
         working-directory: fuzz
       - run: fuzz/run-all.sh 4
 
-  # Miri on every push over the pure parsers (the same selection deep-checks ran nightly,
+  # Miri on every pull request and push to main over the pure parsers (the same selection deep-checks ran nightly,
   # plus redaction, the PCIe cadence rule, terminal sanitizing, and the parsers that live
   # in the tray/TUI binaries: NDJSON status folding, config.toml and the time specs).
   # FFI-backed tests cannot run under Miri — see docs/architecture.md "Deep checks".
@@ -347,8 +352,10 @@ jobs:
 
   # "No network calls", dependency half: deny.toml bans every HTTP/TLS/socket/telemetry
   # crate from the graph (the runtime half is crates/tui/tests/no_network.rs and
-  # tools/assert-no-inet.sh in launch-smoke). Bans only: licenses/advisories are not
-  # what this job promises.
+  # tools/assert-no-inet.sh in launch-smoke). Plus advisories: a known-vulnerable or
+  # YANKED crate in Cargo.lock fails here (deny.toml [advisories]) — grading cycle 3 found
+  # a yanked pin-project-lite and libsqlite3-sys/serde_json RUSTSEC entries in the lock
+  # with nothing in CI to say so. Licenses are not what this job promises.
   deny:
     runs-on: ubuntu-latest
     steps:
@@ -358,7 +365,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo install --locked cargo-deny@0.19.6
-      - run: cargo deny --all-features check bans
+      - run: cargo deny --all-features check bans advisories
 
   # Every crate must package for crates.io as committed: a missing `include`d file, a path
   # dependency without a version, or a README the manifest cannot find fails here instead
@@ -367,8 +374,18 @@ jobs:
   # (core/history/ipc) served from cargo's temporary local registry — so a file the build
   # needs but the package dropped fails here too (verified locally 2026-12-09; the job
   # used to run --no-verify while this comment claimed verification).
+  #
+  # On Windows too: the README's `cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray`
+  # builds exactly these unpacked crates, which carry no docs/ — gpuviewer-tui's build
+  # script once panicked there (rc.exe could not find docs/assets/icon/gpuviewer.ico),
+  # so the "any platform" cargo channel was broken on Windows from 0.1 to 0.3 with
+  # nothing in CI building a packaged crate on Windows.
   package:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -389,91 +406,37 @@ jobs:
   # window closed. Linux: Xvfb + xdotool/xwininfo prove the window is MAPPED and a
   # private D-Bus session the StatusNotifierItem name (tools/smoke-launch.sh).
   # Windows/macOS: the runner's own desktop session.
+  #
+  # RELEASE builds (grading cycle 3): the shipped Windows GUI and tray are
+  # `windows_subsystem = "windows"` only when not(debug_assertions), and they spawn their
+  # children with CREATE_NO_WINDOW — a debug build is a console-subsystem exe that never
+  # exercises either. The default path's window-started tray is given
+  # --smoke-tray-exit-after, so on Windows too (no signal to ask with) it outlives the
+  # window and then quits through the menu's clean Quit, and its stop mark is counted.
   launch-smoke:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo build --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
+      - run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
       - if: runner.os == 'Linux'
         name: GUI window mapped + tray on D-Bus (Xvfb, dbus-run-session)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq xvfb xdotool x11-utils dbus libxkbcommon-x11-0 strace
-          tools/smoke-launch.sh target/debug
+          tools/smoke-launch.sh target/release
       - if: runner.os == 'Linux'
         name: No network, traced (strace -f over collector, doctor, GUI + child, tray + child)
-        run: tools/trace-no-inet.sh target/debug
+        run: tools/trace-no-inet.sh target/release
       - if: runner.os != 'Linux'
         name: GUI and tray prove a window, an icon and a stop mark on the native desktop
         shell: bash
-        run: |
-          set -euo pipefail
-          # Both find `gpuviewer` as their sibling in target/debug (no GPUVIEWER_BIN: a
-          # Git-Bash path is not a Windows path).
-          # Bounded wait without coreutils `timeout` (absent on macOS).
-          run_bounded() {
-            local limit="$1"
-            shift
-            "$@" &
-            local pid=$!
-            for _ in $(seq "$limit"); do
-              if ! kill -0 "$pid" 2>/dev/null; then
-                wait "$pid"
-                return $?
-              fi
-              sleep 1
-            done
-            kill "$pid" 2>/dev/null || true
-            echo "::error::$1 did not exit within ${limit}s"
-            return 124
-          }
-          logs="$RUNNER_TEMP/smoke"
-          mkdir -p "$logs"
-          db="$RUNNER_TEMP/smoke-tray.db"
-
-          run_bounded 120 target/debug/gpuviewer-gui --mock --no-tray --smoke-exit-after 10 \
-            2> "$logs/gui.log" || { cat "$logs/gui.log"; exit 1; }
-          grep "smoke OK: window opened: yes" "$logs/gui.log" \
-            || { echo "::error::gpuviewer-gui exited 0 without proving a window and a frame"; cat "$logs/gui.log"; exit 1; }
-
-          run_bounded 120 target/debug/gpuviewer-tray --mock --db "$db" --smoke-exit-after 8 \
-            2> "$logs/tray.log" || { cat "$logs/tray.log"; exit 1; }
-          grep "tray icon created" "$logs/tray.log" \
-            || { echo "::error::gpuviewer-tray exited 0 without creating its icon"; cat "$logs/tray.log"; exit 1; }
-          target/debug/gpuviewer report --json --mock --db "$db" --since 5m | grep -q '"recording_stopped"' \
-            || { echo "::error::the tray's recording has no stop mark"; exit 1; }
-          echo "tray: icon created, recording stopped cleanly with its stop mark"
-
-          # The DEFAULT path (no --no-tray): the window starts the tray detached and must
-          # end up on its stream; the tray must outlive the window.
-          run_bounded 150 target/debug/gpuviewer-gui --mock --smoke-exit-after 30 \
-            2> "$logs/gui-default.log" || { cat "$logs/gui-default.log"; exit 1; }
-          grep "smoke OK: window opened: yes; live source: live via tray" "$logs/gui-default.log" \
-            || { echo "::error::the window never switched to the tray's stream"; cat "$logs/gui-default.log"; exit 1; }
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            tasklist //FI "IMAGENAME eq gpuviewer-tray.exe" | grep -q gpuviewer-tray \
-              || { echo "::error::no gpuviewer-tray running after the window closed"; exit 1; }
-            echo "default: tray still running after the window closed — stopping it"
-            # The tray stops only from its menu on Windows (no signal to ask with).
-            taskkill //F //T //IM gpuviewer-tray.exe
-          else
-            state="${TMPDIR%/}/gpuviewer-$(id -u)"
-            tray="$(cat "$state/tray-mock.pid")"
-            kill -0 "$tray" || { echo "::error::no gpuviewer-tray running after the window closed"; exit 1; }
-            [ -S "$state/live-mock.sock" ] || { echo "::error::no tray endpoint in $state"; exit 1; }
-            echo "default: tray pid $tray still running after the window closed, endpoint present"
-            kill -TERM "$tray"
-            for _ in $(seq 100); do kill -0 "$tray" 2>/dev/null || break; sleep 0.1; done
-            target/debug/gpuviewer report --json --mock --since 5m | grep -q '"recording_stopped"' \
-              || { echo "::error::the default path's recording has no stop mark"; exit 1; }
-            echo "default: recording carries its stop mark"
-          fi
+        run: tools/smoke-launch-native.sh target/release

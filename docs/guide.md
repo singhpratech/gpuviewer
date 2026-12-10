@@ -27,7 +27,7 @@ gpuviewer export --since 2h oom.gpvr # shareable incident slice
 gpuviewer export --since 01:00 --until 03:00 night.gpvr   # just the incident
 gpuviewer view oom.gpvr              # replays anywhere — no GPU required
 gpuviewer doctor                     # what this build can see here — paste into bug reports
-gpuviewer doctor --capture ~/gpv-cap # Linux AMD/Intel: copy the sysfs/fdinfo files read, for a fixture
+gpuviewer doctor --capture ~/gpv-cap # what the GPU interfaces answered, as a test fixture (Linux AMD/Intel, macOS, Windows)
 gpuviewer about                      # version, license, credits for every open-source project used
 gpuviewer --once                     # nvidia-smi-style plain-text snapshot (records nothing)
 gpuviewer config                     # where config.toml lives and each key's effective value

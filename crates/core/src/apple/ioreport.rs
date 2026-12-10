@@ -84,6 +84,28 @@ struct Api {
     simple_get_integer_value: Option<unsafe extern "C" fn(ch: CFDictionaryRef, index: i32) -> i64>,
 }
 
+/// Every IOReport channel this Mac enumerates — `doctor --capture`'s `channel|`
+/// inventory, the same list `examples/macos_probe.rs` prints. `None` when the dylib or
+/// the enumeration call is missing (the capture then records that absence).
+pub(super) fn all_channels() -> Option<Vec<ChannelDesc>> {
+    // SAFETY: loading a system dylib; every symbol is Option-typed.
+    let api: Container<Api> = unsafe { Container::load(LIB_PATH) }.ok()?;
+    // SAFETY: plain value arguments; the result is NULL or owned (Copy rule).
+    let all = unsafe { api.copy_all_channels(0, 0) }?;
+    if all.is_null() {
+        return None;
+    }
+    // SAFETY: `all` is a live owned dictionary; every descriptor is copied out into
+    // owned Strings before `all` is released below.
+    let descs = unsafe { channel_items(&api, all) }
+        .into_iter()
+        .map(|(d, _)| d)
+        .collect();
+    // SAFETY: owned (Copy rule) and released exactly once, after its last use.
+    unsafe { CFRelease(all.cast()) };
+    Some(descs)
+}
+
 /// A live IOReport subscription to the GPU energy + GPUPH channels.
 pub(super) struct Sampler {
     api: Container<Api>,

@@ -104,13 +104,21 @@ body:
   - type: textarea
     id: capture
     attributes:
-      label: Linux AMD / Intel — attach a capture
+      label: Attach a capture (Linux AMD / Intel, macOS, Windows)
       description: |
-        `gpuviewer doctor --capture ~/gpv-capture`, review `~/gpv-capture/MANIFEST.txt`, then
-        `tar czf gpuviewer-capture.tar.gz -C ~/gpv-capture .` and drag the tarball here. It
-        is a copy of the sysfs, hwmon, `gpu_metrics` and DRM fdinfo files the backends read
-        (pids renumbered, no user names, command lines or board serials) and becomes a test
-        fixture, so your GPU stays verified in every future release.
+        `gpuviewer doctor --capture <new dir>`, review the `MANIFEST.txt` it writes, then
+        pack the directory (the command prints how) and drag the archive here. It becomes
+        a test fixture, so your GPU stays verified in every future release. No user names,
+        command lines or board serials are read, and pids are renumbered.
+        - **Linux AMD / Intel:** a copy of the sysfs, hwmon, `gpu_metrics` and DRM fdinfo
+          files the backends read, plus the `pci.ids` lines that name the board.
+        - **macOS (Apple Silicon):** the IOReport channel list, the IOAccelerator
+          `PerformanceStatistics` values and the GPU DVFS table, in the `channel|` / `stat|`
+          / hex formats of `crates/core/tests/fixtures/ioreport/`.
+        - **Windows:** the DXGI adapters with their D3DKMT readings and one collection of
+          the PDH GPU counters (`wddm/adapters.txt`, `wddm/pdh.txt`).
+        NVIDIA via NVML has no capture: the `doctor` output above already lists what NVML
+        answered and why each missing metric is missing.
     validations:
       required: false
 

@@ -2059,5 +2059,53 @@ fn igpu_is_named_from_pci_ids_with_its_id_kept() {
         b.static_info(&dev).unwrap().name,
         "Intel Raptor Lake-P [Iris Xe Graphics] [8086:a7a0]"
     );
+}
+
+/// Grading cycle 3, row 8: the verified iGPU was named only "Intel GPU [8086:a7a0]" in
+/// `doctor`, the UIs and every hardware report, though the system's own `pci.ids` (what
+/// `lspci` reads) names it. The captured tree plus the real database lines for this id —
+/// verbatim from Ubuntu's `/usr/share/misc/pci.ids`, with decoys a wrong lookup would hit
+/// (the same device id under another vendor, a subsystem line, a neighbouring id) — must
+/// read as the real machine's model (the PCI id kept beside it); without the database the
+/// PCI-id form stays.
+#[test]
+fn captured_igpu_is_named_from_the_system_pci_ids() {
+    let scratch = std::env::temp_dir().join(format!("gpuviewer-pciids-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    copy_tree(&fixture(CAPTURED), &scratch);
+    let name_of = |root: &std::path::Path| {
+        let mut b = IntelBackend::with_root(root).unwrap();
+        let dev = b.devices()[0].clone();
+        b.static_info(&dev).unwrap().name
+    };
+    assert_eq!(name_of(&scratch), "Intel GPU [8086:a7a0]", "no database");
+    let ids = "# pci.ids excerpt\n\
+               1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\
+               \ta7a0  Decoy: another vendor's a7a0\n\
+               8086  Intel Corporation\n\
+               \t0007  82379AB\n\
+               \ta7a0  Raptor Lake-P [Iris Xe Graphics]\n\
+               \t\t1028 0c06  Precision 3580\n\
+               \ta7a1  Raptor Lake-P [Iris Xe Graphics]\n\
+               \ta7a8  Raptor Lake-P [UHD Graphics]\n\
+               8087  Intel Corporation\n";
+    let db = scratch.join("usr/share/misc/pci.ids");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::write(&db, ids).unwrap();
+    assert_eq!(
+        name_of(&scratch),
+        "Intel Raptor Lake-P [Iris Xe Graphics] [8086:a7a0]"
+    );
+    // hwdata's path wins over misc's when both exist (Fedora/Arch layout).
+    let hw = scratch.join("usr/share/hwdata/pci.ids");
+    std::fs::create_dir_all(hw.parent().unwrap()).unwrap();
+    std::fs::write(&hw, ids.replace("Raptor Lake-P [Iris", "RPL-P [Iris")).unwrap();
+    assert_eq!(
+        name_of(&scratch),
+        "Intel RPL-P [Iris Xe Graphics] [8086:a7a0]"
+    );
+    // A hostile database line (terminal controls) is refused, not printed.
+    std::fs::write(&hw, "8086  Intel Corporation\n\ta7a0  \u{1b}[2J pwned\n").unwrap();
+    assert_eq!(name_of(&scratch), "Intel GPU [8086:a7a0]");
     let _ = std::fs::remove_dir_all(&scratch);
 }

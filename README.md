@@ -51,9 +51,9 @@ irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | 
 
 Or download a `.deb`, `.rpm`, AppImage (Linux), `.zip` (Windows) or `.tar.gz` from
 [Releases](https://github.com/singhpratech/gpuviewer/releases) — each with SHA256 checksums
-and build-provenance attestations. The Homebrew tap follows new releases on its own (a
-daily bump job that checks each release's SHA256SUMS and runs `brew test` before
-committing). No root, no daemon, no kernel module. Details:
+and build-provenance attestations. The Homebrew tap picks up a new release within a day,
+by a daily bump job that checks each release's SHA256SUMS and runs `brew test` before
+committing. No root, no daemon, no kernel module. Details:
 [install guide](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md).
 
 **NVIDIA: `nvidia-smi` is not required**, and neither is the CUDA toolkit. gpuviewer reads

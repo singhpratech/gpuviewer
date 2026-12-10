@@ -1,0 +1,37 @@
+# Create (or update) the issue labels declared in .github/labels.tsv. The hardware-report
+# form files under `hardware-report`, a label GitHub does not create by default: without
+# this job every hardware report from launch would arrive unlabeled (grading cycle 3).
+# `gh label create --force` is idempotent — it updates color/description of an existing
+# label and never deletes one.
+name: Labels
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/labels.tsv"
+      - ".github/workflows/labels.yml"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Create or update every declared label
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          n=0
+          while IFS=$'\t' read -r name color desc; do
+            case "$name" in ''|'#'*) continue ;; esac
+            gh label create "$name" --color "$color" --description "$desc" --force \
+              -R "$GITHUB_REPOSITORY"
+            n=$((n + 1))
+          done < .github/labels.tsv
+          echo "synced $n labels"
+          gh label list -R "$GITHUB_REPOSITORY" --limit 200 | cut -f1 | grep -qx hardware-report

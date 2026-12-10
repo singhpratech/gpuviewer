@@ -85,6 +85,17 @@ fn uevent_field(dev_path: &Path, key: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// The board name shown for Intel device `id`: the `pci.ids` name when the database has
+/// one ("Intel" prefixed once, never doubled), the PCI id always kept beside it, else the
+/// bare PCI-id form.
+pub(crate) fn board_name(id: &str, pci_name: Option<String>) -> String {
+    match pci_name {
+        Some(name) if name.starts_with("Intel") => format!("{name} [8086:{id}]"),
+        Some(name) => format!("Intel {name} [8086:{id}]"),
+        None => format!("Intel GPU [8086:{id}]"),
+    }
+}
+
 /// Tiny well-known-id table for the discrete Arc parts a dGPU fixture/user is likely to
 /// hit; anything else is named from the system's `pci.ids` ([`crate::pci_ids`]) with the
 /// PCI id kept beside it, else falls back to the bare PCI-id form rather than a guessed
@@ -104,12 +115,9 @@ fn known_gpu_name(device: &str) -> Option<&'static str> {
 
 fn gpu_name(root: &Path, dev_path: &Path) -> String {
     match read_hex_id(&dev_path.join("device")) {
-        Some(id) => known_gpu_name(&id).map(str::to_string).unwrap_or_else(|| {
-            match crate::pci_ids::device_name(root, "8086", &id) {
-                Some(name) => format!("Intel {name} [8086:{id}]"),
-                None => format!("Intel GPU [8086:{id}]"),
-            }
-        }),
+        Some(id) => known_gpu_name(&id)
+            .map(str::to_string)
+            .unwrap_or_else(|| board_name(&id, crate::pci_ids::device_name(root, "8086", &id))),
         None => "Intel GPU".into(),
     }
 }

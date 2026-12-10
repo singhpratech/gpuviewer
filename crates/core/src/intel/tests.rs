@@ -246,6 +246,46 @@ fn proc_status_privilege_detection() {
     assert!(!status_grants_full_proc_scan(""));
 }
 
+/// Grading cycle 3: the iGPU is named from the system `pci.ids` — Intel's block, device
+/// lines only, case-insensitive ids, and never a subsystem line or another vendor's id.
+#[test]
+fn pci_ids_names_come_from_intels_device_lines_only() {
+    let ids = "# comment\n\
+               10de  NVIDIA Corporation\n\ta7a0  Decoy\n\
+               8086  Intel Corporation\n\
+               \tA7A0  Raptor Lake-P [Iris Xe Graphics]\n\
+               \t\t1028 0c06  Precision 3580\n\
+               \t4680  Intel Alder Lake-S GT1 [UHD Graphics 770]\n\
+               8087  Intel Corporation\n\t0001  Decoy after the block\n";
+    let name = |t: &str, dev: &str| board_name(dev, crate::pci_ids::lookup(t, "8086", dev));
+    assert_eq!(
+        name(ids, "a7a0"),
+        "Intel Raptor Lake-P [Iris Xe Graphics] [8086:a7a0]"
+    );
+    // A name already starting with "Intel" is not doubled.
+    assert_eq!(
+        name(ids, "4680"),
+        "Intel Alder Lake-S GT1 [UHD Graphics 770] [8086:4680]"
+    );
+    assert_eq!(
+        name(ids, "1028"),
+        "Intel GPU [8086:1028]",
+        "subsystem ids are not devices"
+    );
+    assert_eq!(
+        name(ids, "0001"),
+        "Intel GPU [8086:0001]",
+        "another vendor's block"
+    );
+    assert_eq!(name(ids, "ffff"), "Intel GPU [8086:ffff]");
+    assert_eq!(name("", "a7a0"), "Intel GPU [8086:a7a0]");
+    assert_eq!(
+        name("8086  Intel\n\ta7a0  \u{1b}[2J\n", "a7a0"),
+        "Intel GPU [8086:a7a0]",
+        "control characters are refused"
+    );
+}
+
 #[test]
 fn known_arc_names_resolve_and_unknowns_do_not() {
     assert_eq!(known_gpu_name("56a0"), Some("Intel Arc A770"));
