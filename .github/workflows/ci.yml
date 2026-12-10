@@ -170,9 +170,9 @@ jobs:
           }
           # Floors = enumerated counts on 2026-12-08 (+1 each: the two-device per-pid cache test;
           # +1 each again: the garbage-sysfs / energy-leap break-it tests).
-          check_floor amd_fixtures 40
-          check_floor intel_fixtures 53
-          check_floor nvml_stub_loader 3
+          check_floor amd_fixtures 46
+          check_floor intel_fixtures 60
+          check_floor nvml_stub_loader 5
 
   # The MSRV is a promise (rust-version = 1.95 in the workspace manifest, forced by
   # libsqlite3-sys's cfg_select!). The matrix above builds on stable only, so without this

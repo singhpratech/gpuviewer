@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::absence::cause;
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
     now_ms, DeviceId, DynamicSample, ProcessKind, ProcessSample, StaticInfo, ThrottleReasons,
@@ -637,6 +638,173 @@ pub fn decode_gpu_metrics_throttle(buf: &[u8]) -> Option<ThrottleReasons> {
     None
 }
 
+/// Multimedia (UVD/VCN) busy %, encode and decode COMBINED, from a `gpu_metrics` blob —
+/// the `media_pct` reading. VCN has no separate encode/decode activity in this struct, so
+/// the number is never split into `encoder_pct`/`decoder_pct`.
+///
+/// Decoded only where the field's unit is known to be plain percent:
+/// - v1_1..v1_3 (dGPU): `average_mm_activity` u16 @20 (header 4 + six u16 temperatures
+///   → gfx@16, umc@18, mm@20 — the same walk as the throttle table above);
+/// - v1_5 (MI300): `vcn_activity[4]` u16 @16..@24 — the BUSIEST instance, the same
+///   headline convention as WDDM/Intel engines.
+///
+/// Refused (`None`): v1_0 (Vega20's firmware does not reliably fill the field), every
+/// APU revision v2_x/v3_0 (their SMU activity words are centi-percent on some ASICs and
+/// percent on others — a wrong guess is a 100× lie), the 0xFFFF "never written"
+/// sentinel, and any value over 100. Same size gate as the throttle decoder.
+pub fn decode_gpu_metrics_media(buf: &[u8]) -> Option<f32> {
+    if buf.len() < HEADER_LEN {
+        return None;
+    }
+    let structure_size = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+    let (format, content) = (buf[2], buf[3]);
+    if buf.len() < structure_size {
+        return None;
+    }
+    if throttle_layout(format, content)?.size != structure_size {
+        return None;
+    }
+    let u16_at = |off: usize| -> Option<u16> {
+        let b = buf.get(off..off + 2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    };
+    let pct = |v: u16| (v != u16::MAX && v <= 100).then_some(f32::from(v));
+    match (format, content) {
+        (1, 1..=3) => pct(u16_at(20)?),
+        (1, 5) => {
+            // 0xFFFF marks an instance the part does not have (never written) and is
+            // skipped; an out-of-range value on a real instance poisons the whole
+            // reading — a max over the rest could understate a busy, garbled instance.
+            let mut best: Option<u16> = None;
+            for i in 0..4 {
+                let v = u16_at(16 + 2 * i)?;
+                if v == u16::MAX {
+                    continue;
+                }
+                pct(v)?;
+                best = Some(best.map_or(v, |b| b.max(v)));
+            }
+            best.map(f32::from)
+        }
+        _ => None,
+    }
+}
+
+/// amdgpu RAS memory (UMC) error counts from `ras/umc_err_count` ("ue: N\nce: M"):
+/// `(uncorrectable, correctable)`. Only the UMC block — the memory controller — is
+/// read: it is the analogue of NVML's memory ECC counters; the gfx/sdma/mmhub blocks'
+/// counts are different hardware and are not summed in. Each count is `None` unless its
+/// line parses.
+pub fn parse_ras_err_count(text: &str) -> (Option<u64>, Option<u64>) {
+    let mut ue = None;
+    let mut ce = None;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim() {
+                "ue" => ue = v.trim().parse().ok(),
+                "ce" => ce = v.trim().parse().ok(),
+                _ => {}
+            }
+        }
+    }
+    (ue, ce)
+}
+
+/// The PCIe link between the card and its SLOT (the platform's port), resolved through
+/// the card's own bridge topology.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotLink {
+    /// The highest AMD PCI function on the path — the card's upstream switch port (or
+    /// the GPU itself when it sits directly on the platform port). Its
+    /// `current_link_*` files describe the slot link.
+    pub port: PathBuf,
+    /// Highest generation BOTH ends support (min of this port's and its partner's max).
+    pub max_gen: Option<u32>,
+    pub max_width: Option<u32>,
+}
+
+/// `current_link_speed`/`max_link_speed` text ("16.0 GT/s PCIe", "8 GT/s") → PCIe
+/// generation. Unknown rates are `None`, never rounded to a neighbour.
+pub fn pcie_gen_of(speed: &str) -> Option<u32> {
+    let gts: f32 = speed.split_whitespace().next()?.parse().ok()?;
+    [
+        (2.5, 1),
+        (5.0, 2),
+        (8.0, 3),
+        (16.0, 4),
+        (32.0, 5),
+        (64.0, 6),
+    ]
+    .into_iter()
+    .find(|(r, _)| (gts - r).abs() < 0.01)
+    .map(|(_, g)| g)
+}
+
+fn link_gen(dir: &Path, file: &str) -> Option<u32> {
+    pcie_gen_of(&read_trim(&dir.join(file))?)
+}
+
+fn link_width(dir: &Path, file: &str) -> Option<u32> {
+    read_parse::<u32>(&dir.join(file)).filter(|&w| (1..=32).contains(&w))
+}
+
+/// A PCI function directory (sysfs `…/0000:bb:dd.f`): has `vendor` and `class` files.
+fn is_pci_function(dir: &Path) -> bool {
+    dir.join("vendor").is_file() && dir.join("class").is_file()
+}
+
+/// An AMD PCI-to-PCI bridge (class 0x0604xx, vendor 0x1002) — the internal switch every
+/// Navi/MI dGPU sits behind.
+fn is_amd_bridge(dir: &Path) -> bool {
+    read_trim(&dir.join("vendor")).as_deref() == Some("0x1002")
+        && read_trim(&dir.join("class")).is_some_and(|c| c.starts_with("0x0604"))
+}
+
+/// Resolve the SLOT link of the GPU whose canonical sysfs PCI dir is `gpu`.
+///
+/// The card's own `current_link_*` files describe the link to its internal switch (a
+/// Navi 31 reports 16 GT/s x16 there whatever slot it is in). The slot link is the
+/// upstream side of the topmost AMD bridge above the GPU: walk up while the parent is
+/// an AMD PCI bridge; the function reached is `port`, and its parent is the platform's
+/// port at the other end of the slot link. The maximum is the lower of the two ends
+/// (a Gen4 card in a Gen3 slot runs Gen3 at best).
+///
+/// `None` — rather than a misread — when the topology is not a plain PCI chain (a
+/// non-PCI parent: an APU on the SoC fabric, a fixture tree, an unexpected layout), or
+/// when the device is not a discrete card (`pp_dpm_pcie` absent: APUs have no PCIe DPM
+/// and their "link" files describe an on-die bus).
+pub fn slot_link(gpu: &Path) -> Option<SlotLink> {
+    if !gpu.join("pp_dpm_pcie").is_file() || !is_pci_function(gpu) {
+        return None;
+    }
+    let mut port = gpu.to_path_buf();
+    let mut up = gpu.parent()?.to_path_buf();
+    while is_pci_function(&up) && is_amd_bridge(&up) {
+        port = up.clone();
+        up = up.parent()?.to_path_buf();
+    }
+    // The partner must itself be a PCI function (a root or platform switch port);
+    // reaching the root-complex dir means there is no slot link to describe.
+    if !is_pci_function(&up) {
+        return None;
+    }
+    let min = |a: Option<u32>, b: Option<u32>| match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        _ => None,
+    };
+    Some(SlotLink {
+        max_gen: min(
+            link_gen(&port, "max_link_speed"),
+            link_gen(&up, "max_link_speed"),
+        ),
+        max_width: min(
+            link_width(&port, "max_link_width"),
+            link_width(&up, "max_link_width"),
+        ),
+        port,
+    })
+}
+
 /// End of the v1_7/v1_8 residency block: `hbm_thm_residency_acc` u32 @60 → 64.
 const RESIDENCY_PREFIX_LEN: usize = 64;
 
@@ -1013,6 +1181,8 @@ struct AmdDevice {
     /// `{root}/sys/class/drm/cardN/device` — the PCI dir all metric files hang off.
     dev_path: PathBuf,
     hwmon: Option<PathBuf>,
+    /// The slot link, resolved once through the canonical (symlink-free) PCI path.
+    slot: Option<SlotLink>,
 }
 
 /// Enumerate `{root}/sys/class/drm/cardN/device` dirs whose vendor id is AMD (0x1002).
@@ -1041,10 +1211,12 @@ fn discover(root: &Path) -> Vec<AmdDevice> {
             continue;
         };
         let hwmon = first_hwmon(&dev_path);
+        let slot = fs::canonicalize(&dev_path).ok().and_then(|p| slot_link(&p));
         devs.push(AmdDevice {
             id: DeviceId(pci),
             dev_path,
             hwmon,
+            slot,
         });
     }
     devs
@@ -1179,11 +1351,11 @@ impl GpuBackend for AmdBackend {
                 .and_then(pick_temp)
                 .and_then(|(sensor, _)| sensor.caveat())
                 .map(String::from),
-            // The PCI link files under the card describe the dGPU's internal switch port
-            // (Navi/MI parts sit behind one), not the slot link — comparing against them
-            // would be a lie. Honest absence.
-            pcie_max_gen: None,
-            pcie_max_width: None,
+            // NOT the card's own link files (they describe its internal switch port): the
+            // slot link, read from the topmost AMD bridge and its platform partner
+            // (`slot_link`). `None` when that topology cannot be walked.
+            pcie_max_gen: d.slot.as_ref().and_then(|l| l.max_gen),
+            pcie_max_width: d.slot.as_ref().and_then(|l| l.max_width),
         })
     }
 
@@ -1192,6 +1364,11 @@ impl GpuBackend for AmdBackend {
         let p = &d.dev_path;
         let hwmon = d.hwmon.as_deref();
         let metrics_blob = fs::read(p.join("gpu_metrics")).ok();
+        let media_pct = metrics_blob.as_deref().and_then(decode_gpu_metrics_media);
+        let (ras_ue, ras_ce) = read_trim(&p.join("ras/umc_err_count"))
+            .as_deref()
+            .map_or((None, None), parse_ras_err_count);
+        let slot_port = d.slot.as_ref().map(|l| l.port.clone());
 
         let mut sample = DynamicSample {
             ts_ms: now_ms(),
@@ -1210,8 +1387,8 @@ impl GpuBackend for AmdBackend {
                 .ok()
                 .as_deref()
                 .and_then(dpm_current_mhz),
-            // VCN (enc/dec) activity also lives in gpu_metrics, but its per-version offsets
-            // and units are a separate job — absent until that decoder lands.
+            // VCN reports encode and decode as ONE figure (`media_pct` below) — never
+            // split into these two (that would invent a breakdown the hardware lacks).
             encoder_pct: None,
             decoder_pct: None,
             // Throttle status lives in the versioned `gpu_metrics` binary node. An
@@ -1225,12 +1402,17 @@ impl GpuBackend for AmdBackend {
             // hwmon power1_cap, re-read per tick so a changed cap is narrated
             // (power_limit_changed) — the same file static_info reads once.
             power_limit_mw: hwmon.and_then(power_cap_mw),
-            // See static_info: the card's link files describe its internal switch port.
-            pcie_gen: None,
-            pcie_width: None,
-            // amdgpu exposes RAS ECC counts only on datacenter parts, through a separate
-            // ras/ tree whose semantics are not decoded here yet — absent, never zero.
-            ecc_uncorrected: None,
+            // The slot link's current state (see static_info) — never the card's own
+            // link files, which describe its internal switch port.
+            pcie_gen: slot_port
+                .as_deref()
+                .and_then(|l| link_gen(l, "current_link_speed")),
+            pcie_width: slot_port
+                .as_deref()
+                .and_then(|l| link_width(l, "current_link_width")),
+            // RAS memory (UMC) uncorrectable count — RAS-capable (datacenter/workstation)
+            // parts only; consumer cards have no ras/ tree → None, never 0.
+            ecc_uncorrected: ras_ue,
             mem_bw_util_pct: mem_busy_pct(p),
             // amdgpu hwmon has no cumulative energy counter (only power1_average/input).
             energy_mj: None,
@@ -1244,7 +1426,30 @@ impl GpuBackend for AmdBackend {
             // fdinfo engines are per-client; a device-level split would be a sum over the
             // clients we can see — not exposed until it can be complete.
             engines: None,
+            ecc_corrected: ras_ce,
+            retired_pages: None,
+            retired_pages_pending: None,
+            remapped_rows: None,
+            bar1_used_bytes: None,
+            bar1_total_bytes: None,
+            // GTT: system memory mapped for the GPU — where an APU's game buffers live.
+            // Its own fields, never added to VRAM.
+            gtt_used_bytes: read_parse(&p.join("mem_info_gtt_used")),
+            gtt_total_bytes: read_parse(&p.join("mem_info_gtt_total")),
+            graphics_clock_mhz: None,
+            video_clock_mhz: None,
+            pcie_tx_kb_s: None,
+            pcie_rx_kb_s: None,
+            media_pct,
+            rc6_pct: None,
+            mig: None,
+            nvlink: None,
+            absence: None,
         };
+        if media_pct.is_some() {
+            sample.note_absent("encoder_pct", cause::COMBINED_IN_MEDIA);
+            sample.note_absent("decoder_pct", cause::COMBINED_IN_MEDIA);
+        }
         sample.throttle = self.decode_throttle(dev, metrics_blob.as_deref());
         Ok(sample)
     }

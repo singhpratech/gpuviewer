@@ -55,6 +55,9 @@ struct Args {
     interval: Duration,
     /// Adaptive idle backoff on (default); `--no-backoff` turns it off.
     backoff: bool,
+    /// Opt-in NVML PCIe throughput (`--pcie-throughput` / `pcie_throughput = true`):
+    /// each read blocks ~20 ms per direction per NVIDIA GPU, so it is off by default.
+    pcie_throughput: bool,
     /// Persistence on (default); `--no-persist` turns it off (and with it, replay/report).
     persist: bool,
     /// Override history database path (else the per-OS default).
@@ -78,6 +81,7 @@ impl Default for Args {
             mock: false,
             interval: Duration::from_millis(DEFAULT_INTERVAL_MS),
             backoff: true,
+            pcie_throughput: false,
             persist: true,
             db: None,
             on_event: None,
@@ -99,6 +103,9 @@ fn args_from_config(cfg: &config::Config) -> Args {
     }
     if cfg.no_backoff == Some(true) {
         a.backoff = false;
+    }
+    if cfg.pcie_throughput == Some(true) {
+        a.pcie_throughput = true;
     }
     if let Some(m) = cfg.mouse {
         a.mouse = m;
@@ -161,7 +168,8 @@ fn help_text() -> String {
     format!("gpuviewer {} — {}\n\n\
     USAGE:\n  \
       gpuviewer [--json] [--once] [--mock] [--interval <ms>] [--no-backoff]\n            \
-                [--db <path>] [--on-event <cmd>] [--no-mouse] [--color <when>]\n  \
+                [--db <path>] [--on-event <cmd>] [--no-mouse] [--color <when>]\n            \
+                [--pcie-throughput]\n  \
       gpuviewer report [--since <spec>] [--until <spec>] [--db <path>] [--mock] [--json]\n  \
       gpuviewer demo [--seed-only]\n  \
       gpuviewer export [--since <spec>] [--until <spec>] [--keep-cmdline] [--db <path>]\n                   \
@@ -180,6 +188,8 @@ fn help_text() -> String {
       --interval <ms> sampling interval, default 1000, minimum 100\n  \
       --no-backoff    disable the adaptive low-power cadence (idle GPUs are normally polled\n                  \
                       slower so polling does not keep them awake)\n  \
+      --pcie-throughput  sample NVIDIA PCIe TX/RX throughput (off by default: NVML blocks\n                  \
+                      ~20 ms per direction per GPU per tick to measure it)\n  \
       --no-persist    do not record history (the replay view and `report` need the recording)\n  \
       --db <path>     history database path (default: {DB_DEFAULT_HELP}).\n                  \
                       A database is stamped real or mock on first recording; recording the\n                  \
@@ -207,7 +217,8 @@ fn help_text() -> String {
       story_filter = \"all\"      or \"warnings\" / \"facts\" (the f key)\n  \
       mouse = true              false = --no-mouse\n  \
       color = \"auto\"            or \"always\" / \"never\" (like --color)\n  \
-      no_backoff = false        true = --no-backoff\n    \
+      no_backoff = false        true = --no-backoff\n  \
+      pcie_throughput = false   true = --pcie-throughput\n    \
     Command-line flags override the file. Unknown keys and bad values warn on stderr and\n    \
     are ignored; a malformed file warns and falls back to the defaults (never fatal)\n\n\
     report — print a plain-text digest of recorded history (no ANSI):\n  \
@@ -296,6 +307,7 @@ fn parse_args(mut args: Args, it: impl Iterator<Item = String>) -> Result<Args> 
             "--once" => args.once = true,
             "--mock" => args.mock = true,
             "--no-backoff" => args.backoff = false,
+            "--pcie-throughput" => args.pcie_throughput = true,
             "--no-persist" => args.persist = false,
             "--no-mouse" => args.mouse = false,
             "--color" => {
@@ -491,6 +503,7 @@ fn main() -> Result<()> {
     // Config file first (warnings to stderr, never fatal), then flags on top of it.
     let (cfg, _) = config::load_default_reporting();
     let args = parse_args(args_from_config(&cfg), raw)?;
+    gpuviewer_core::set_pcie_throughput(args.pcie_throughput);
 
     // `--once` without `--json`: the human snapshot. It records nothing, so none of the
     // recording preflight below applies.
@@ -701,6 +714,11 @@ fn config_report(
         "no_backoff = {}    # {}\n",
         !eff.backoff,
         src(cfg.no_backoff.is_some())
+    ));
+    out.push_str(&format!(
+        "pcie_throughput = {}    # {}\n",
+        eff.pcie_throughput,
+        src(cfg.pcie_throughput.is_some())
     ));
     out
 }
@@ -1648,6 +1666,28 @@ mod tests {
     use gpuviewer_core::{EventKind, ThrottleReasons, Vendor};
     use gpuviewer_history::{Recorder, SqliteStore};
 
+    /// PCIe throughput is opt-in: off by default, on from the config key or the flag
+    /// (the flag can only turn it on — there is no `--no-pcie-throughput`).
+    #[test]
+    fn pcie_throughput_is_opt_in_from_flag_or_config() {
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let off = parse_args(Args::default(), argv(&["--json"]).into_iter()).unwrap();
+        assert!(!off.pcie_throughput);
+        let on = parse_args(Args::default(), argv(&["--pcie-throughput"]).into_iter()).unwrap();
+        assert!(on.pcie_throughput);
+        let cfg = config::Config {
+            pcie_throughput: Some(true),
+            ..Default::default()
+        };
+        assert!(args_from_config(&cfg).pcie_throughput);
+        let cfg = config::Config {
+            pcie_throughput: Some(false),
+            ..Default::default()
+        };
+        assert!(!args_from_config(&cfg).pcie_throughput);
+        assert!(config_report(&cfg, None, None).contains("pcie_throughput = false"));
+    }
+
     // ---- since/until spec parser ----
 
     // A fixed "now": 2026-06-07 12:00:00 local. Computed from chrono so the test is
@@ -1856,6 +1896,7 @@ mod tests {
             temp_mem_c: None,
             voltage_mv: None,
             engines: None,
+            ..Default::default()
         }
     }
 

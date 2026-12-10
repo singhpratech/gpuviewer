@@ -149,7 +149,24 @@
         "temp_junction_c",
         "temp_mem_c",
         "voltage_mv",
-        "engines"
+        "engines",
+        "ecc_corrected",
+        "retired_pages",
+        "retired_pages_pending",
+        "remapped_rows",
+        "bar1_used_bytes",
+        "bar1_total_bytes",
+        "gtt_used_bytes",
+        "gtt_total_bytes",
+        "graphics_clock_mhz",
+        "video_clock_mhz",
+        "pcie_tx_kb_s",
+        "pcie_rx_kb_s",
+        "media_pct",
+        "rc6_pct",
+        "mig",
+        "nvlink",
+        "absence"
       ],
       "properties": {
         "ts_ms": {
@@ -249,7 +266,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Current PCIe link generation. Drops at idle by design (link power management). null where unexposed \u2014 only NVML reports it."
+          "description": "Current PCIe link generation. Drops at idle by design (link power management). Reported by NVML, and (0.3.1) for AMD discrete boards from the slot-side bridge above the card's internal switch; null elsewhere (Intel, AMD APUs, unwalkable topologies)."
         },
         "pcie_width": {
           "type": [
@@ -265,7 +282,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Uncorrectable ECC memory errors since the driver loaded (volatile counter). null on parts without ECC or with it disabled \u2014 never 0 for 'no ECC'."
+          "description": "Uncorrectable ECC memory errors since the driver loaded (NVML volatile counter; AMD RAS umc block 'ue' since 0.3.1). null on parts without ECC or with it disabled \u2014 never 0 for 'no ECC'."
         },
         "mem_bw_util_pct": {
           "type": [
@@ -334,6 +351,153 @@
             }
           ],
           "description": "Per-engine busy percent for sources that expose engines separately \u2014 filled today by the Intel backend only (NVIDIA, AMD, WDDM and Apple emit null). null means this source offers no per-engine split here \u2014 never [] standing in for unknown."
+        },
+        "ecc_corrected": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Corrected (single-bit) ECC memory errors since the driver loaded \u2014 NVML volatile counter, or the AMD RAS umc block's 'ce'. null where ECC is absent/disabled \u2014 never 0 for 'no ECC'. Additive (0.3.1)."
+        },
+        "retired_pages": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Pages retired so far, single-bit plus double-bit causes (NVML, pre-Ampere datacenter boards). null where the board has no page retirement. Additive (0.3.1)."
+        },
+        "retired_pages_pending": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "true when a page retirement waits for the next driver reload. null where unexposed. Additive (0.3.1)."
+        },
+        "remapped_rows": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/remappedRows"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "NVML row-remapping state (Ampere+ datacenter boards). null where unsupported. Additive (0.3.1)."
+        },
+        "bar1_used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "BAR1 (CPU-visible VRAM aperture) in use, bytes (NVML). Not VRAM usage. Additive (0.3.1)."
+        },
+        "bar1_total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "BAR1 aperture size, bytes (256 MiB without Resizable BAR). Additive (0.3.1)."
+        },
+        "gtt_used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "AMD GTT (system memory mapped for the GPU) in use, bytes. Never added to mem_used_bytes. Additive (0.3.1)."
+        },
+        "gtt_total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "AMD GTT size, bytes. Additive (0.3.1)."
+        },
+        "graphics_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Graphics-domain clock, MHz (NVML GRAPHICS), read from its own domain \u2014 never sm_clock_mhz relabeled. Additive (0.3.1)."
+        },
+        "video_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Video (encode/decode) clock, MHz (NVML VIDEO). Additive (0.3.1)."
+        },
+        "pcie_tx_kb_s": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "PCIe transmit throughput, KB/s (NVML; a 20 ms device-side sample). OPT-IN: null unless gpuviewer runs with --pcie-throughput / pcie_throughput = true, because each read blocks ~20 ms. Additive (0.3.1)."
+        },
+        "pcie_rx_kb_s": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "PCIe receive throughput, KB/s. Same opt-in as pcie_tx_kb_s. Additive (0.3.1)."
+        },
+        "media_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Combined video (VCN/multimedia) engine busy percent where the source cannot split encode from decode (AMD gpu_metrics average_mm_activity / busiest vcn_activity instance). encoder_pct/decoder_pct stay null beside it. Additive (0.3.1)."
+        },
+        "rc6_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Percent of the last interval the Intel GT spent in RC6 (power-gated sleep): i915 per-GT rc6_residency_ms, xe gtidle idle_residency_ms. null on the first sample and on other vendors. Additive (0.3.1)."
+        },
+        "mig": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/migState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "NVIDIA MIG mode, device-level only. null where MIG is unsupported (every GeForce board). Additive (0.3.1)."
+        },
+        "nvlink": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/nvlinkState"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-link NVLink up/down. null on boards without NVLink \u2014 never [] for 'none'. Additive (0.3.1)."
+        },
+        "absence": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Observed cause for metrics that are null THIS sample: sample field name -> cause code (open set, e.g. 'gt_asleep', 'needs_privilege', 'no_clients', 'kernel_too_old', 'opt_in', 'driver_too_old'). Present only where the backend saw WHY; a field missing here falls back to the structural per-source reason. Additive (0.3.1)."
         }
       }
     },
@@ -817,6 +981,116 @@
             60,
             null
           ]
+        }
+      }
+    },
+    "remappedRows": {
+      "type": "object",
+      "required": [
+        "correctable",
+        "uncorrectable",
+        "pending",
+        "failed"
+      ],
+      "properties": {
+        "correctable": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "uncorrectable": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending": {
+          "type": "boolean"
+        },
+        "failed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "migState": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "pending_enabled",
+        "instances"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "pending_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Mode after the next GPU reset, only when it differs from enabled."
+        },
+        "instances": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/migInstance"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "MIG devices; null when MIG is off or the list was unreadable."
+        }
+      }
+    },
+    "migInstance": {
+      "type": "object",
+      "required": [
+        "index",
+        "name",
+        "mem_used_bytes",
+        "mem_total_bytes"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mem_used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "mem_total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "nvlinkState": {
+      "type": "object",
+      "required": [
+        "link",
+        "active"
+      ],
+      "properties": {
+        "link": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "active": {
+          "type": "boolean"
         }
       }
     }

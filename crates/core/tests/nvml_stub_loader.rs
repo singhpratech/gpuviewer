@@ -31,25 +31,63 @@ use nvml_wrapper::Nvml;
 /// toolchain) keeps the spawn hermetic under rustup; plain `rustc` is the fallback.
 fn stub_so() -> &'static Path {
     static STUB: OnceLock<PathBuf> = OnceLock::new();
-    STUB.get_or_init(|| {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/nvml_stub/stub.rs");
-        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("libgpv_nvml_stub.so");
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let output = Command::new(rustc)
-            .arg("--edition=2021")
-            .arg("--crate-type=cdylib")
-            .arg("-o")
-            .arg(&out)
-            .arg(&src)
-            .output()
-            .expect("spawn rustc to build the NVML stub cdylib");
-        assert!(
-            output.status.success(),
-            "rustc failed to build the NVML stub:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        out
-    })
+    STUB.get_or_init(|| build_stub("libgpv_nvml_stub.so", &[]))
+}
+
+/// The same stub built with `--cfg geforce`: no ECC counter exported (a consumer board),
+/// everything else identical — including a remapped-rows call that answers SUCCESS with
+/// zeros, as the real RTX 4090 Laptop driver did.
+fn geforce_stub_so() -> &'static Path {
+    static STUB: OnceLock<PathBuf> = OnceLock::new();
+    STUB.get_or_init(|| build_stub("libgpv_nvml_stub_geforce.so", &["geforce"]))
+}
+
+fn build_stub(name: &str, cfgs: &[&str]) -> PathBuf {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/nvml_stub/stub.rs");
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let mut cmd = Command::new(rustc);
+    cmd.arg("--edition=2021").arg("--crate-type=cdylib");
+    for c in cfgs {
+        cmd.arg("--cfg").arg(c);
+    }
+    let output = cmd
+        .arg("-o")
+        .arg(&out)
+        .arg(&src)
+        .output()
+        .expect("spawn rustc to build the NVML stub cdylib");
+    assert!(
+        output.status.success(),
+        "rustc failed to build the NVML stub:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    out
+}
+
+/// Regression (real RTX 4090 Laptop, 2026-12-09): a board without ECC answered
+/// nvmlDeviceGetRemappedRows with SUCCESS and all zeros. Without an ECC counter that is
+/// not an observation, so remapped rows / retired pages are None — never "0 remapped".
+#[test]
+fn remapped_rows_and_retired_pages_need_a_readable_ecc_counter() {
+    use gpuviewer_core::absence::why_absent_in;
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::GpuBackend;
+
+    let mut b = NvidiaBackend::init_from_lib_path(geforce_stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!((s.ecc_uncorrected, s.ecc_corrected), (None, None));
+    assert_eq!(
+        s.remapped_rows, None,
+        "zeros without ECC are not an observation"
+    );
+    assert_eq!((s.retired_pages, s.retired_pages_pending), (None, None));
+    assert!(why_absent_in("nvidia", "remapped rows", &s).contains("needs ECC"));
+    // The ECC-equipped stub still reports them (see the 0.3.1 mapping test).
+    let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    assert!(b.refresh_dynamic(&dev).unwrap().remapped_rows.is_some());
 }
 
 /// The backend's per-metric rule (`nvidia.rs::opt`): any error is absence, never failure.
@@ -148,6 +186,64 @@ fn backend_maps_new_metrics_through_a_partial_nvml() {
     // The pre-existing metrics degrade the same way.
     assert_eq!((s.temp_c, s.fan_pct, s.mem_used_bytes), (None, None, None));
     assert_eq!(s.throttle, None, "unobservable, never asserted quiet");
+}
+
+/// The 0.3.1 NVML readings and their observed absence causes against the stub: the raw
+/// (unwrapped) remapped-rows call, BAR1, per-domain clocks, MIG NOT_SUPPORTED, missing
+/// NVLink and PCIe-throughput symbols, and the opt-in switch.
+#[test]
+fn backend_maps_031_metrics_and_names_why_the_rest_are_absent() {
+    use gpuviewer_core::absence::{cause, why_absent_in};
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::{GpuBackend, RemappedRows};
+
+    let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    gpuviewer_core::set_pcie_throughput(false);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(
+        s.remapped_rows,
+        Some(RemappedRows {
+            correctable: 3,
+            uncorrectable: 1,
+            pending: true,
+            failed: false,
+        })
+    );
+    // ECC present (0 uncorrected is an observation here), corrected from its own type.
+    assert_eq!((s.ecc_uncorrected, s.ecc_corrected), (Some(0), Some(7)));
+    assert_eq!(
+        (s.bar1_used_bytes, s.bar1_total_bytes),
+        (Some(42 << 20), Some(256 << 20))
+    );
+    // Each clock domain from its own NVML domain — never the SM clock re-labeled.
+    assert_eq!(
+        (
+            s.graphics_clock_mhz,
+            s.sm_clock_mhz,
+            s.mem_clock_mhz,
+            s.video_clock_mhz
+        ),
+        (Some(1500), Some(1495), Some(9001), Some(1305))
+    );
+    // MIG NOT_SUPPORTED (a GeForce answer) and no NVLink symbol at all: None, not [].
+    assert_eq!((s.mig.clone(), s.nvlink.clone()), (None, None));
+    // Opt-in off: no blocking sample taken, and the cause says how to turn it on.
+    assert_eq!((s.pcie_tx_kb_s, s.pcie_rx_kb_s), (None, None));
+    assert_eq!(s.absence_cause("pcie_tx_kb_s"), Some(cause::OPT_IN));
+    assert!(why_absent_in("nvidia", "pcie throughput", &s).contains("--pcie-throughput"));
+    // NOT_SUPPORTED records no cause (the per-metric structural text says it) …
+    assert_eq!(s.absence_cause("fan_pct"), None);
+    // … while a missing entry point is an older driver, not "this board".
+    assert_eq!(s.absence_cause("util_pct"), Some(cause::DRIVER_TOO_OLD));
+    assert!(why_absent_in("nvidia", "util", &s).contains("older driver"));
+
+    // Opted in, against a driver without the call: still None, now for that reason.
+    gpuviewer_core::set_pcie_throughput(true);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    gpuviewer_core::set_pcie_throughput(false);
+    assert_eq!(s.pcie_tx_kb_s, None);
+    assert_eq!(s.absence_cause("pcie_tx_kb_s"), Some(cause::DRIVER_TOO_OLD));
 }
 
 #[test]

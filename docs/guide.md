@@ -113,8 +113,15 @@ redacted at capture, including programs that rewrite their whole command line in
 credential/private/bearer/cookie/session/signature/cert/jwt or a `sig`/`pw`/`pat`/`sas`/
 `otp`/`pin` segment (`--hf-token=…`, `--password …`, `GITHUB_PAT=…`), URL userinfo,
 webhook paths and secret query parameters, `Authorization: Bearer …`-style header words,
-and the attached/positional password forms of mysql-family `-p`, `sshpass -p`,
-`redis-cli -a`, `smbclient -U user%pw`, `curl -u` and `wget --password`. It is pattern
+the attached/positional password forms of mysql-family `-p`, `sshpass -p`,
+`redis-cli -a`, `smbclient -U user%pw`, `curl -u`/`-U`/`--user`/`--proxy-user` (also
+`--user=…`), `wget --password`, `openssl -k`/`-K` (and `-pass`/`-passin pass:…` via the
+`pass` name rule), and `-p` of `docker`/`podman`/`nerdctl`/`buildah`/`skopeo`/`helm` —
+under `login` only, since elsewhere `-p` publishes a port; and bare vendor tokens anywhere
+in a word, prefix kept (`hf_***`): `hf_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
+`github_pat_`, `sk-`/`sk-ant-`/`sk-proj-`, `glpat-` (each followed by ≥20 token
+characters, so `sk-learn` stays), `xoxb-`/`xoxa-`/`xoxp-`/`xapp-` (≥10), and `AKIA` +
+exactly 16 upper-case letters/digits. It is pattern
 matching, not a guarantee: a secret in an unrecognized shape passes through, which is why
 a `.gpvr` omits command lines unless you ask for them.
 
@@ -280,6 +287,7 @@ story_filter = "warnings"  # "all" | "warnings" | "facts"
 mouse = true
 color = "auto"             # "auto" | "always" | "never" (auto honors NO_COLOR)
 no_backoff = false
+pcie_throughput = false    # true = --pcie-throughput (NVIDIA PCIe TX/RX, ~40 ms/GPU/tick)
 ```
 
 Command-line flags win over the file. An unknown key or bad value is a warning, never a
@@ -408,7 +416,9 @@ for typical setups, where the cost above is modest.
 
 These are the collector's and recorder's own costs over three simulated GPUs. A real
 backend adds its driver calls on top (NVML's PCIe-throughput calls alone block ~20 ms
-each, which is why they are not polled by default), and the idle backoff divides that
+each, which is why they are not polled by default — `--pcie-throughput` or
+`pcie_throughput = true` opts in, costing ~40 ms of blocking per NVIDIA GPU per tick for TX
+plus RX; without it the readings show "off unless --pcie-throughput"), and the idle backoff divides that
 cost by five as well. Not yet measured on real GPUs: `GPV_BENCH_REAL=1
 tools/bench-idle.sh 300` runs the same measurement against your hardware.
 

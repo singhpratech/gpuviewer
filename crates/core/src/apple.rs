@@ -616,6 +616,51 @@ pub mod parse {
             sm_clock_mhz: c.freq_mhz,
         }
     }
+
+    /// Why each tier-sourced reading of `t` is absent this tick, from what the tiers
+    /// actually did (absence.rs observed causes) — so the UI names the tier that did not
+    /// answer instead of claiming a tier is "off" when it is live. `b`: Tier B's reply
+    /// this tick; `c_open`: whether Tier C (IOReport) opened at init; `c`: its reading
+    /// this tick. Returns `(sample field, cause code)` pairs, only for absent readings.
+    pub fn absence_causes(
+        b: Option<&PerfStats>,
+        c_open: bool,
+        c: Option<&TierCReading>,
+        t: &Combined,
+    ) -> Vec<(&'static str, &'static str)> {
+        use crate::absence::cause;
+        let mut out = Vec::new();
+        // Tier B sources util (primary), memory and the engine split.
+        let tier_b = if b.is_none() {
+            cause::TIER_B_SILENT
+        } else {
+            cause::KEY_ABSENT
+        };
+        if t.util_pct.is_none() {
+            out.push(("util_pct", tier_b));
+        }
+        if t.mem_used_bytes.is_none() {
+            out.push(("mem_used_bytes", tier_b));
+        }
+        if t.engines.is_none() {
+            out.push(("engines", tier_b));
+        }
+        // Tier C alone sources power and clock.
+        let tier_c = if !c_open {
+            cause::TIER_C_OFF
+        } else if c.is_none() {
+            cause::TIER_C_NO_READING
+        } else {
+            cause::KEY_ABSENT
+        };
+        if t.power_mw.is_none() {
+            out.push(("power_mw", tier_c));
+        }
+        if t.sm_clock_mhz.is_none() {
+            out.push(("sm_clock_mhz", tier_c));
+        }
+        out
+    }
 }
 
 /// Tier A — public Metal static info, the floor that always renders (design §4.1).
@@ -1446,7 +1491,8 @@ mod backend_impl {
             let b = self.tier_b();
             let c = self.ioreport.as_mut().and_then(|s| s.sample());
             let t = parse::combine(b.as_ref(), c.as_ref());
-            Ok(DynamicSample {
+            let causes = parse::absence_causes(b.as_ref(), self.ioreport.is_some(), c.as_ref(), &t);
+            let mut sample = DynamicSample {
                 ts_ms: now_ms(),
                 // Tier B `Device Utilization %`, else Tier C GPUPH residency (§4.2).
                 util_pct: t.util_pct,
@@ -1480,7 +1526,29 @@ mod backend_impl {
                 voltage_mv: None,
                 // Tier B Renderer / Tiler split, each only when its own key read.
                 engines: t.engines,
-            })
+                ecc_corrected: None,
+                retired_pages: None,
+                retired_pages_pending: None,
+                remapped_rows: None,
+                bar1_used_bytes: None,
+                bar1_total_bytes: None,
+                gtt_used_bytes: None,
+                gtt_total_bytes: None,
+                graphics_clock_mhz: None,
+                video_clock_mhz: None,
+                pcie_tx_kb_s: None,
+                pcie_rx_kb_s: None,
+                media_pct: None,
+                rc6_pct: None,
+                mig: None,
+                nvlink: None,
+                absence: None,
+            };
+            // Name the tier that did not answer — never "the tier is off" while it is live.
+            for (field, code) in causes {
+                sample.note_absent(field, code);
+            }
+            Ok(sample)
         }
 
         fn refresh_processes(
@@ -1979,6 +2047,60 @@ mod tests {
         let u = c.residency_util_pct.expect("ticks present");
         assert!((u - 40.0).abs() < 0.01, "{u}");
         assert_eq!(c.freq_mhz, Some(798));
+    }
+
+    #[test]
+    fn absence_causes_name_the_tier_that_did_not_answer() {
+        use crate::absence::cause;
+        fn get(v: &[(&'static str, &'static str)], f: &str) -> Option<&'static str> {
+            v.iter().find(|(k, _)| *k == f).map(|x| x.1)
+        }
+        // Both tiers live and answering: nothing absent → no causes at all.
+        let b = PerfStats {
+            device_util_pct: Some(40.0),
+            in_use_system_memory_bytes: Some(1 << 30),
+            renderer_util_pct: Some(30.0),
+            tiler_util_pct: Some(5.0),
+            ..Default::default()
+        };
+        let c = TierCReading {
+            power_mw: Some(4_000),
+            residency_util_pct: Some(41.0),
+            freq_mhz: Some(900),
+        };
+        let t = combine(Some(&b), Some(&c));
+        assert!(absence_causes(Some(&b), true, Some(&c), &t).is_empty());
+
+        // Tier B silent this tick, Tier C live but on its first (interval-less) tick.
+        let t = combine(None, None);
+        let v = absence_causes(None, true, None, &t);
+        assert_eq!(get(&v, "mem_used_bytes"), Some(cause::TIER_B_SILENT));
+        assert_eq!(get(&v, "util_pct"), Some(cause::TIER_B_SILENT));
+        assert_eq!(get(&v, "power_mw"), Some(cause::TIER_C_NO_READING));
+        assert_eq!(get(&v, "sm_clock_mhz"), Some(cause::TIER_C_NO_READING));
+
+        // IOReport unavailable on this machine: power/clock say so — and Tier B, which
+        // answered without a memory key, is not blamed as silent.
+        let no_mem = PerfStats {
+            device_util_pct: Some(10.0),
+            ..Default::default()
+        };
+        let t = combine(Some(&no_mem), None);
+        let v = absence_causes(Some(&no_mem), false, None, &t);
+        assert_eq!(get(&v, "power_mw"), Some(cause::TIER_C_OFF));
+        assert_eq!(get(&v, "mem_used_bytes"), Some(cause::KEY_ABSENT));
+        assert_eq!(get(&v, "util_pct"), None, "util was read");
+
+        // Tier C answered but without a clock (no DVFS table): the key is absent, the
+        // tier is not "off".
+        let c_no_clock = TierCReading {
+            power_mw: Some(3_000),
+            ..Default::default()
+        };
+        let t = combine(Some(&b), Some(&c_no_clock));
+        let v = absence_causes(Some(&b), true, Some(&c_no_clock), &t);
+        assert_eq!(get(&v, "sm_clock_mhz"), Some(cause::KEY_ABSENT));
+        assert_eq!(get(&v, "power_mw"), None);
     }
 
     #[test]

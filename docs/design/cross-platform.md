@@ -967,3 +967,36 @@ key sets modeled on publicly posted `ioreg` dumps, values hand-chosen with decoy
 `perfstats-paravirt-macos15.txt` (the values recorded in the 2026-08-09 addendum,
 transcribed into the `stat|` line form). Replace the synthetic three with captures from
 the owner's MacBook (`stat|` lines from the test above) once it has run.
+
+## Addendum (2026-12-09): §3.6 ADAPTERPERFDATA reversed — opportunistic probe ON
+
+§3.6 recorded D3DKMT `KMTQAITYPE_ADAPTERPERFDATA` as "future opportunistic runtime probe,
+OFF for v1.5". The 0.3.1 metrics-honesty regrade turned that around: the stated reason a
+WDDM row shows no temperature ("Windows exposes no public temperature API") is false on
+every machine whose driver answers the thunk Task Manager itself uses, and a confident
+false cause is the failure this product exists to avoid. New evidence, not taste: the
+query needs no admin rights and no vendor SDK (it is a `gdi32` kernel thunk, an OS
+library — §8's rule), and windows 0.62.2 already carries `D3DKMT_ADAPTER_PERFDATA` /
+`D3DKMT_ADAPTER_PERFDATACAPS`, so nothing new is linked.
+
+What changed in `wddm.rs` (all decoding lives in the any-OS-tested `adapters::decode_perf`;
+the Windows FFI only opens the adapter from its LUID, queries PERFDATA + PERFDATACAPS, and
+closes it):
+
+- `temp_c` ← `Temperature` (deci-°C); `fan_rpm` ← `FanRPM` (refused above 30 000; a 0 is
+  a reading — zero-RPM idle — only when PERFDATACAPS reports a fan with a nonzero
+  `MaxFanRPM`); `mem_clock_mhz` ← `MemoryFrequency` (Hz, rounded; saturating so a garbage
+  `u64::MAX` is refused, never overflowed).
+- **Zero means unreported**, never a reading: a 0 temperature/frequency (or RPM without a
+  reported fan) is `None`
+  with the observed cause `perfdata_zero`; a driver that does not answer at all is
+  `None` with `perfdata_unavailable`. Both travel in the sample's `absence` map, so
+  `doctor`, the info panel and NDJSON consumers say which one happened.
+- *Unchanged:* `power_mw` stays `None` — PERFDATA `Power` is tenths of a percent of an
+  unstated maximum, and converting it to watts would invent the denominator. `fan_pct`,
+  `sm_clock_mhz` and `throttle` stay `None` (no PERFDATA field carries them). DXCore
+  QueryState and WMI remain as §3.6 records them.
+- Verification status: compile + CI (windows-latest has no GPU driver that answers, so the
+  CI leg exercises the `perfdata_unavailable` path). Real-hardware confirmation is
+  pending a Windows hardware report; until then the README's "Windows compile+CI" status
+  stands.
