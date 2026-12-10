@@ -124,6 +124,13 @@ impl App {
                 self.timeline.end = (new < self.now()).then_some(new);
                 self.load_timeline();
             }
+            Message::TlGesture(g) => {
+                let (zoom, end) =
+                    timeline_gesture(self.timeline.zoom, self.timeline.end, g, self.now());
+                self.timeline.zoom = zoom;
+                self.timeline.end = end;
+                self.load_timeline();
+            }
             Message::TlNow => {
                 self.timeline.end = None;
                 self.load_timeline();
@@ -261,5 +268,51 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+}
+
+/// The timeline after a chart gesture: `(zoom rung, right edge or None = now)`. The
+/// wheel steps one rung of [`ZOOMS`] keeping the time under the cursor in place; a drag
+/// pans; a drag-select picks the smallest rung that holds the selection, centred on it;
+/// a double-click follows now again. A window never reaches past `now`.
+pub fn timeline_gesture(
+    zoom: usize,
+    end: Option<u64>,
+    g: Gesture,
+    now: u64,
+) -> (usize, Option<u64>) {
+    let zoom = zoom.min(ZOOMS.len() - 1);
+    let span = ZOOMS[zoom].0;
+    let t1 = end.unwrap_or(now).min(now);
+    let t0 = t1.saturating_sub(span);
+    let settle = |z: usize, e: u64| -> (usize, Option<u64>) {
+        let e = e.max(ZOOMS[z].0);
+        (z, (e < now).then_some(e))
+    };
+    match g {
+        Gesture::Reset => (zoom, None),
+        Gesture::Pan(ms) => settle(zoom, t1.saturating_add_signed(ms)),
+        Gesture::Zoom { at, factor } => {
+            let z = if factor < 1.0 {
+                zoom.saturating_sub(1)
+            } else if factor > 1.0 {
+                (zoom + 1).min(ZOOMS.len() - 1)
+            } else {
+                zoom
+            };
+            let at = at.clamp(t0, t1);
+            // Keep `at` at the same fraction of the window.
+            let frac = (t1 - at) as f64 / span.max(1) as f64;
+            let e = at.saturating_add((frac * ZOOMS[z].0 as f64) as u64);
+            settle(z, e)
+        }
+        Gesture::Select(a, b) => {
+            let (a, b) = (a.min(b), a.max(b));
+            let z = ZOOMS
+                .iter()
+                .position(|(s, _)| *s >= b - a)
+                .unwrap_or(ZOOMS.len() - 1);
+            settle(z, (a + (b - a) / 2).saturating_add(ZOOMS[z].0 / 2))
+        }
     }
 }

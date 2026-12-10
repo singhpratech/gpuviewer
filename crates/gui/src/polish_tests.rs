@@ -334,3 +334,112 @@ fn the_live_feed_agrees_with_the_chart_and_the_drawer() {
         "Nothing has happened"
     ));
 }
+
+/// Cycle-2 grading: the timeline strips had no wheel zoom or drag pan. The gesture math:
+/// the wheel steps a rung keeping the time under the cursor, a drag pans, a selection
+/// picks the rung that holds it, a double-click returns to now — never past now.
+#[test]
+fn timeline_gestures_zoom_pan_and_select() {
+    use crate::app::update::timeline_gesture;
+    use crate::app::ZOOMS;
+    use crate::chart::Gesture;
+    let h = 3_600_000u64;
+    let now = 100 * h;
+    // 24h rung (4), following now; wheel in at 6 h before now → 12h rung, that moment
+    // kept at the same fraction (a quarter from the right edge).
+    let (z, end) = timeline_gesture(
+        4,
+        None,
+        Gesture::Zoom {
+            at: now - 6 * h,
+            factor: 0.8,
+        },
+        now,
+    );
+    assert_eq!(ZOOMS[z].0, 12 * h);
+    assert_eq!(end, Some(now - 3 * h));
+    // Wheel out from the widest rung stays there; zooming out at the right edge follows now.
+    assert_eq!(
+        timeline_gesture(
+            6,
+            None,
+            Gesture::Zoom {
+                at: now,
+                factor: 1.25
+            },
+            now
+        ),
+        (6, None)
+    );
+    // A drag pans; a pan past now follows now again.
+    assert_eq!(
+        timeline_gesture(0, None, Gesture::Pan(-(h as i64) / 2), now),
+        (0, Some(now - h / 2))
+    );
+    assert_eq!(
+        timeline_gesture(0, Some(now - h), Gesture::Pan(2 * h as i64), now),
+        (0, None)
+    );
+    // A 2 h selection → the 3h rung, centred on it.
+    let (z, end) = timeline_gesture(6, None, Gesture::Select(now - 50 * h, now - 48 * h), now);
+    assert_eq!(ZOOMS[z].0, 3 * h);
+    assert_eq!(end, Some(now - 49 * h + 3 * h / 2));
+    assert_eq!(
+        timeline_gesture(3, Some(now - 9 * h), Gesture::Reset, now),
+        (3, None)
+    );
+    // A strip publishes it (the chart's own gesture handling, wired on every strip).
+    let mut app = crate::snapshots::app_on(Screen::Timeline, false);
+    let before = app.timeline.window;
+    let _ = app.update(Message::TlGesture(Gesture::Pan(-(h as i64))));
+    assert_eq!(
+        app.timeline.window.1,
+        before.1 - h,
+        "the drag moved the window"
+    );
+}
+
+/// Shift+←/→ pans the live chart a quarter of its window (there was no keyboard pan).
+#[test]
+fn shift_arrows_pan_the_live_chart() {
+    use iced::keyboard::{key::Named, Key, Modifiers};
+    let mut app = crate::snapshots::app_on(Screen::Live, false);
+    let (a, b) = app.live_window();
+    let _ = app.update(Message::KeyWith(
+        Key::Named(Named::ArrowLeft),
+        Modifiers::SHIFT,
+    ));
+    let (a2, b2) = app.live_window();
+    assert_eq!(
+        (a - a2, b - b2),
+        ((b - a) / 4, (b - a) / 4),
+        "a quarter earlier"
+    );
+    assert_eq!(app.sel, 0, "Shift+← is not 'previous GPU'");
+    let _ = app.update(Message::KeyWith(
+        Key::Named(Named::ArrowRight),
+        Modifiers::SHIFT,
+    ));
+    assert_eq!(app.live_window(), (a, b), "back to following now");
+    assert!(app.live_zoom.is_none());
+}
+
+/// Cycle-2 grading: the report's event rows were plain text. Each is now a button that
+/// opens replay at its moment on its GPU.
+#[test]
+fn a_report_event_row_rewinds_to_it() {
+    let mut app = crate::snapshots::app_on(Screen::Live, false);
+    let ev = app.model.events.back().cloned().expect("a session event");
+    app.report.result = Some(Ok(crate::wire::Report {
+        from_ms: ev.ts_ms - 60_000,
+        to_ms: ev.ts_ms + 60_000,
+        devices: Vec::new(),
+        events: vec![ev.clone()],
+    }));
+    app.screen = Screen::Report;
+    let mut sim = crate::snapshots::simulator(crate::snapshots::SNAP_SIZE, crate::view::view(&app));
+    sim.click(ev.title.as_str()).expect("the event row");
+    assert!(sim
+        .into_messages()
+        .any(|m| matches!(m, Message::Rewind(Some(d), t) if d == ev.device && t == ev.ts_ms)));
+}

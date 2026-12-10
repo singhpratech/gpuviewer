@@ -20,7 +20,7 @@ use crate::settings::Settings;
 use crate::theme::{Pal, ThemePref};
 use crate::wire::{self, Line, Report};
 
-mod update;
+pub(crate) mod update;
 
 mod feed;
 
@@ -300,6 +300,8 @@ pub enum Message {
     TlZoom(usize),
     TlPan(i64),
     TlNow,
+    /// A wheel/drag gesture on a timeline strip or the event lane.
+    TlGesture(Gesture),
     ReplayAt(u64),
     ReplayStep(i64),
     ReplayEvent(bool),
@@ -1061,6 +1063,14 @@ impl App {
                         // Reaching the newest frame means following it again.
                         end: (b < edge).then_some(b),
                     });
+                // Back at the preset's own span, following now: that is no zoom at all
+                // (the "reset" chip would offer to undo nothing).
+                if self
+                    .live_zoom
+                    .is_some_and(|z| z.end.is_none() && z.span_ms == self.range.ms())
+                {
+                    self.live_zoom = None;
+                }
                 self.refresh_range(false);
             }
             Screen::Replay => {

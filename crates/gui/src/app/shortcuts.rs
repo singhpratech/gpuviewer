@@ -11,6 +11,10 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
         "select a GPU by its index · previous / next GPU",
     ),
     ("← →", "previous / next GPU (Live) · step 10 s (Replay)"),
+    (
+        "Shift+← →",
+        "pan the chart earlier / later (also the timeline)",
+    ),
     ("Tab", "focus processes ↔ events"),
     ("↑ ↓", "select in the focused pane"),
     (

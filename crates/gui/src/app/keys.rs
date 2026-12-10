@@ -175,6 +175,15 @@ impl App {
                     }
                 }
             }
+            // Shift+←/→ pan the chart a quarter of its window (the timeline: half a rung).
+            Key::Named(Named::ArrowLeft | Named::ArrowRight) if m.shift() => {
+                let later = matches!(k, Key::Named(Named::ArrowRight));
+                if dash {
+                    self.pan_key(later);
+                } else if self.screen == Screen::Timeline {
+                    return self.update(Message::TlPan(if later { 1 } else { -1 }));
+                }
+            }
             Key::Named(Named::ArrowLeft) if self.screen == Screen::Replay => {
                 return self.update(Message::ReplayStep(-10_000));
             }
@@ -191,6 +200,16 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    /// Shift+←/→: pan the main chart a quarter of its window, earlier or later.
+    pub(super) fn pan_key(&mut self, later: bool) {
+        let (a, b) = match self.screen {
+            Screen::Replay => self.replay.window,
+            _ => self.live_window(),
+        };
+        let q = (b.saturating_sub(a) / 4).min(i64::MAX as u64) as i64;
+        self.on_gesture(Gesture::Pan(if later { q } else { -q }));
     }
 
     /// `+`/`-`: zoom the main chart around the middle of its window.

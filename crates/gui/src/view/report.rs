@@ -141,16 +141,22 @@ pub fn view(app: &App) -> El<'_> {
             let mut evs = column![semi("Events", 14.0, pal.text)].spacing(8);
             for e in rep.events.iter().rev().take(40) {
                 let fact = e.confidence == Confidence::Fact;
+                // A row opens replay at its moment, on its GPU (as in the live feed).
                 evs = evs.push(tip(
-                    row![
-                        dot(sev_color(e.severity, pal), 8.0),
-                        mono(fmt::date_hm(e.ts_ms), 12.0, pal.muted),
-                        conf_chip(fact, if fact { "FACT" } else { "LIKELY" }, pal),
-                        t(e.title.clone(), 13.0, pal.text),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    format!("Evidence: {}", e.evidence),
+                    button(
+                        row![
+                            dot(sev_color(e.severity, pal), 8.0),
+                            mono(fmt::date_hm(e.ts_ms), 12.0, pal.muted),
+                            conf_chip(fact, if fact { "FACT" } else { "LIKELY" }, pal),
+                            t(e.title.clone(), 13.0, pal.text),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(0)
+                    .style(pal.link_btn())
+                    .on_press(Message::Rewind(Some(e.device.clone()), e.ts_ms)),
+                    format!("Evidence: {}\nClick to replay this moment.", e.evidence),
                     pal,
                 ));
             }
