@@ -135,7 +135,7 @@ pub(super) fn zoom_chip<'a>(app: &'a App, d: &Dash) -> Option<El<'a>> {
             .padding([5, 8])
             .style(pal.ghost())
             .on_press(Message::Chart(Gesture::Reset)),
-            "Zoomed: wheel or +/− to zoom, drag to select, shift- or middle-drag to pan. \
+            "Zoomed: Ctrl+wheel or +/− to zoom (a plain wheel after a click on the chart), drag to select, shift- or middle-drag to pan. \
              Double-click the chart or Ctrl+0 resets."
                 .into(),
             pal,
@@ -530,11 +530,11 @@ pub(super) fn hero<'a>(app: &'a App, d: &Dash, chart_h: f32, compact: bool) -> E
             t(
                 if d.replay_at.is_none() {
                     format!(
-                        "{} · wheel zooms, drag selects, click a dot to rewind",
+                        "{} · Ctrl+wheel zooms, drag selects, click a dot to rewind",
                         d.source_note
                     )
                 } else {
-                    "click to move the cursor · wheel zooms, drag selects".into()
+                    "click to move the cursor · Ctrl+wheel zooms, drag selects".into()
                 },
                 11.0,
                 pal.muted
@@ -685,7 +685,7 @@ pub(super) fn main_chart<'a>(app: &'a App, d: &Dash, h: f32) -> El<'a> {
         c.on_marker = Some(Box::new(move |t| Message::Rewind(dev.clone(), t)));
     }
     c.on_gesture = Some(Box::new(Message::Chart));
-    container(canvas(c).width(Length::Fill).height(h))
+    container(c.view(Length::Fill, h))
         .id(HERO_CHART_ID)
         .width(Length::Fill)
         .into()
@@ -732,7 +732,7 @@ pub(super) fn sparks<'a>(app: &'a App, d: &Dash) -> El<'a> {
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    canvas(c).width(90).height(28),
+                    c.view(90, 28),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),

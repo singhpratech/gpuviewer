@@ -309,7 +309,8 @@ where it is (and says so) until `p` again, `q` closes the window, `t`/`r`/`o` op
 timeline, replay and overview, and Ctrl+1–4 switch screens. `?` lists them all, plus the
 TUI keys the window does not bind and why (`T` tree, `m` marks, `c`/`v` chart style).
 `gpuviewer-gui --about` opens on the About box. The main chart
-zooms with the wheel (at the cursor) or `+`/`-`, drag selects a span, shift- or
+zooms with Ctrl+wheel (⌘+wheel on macOS; at the cursor) or `+`/`-` — a plain wheel
+scrolls the page, and zooms only after a click on the chart — drag selects a span, shift- or
 middle-drag pans, and a double-click or Ctrl+0 resets; a window older than this session
 reads the recording's rollups. A process row's right-click menu (or **Actions…**, or `K`)
 ends a process after a confirm — **Interrupt (SIGINT)**, what Ctrl-C sends, so a Python

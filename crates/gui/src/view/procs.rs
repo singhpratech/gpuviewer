@@ -2,7 +2,7 @@
 //! selection (click), the process record (double-click or Enter).
 
 use gpuviewer_core::proc_signal::{Guard, Sig};
-use iced::widget::{button, canvas, column, container, mouse_area, row, text_input, Space};
+use iced::widget::{button, column, container, mouse_area, row, text_input, Space};
 use iced::{Alignment, Length};
 
 use super::widgets::*;
@@ -462,7 +462,7 @@ pub fn panel<'a>(app: &'a App, replay_at: Option<u64>) -> El<'a> {
         spark.series[0].width = 1.5;
         spark.hover = false;
         let spark_el: El<'a> = if r.spark.iter().any(|p| p.v.is_some()) {
-            canvas(spark).width(100).height(24).into()
+            spark.view(100, 24)
         } else {
             tip(
                 mono(NA, 12.0, pal.muted),

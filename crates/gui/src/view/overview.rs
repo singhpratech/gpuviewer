@@ -1,7 +1,7 @@
 //! "All GPUs": one card per device with its why-badge and a 5-minute util sparkline.
 //! Click a card to open that device's dashboard.
 
-use iced::widget::{button, canvas, column, container, grid, row, scrollable, Space};
+use iced::widget::{button, column, container, grid, row, scrollable, Space};
 use iced::{Alignment, Length};
 
 use super::dashboard;
@@ -91,7 +91,7 @@ pub fn view(app: &App) -> El<'_> {
             ]
             .spacing(18),
             bar(frac, dimc(pal.vram), pal),
-            canvas(ch).width(Length::Fill).height(70),
+            ch.view(Length::Fill, 70),
             t("utilization, last 5 min", 11.0, pal.muted),
         ]
         .spacing(10);

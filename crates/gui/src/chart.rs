@@ -7,9 +7,10 @@
 //! unreported time is a hole, never a zero, never an interpolation.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use iced::widget::canvas::{self, Event, Frame, Geometry, LineDash, Path, Stroke, Text};
-use iced::{alignment, Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::{alignment, Color, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
 use iced::{keyboard, mouse};
 
 use crate::fmt::{self, Units};

@@ -33,7 +33,7 @@ pub const TUI_ONLY: &[(&str, &str)] = &[
     ),
     (
         "[ ] (zoom)",
-        "the GUI's [ ] switch GPU; +/− and the wheel zoom the chart",
+        "the GUI's [ ] switch GPU; +/− and Ctrl+wheel zoom the chart",
     ),
 ];
 
@@ -69,7 +69,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     K_ENTRY,
     (
         "+ −  ·  Ctrl+0",
-        "zoom the chart · reset (also: wheel, drag, double-click)",
+        "zoom the chart · reset (also: Ctrl+wheel, drag, double-click)",
     ),
     ("t · r · o", "timeline · replay · all-GPUs overview"),
     ("Ctrl+1 · 2 · 3 · 4", "Live · Timeline · Replay · Report"),

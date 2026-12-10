@@ -2,7 +2,7 @@
 //! hatched gaps, events during the run, "Rewind to …", and Export .gpvr.
 
 use gpuviewer_core::Confidence;
-use iced::widget::{button, canvas, column, container, grid, row, scrollable, Space};
+use iced::widget::{button, column, container, grid, row, scrollable, Space};
 use iced::{Alignment, Length};
 
 use super::widgets::*;
@@ -288,7 +288,7 @@ pub fn view(app: &App) -> El<'_> {
                     pal.muted
                 ),
             ],
-            canvas(ch).width(Length::Fill).height(240),
+            ch.view(Length::Fill, 240),
             t(
                 "Blue = this process's GPU util, orange = its VRAM, red bands = the DEVICE was throttling \
                  (observed), hatching = not recorded.",

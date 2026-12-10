@@ -5,7 +5,7 @@ use gpuviewer_core::DeviceId;
 use gpuviewer_core::EventKind;
 use gpuviewer_history::SampleRollup;
 use gpuviewer_history::Tier;
-use iced::widget::{button, canvas, column, container, row, scrollable, Space};
+use iced::widget::{button, column, container, row, scrollable, Space};
 use iced::{Alignment, Length};
 
 use super::widgets::*;
@@ -153,7 +153,7 @@ pub fn view(app: &App) -> El<'_> {
                         pal.muted
                     )
                 ],
-                canvas(lane).width(Length::Fill).height(54),
+                lane.view(Length::Fill, 54),
             ]
             .spacing(6),
         )
@@ -218,7 +218,7 @@ pub fn view(app: &App) -> El<'_> {
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    canvas(ch).width(Length::Fill).height(120),
+                    ch.view(Length::Fill, 120),
                 ]
                 .spacing(8),
             )
@@ -229,7 +229,7 @@ pub fn view(app: &App) -> El<'_> {
     body = body.push(t(
         "Blue = utilization, orange = VRAM, red bands = observed throttling, hatching = not recorded \
          (gpuviewer off or the host asleep — not an idle GPU). Click anywhere to replay that moment; \
-         the wheel zooms, a drag selects, shift- or middle-drag pans, a double-click returns to now.",
+         Ctrl+wheel zooms (the plain wheel scrolls the page), a drag selects, shift- or middle-drag pans, a double-click returns to now.",
         12.0,
         pal.muted,
     ));
