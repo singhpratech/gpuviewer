@@ -140,6 +140,14 @@ fn main() {
             .title(title)
             .subscription(App::subscription)
             .theme(|a: &App| Some(a.pal().iced_theme()))
+            // A full redraw on every updated frame under tiny-skia (renderer.rs
+            // `full_redraw_background`: its damage-only redraws corrupted overlays).
+            .style(|a: &App, theme: &iced::Theme| {
+                let mut s = iced::theme::Base::base(theme);
+                s.background_color =
+                    renderer::full_redraw_background(s.background_color, a.next_style_frame());
+                s
+            })
             .scale_factor(App::ui_scale)
             .default_font(view::widgets::SANS)
             .settings(iced::Settings {

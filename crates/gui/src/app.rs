@@ -471,6 +471,10 @@ pub type DeviceRows = Vec<(DeviceId, Vec<SampleRollup>)>;
 pub const REPORT_MAX_AGE_MS: u64 = 60_000;
 
 pub struct App {
+    /// How many times iced evaluated the window style (once per update): alternates the
+    /// background by a sub-pixel amount so tiny-skia redraws every updated frame whole
+    /// (`renderer::full_redraw_background`).
+    pub style_frames: std::cell::Cell<u64>,
     pub opts: Options,
     pub settings: Settings,
     pub system_dark: bool,
@@ -681,6 +685,7 @@ impl App {
             all_gpus: false,
             win_w: crate::WINDOW_SIZE.0,
             fixed_now: None,
+            style_frames: std::cell::Cell::new(0),
             last_db_poll: 0,
             child_restart: ChildRestart::default(),
             shown: Shown::default(),
@@ -745,6 +750,13 @@ impl App {
             ThemePref::Dark => true,
             ThemePref::Light => false,
         })
+    }
+
+    /// The next style evaluation's index ([`App::style_frames`], post-incremented).
+    pub fn next_style_frame(&self) -> u64 {
+        let n = self.style_frames.get();
+        self.style_frames.set(n.wrapping_add(1));
+        n
     }
 
     pub fn interval_ms(&self) -> u64 {

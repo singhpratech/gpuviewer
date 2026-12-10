@@ -6,7 +6,44 @@
 //! every adapter wgpu can see is a CPU one, the window asks iced for tiny-skia instead.
 //! An explicit `ICED_BACKEND` always wins; a hardware adapter keeps wgpu.
 
+use iced::Color;
 use wgpu::DeviceType;
+
+/// The window background for the `n`th style evaluation: `base`, nudged by an amount far
+/// below one 8-bit step, alternating between two values on odd and even `n`.
+///
+/// WHY: iced 0.14's tiny-skia compositor redraws only the regions it computes as
+/// damaged between frames (`iced_tiny_skia::window::compositor::present`), and with a
+/// layered overlay or a translucent panel on screen that partial redraw repainted the
+/// layers below and NOT the overlay over them — within seconds of live updates the `?`
+/// list, the About box and the young-history banner carried dark bands and holes (the
+/// same build on wgpu stayed clean). The compositor falls back to a FULL redraw whenever
+/// the background color differs from the previous frame's, and iced re-evaluates the
+/// style once per update (`State::synchronize`), so alternating the background by a
+/// sub-pixel amount makes every updated frame a full, correct one. Both values round
+/// (and truncate) to the same 8-bit color, so nothing visible changes. wgpu redraws
+/// everything every frame anyway, so it costs nothing there.
+pub fn full_redraw_background(base: Color, n: u64) -> Color {
+    // The channel with the most headroom below 1.0 takes the nudge: +0.1 and +0.2 of
+    // an 8-bit step above its exact level stay inside that step whether the rasterizer
+    // rounds or truncates.
+    let q = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round();
+    let (r, g, b) = (q(base.r), q(base.g), q(base.b));
+    let step = if n.is_multiple_of(2) { 0.1 } else { 0.2 };
+    let nudge = |level: f32| (level + step) / 255.0;
+    let mut c = base;
+    if r <= g && r <= b && r < 255.0 {
+        c.r = nudge(r);
+    } else if g <= b && g < 255.0 {
+        c.g = nudge(g);
+    } else if b < 255.0 {
+        c.b = nudge(b);
+    } else {
+        // Pure white: the only nudge left is just under 1.0 (rounds to 255).
+        c.r = if n.is_multiple_of(2) { 1.0 } else { 1.0 - 0.3 / 255.0 };
+    }
+    c
+}
 
 /// The renderer to request (`Some("tiny-skia")`) given the adapter types wgpu found, or
 /// `None` to keep iced's default. No adapter at all also means tiny-skia: wgpu would fail
@@ -44,6 +81,51 @@ pub fn choose() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checklist cycle 2: consecutive style evaluations (one per update) must yield
+    /// DIFFERENT background colors — that difference is what makes iced's tiny-skia
+    /// compositor redraw the whole frame instead of a damage region that left overlays
+    /// corrupt — while every one of them is the same 8-bit color on screen, rounded or
+    /// truncated. Over many frames, for both themes and the extremes.
+    #[test]
+    fn every_updated_frame_redraws_fully_and_looks_the_same() {
+        let to8 =
+            |c: Color| [c.r, c.g, c.b].map(|v| ((v * 255.0).round() as u8, (v * 255.0) as u8));
+        let themes = [
+            crate::theme::Pal::for_dark(true).bg,
+            crate::theme::Pal::for_dark(false).bg,
+            Color::BLACK,
+            Color::WHITE,
+            Color::from_rgb8(255, 255, 0),
+            Color::from_rgb(0.5, 0.5, 0.5),
+        ];
+        for base in themes {
+            let mut prev: Option<Color> = None;
+            for n in 0..1000u64 {
+                let c = full_redraw_background(base, n);
+                if let Some(p) = prev {
+                    assert_ne!(p, c, "{base:?}: frame {n} would be a damage-only redraw");
+                }
+                let [r, g, b] = to8(c);
+                let want = to8(full_redraw_background(base, 0));
+                assert_eq!(
+                    [r.0, g.0, b.0],
+                    [want[0].0, want[1].0, want[2].0],
+                    "{base:?}"
+                );
+                if base != Color::WHITE {
+                    assert_eq!([r, g, b], want, "{base:?}: truncation too");
+                }
+                let q = |v: f32| (v * 255.0).round() as u8;
+                assert_eq!(
+                    [r.0, g.0, b.0],
+                    [q(base.r), q(base.g), q(base.b)],
+                    "{base:?}"
+                );
+                prev = Some(c);
+            }
+        }
+    }
 
     #[test]
     fn only_software_adapters_switch_to_the_cpu_renderer() {
