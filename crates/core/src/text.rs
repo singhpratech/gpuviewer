@@ -7,7 +7,9 @@
 //! lines, or worse on terminals that honor OSC 52 clipboard writes). Every plain-text
 //! writer (`report`, the human `--once` snapshot, `doctor`) passes its output through
 //! here; the TUI is covered by ratatui dropping control characters, JSON by serde's
-//! escaping.
+//! escaping. The GUI has no terminal to hijack, but a `\n` in a field still forges a
+//! line inside a row and a bidi override still reorders it, so it cleans every string
+//! it loads from the stream or a recording with the in-place helpers below.
 
 use std::borrow::Cow;
 
@@ -46,6 +48,27 @@ pub fn printable_text(s: &str) -> Cow<'_, str> {
     )
 }
 
+/// `s` made [`printable`] in place (no allocation when it already is).
+pub fn make_printable(s: &mut String) {
+    if let Cow::Owned(o) = printable(s) {
+        *s = o;
+    }
+}
+
+/// [`make_printable`] for an optional field.
+pub fn make_printable_opt(s: &mut Option<String>) {
+    if let Some(s) = s {
+        make_printable(s);
+    }
+}
+
+/// `s` made [`printable_text`] in place: a multi-line text keeps its `\n`/`\t` layout.
+pub fn make_printable_text(s: &mut String) {
+    if let Cow::Owned(o) = printable_text(s) {
+        *s = o;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,6 +83,23 @@ mod tests {
         assert_eq!(printable("a\nb\tc"), "a\u{FFFD}b\u{FFFD}c");
         assert_eq!(printable_text("a\nb\tc"), "a\nb\tc");
         assert!(matches!(printable("RTX 4090 · 52°C"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn in_place_helpers_clean_and_keep_clean_strings_untouched() {
+        let mut s = "py\nGPU1 forged\u{202e}".to_string();
+        make_printable(&mut s);
+        assert_eq!(s, "py\u{FFFD}GPU1 forged\u{FFFD}");
+        let mut o = Some("a\u{1b}[2J".to_string());
+        make_printable_opt(&mut o);
+        assert_eq!(o.as_deref(), Some("a\u{FFFD}[2J"));
+        let mut t = "line one\nline\u{7} two".to_string();
+        make_printable_text(&mut t);
+        assert_eq!(t, "line one\nline\u{FFFD} two");
+        let mut fine = "RTX 4090".to_string();
+        let ptr = fine.as_ptr();
+        make_printable(&mut fine);
+        assert_eq!(fine.as_ptr(), ptr, "no reallocation for a clean string");
     }
 
     #[test]

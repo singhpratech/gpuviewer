@@ -677,6 +677,18 @@ pub fn fmt_bytes(b: u64) -> String {
     }
 }
 
+impl ProcessSample {
+    /// Every display string made [`crate::printable`] in place — for a frontend that
+    /// loads processes from an untrusted source (the stream, a `.gpvr`). The pid and
+    /// numbers are untouched.
+    pub fn make_printable(&mut self) {
+        crate::text::make_printable(&mut self.name);
+        crate::text::make_printable_opt(&mut self.container);
+        crate::text::make_printable_opt(&mut self.cmdline);
+        crate::text::make_printable_opt(&mut self.user);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -78,7 +78,9 @@ pub use model::{
 pub use options::{pcie_throughput_enabled, set_pcie_throughput};
 #[cfg(target_os = "linux")]
 pub use proc_meta::{container_of, parse_cgroup, CpuTracker};
-pub use text::{printable, printable_text};
+pub use text::{
+    make_printable, make_printable_opt, make_printable_text, printable, printable_text,
+};
 
 /// Fixed-seed randomized-input helpers for the parser fuzz tests in every module
 /// (hand-rolled rather than proptest: keeps the dev-dependency set empty and the runs

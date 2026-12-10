@@ -118,6 +118,16 @@ pub struct Event {
     pub evidence: String,
 }
 
+impl Event {
+    /// The narration made printable in place: the title is one line (any break becomes
+    /// `�`), the evidence keeps its own line layout. For events loaded from an untrusted
+    /// source (the stream, a `.gpvr`); the device id stays the key it is.
+    pub fn make_printable(&mut self) {
+        crate::text::make_printable(&mut self.title);
+        crate::text::make_printable_text(&mut self.evidence);
+    }
+}
+
 /// VRAM-trend window length and event cooldown.
 const VRAM_WINDOW_MS: u64 = 180_000;
 const VRAM_MIN_SPAN_MS: u64 = 60_000;

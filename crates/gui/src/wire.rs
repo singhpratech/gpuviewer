@@ -76,6 +76,18 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
+    fn make_printable(&mut self) {
+        for s in [
+            &mut self.vendor,
+            &mut self.backend,
+            &mut self.driver_version,
+            &mut self.process_hint,
+            &mut self.source_caveat,
+        ] {
+            gpuviewer_core::make_printable_opt(s);
+        }
+    }
+
     pub fn vendor(&self) -> Vendor {
         match self.vendor.as_deref() {
             Some("nvidia") => Vendor::Nvidia,
@@ -123,18 +135,42 @@ pub fn parse_line(line: &str) -> Line {
         match env.ty.as_deref() {
             Some("frame") => {
                 if let Ok(f) = serde_json::from_str::<Frame>(line) {
-                    return Line::Frame(Box::new(f));
+                    return Line::Frame(Box::new(f)).printable();
                 }
             }
             Some("event") => {
                 if let Ok(e) = serde_json::from_str::<Event>(line) {
-                    return Line::Event(Box::new(e));
+                    return Line::Event(Box::new(e)).printable();
                 }
             }
             _ => return Line::Ignored,
         }
     }
-    parse_via_value(line)
+    parse_via_value(line).printable()
+}
+
+impl Line {
+    /// Every display string cleaned at the load boundary ([`gpuviewer_core::printable`]):
+    /// a process name another local user set with `prctl` (`"py\nGPU1 …"`), or a bidi
+    /// override in a device name, must not forge or reorder text inside a row.
+    fn printable(mut self) -> Self {
+        match &mut self {
+            Line::Frame(f) => {
+                for d in &mut f.devices {
+                    gpuviewer_core::make_printable(&mut d.name);
+                    if let Some(info) = &mut d.info {
+                        info.make_printable();
+                    }
+                    for p in d.processes.iter_mut().flatten() {
+                        p.make_printable();
+                    }
+                }
+            }
+            Line::Event(e) => e.make_printable(),
+            Line::Ignored => {}
+        }
+        self
+    }
 }
 
 /// The loose route: a `Value` tree first, then the typed decode.
@@ -209,7 +245,14 @@ pub fn parse_report(stdout: &str) -> Result<Report, String> {
     if v.get("type").and_then(serde_json::Value::as_str) != Some("report") {
         return Err("not a report object".into());
     }
-    serde_json::from_value(v).map_err(|e| format!("report shape: {e}"))
+    let mut r: Report = serde_json::from_value(v).map_err(|e| format!("report shape: {e}"))?;
+    for d in &mut r.devices {
+        gpuviewer_core::make_printable(&mut d.name);
+    }
+    for e in &mut r.events {
+        e.make_printable();
+    }
+    Ok(r)
 }
 
 #[cfg(test)]
@@ -359,7 +402,7 @@ mod tests {
             // Differential: whatever the loose `Value` route decodes, the fast path
             // decodes identically (it may additionally accept an out-of-range number
             // in a key nobody reads).
-            let (fast, loose) = (parse_line(&line), parse_via_value(line.trim()));
+            let (fast, loose) = (parse_line(&line), parse_via_value(line.trim()).printable());
             if !matches!(loose, Line::Ignored) {
                 assert_eq!(format!("{fast:?}"), format!("{loose:?}"), "{line:?}");
             }
