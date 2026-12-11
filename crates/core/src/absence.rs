@@ -325,6 +325,15 @@ const HWMON_METRICS: [&str; 8] = [
     "voltage",
 ];
 
+/// Readings that only mean anything where an ECC counter answers (`cause::NO_ECC`).
+const ECC_GATED: &[&str] = &[
+    "ecc",
+    "ecc corrected",
+    "retired pages",
+    "retired pages pending",
+    "remapped rows",
+];
+
 /// The text for an observed cause `code`, worded for `backend`/`metric`. `None` for a
 /// code this build does not know (an open set on the wire) — the caller falls back to
 /// the structural reason rather than inventing one.
@@ -400,7 +409,10 @@ pub fn cause_text(backend: &str, metric: &str, code: &str) -> Option<&'static st
              ECC counter — retirement acts on ECC-detected errors, so gpuviewer shows the \
              count only where ECC answers"
         }
-        (_, NO_ECC) => {
+        // Only readings that act on ECC-detected errors: a NO_ECC code on any other
+        // metric has no text here and falls back to the structural reason (never a cause
+        // this reading does not have — e.g. a fan is never "gated on ECC").
+        (_, NO_ECC) if ECC_GATED.contains(&metric) => {
             "this board has no readable ECC counter, and this reading acts on ECC-detected \
              errors — shown only where ECC answers"
         }

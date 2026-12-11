@@ -165,6 +165,8 @@ pub fn build(
         r.device_util = history::pts(&rows, tier, |x| x.util_avg.map(f64::from));
         r.throttle = history::throttle_spans(&rows, tier);
         r.holes = history::holes(&rows, tier, from, to);
+        // Every missing 10s bucket counts — never "no gaps" over a skipped one.
+        r.not_recorded_ms = history::missing_ms(&rows, tier, from, to);
         let present: std::collections::BTreeSet<u64> =
             buckets.iter().map(|b| b.bucket_ms).collect();
         let attached: Vec<&SampleRollup> = rows
@@ -275,7 +277,9 @@ pub fn build(
         r.shared_with = (!rec.energy.others_saturated).then_some(rec.energy.others.len());
     }
 
-    r.not_recorded_ms = r.holes.iter().map(|(a, b)| b - a).sum();
+    if rows.is_empty() {
+        r.not_recorded_ms = r.holes.iter().map(|(a, b)| b - a).sum();
+    }
 
     // Events during the run on this device; process events only for THIS pid.
     let mut evs: Vec<Event> = db
@@ -383,6 +387,88 @@ mod tests {
         );
         assert!(r.util.len() > 100);
         assert!(r.rewind_label.starts_with("Rewind to"));
+    }
+
+    /// Regression (real RTX 4090 Laptop, 2026-12-11): a restart left the 10s bucket
+    /// 15:13:10 unwritten between 15:13:00 and 15:13:20. The Live chart hatched it; the
+    /// Xorg record said "Not recorded 0s · no gaps in the recording" and drew no hole —
+    /// two midpoints exactly 20 s apart sat inside the old 2×width bridge. One missing
+    /// bucket is now 10 s not recorded, drawn as a hole, and never "no gaps".
+    #[test]
+    fn one_missing_10s_bucket_is_a_gap_in_the_record() {
+        use gpuviewer_core::Vendor;
+        use gpuviewer_history::{DataSource, Recorder, SqliteStore};
+        let path = scratch("record-one-bucket-gap");
+        let dev = DeviceId("gpu-gap".into());
+        let t0 = 1_780_000_000_000u64; // a 10 s boundary
+        assert_eq!(t0 % 10_000, 0);
+        let proc_s = ProcessSample {
+            pid: 1623,
+            name: "Xorg".into(),
+            mem_bytes: Some(64 << 20),
+            ..Default::default()
+        };
+        {
+            let (store, _) = SqliteStore::open_recording(&path, DataSource::Mock).unwrap();
+            let mut rec = Recorder::new(store);
+            rec.store_mut()
+                .register_device(&dev, "Test GPU", Vendor::Nvidia, Some(8 << 30))
+                .unwrap();
+            // Buckets t0 and t0+20 s; t0+10 s gets no frame at all.
+            for ts in (t0..t0 + 10_000)
+                .chain(t0 + 20_000..t0 + 30_000)
+                .step_by(1000)
+            {
+                let s = DynamicSample {
+                    ts_ms: ts,
+                    util_pct: Some(5.0),
+                    power_mw: Some(20_000),
+                    ..Default::default()
+                };
+                rec.observe(&dev, &s, std::slice::from_ref(&proc_s));
+            }
+            rec.flush();
+        }
+        let db = Db::open(&path).unwrap();
+        let key = ProcKey {
+            dev: dev.clone(),
+            pid: 1623,
+            first_seen_ms: t0,
+        };
+        let r = build(&key, None, None, "GPU0".into(), Some(&db), &[]);
+        assert!(!r.session_only);
+        assert_eq!(r.not_recorded_ms, 10_000, "exactly the one missing bucket");
+        assert_ne!(r.not_recorded_note, "no gaps in the recording");
+        assert!(
+            r.holes
+                .iter()
+                .any(|&(a, b)| a <= t0 + 10_000 && b >= t0 + 20_000),
+            "the missing bucket is drawn as a hole: {:?}",
+            r.holes
+        );
+        // Every bucket present: 0 and "no gaps" — and no hole.
+        let full = scratch("record-no-gap");
+        {
+            let (store, _) = SqliteStore::open_recording(&full, DataSource::Mock).unwrap();
+            let mut rec = Recorder::new(store);
+            rec.store_mut()
+                .register_device(&dev, "Test GPU", Vendor::Nvidia, Some(8 << 30))
+                .unwrap();
+            for ts in (t0..t0 + 30_000).step_by(1000) {
+                let s = DynamicSample {
+                    ts_ms: ts,
+                    util_pct: Some(5.0),
+                    ..Default::default()
+                };
+                rec.observe(&dev, &s, std::slice::from_ref(&proc_s));
+            }
+            rec.flush();
+        }
+        let db = Db::open(&full).unwrap();
+        let r = build(&key, None, None, "GPU0".into(), Some(&db), &[]);
+        assert_eq!(r.not_recorded_ms, 0);
+        assert_eq!(r.not_recorded_note, "no gaps in the recording");
+        assert!(r.holes.is_empty(), "{:?}", r.holes);
     }
 
     /// Grading (cycle 1): the record's "Mean GPU util · per-process" tile and its blue

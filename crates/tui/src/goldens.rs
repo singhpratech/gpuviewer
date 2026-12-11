@@ -141,6 +141,94 @@ fn live_app_over(start: u64, ticks: u64, db: Option<&Path>) -> App {
     app
 }
 
+/// The real Intel iGPU of the checklist machine (i915, unprivileged, GT asleep): its
+/// static facts and the absence causes its backend recorded, copied from a real
+/// `gpuviewer --json --once` frame (2026-12-11) — the dashboard whose absence line and
+/// info-panel driver value were hard-cut mid-word (checklist 1.5/5.3).
+pub(crate) fn igpu_info() -> StaticInfo {
+    use gpuviewer_core::{DeviceId, DeviceLimits, Vendor};
+    StaticInfo {
+        id: DeviceId("0000:00:02.0".into()),
+        vendor: Vendor::Intel,
+        name: "Intel Raptor Lake-P [Iris Xe Graphics] [8086:a7a0]".into(),
+        backend: "intel".into(),
+        mem_total_bytes: None,
+        power_limit_mw: None,
+        max_sm_clock_mhz: Some(1500),
+        temp_slowdown_c: None,
+        driver_version: Some("i915 (in-tree, kernel 7.0.0-42-generic)".into()),
+        process_hint: Some(
+            "showing your processes only — others need root or CAP_SYS_PTRACE (fdinfo)".into(),
+        ),
+        source_caveat: None,
+        pcie_max_gen: None,
+        pcie_max_width: None,
+        limits: DeviceLimits {
+            clock_floor_mhz: Some(100),
+            clock_efficient_mhz: Some(300),
+            clock_min_cap_mhz: Some(100),
+            clock_max_cap_mhz: Some(1500),
+            clock_boost_mhz: Some(1500),
+            ..Default::default()
+        },
+    }
+}
+
+/// One tick of that iGPU: every reading absent, each with the cause the real backend
+/// recorded (RC6 present — a steady-state tick, not the first).
+pub(crate) fn igpu_sample(ts_ms: u64) -> gpuviewer_core::DynamicSample {
+    use gpuviewer_core::absence::cause;
+    let mut s = gpuviewer_core::DynamicSample {
+        ts_ms,
+        rc6_pct: Some(99.0),
+        throttle: Some(Default::default()),
+        throttle_detail: Some(Vec::new()),
+        ..Default::default()
+    };
+    for f in [
+        "energy_mj",
+        "fan_pct",
+        "fan_rpm",
+        "mem_used_bytes",
+        "pcie_gen",
+        "pcie_width",
+        "power_limit_mw",
+        "power_mw",
+        "temp_c",
+        "temp_junction_c",
+        "temp_mem_c",
+        "voltage_mv",
+    ] {
+        s.note_absent(f, cause::INTEGRATED);
+    }
+    for f in ["engines", "util_pct"] {
+        s.note_absent(f, cause::NEEDS_PRIVILEGE);
+    }
+    for f in ["requested_clock_mhz", "sm_clock_mhz"] {
+        s.note_absent(f, cause::GT_ASLEEP);
+    }
+    s
+}
+
+/// A live session over [`igpu_info`] alone: ten minutes of [`igpu_sample`] ticks.
+pub(crate) fn live_igpu_app() -> App {
+    let collector = Collector::stationary(vec![igpu_info()], None);
+    let last = T0 + 599_000;
+    {
+        let mut sh = collector.shared.lock().unwrap();
+        let id = sh.infos[0].id.clone();
+        for k in 0..600u64 {
+            let sample = igpu_sample(T0 + k * 1000);
+            sh.history.push_sample(&id, sample.clone());
+            sh.latest[0] = Some(sample);
+            sh.tick_seq += 1;
+        }
+    }
+    let mut app = App::new(collector);
+    app.fixed_now = Some(last + 500);
+    app
+}
+
 /// The sizes every surface is pinned at (checklist 1.5): the smallest common terminal and
 /// a large one. Each surface also keeps its original golden size where it had one.
 const BAR_SIZES: [(u16, u16); 2] = [(80, 24), (220, 70)];
@@ -148,7 +236,7 @@ const BAR_SIZES: [(u16, u16); 2] = [(80, 24), (220, 70)];
 /// The surfaces checklist 1.5 names: live charts, both zoom ends, every other `v` panel
 /// set, the overview (per-GPU history), the info panel, the story feed (selected), the
 /// `e` event popup, replay, the timeline and `?` help.
-const BAR_SURFACES: [&str; 13] = [
+const BAR_SURFACES: [&str; 15] = [
     "live",
     "live-zoom-1m",
     "live-zoom-1h",
@@ -162,6 +250,8 @@ const BAR_SURFACES: [&str; 13] = [
     "replay",
     "timeline",
     "help",
+    "live-igpu",
+    "live-igpu-info",
 ];
 
 /// Render `app` at both [`BAR_SIZES`] as `<name>-<w>x<h>`, then — when given — at `main`
@@ -338,6 +428,11 @@ fn screens() -> Vec<(String, String)> {
     app.chart_zoom = crate::app::CHART_DEFAULT_ZOOM;
     app.handle_key(KeyCode::Char('o'));
     shot(&mut out, &mut app, "overview", Some((144, 32)));
+    // The real iGPU: the absence line under its all-"—" panes, then its info panel.
+    let mut app = live_igpu_app();
+    shot(&mut out, &mut app, "live-igpu", None);
+    app.handle_key(KeyCode::Char('i'));
+    shot(&mut out, &mut app, "live-igpu-info", None);
     narrow_chart_screens(&dir, &mut out);
     let _ = std::fs::remove_dir_all(&dir);
     out

@@ -656,7 +656,9 @@ fn a_mostly_dashed_pane_says_why_inline() {
 #[test]
 fn absence_summary_threshold_and_top_reason() {
     let s = util_sample(0);
-    let line = absence_summary("intel", &s).expect("22 of 24 absent");
+    let line = absence_summary("intel", &s)
+        .expect("22 of 24 absent")
+        .full();
     assert!(line.starts_with(" 22/24 readings unavailable"), "{line}");
     assert!(line.contains("hwmon"), "{line}");
     assert_eq!(absence_summary("nvidia", &rich_sample(0)), None);
