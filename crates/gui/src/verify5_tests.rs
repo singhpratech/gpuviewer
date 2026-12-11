@@ -70,8 +70,11 @@ fn the_first_window_fits_a_small_monitor() {
 /// A 4K window at auto ×2 (3840×2160 physical, 1920×1080 layout units) on the busy mock
 /// cost 3.82% of a core on Xvfb with wgpu (1.55% for the same layout at 1920×1080 ×1:
 /// the extra is presenting the pixels every second). A 4K-class window now batches busy
-/// live frames for 2–4 s on a hardware renderer too, and the chart's caption says so; a
-/// 1440×900 window redraws every frame as before.
+/// live frames on a hardware renderer too, and the chart's caption says so; a 1440×900
+/// window redraws every frame as before. Verification (row 2.8): held 2 s at 2880×1880
+/// and 4 s at 3840×2160 it still cost up to 1.67% and 1.50% (3.0–3.7% in the
+/// verifier's runs under heavier load) — no margin under 2%. Both now hold 5 s, the CPU
+/// renderer's cap; a window just over 4 Mpx holds 4 s.
 #[test]
 fn a_4k_window_batches_busy_frames_and_says_so() {
     use crate::app::redraw::{GPU_HOLD_MAX_MS, GPU_HOLD_MIN_MS};
@@ -91,12 +94,18 @@ fn a_4k_window_batches_busy_frames_and_says_so() {
     assert_eq!(app.cpu_hold_ms(), 0, "not the CPU renderer");
     assert_eq!(app.pace.busy_hold(), GPU_HOLD_MAX_MS, "the pacer is told");
     let note = crate::view::dashboard::live(&app).source_note;
-    assert!(note.contains("large window: redrawn every 4 s"), "{note}");
+    assert_eq!(GPU_HOLD_MAX_MS, 5_000);
+    assert!(note.contains("large window: redrawn every 5 s"), "{note}");
     // The STALE check allows for the hold.
     assert!(3 * app.stale_interval_ms() > GPU_HOLD_MAX_MS + crate::pace::TICK_MS);
-    // The default 4K window (2880×1880 physical): the shortest hold.
+    // The default 4K window (2880×1880 physical, 5.4 Mpx): the same 5 s.
     let _ = app.update(Message::Resized(1440.0, 940.0));
-    assert_eq!(app.busy_hold_ms(), GPU_HOLD_MIN_MS);
+    assert_eq!(app.busy_hold_ms(), GPU_HOLD_MAX_MS);
+    // Just over the 4 Mpx line (2560×1600 physical): the shortest hold, 4 s.
+    let _ = app.update(Message::Resized(1280.0, 800.0));
+    assert_eq!((app.busy_hold_ms(), GPU_HOLD_MIN_MS), (4_000, 4_000));
+    let note = crate::view::dashboard::live(&app).source_note;
+    assert!(note.contains("large window: redrawn every 4 s"), "{note}");
     // An ordinary window redraws every busy frame.
     app.display.monitor_px_w = Some(1920.0);
     let _ = app.update(Message::Resized(1440.0, 900.0));

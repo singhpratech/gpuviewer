@@ -9,8 +9,8 @@ pub const CPU_HOLD_MAX_MS: u64 = 5_000;
 /// A hardware-rendered window this many physical megapixels or more batches busy live
 /// frames too (`busy_hold_ms`), for this long at the least and the most.
 pub const GPU_HOLD_FROM_MPX: f64 = 4.0;
-pub const GPU_HOLD_MIN_MS: u64 = 2_000;
-pub const GPU_HOLD_MAX_MS: u64 = 4_000;
+pub const GPU_HOLD_MIN_MS: u64 = 4_000;
+pub const GPU_HOLD_MAX_MS: u64 = 5_000;
 
 impl App {
     /// The window's style: the theme's, with the background nudged by a sub-pixel amount
@@ -51,11 +51,16 @@ impl App {
     }
 
     /// The busy-frame hold the pacer gets: the CPU renderer's ([`Self::cpu_hold_ms`]),
-    /// or — on a hardware renderer — 2–4 s for a 4K-class window (at least
-    /// [`GPU_HOLD_FROM_MPX`]): presenting a 3840×2160 surface every second measured 3.8%
+    /// or — on a hardware renderer — 4–5 s for a 4K-class window (at least
+    /// [`GPU_HOLD_FROM_MPX`]). Presenting a 3840×2160 surface every second measured 3.8%
     /// of a core over the busy mock under Xvfb (1.6% at 1920×1080 with the same layout,
-    /// so the extra is per pixel, not per widget); held 3 s it still cost 1.65%, so 4 s.
-    /// Smaller windows redraw every frame.
+    /// so the extra is per pixel, not per widget: each redraw writes the whole 33 MB
+    /// frame to the X server — strace counted one ~33 MB write burst per redraw). The
+    /// view and layout are ~1.4 ms of it (`bench_cpu_render`); the rest is drawing and
+    /// presenting the pixels, so the only lever is how often. Held 2 s at 2880×1880 it
+    /// still cost 1.40–1.67%, and 4 s at 3840×2160 1.22–1.50% (docs/performance.md), so
+    /// a 4K-class window now redraws at most every 4 s up to ~4.5 Mpx and every 5 s
+    /// above — the CPU renderer's cap. Smaller windows redraw every frame.
     pub fn busy_hold_ms(&self) -> u64 {
         if self.cpu_render {
             return self.cpu_hold_ms();
@@ -64,8 +69,8 @@ impl App {
         if mpx < GPU_HOLD_FROM_MPX {
             return 0;
         }
-        // Whole seconds (the caption names them): 4 s at 3840×2160, 2 s at 2880×1880.
-        (((mpx * 0.45).round() as u64) * 1000).clamp(GPU_HOLD_MIN_MS, GPU_HOLD_MAX_MS)
+        // Whole seconds (the caption names them): 5 s at 3840×2160 and 2880×1880.
+        ((mpx.round() as u64) * 1000).clamp(GPU_HOLD_MIN_MS, GPU_HOLD_MAX_MS)
     }
 
     /// The interval the STALE check judges the feed against: the collector's, or long

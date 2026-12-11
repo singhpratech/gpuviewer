@@ -44,9 +44,17 @@ done
 sleep 6
 xdotool windowsize "$win" "${size%x*}" "${size#*x}"
 sleep 20
+# Per thread too: the main thread (view, layout, draw, present) vs the rest.
+threads() { for t in /proc/"$gui"/task/*; do
+  awk -v t="${t##*/}" '{ n = $0; sub(/^[^(]*\(/, "", n); sub(/\).*/, "", n); gsub(/ /, "_", n)
+    sub(/.*\) /, ""); print t, n, $12 + $13 }' "$t/stat"; done | sort; }
+threads >"$scratch/threads0"
 t0="$(ticks "$gui")"
 sleep "$secs"
 t1="$(ticks "$gui")"
+threads >"$scratch/threads1"
+join "$scratch/threads0" "$scratch/threads1" | awk -v hz="$hz" -v s="$secs" '
+  $5 > $3 { printf "  thread %s (tid %s): %.2f%%\n", $2, $1, ($5 - $3) / hz / s * 100 }'
 rss="$(awk '/^VmRSS:/ { print $2 }' "/proc/$gui/status")"
 geom="$(xdotool getwindowgeometry "$win" | awk '/Geometry/ { print $2 }')"
 nodes="$(find /proc/"$gui"/fd -maxdepth 1 -type l -printf '%l\n' 2>/dev/null \

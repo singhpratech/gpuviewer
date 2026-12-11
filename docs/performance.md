@@ -457,8 +457,8 @@ from other jobs. Before = the cycle-1 build, measured the same hour:
 | `--mock` (3 busy simulated GPUs) | 1440×900 | 7.92% | 0.95% |
 | `--mock` | 2880×1880 (4K, auto ×2) | 34.33–41.65% | 1.53% |
 
-The NVIDIA-rendered rows above remain the hardware-renderer numbers; a mock run with a
-hardware renderer is still owed.
+The NVIDIA-rendered rows above remain the hardware-renderer numbers. Mock runs with a
+hardware renderer were taken once the NVIDIA driver was back: see the two sections below.
 
 **A variant measured the same day: a whole redraw on EVERY update, no CPU-renderer
 batching.** Developed in parallel with the change above, this variant nudged the
@@ -511,6 +511,71 @@ saving: a real-monitor 4K run is still owed.
 `tools/bench-gui.sh` now waits 6 s after the window maps before resizing it: the GUI fits
 its first window to the monitor once its display report arrives (a 1366×768 panel used to
 get a 1440×940 window), and a resize that came first was undone.
+
+### Re-measured, and a 5 s hold for 4K-class windows (2026-12-11, later)
+
+The verification pass for this row measured the build above with the same method at a
+load average of 27–50 and got more: `--mock` at 3840×2160 3.72% and 3.02%, 2880×1880
+2.77% and 2.73%; real 3840×2160 3.13%, 1.88% and 1.72%. Re-measured here on the same
+box and build, with the same method, at a load average of 24–39, it was lower and under
+2% every time, but with little room at 2880×1880. These runs used a copy of
+`tools/bench-gui.sh` that also prints the per-thread split, on a private Xvfb (one per
+run):
+
+| data | window | GUI CPU, one value per run (% of one core) | main thread |
+|---|---|---|---|
+| `--mock` | 3840×2160 (auto ×2, held 4 s) | 1.22%, 1.50%, 1.35% | 0.80–1.10% |
+| real (NVIDIA + Intel) | 3840×2160 (auto ×2, held 4 s) | 1.22%, 1.37% | 0.78–0.88% |
+| `--mock` | 2880×1880 (auto ×2, held 2 s) | 1.40%, 1.67% | 1.00–1.27% |
+| `--mock` | 1440×900 (not held) | 1.17%, 1.22% | 0.83% |
+
+What a 4K redraw costs, and where:
+
+- *View and layout: ~1.4 ms.* That is the median over 30 busy live frames at 1440×940 ×2,
+  from `ICED_TEST_BACKEND=tiny-skia cargo test --release -p gpuviewer-gui -- --ignored
+  bench_cpu_render --nocapture` (1.3 ms at ×1). Making the view cheaper cannot move the
+  number.
+- *Presenting the pixels.* Xvfb has no DRI3, so every redraw writes the whole frame to
+  the X server over its socket. `strace -f -e trace=writev,sendmsg,write` on a 40 s
+  `--mock` 3840×2160 run saw 365 MB in 98 writes over 1 MB, i.e. about 11 frames of
+  33 MB (8.3 Mpx × 4 bytes) for 10 expected redraws. That cost scales with the window's
+  pixels and with how often it redraws, and with nothing else.
+- *The NVIDIA driver's own threads: ~0.3–0.55%.* Under `gdb` the unnamed thread that
+  costs a steady 0.17–0.22% at every size, real or mock, is waiting inside
+  `libnvidia-glcore`. `[vkps] Update` is another 0.10–0.35%.
+
+So the change is to redraw less often. A hardware-rendered window of at least 4 physical
+megapixels now holds busy live frames for 4 s up to ~4.5 Mpx and 5 s above
+(`App::busy_hold_ms`; 5 s is the CPU renderer's cap). That is 5 s at both 3840×2160 and
+2880×1880, where it used to be 4 s and 2 s. The chart caption says "large window:
+redrawn every 5 s", events still arrive at once, and the STALE check allows for the
+hold (`verify5_tests::a_4k_window_batches_busy_frames_and_says_so`). After the change,
+same box, measured with the shipped `tools/bench-gui.sh` (which now prints the
+per-thread split), each run on its own Xvfb:
+
+```sh
+xvfb-run -a -s "-screen 0 3840x2160x24 -nolisten tcp" tools/bench-gui.sh 60 3840x2160 target/release --mock
+xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" tools/bench-gui.sh 60 1440x900 target/release
+```
+
+Load average was 21–28. The scratch-script runs from the same hour (load 19–26) are
+included in the ranges:
+
+| data | window | GUI CPU (% of one core) | main thread | runs |
+|---|---|---|---|---|
+| `--mock` | 3840×2160 (auto ×2) | 1.28–1.37% | 0.73–0.83% | 5 |
+| real (NVIDIA + Intel, idle) | 3840×2160 (auto ×2) | 1.10–1.25% | 0.67–0.77% | 5 |
+| `--mock` | 2880×1880 (auto ×2) | 1.08–1.15% | 0.52–0.55% | 3 |
+| `--mock` | 1440×900 | 1.18–1.32% | 0.85–0.92% | 4 |
+| real | 1440×900 | 0.62–0.67% | 0.22–0.25% | 4 |
+
+How to read it: at 3840×2160 the totals before and after overlap, and the 4 s → 5 s
+step shows only in the main thread (0.80–1.10% → 0.73–0.83%). At 2880×1880 (2 s → 5 s)
+the total fell from 1.40–1.67% to 1.08–1.15%. Every row is now under 2% of one core
+with at least a third of it to spare. The verifier's 3–3.7% readings were not reproduced
+in 30 runs here, before or after the change, and the cause of the difference is not known.
+On a monitor driven by the GPU that renders the window, there is no per-redraw socket
+copy, and a real-monitor 4K run is still owed.
 
 ## Run it yourself
 
