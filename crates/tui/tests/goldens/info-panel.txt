@@ -2,7 +2,7 @@
   0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
 ┌ ▸ info — REPLAY: static facts + recorded (i close) ──────────────────┐┌ processes · mem↓ ────────────────────────────────────────────────────┐
 │live readings are not recorded                                        ││pid     name                               type mem       util  cpu   │
-│backend       file                                                    ││4521    python train.py --config configs/l C    19.6 GiB  96%   180%  │
+│backend       file                                                    ││4521    python train.py --config configs/… C    19.6 GiB  96%   180%  │
 │driver        —                                                       ││1203    Xorg                               G    420 MiB   2%    6%    │
 │id            mock:0000:01:00.0                                       ││                                                                      │
 │PCIe link     —                                                       ││                                                                      │

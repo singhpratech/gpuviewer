@@ -241,6 +241,21 @@ fn narrow_chart_screens(dir: &Path, out: &mut Vec<(String, String)>) {
         );
         out.push((format!("replay-noutil-{w}x{h}"), got));
     }
+    // The same recording on the timeline: its rows exist, so the strips are not a hole
+    // — they say the rows carry no util/VRAM, and (no live device to ask here) that why
+    // was not recorded (checklist row 5).
+    app.handle_key(KeyCode::Char('t'));
+    for (w, h) in NARROW_SIZES {
+        let got = render(&mut app, w, h);
+        for want in [
+            "recorded, but no util reading — why was not recorded",
+            "recorded, but no vram reading — why was not recorded",
+            "util — not recorded",
+        ] {
+            assert!(got.contains(want), "{want:?} at {w}x{h}:\n{got}");
+        }
+        out.push((format!("timeline-noutil-{w}x{h}"), got));
+    }
 }
 
 /// Every golden screen as (name, rendered text).

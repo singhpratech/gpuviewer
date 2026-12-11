@@ -7,6 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::Frame;
 
+use super::clip::{fit_str, width as text_width};
 use super::{fmt_clock, fmt_span};
 use crate::app::{App, Focus, Mode, ReplayBlock, TIMELINE_ZOOMS};
 use crate::collector::Shared;
@@ -23,34 +24,38 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
     // live view is the one place stale data could masquerade as current.)
     if app.mode == Mode::Live {
         if let Some(stop) = &shared.stopped {
-            let line = Line::from(format!(
+            let banner = format!(
                 " ✖ COLLECTION STOPPED {} — collector panicked: {} — panes show the last \
                  data before the stop · q quit{mock_tag}",
                 fmt_clock(stop.at_ms),
                 stop.reason
-            ))
-            .style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
-            .alignment(Alignment::Left);
+            );
+            let line = Line::from(fit_str(&banner, usize::from(area.width)))
+                .style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+                .alignment(Alignment::Left);
             f.render_widget(line, area);
             return;
         }
     }
     // Layout rule: state first (mode, mock tag, pause, cadence, the dead-key reason),
     // then only the essential keys with "? help" leading them — the full map lives in
-    // the help overlay, so the line fits 80 columns and a narrow terminal truncates key
-    // hints, never the honesty labels.
-    let text = match app.mode {
+    // the help overlay, so the line fits 80 columns and a narrow terminal drops key
+    // hints — whole, never cut mid-word ("t/esc rep") — before the honesty labels.
+    let (text, keys) = match app.mode {
         // The file viewer has no live mode behind the recording, so the "esc live" hint
         // would be a dead key dressed as a feature — the file's name and the read-only
         // promise take its place. Provenance is unstated, so no mock/live claim either.
         Mode::Replay => match app.view_file() {
-            Some(file) => format!(
-                " REPLAY {}  viewing {file} (read-only) · ? help · q quit · ←→ scrub",
-                fmt_clock(app.cursor_ms)
+            Some(file) => (
+                format!(
+                    " REPLAY {}  viewing {file} (read-only)",
+                    fmt_clock(app.cursor_ms)
+                ),
+                " · ? help · q quit · ←→ scrub".to_string(),
             ),
-            None => format!(
-                " REPLAY {}{mock_tag}  ? help · esc live · ←→ scrub",
-                fmt_clock(app.cursor_ms)
+            None => (
+                format!(" REPLAY {}{mock_tag}", fmt_clock(app.cursor_ms)),
+                "  ? help · esc live · ←→ scrub".to_string(),
             ),
         },
         Mode::Timeline => {
@@ -67,9 +72,9 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
                 .unwrap_or_default();
             let zoom = TIMELINE_ZOOMS[app.timeline_zoom].label;
             let span_note = app.timeline_window().map(span_note).unwrap_or_default();
-            format!(
-                " TIMELINE {zoom}{span_note}{viewing}{mock_tag}  ? help · t/esc {back} · \
-                 +/- zoom · ←→ move · enter drill"
+            (
+                format!(" TIMELINE {zoom}{span_note}{viewing}{mock_tag}"),
+                format!("  ? help · t/esc {back} · +/- zoom · ←→ move · enter drill"),
             )
         }
         Mode::Live => {
@@ -104,14 +109,15 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
                 Some(_) => " · not recording (another gpuviewer holds the history)".to_string(),
                 None => String::new(),
             };
-            format!(
-                " gpuviewer{mock_tag}{paused}{cadence}{hint}{recorder}  ? help · q quit · \
-                 p pause · r replay · t timeline"
+            (
+                format!(" gpuviewer{mock_tag}{paused}{cadence}{hint}{recorder}"),
+                "  ? help · q quit · p pause · r replay · t timeline".to_string(),
             )
         }
     };
+    let width = usize::from(area.width);
     if let Some(c) = &app.signal_confirm {
-        let line = Line::from(signal_prompt(c)).style(
+        let line = Line::from(fit_prompt(c, width)).style(
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -120,11 +126,27 @@ pub(super) fn render_footer(f: &mut Frame, area: Rect, app: &App, shared: &Share
         return;
     }
     if let Some(n) = &app.notice {
-        let line = Line::from(format!(" {n}")).style(Style::default().fg(Color::Yellow));
+        let line =
+            Line::from(fit_str(&format!(" {n}"), width)).style(Style::default().fg(Color::Yellow));
         f.render_widget(line, area);
         return;
     }
-    let text = with_hints(&text, context_hint(app), usize::from(area.width));
+    // State first (cut between words with "…" only if it alone overflows), then the
+    // mode's keys and the selection's hints, each whole or not at all.
+    let text = fit_str(&text, width);
+    let text = match keys.split_once("? help") {
+        Some((lead, rest)) => {
+            // The lead separator ("  " or " · ") goes with the first key.
+            let first = format!("{lead}? help");
+            if text.chars().count() + first.chars().count() <= width {
+                with_hints(&format!("{text}{first}"), rest, width)
+            } else {
+                text
+            }
+        }
+        None => with_hints(&text, &keys, width),
+    };
+    let text = with_hints(&text, context_hint(app), width);
     let line = Line::from(text)
         .style(Style::default().fg(Color::DarkGray))
         .alignment(Alignment::Left);
@@ -162,9 +184,32 @@ pub(crate) fn span_note(w: &crate::app::TimelineWindow) -> String {
     }
 }
 
+/// [`signal_prompt`] within `width`: the keys that act are never cut — the "any other
+/// key cancels" tail goes first, then the process names shorten (cut between words,
+/// "…").
+fn fit_prompt(c: &crate::app::SignalConfirm, width: usize) -> String {
+    let full = signal_prompt(c);
+    if text_width(&full) <= width {
+        return full;
+    }
+    let (who, keys) = prompt_parts(c);
+    let short = format!(" {who}  {keys}");
+    if text_width(&short) <= width {
+        return short;
+    }
+    let room = width.saturating_sub(text_width(&keys) + 3);
+    format!(" {}  {keys}", fit_str(&who, room))
+}
+
 /// The confirm line: who, then the keys that act — `K`'s ending signals only, or `!`'s
 /// other signals only. The two sets never share a prompt.
 pub(super) fn signal_prompt(c: &crate::app::SignalConfirm) -> String {
+    let (who, keys) = prompt_parts(c);
+    format!(" {who}  {keys} · any other key cancels")
+}
+
+/// The prompt's (who, keys) halves.
+fn prompt_parts(c: &crate::app::SignalConfirm) -> (String, String) {
     use gpuviewer_core::proc_signal::{confirm_choices, more_choices};
     // `K`'s confirm offers only the signals that END a process, so it asks "end"; `!`'s
     // prompt offers the others (SIGSTOP/SIGCONT/SIGUSR1 end nothing), so it asks "signal".
@@ -195,7 +240,7 @@ pub(super) fn signal_prompt(c: &crate::app::SignalConfirm) -> String {
     } else {
         confirm_choices().to_string()
     };
-    format!(" {who}  {keys} · any other key cancels")
+    (who, keys)
 }
 
 /// `text` plus as many WHOLE `" · "`-separated hint segments as fit in `width` columns:

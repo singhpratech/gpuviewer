@@ -773,7 +773,8 @@ fn live_legend_names_the_observed_absence_cause_not_a_device_gap() {
 /// Per cause, the legend follows what the backend observed THIS tick; with no observed
 /// cause and a structural reason that names several (Intel util: privilege, client
 /// churn, or an old kernel), it points at the 'i' panel instead of picking one. Replay
-/// never borrows today's cause for the past.
+/// never presents today's cause as the past's: it says "not recorded", and adds today's
+/// labeled "now" (or the device fact, for an integrated GPU's VRAM).
 #[test]
 fn legend_reason_per_observed_cause() {
     use gpuviewer_core::absence::cause;
@@ -814,11 +815,39 @@ fn legend_reason_per_observed_cause() {
     let t = util_title(Some(&asleep), true);
     assert!(t.contains("util — unavailable (i: why)"), "{t}");
     assert!(!t.contains("n/a on this device"), "{t}");
-    // Replay: the recording holds no value; today's cause is not borrowed.
+    // Replay: the recording holds no value; today's cause is said as today's.
     let mut unpriv = DynamicSample::default();
     unpriv.note_absent("util_pct", cause::NEEDS_PRIVILEGE);
     let t = util_title(Some(&unpriv), false);
-    assert!(t.contains("util — not recorded"), "{t}");
+    assert!(
+        t.contains("util — not recorded · now needs root (fdinfo)"),
+        "{t}"
+    );
+    // No device to ask (a `view` of a file, a lost device): only "not recorded".
+    let t = util_title(None, false);
+    assert!(
+        t.contains("util — not recorded ") && !t.contains("now"),
+        "{t}"
+    );
+    // A device that reports util now: why it was missing then is not known.
+    let reporting = DynamicSample {
+        util_pct: Some(4.0),
+        ..Default::default()
+    };
+    let t = util_title(Some(&reporting), false);
+    assert!(
+        t.contains("util — not recorded ") && !t.contains("now"),
+        "{t}"
+    );
+    // An empty window (a replay cursor in a recording gap) says so, in both modes.
+    for live in [true, false] {
+        let ctx = PanelCtx {
+            live,
+            ..ctx_over(&[], None, &info)
+        };
+        let t = util_pane(&ctx).title_override.unwrap();
+        assert!(t.contains("util — no data"), "{t}");
+    }
 
     // The GT-asleep clock, per series in a grouped legend.
     let ctx = PanelCtx {

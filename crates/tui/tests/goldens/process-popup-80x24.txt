@@ -1,4 +1,4 @@
-# style-digest: 6ceeab9e33d9a26e
+# style-digest: 7413c9152f690324
   0  GeForce RTX 409…  │  1  Radeon RX 7900 …  │  2  Intel Arc A770 …
 ┌ util 94% REPLAY ────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ · +3 cols ┐
 │100┌ python · pid 4521 · REPLAY ──────────────────────────────────────────┐   │
@@ -18,7 +18,7 @@
 └───│host mem — (not recorded)                                             │───┘
 ┌ st│         last 8h observed                                             │───┐
 │19:│device energy while it ran: ~2501 Wh (shared with 1 other process)    │   │
-│19:│(from 10s power averages)                                             │ — │
+│19:│(from 10s power averages)                                             │…  │
 │19:│                                                                      │   │
 │19:└ Enter replay from first seen · Esc close ────────────────────────────┘   │
 └──────────────────────────────────────────────────── ↑ +11 earlier · cursor ↓ ┘

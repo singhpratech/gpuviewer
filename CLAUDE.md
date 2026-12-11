@@ -87,8 +87,12 @@ and the GUI's "—" tooltips): the OBSERVED cause the backend recorded on that s
 structural `why_absent` text — which must never name a cause it cannot know. The TUI
 chart legends use the short form, `absence::short_why_absent` (observed cause first; a
 structural reason only when it names ONE cause; else "unavailable (i: why)"; replay says
-"not recorded", never today's cause for the past); the GUI's replay hero/readings and the
-Timeline strip share `view::dashboard::recorded_why`. Time specs:
+"not recorded", never today's cause AS the past's — `ui/recorded.rs` adds today's labeled
+"now", or "n/a on this device" for an integrated GPU, and the timeline strips of recorded
+rows without util/VRAM say so in words with a dim "·" baseline, never a blank that reads
+as a hole); the GUI's replay hero/readings and the Timeline strip share
+`view::dashboard::recorded_why`. TUI single-line text goes through `ui/clip.rs` (cut
+between whole words with "…", never mid-number or between a number and its unit). Time specs:
 `30s`/`45m`/`12h`/`7d` or `HH:MM` (today, else yesterday); default window 24h. **Subcommands
 must be the first argument** (`gpuviewer --mock report` fails with "unknown flag: report").
 

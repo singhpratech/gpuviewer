@@ -15,6 +15,9 @@
 //! hit-testing, and the no-color pass.
 
 mod charts;
+mod clip;
+#[cfg(test)]
+mod fit_tests;
 mod footer;
 mod gauges;
 pub(crate) mod help;
@@ -22,6 +25,7 @@ mod info;
 mod layout;
 mod overview;
 mod procs;
+mod recorded;
 mod setup;
 pub(crate) mod story;
 mod tabs;
@@ -60,6 +64,16 @@ fn focus_mark(app: &App, pane: Focus) -> &'static str {
     } else {
         ""
     }
+}
+
+/// Device `i`'s latest sample while it is really being collected now — `None` when the
+/// collector stopped, the device is lost, or nothing was ever read (`view`). Replay and
+/// the timeline use it only to say TODAY's cause, labeled "now" (see `recorded`).
+fn live_now(shared: &Shared, i: usize) -> Option<&gpuviewer_core::DynamicSample> {
+    if shared.stopped.is_some() || shared.lost.get(i).copied().flatten().is_some() {
+        return None;
+    }
+    shared.latest.get(i).and_then(Option::as_ref)
 }
 
 /// A bordered pane whose border is cyan + bold while it has focus (the title's "▸"
@@ -158,7 +172,7 @@ fn render_screen(f: &mut Frame, app: &App, shared: &Shared) {
         match replay {
             Some(w) => {
                 if charts_a.width > 0 {
-                    render_charts_replay(f, charts_a, app, w, info);
+                    render_charts_replay(f, charts_a, app, w, info, live_now(shared, app.selected));
                 }
                 young_history(f, charts_a, app, w.recorded_since);
                 if let Some(p) = procs_a {
