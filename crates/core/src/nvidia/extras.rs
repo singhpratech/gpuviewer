@@ -1,6 +1,6 @@
-//! NVML readings nvml-wrapper 0.12 does not wrap (the JPEG / OFA engine utilization and
-//! the thermal margin), called through the wrapper's own loaded symbol table like
-//! `remapped_rows` — so a driver without the entry point is `FailedToLoadSymbol` (an
+//! NVML readings nvml-wrapper 0.12 does not wrap (the JPEG / OFA engine utilization, the
+//! thermal margin and the remapped rows), called through the wrapper's own loaded symbol
+//! table — so a driver without the entry point is `FailedToLoadSymbol` (an
 //! older driver → `None` with that cause), never a panic: the generated `NvmlLib`
 //! methods `expect` the symbol and are NOT used. Plus the clocks-event bits named in the
 //! driver's own terms (`throttle_detail`).
@@ -10,6 +10,8 @@ use std::os::raw::{c_int, c_uint};
 use nvml_wrapper::bitmasks::device::ThrottleReasons as NvmlThrottle;
 use nvml_wrapper::error::{nvml_try, NvmlError};
 use nvml_wrapper::Nvml;
+
+use crate::model::RemappedRows;
 
 /// `nvmlMarginTemperature_v1_t` as nvml.h declares it: `{ unsigned version; int
 /// marginTemperature; }`.
@@ -132,6 +134,32 @@ pub(super) fn throttle_names(bits: NvmlThrottle) -> Vec<String> {
         out.push(format!("unrecognized bits {unknown:#x}"));
     }
     out
+}
+
+/// `nvmlDeviceGetRemappedRows` (Ampere+ datacenter), which nvml-wrapper 0.12 does not
+/// wrap: called through the wrapper's own loaded symbol table, so a driver without the
+/// entry point is `FailedToLoadSymbol` (→ `None`), never a panic — the generated
+/// `NvmlLib::nvmlDeviceGetRemappedRows` method `expect`s the symbol, so it is NOT used.
+pub(super) fn remapped_rows(
+    nvml: &Nvml,
+    d: &nvml_wrapper::Device,
+) -> Result<RemappedRows, NvmlError> {
+    let sym = nvml
+        .lib()
+        .nvmlDeviceGetRemappedRows
+        .as_ref()
+        .map_err(missing)?;
+    let (mut corr, mut unc, mut pending, mut failed) = (0, 0, 0, 0);
+    // SAFETY: `d.handle()` is a live device handle owned by `nvml` (which outlives this
+    // call); the four out-pointers are distinct, initialized locals the call writes once.
+    let ret = unsafe { sym(d.handle(), &mut corr, &mut unc, &mut pending, &mut failed) };
+    nvml_try(ret)?;
+    Ok(RemappedRows {
+        correctable: corr,
+        uncorrectable: unc,
+        pending: pending != 0,
+        failed: failed != 0,
+    })
 }
 
 #[cfg(test)]

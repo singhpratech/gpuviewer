@@ -56,8 +56,7 @@ use crate::absence::cause;
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
     now_ms, ClocksEventTime, DeviceId, DeviceLimits, DynamicSample, EngineUtil, MigInstance,
-    MigState, NvLinkState, ProcessKind, ProcessSample, RemappedRows, StaticInfo, ThrottleReasons,
-    Vendor,
+    MigState, NvLinkState, ProcessKind, ProcessSample, StaticInfo, ThrottleReasons, Vendor,
 };
 
 mod extras;
@@ -276,29 +275,6 @@ fn nvlink_states(mut probe: impl FnMut(u32) -> Option<bool>) -> Option<Vec<NvLin
         }
     }
     (!out.is_empty()).then_some(out)
-}
-
-/// `nvmlDeviceGetRemappedRows` (Ampere+ datacenter), which nvml-wrapper 0.12 does not
-/// wrap: called through the wrapper's own loaded symbol table, so a driver without the
-/// entry point is `FailedToLoadSymbol` (→ `None`), never a panic — the generated
-/// `NvmlLib::nvmlDeviceGetRemappedRows` method `expect`s the symbol, so it is NOT used.
-fn remapped_rows(nvml: &Nvml, d: &nvml_wrapper::Device) -> Result<RemappedRows, NvmlError> {
-    let sym = nvml
-        .lib()
-        .nvmlDeviceGetRemappedRows
-        .as_ref()
-        .map_err(|e| NvmlError::FailedToLoadSymbol(e.to_string()))?;
-    let (mut corr, mut unc, mut pending, mut failed) = (0, 0, 0, 0);
-    // SAFETY: `d.handle()` is a live device handle owned by `nvml` (which outlives this
-    // call); the four out-pointers are distinct, initialized locals the call writes once.
-    let ret = unsafe { sym(d.handle(), &mut corr, &mut unc, &mut pending, &mut failed) };
-    nvml_wrapper::error::nvml_try(ret)?;
-    Ok(RemappedRows {
-        correctable: corr,
-        uncorrectable: unc,
-        pending: pending != 0,
-        failed: failed != 0,
-    })
 }
 
 /// A reading that acts on ECC-detected errors (row remapping, page retirement), asked on
@@ -967,9 +943,13 @@ impl GpuBackend for NvidiaBackend {
                 .then(|| causes.got("retired_pages_pending", d.are_pages_pending_retired()))
                 .flatten(),
             remapped_rows: if ecc_present {
-                causes.got("remapped_rows", remapped_rows(&self.nvml, &d))
+                causes.got("remapped_rows", extras::remapped_rows(&self.nvml, &d))
             } else {
-                gated_without_ecc(&mut causes, "remapped_rows", remapped_rows(&self.nvml, &d));
+                gated_without_ecc(
+                    &mut causes,
+                    "remapped_rows",
+                    extras::remapped_rows(&self.nvml, &d),
+                );
                 None
             },
             bar1_used_bytes: bar1.as_ref().map(|b| b.used),
