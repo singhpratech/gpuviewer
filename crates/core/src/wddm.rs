@@ -72,15 +72,13 @@ pub mod adapters;
 /// text ([`crate::os_capture`]). Writers/readers pure (every OS); extraction Windows-only.
 pub mod capture;
 
-/// Trim a process image path to its basename — same rule as nvidia.rs (both separators,
-/// because NVML on Windows reports `C:\...\foo.exe` while other sources may use `/`).
-/// Pure so it unit-tests on any OS.
+/// Trim a process image path to its basename — the same rule as nvidia.rs
+/// ([`crate::redact::image_name`]: both separators, because NVML on Windows reports
+/// `C:\...\foo.exe` while other sources may use `/`; a trailing separator never leaves
+/// the user's home path standing). Pure so it unit-tests on any OS.
 #[cfg(any(target_os = "windows", test))]
-fn image_basename(path: &str) -> &str {
-    match path.rsplit(['/', '\\']).next() {
-        Some(base) if !base.is_empty() => base,
-        _ => path,
-    }
+fn image_basename(path: &str) -> String {
+    crate::redact::image_name(path)
 }
 
 /// Resolve a pid to its executable basename via the OS process query (§3.5), shared with
@@ -119,7 +117,7 @@ pub(crate) fn os_process_name(pid: u32) -> String {
         let full = String::from_utf16_lossy(&buf[..len as usize]);
         let base = image_basename(&full);
         if !base.is_empty() {
-            return base.to_string();
+            return base;
         }
     }
     format!("pid {pid}")

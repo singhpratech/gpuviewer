@@ -759,42 +759,6 @@ fn program_index(args: &[String]) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-/// A process NAME made safe to record and show. A process that rewrites its argv[0]
-/// (setproctitle, `exec -a`, prctl) can make its "name" its whole command line —
-/// `train --api-key=… hf_…` — and the name reaches history, NDJSON viewers and every
-/// `.gpvr` (where `export` strips only the cmdline). The name goes through exactly the
-/// command-line rules ([`parse_cmdline`]), minus the argv0 basename (`kworker/0:1` is a
-/// name, not a path): words that are not secrets stay, so `Web Content` and
-/// `GPU Process` still read as themselves; tabs/newlines collapse to single spaces.
-/// Empty or all-whitespace in → empty out.
-pub fn redact_process_name(raw: &str) -> String {
-    let mut words = words_of(raw);
-    if words.is_empty() {
-        return String::new();
-    }
-    redact_args(&mut words);
-    join_capped(&words)
-}
-
-/// A Linux argv[0] as a process name (NVML's process name is argv[0]): redacted like
-/// [`redact_process_name`], then its FIRST word reduced to a basename — a later
-/// argument's '/' must not pick the cut (`/usr/bin/python3 /x/y --k=…` once read
-/// `y --k=…`).
-pub fn argv0_process_name(raw: &str) -> String {
-    let name = redact_process_name(raw);
-    let (first, rest) = name.split_once(' ').unwrap_or((&name, ""));
-    let base = first
-        .rsplit('/')
-        .next()
-        .filter(|b| !b.is_empty())
-        .unwrap_or(first);
-    if rest.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base} {rest}")
-    }
-}
-
 /// Every whitespace/control-separated word of `s`, in order.
 fn words_of(s: &str) -> Vec<String> {
     s.split(|c: char| c.is_whitespace() || c.is_control())
@@ -849,7 +813,11 @@ pub fn cap_text(s: &str, max_chars: usize, max_bytes: usize) -> String {
 ///   `streamid` of an SRT/RIST one ([`STREAM_SCHEMES`]), and Twitch `live_…` keys;
 /// - secret-named `key=value` pairs INSIDE a word ([`redact_inner_assignments`]), DSN
 ///   userinfo outside a URL ([`redact_userinfo`]), SendGrid and Telegram bot tokens;
-/// - the CLI an interpreter runs decides the CLI rules (`python3 …/wandb login KEY`).
+/// - the CLI an interpreter runs decides the CLI rules (`python3 …/wandb login KEY`);
+/// - a redacted value runs to the end of its argv element when it starts one
+///   (`--passphrase 'correct horse battery staple'`, `API_TOKEN=Bearer X`), else to its
+///   closing quote when it opens one; a glued scheme (`--token=Bearer X`) takes the next
+///   word.
 pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw);
     // Every argv element is split into whitespace-separated words. A process that
@@ -859,19 +827,49 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
     // recording and exports) and its "basename" was cut at the last '/' of some later
     // argument. Words are joined with single spaces below anyway, so splitting changes
     // nothing for an ordinary argv except collapsing tabs/newlines that would break a row.
-    let mut args: Vec<String> = text.split('\0').flat_map(words_of).collect();
+    //
+    // Each word keeps the index of the argv ELEMENT it came from (`elems`): a secret
+    // value that is ONE element with spaces — a diceware passphrase after `--passphrase`,
+    // `--password='a b'`, `--token=Bearer X`, `API_TOKEN=Bearer X` — is redacted whole,
+    // never just its first word.
+    let mut args: Vec<String> = Vec::new();
+    let mut elems: Vec<usize> = Vec::new();
+    for (e, element) in text.split('\0').enumerate() {
+        for word in words_of(element) {
+            args.push(word);
+            elems.push(e);
+        }
+    }
     if args.is_empty() {
         return None;
     }
-    if let Some(base) = args[0].rsplit('/').next() {
-        args[0] = base.to_string();
-    }
-    redact_args(&mut args);
+    args[0] = path_basename(&args[0]).to_string();
+    redact_args(&mut args, &elems);
     Some(join_capped(&args))
 }
 
+/// A value word that opens a quote it does not close (`'a`, `--password="a`): the quote
+/// character, so the words up to the closing one are redacted with it.
+fn open_quote(value: &str) -> Option<char> {
+    let q = value.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    (value.len() == 1 || !value[1..].ends_with(q)).then_some(q)
+}
+
 /// The redaction rules of [`parse_cmdline`] applied in place to a non-empty word list.
-fn redact_args(args: &mut [String]) {
+/// `elems[i]` is the argv element word `i` came from (all 0 for a process name): a
+/// secret value that STARTS an element owns the whole element (`--passphrase 'correct
+/// horse battery staple'` → `--passphrase *** *** *** ***`), and one that opens a quote
+/// inside an element owns the words up to the closing quote (`sh -c "mysql
+/// --password='a b' db"`).
+fn redact_args(args: &mut [String], elems: &[usize]) {
+    debug_assert_eq!(args.len(), elems.len());
+    let starts_elem = |i: usize| i == 0 || elems[i] != elems[i - 1];
+    // The argv element whose remaining words are all part of a redacted value.
+    let mut value_elem: Option<usize> = None;
+    // An open quote inside element `.1`: words up to the one closing it are the value.
+    let mut value_quote: Option<(char, usize)> = None;
+    // The argv element a header word (`X-Api-Key:`) started: its value is the rest of it.
+    let mut header_elem: Option<usize> = None;
     // The program whose flags decide what is a secret: argv0, or the script an
     // interpreter runs (`python3 …/bin/wandb login KEY`).
     let prog_at = program_index(args);
@@ -903,7 +901,36 @@ fn redact_args(args: &mut [String]) {
     // The program word is checked too: a secret-shaped `KEY=value` is redacted wherever
     // it sits (a real program is never named `token=…`).
     for i in 0..args.len() {
+        if value_elem.is_some_and(|e| e == elems[i]) {
+            args[i] = "***".into();
+            redact_next = false;
+            continue;
+        }
+        value_elem = None;
+        if let Some((q, e)) = value_quote {
+            if e == elems[i] {
+                let closes = args[i].ends_with(q);
+                args[i] = "***".into();
+                redact_next = false;
+                if closes {
+                    value_quote = None;
+                }
+                continue;
+            }
+            value_quote = None;
+        }
+        // The value redacted at word `i` (as `value`) extends to the rest of its argv
+        // element when it starts one, else to its closing quote when it opens one.
+        let extend =
+            |value: &str, value_elem: &mut Option<usize>, quote: &mut Option<(char, usize)>| {
+                if starts_elem(i) || header_elem == Some(elems[i]) {
+                    *value_elem = Some(elems[i]);
+                } else if let Some(q) = open_quote(value) {
+                    *quote = Some((q, elems[i]));
+                }
+            };
         if auth_credentials.contains(&i) {
+            extend(&args[i], &mut value_elem, &mut value_quote);
             args[i] = "***".into();
             redact_next = false;
             continue;
@@ -912,6 +939,7 @@ fn redact_args(args: &mut [String]) {
         if redact_next {
             // `Authorization: Bearer xyz` — the header name armed the redaction, but the
             // next word is the scheme; keep the scheme readable and redact the credential.
+            extend(&a, &mut value_elem, &mut value_quote);
             if !is_auth_scheme(&a) {
                 args[i] = "***".into();
                 // `Bearer password X`: a redacted word that was itself a secret's NAME
@@ -937,11 +965,13 @@ fn redact_args(args: &mut [String]) {
                     continue;
                 }
                 if *attached {
+                    extend(&a[flag.len()..], &mut value_elem, &mut value_quote);
                     args[i] = format!("{flag}***");
                     continue;
                 }
                 // Long-flag `--user=alice:pw` form.
                 if flag.starts_with("--") && a[flag.len()..].starts_with('=') {
+                    extend(&a[flag.len() + 1..], &mut value_elem, &mut value_quote);
                     args[i] = format!("{flag}=***");
                     continue;
                 }
@@ -955,9 +985,13 @@ fn redact_args(args: &mut [String]) {
             args[i] = url;
             continue;
         }
-        if let Some((k, _)) = a.split_once('=') {
+        if let Some((k, v)) = a.split_once('=') {
             if looks_secret(k) {
+                extend(v, &mut value_elem, &mut value_quote);
                 args[i] = format!("{k}=***");
+                // `--token=Bearer X`: a glued scheme's credential is the next word.
+                let scheme = v.trim_start_matches(['\'', '"']);
+                redact_next = i + 1 < args.len() && is_auth_scheme(scheme);
                 continue;
             }
         } else if a.starts_with('-') && looks_secret(&a) {
@@ -966,6 +1000,9 @@ fn redact_args(args: &mut [String]) {
         } else if i > 0 && a.ends_with(':') && looks_secret(&a) {
             // A header word: `Authorization: …`, `X-Api-Key: …`, `Cookie: …`.
             redact_next = true;
+            if starts_elem(i) {
+                header_elem = Some(elems[i]);
+            }
             continue;
         } else if i > 0
             && i + 1 < args.len()
@@ -979,6 +1016,7 @@ fn redact_args(args: &mut [String]) {
         } else if let Some((k, v)) = a.split_once(':') {
             // `Authorization:Bearer` glued, or `X-Api-Key:abc`.
             if i > 0 && !v.is_empty() && !k.contains('/') && looks_secret(k) {
+                extend(v, &mut value_elem, &mut value_quote);
                 if is_auth_scheme(v) {
                     args[i] = format!("{k}:{v}");
                     redact_next = true;
@@ -1023,6 +1061,10 @@ pub(crate) fn redact_value_word(word: &str) -> String {
     }
     w
 }
+
+/// Process names: argv0/image basenames, the home-directory rule, NVML's cut name.
+mod names;
+pub use names::*;
 
 /// Fixed-seed corpus + fuzz suite: every documented leak shape is redacted, ordinary
 /// command lines stay readable, and nothing panics on hostile bytes.

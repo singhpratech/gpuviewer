@@ -235,8 +235,23 @@ there is missing here):
   userinfo outside a URL (`app:pw@tcp(db:3306)/x`, `--database=root:pw@host`).
 - **Behind an interpreter.** The login rules apply to the program word after `python`,
   `env`, `-m` and similar launchers (`python3 ~/.local/bin/wandb login KEY`).
+- **The whole value, including a quoted value with spaces.** A secret value that is one
+  argument with spaces is redacted whole, not just its first word: a diceware passphrase
+  (`gpg --passphrase 'correct horse battery staple'` → `--passphrase *** *** *** ***`),
+  `--password='a b'`, `KEY="Bearer X"` and a header's whole value (`-H 'X-Api-Key: a b'`).
+  A glued scheme takes the next word too (`--token=Bearer X` → `--token=*** ***`). Where
+  argument boundaries are gone — a `sh -c` script, a name set to a whole command line —
+  a value that opens a quote is redacted up to the closing quote.
 - **Process names** go through the same rules (a program can set its name to its whole
-  command line), and `export` re-applies them to every name it copies.
+  command line), and `export` re-applies them to every name it copies. A name never
+  keeps a home directory: a first word that is an absolute path is reduced to its
+  basename (`/home/alice/bin/train` → `train`; NVML cuts a name at 127 bytes, and a cut
+  name is replaced by the full argv[0] when `/proc` has it), and the user segment of any
+  home-directory path left in a name — `/home/<user>/`, `/Users/<user>/`,
+  `C:\Users\<user>\` — becomes `***` (`--cfg /home/***/c.yml`). `export` applies the
+  same home rule to event titles and evidence, so a narration quoting an old name, or a
+  `history_reset` naming the database path, carries no user name either. Command lines
+  keep their paths (an exported file holds none unless `--keep-cmdline`).
 
 It is pattern matching, not a guarantee: a secret in an unrecognized shape passes
 through, which is why a `.gpvr` omits command lines unless you ask for them.

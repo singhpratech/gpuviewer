@@ -411,6 +411,10 @@ fn image_basename_trims_both_separator_kinds() {
     assert_eq!(image_basename(r"C:\Windows\System32\dwm.exe"), "dwm.exe");
     assert_eq!(image_basename("/usr/bin/python3"), "python3");
     assert_eq!(image_basename("bare.exe"), "bare.exe");
-    // A path ending in a separator must not yield an empty name.
-    assert_eq!(image_basename(r"C:\odd\"), r"C:\odd\");
+    // A path ending in a separator must not yield an empty name — nor keep the whole
+    // path (a cut NVML name once kept the user's home directory).
+    assert_eq!(image_basename(r"C:\odd\"), "odd");
+    assert_eq!(image_basename(r"C:\Users\alice\proj\"), "proj");
+    assert_eq!(image_basename(r"C:\Users\alice\app.exe"), "app.exe");
+    assert_eq!(image_basename(r"\"), r"\");
 }

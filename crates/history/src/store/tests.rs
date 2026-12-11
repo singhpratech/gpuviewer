@@ -551,6 +551,104 @@ fn process_buckets_and_coresident_pids() {
         .is_empty());
 }
 
+/// Grading cycle 5 (row 14): an older recording can hold a process NAME that is a
+/// home-directory path (NVML cut argv[0] at 127 bytes just after a '/', and the whole
+/// `/home/<user>/…/` was kept) and narrations quoting it, plus a `history_reset` naming
+/// the db path. `export` must leave no user name in the shared file: names basenamed /
+/// home-redacted, event titles and evidence too.
+#[test]
+fn export_leaves_no_home_directory_in_names_or_events() {
+    let scratch = Scratch::new();
+    let (mut store, _) = SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
+    let dev = DeviceId("gpu0".into());
+    let user = "Quxzy7user";
+    let leaky = format!(
+        "/home/{user}/Documents/gpuviewer/target/debug/build/gpuviewer-gui/cdbc841b1ffbaedc/"
+    );
+    let setproc = format!("train --cfg /home/{user}/c.yml --api-key=LEAK1");
+    let row = |pid: u32, name: &str| ProcessRollup {
+        device_id: dev.clone(),
+        bucket_ms: 10_000,
+        pid,
+        name: name.into(),
+        kind: ProcessKind::Compute,
+        mem_max: Some(1),
+        util_avg: None,
+        cpu_avg: None,
+        container: None,
+        cmdline: None,
+    };
+    store
+        .insert_process_rollups(&[row(1, &leaky), row(2, &setproc), row(3, "python3")])
+        .unwrap();
+    let event = |ts_ms: u64, kind: EventKind, title: String, evidence: String| Event {
+        ts_ms,
+        device: dev.clone(),
+        kind,
+        severity: Severity::Info,
+        confidence: Confidence::Fact,
+        title,
+        evidence,
+    };
+    store
+        .insert_events(&[
+            event(
+                10_000,
+                EventKind::ProcessAttached,
+                format!("{leaky} (pid 1) attached to GPU0, using 49 MiB"),
+                "new compute client in process list".into(),
+            ),
+            event(
+                10_000,
+                EventKind::ProcessAttached,
+                format!("{setproc} (pid 2) attached to GPU0"),
+                "new compute client in process list".into(),
+            ),
+            event(
+                20_000,
+                EventKind::HistoryReset,
+                "history was reset".into(),
+                format!("quarantined /home/{user}/.local/share/gpuviewer/history.db"),
+            ),
+        ])
+        .unwrap();
+    for keep in [false, true] {
+        let out = scratch.path.with_extension(format!("home-{keep}.gpvr"));
+        let _ = std::fs::remove_file(&out);
+        store.export_to(&out, 0, 100_000, keep).unwrap();
+        let gpvr = SqliteStore::open_readonly(&out).unwrap();
+        let name = |pid| {
+            gpvr.process_buckets(&dev, pid, 0, 100_000).unwrap()[0]
+                .name
+                .clone()
+        };
+        assert_eq!(name(1), "cdbc841b1ffbaedc");
+        assert_eq!(name(2), "train --cfg /home/***/c.yml --api-key=***");
+        assert_eq!(name(3), "python3");
+        let events = gpvr.events_between(0, 100_000).unwrap();
+        assert_eq!(events.len(), 3);
+        let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+        assert!(
+            titles.contains(&"cdbc841b1ffbaedc (pid 1) attached to GPU0, using 49 MiB"),
+            "{titles:?}"
+        );
+        assert!(
+            titles.contains(&"train --cfg /home/***/c.yml --api-key=*** (pid 2) attached to GPU0"),
+            "{titles:?}"
+        );
+        for e in &events {
+            for text in [&e.title, &e.evidence] {
+                assert!(!text.contains(user) && !text.contains("LEAK"), "{text:?}");
+            }
+        }
+        drop(gpvr);
+        let _ = std::fs::remove_file(&out);
+    }
+    // The recording itself is never rewritten by an export.
+    let src = store.events_between(0, 100_000).unwrap();
+    assert!(src.iter().any(|e| e.title.contains(user)));
+}
+
 /// Cycle-2 grading: a recording made before capture redacted process names can hold a
 /// setproctitle name that is a whole command line; `export` (with or without
 /// `--keep-cmdline`) re-redacts every copied name so the shared file stays clean.
