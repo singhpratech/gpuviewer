@@ -11,7 +11,7 @@ bin="${1:-target/release/gpuviewer}"
 [ -x "$bin" ] || { echo "build first: cargo build --release -p gpuviewer-tui ($bin missing)" >&2; exit 1; }
 fx=crates/core/tests/fixtures
 c=fuzz/corpus
-mkdir -p "$c"/{fdinfo_amd,fdinfo_intel,gpu_metrics,sysfs_amd,sysfs_intel,proc_meta,host_proc,kmsg_xid,ndjson_hello,ndjson_frame,config_toml,gpvr,gpvr_rows,apple_parse,wddm_instance,timespec,gui_settings,doctor_parse,ipc_text,wddm_capture}
+mkdir -p "$c"/{fdinfo_amd,fdinfo_intel,gpu_metrics,sysfs_amd,sysfs_intel,proc_meta,host_proc,kmsg_xid,ndjson_hello,ndjson_frame,config_toml,gpvr,gpvr_rows,apple_parse,wddm_instance,timespec,gui_settings,doctor_parse,ipc_text,wddm_capture,pci_ids,proc_env}
 
 n=0
 for f in "$fx"/amd-*/proc/*/fdinfo/*; do
@@ -101,5 +101,38 @@ printf 'pdh|0|\\GPU Engine(*)\\Utilization Percentage|pid_1001_luid_0x00000000_0
   >"$c/wddm_capture/pdh"
 printf 'adapter|0|0x10de|0x2757|0|0x0000c739|17179869184|8589934592|0000:01:00.0|NVIDIA GeForce RTX 4090 Laptop GPU\nperf|0|451|0|8001000000|-\n' \
   >"$c/wddm_capture/adapters"
+
+# pci_ids: 4 bytes = (vendor, device) u16 LE, 1 flag byte (bit 0: also read it as a file
+# under a root, bits 2+: which of the three paths; bit 1: a second vendor for the excerpt),
+# then the database. Synthetic with decoys, plus each vendor's block from this machine's
+# database when it has one (a world-readable, public file: no personal data).
+pci_hdr() { printf "\\x$1\\x$2\\x$3\\x$4\\x$5"; }
+{
+  pci_hdr 86 80 a0 a7 03
+  printf '# comment\n10de  NVIDIA Corporation\n\t2684  AD102 [GeForce RTX 4090]\n'
+  printf '8086  Intel Corporation\n\t56a0  DG2 [Arc A770]\n\ta7a0  Raptor Lake-P [Iris Xe Graphics]\n'
+  printf '\t\t1043 1e5f  subsystem decoy\n\ta7a1  decoy after\n'
+  printf '1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t744c  Navi 31 [Radeon RX 7900 XT/7900 XTX]\n'
+  printf 'C 03  Display controller\n\t00  VGA compatible controller\n'
+} >"$c/pci_ids/synthetic"
+{ pci_hdr 02 10 4c 74 06; printf '8086\tIntel\n\ta7a0\tRaptor Lake-P\n1002  AMD\n\t744c  Navi 31\n8086  again\n'; } \
+  >"$c/pci_ids/tabs-and-repeats"
+for db in /usr/share/hwdata/pci.ids /usr/share/misc/pci.ids /usr/share/pci.ids; do
+  [ -r "$db" ] || continue
+  # Each block cut to its GPU families' device lines: the whole Intel block is ~430 KiB,
+  # past the 64 KiB max_len run-all.sh gives this target.
+  { pci_hdr 86 80 a0 a7 07; awk '/^8086 /{p=1} /^8087 /{p=0} p' "$db" |
+      grep -E $'^8086 |^\t(a7|56|7d|46|64|e2)' || true; } >"$c/pci_ids/system-8086"
+  { pci_hdr 02 10 4c 74 05; awk '/^1002 /{p=1} /^1003 /{p=0} p' "$db" |
+      grep -E $'^1002 |^\t(74|15|73|67)' || true; } >"$c/pci_ids/system-1002"
+  break
+done
+
+# proc_env: 1 byte picks a secret-named key to plant (>= 96: none), then a synthetic
+# environ — never this machine's /proc/self/environ (it would put real values in the
+# corpus).
+printf '\xffHOME=/home/u\0PATH=/usr/bin:/bin\0HF_TOKEN=hf_x\0DATABASE_URL=postgres://u:pw@db/x\0LANG=C.UTF-8\0' \
+  >"$c/proc_env/plain"
+printf '\x02CUDA_VISIBLE_DEVICES=0\0NO_EQUALS\0A=b\tc\x1b[2J\0' >"$c/proc_env/planted"
 
 for d in "$c"/*; do echo "$(ls "$d" | wc -l) seeds  $d"; done

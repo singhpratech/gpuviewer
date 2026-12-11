@@ -781,7 +781,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   inline xorshift. Invariants: never panic; utilizations `None` or finite 0..=100; garbage
   reads as `None`, never a wrapped/saturated number. Add a case when adding a parser.
   Coverage-guided on top: `fuzz/` is a cargo-fuzz crate OUTSIDE the workspace (root
-  `exclude`; own lockfile) with 20 targets (`gpvr_rows` = hostile rows in a valid store; crash
+  `exclude`; own lockfile) with 22 targets (`gpvr_rows` = hostile rows in a valid store; crash
   inputs are committed under `fuzz/regressions/<target>/`, which `run-all.sh` replays); core exposes private parsers to it only under
   `cfg(fuzzing)` (`amd::fuzzing`/`intel::fuzzing`, declared in core's `check-cfg`); every
   other target links a library (no `#[path]` includes): core `wire`, ipc `status`/
@@ -803,7 +803,7 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   Local) — the GUI also with `FONTCONFIG_FILE` → an empty font dir on Linux so system fonts
   cannot leak in. `UPDATE_GOLDENS=1` re-records; review the diff like code.
 - Per push (ci.yml): `fuzz-smoke` (every target 4 s, the deep
-  gpvr/gpvr_rows/proc_meta 32 s and required to add coverage — ~2.7 min), `miri` (the parser subset below plus
+  gpvr/gpvr_rows/proc_meta 32 s and required to add coverage — ~2.9 min), `miri` (the parser subset below plus
   ipc status/gui_settings, core wire, the tui lib's config/timespec/doctor_parse), `tsan` (history writer + tray broadcast), `deny`.
 - Deep checks (`.github/workflows/deep-checks.yml`, daily + manual): fuzz (~20 s/target),
   Miri over core's pure parser tests + the ipc hello (sysconf-backed tests are

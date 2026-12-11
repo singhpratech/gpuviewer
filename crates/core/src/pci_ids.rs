@@ -61,6 +61,61 @@ pub fn lookup(text: &str, vendor: &str, device: &str) -> Option<String> {
     None
 }
 
+/// The lines of `ids` that [`lookup`] reads for the `wanted` `(vendor, devices)` pairs:
+/// each wanted vendor's FIRST block (its vendor line, then its device lines whose id is
+/// wanted, case-insensitive), up to the class section — never subsystem lines, other
+/// vendors or other boards. `doctor --capture` writes this excerpt (the whole file is
+/// ~1.4 MiB) so a fixture resolves every captured id exactly as the machine did:
+/// `lookup(&excerpt(..), v, d) == lookup(ids, v, d)` for every wanted pair (the
+/// `pci_ids` cargo-fuzz target holds it to that). Lines are classified by `lookup`'s own
+/// rules (`split_entry`), never re-parsed another way.
+pub fn excerpt(ids: &str, wanted: &[(&str, &[String])]) -> String {
+    let mut out = String::from("# pci.ids excerpt (gpuviewer doctor --capture)\n");
+    // The devices wanted under the vendor block being read, if it is a wanted one.
+    let mut devices: Option<&[String]> = None;
+    let mut seen: Vec<usize> = Vec::new();
+    for line in ids.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('\t') {
+            let Some(devs) = devices else {
+                continue;
+            };
+            if rest.starts_with('\t') {
+                continue;
+            }
+            if split_entry(rest)
+                .is_some_and(|(id, _)| devs.iter().any(|d| id.eq_ignore_ascii_case(d)))
+            {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        }
+        if line.starts_with("C ") {
+            break; // `lookup` reads no vendor past the class section
+        }
+        // `lookup` reads only a vendor's first block: a repeated one is never consulted.
+        devices = split_entry(line)
+            .and_then(|(id, _)| {
+                wanted
+                    .iter()
+                    .position(|(v, d)| !d.is_empty() && v.eq_ignore_ascii_case(id))
+            })
+            .filter(|i| !seen.contains(i))
+            .map(|i| {
+                seen.push(i);
+                wanted[i].1
+            });
+        if devices.is_some() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// The longest name accepted (the longest real `pci.ids` device name is well under 100
 /// bytes); anything longer is a corrupt or hostile file, printed into terminals and
 /// reports — refused, and the caller keeps the PCI-id form.
@@ -144,6 +199,51 @@ C 03  Display controller
                 assert!(!n.chars().any(char::is_control), "{n:?}");
             }
             let _ = lookup(&rng.text(300), "8086", "a7a0");
+        }
+    }
+
+    /// `doctor --capture` promises the excerpt resolves "exactly as this machine did":
+    /// for every captured id, `lookup` over the excerpt must answer what it answers over
+    /// the whole database. The first `excerpt` classified lines its own way (split on a
+    /// space, every block of a vendor, past the class section), so a database with a tab
+    /// after the id, a repeated vendor block or a vendor after `C` lines named the board
+    /// in the fixture and not on the machine (or the other way round) — found by the
+    /// `pci_ids` cargo-fuzz target's equivalence check.
+    #[test]
+    fn an_excerpt_resolves_every_captured_id_as_the_whole_database_does() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cases: [(&str, &str, &str); 6] = [
+            (DB, "8086", "a7a0"),
+            // A tab between id and name is a device line to `lookup`.
+            ("8086\tIntel\n\ta7a0\tRaptor Lake-P\n", "8086", "a7a0"),
+            ("8086  Intel\n\ta7a0\tRaptor Lake-P\n", "8086", "a7a0"),
+            // A repeated vendor block: `lookup` reads only the first one.
+            (
+                "8086  Intel\n\t0007  x\n1234  Other\n\t9999  y\n8086  Intel again\n\ta7a0  late\n",
+                "8086",
+                "a7a0",
+            ),
+            // A vendor line after the class section is never read by `lookup`.
+            (
+                "1002  AMD\nC 03  Display\n\t00  VGA\n8086  Intel\n\ta7a0  after classes\n",
+                "8086",
+                "a7a0",
+            ),
+            // A vendor line `lookup` refuses (control character in its name) is no vendor.
+            ("8086  Int\u{7}el\n\ta7a0  hidden\n", "8086", "a7a0"),
+        ];
+        for (db, v, d) in cases {
+            let want = ids(&[d]);
+            let cut = excerpt(db, &[(v, &want)]);
+            assert_eq!(lookup(&cut, v, d), lookup(db, v, d), "{db:?} → {cut:?}");
+        }
+        // Both vendors at once, decoys under each other's id.
+        let (intel, amd) = (ids(&["A7A0"]), ids(&["744c"]));
+        let cut = excerpt(DB, &[("8086", &intel), ("1002", &amd)]);
+        assert_eq!(lookup(&cut, "8086", "a7a0"), lookup(DB, "8086", "a7a0"));
+        assert_eq!(lookup(&cut, "1002", "744c"), lookup(DB, "1002", "744c"));
+        for gone in ["subsystem", "decoy after", "NVIDIA", "Arc", "VGA"] {
+            assert!(!cut.contains(gone), "{gone}: {cut}");
         }
     }
 

@@ -211,9 +211,12 @@ fn twitch_at(rest: &str) -> Option<(usize, usize)> {
     (run >= 20).then_some((5, digits + 1 + run))
 }
 
-/// A bare JWT at the start of `rest`: three `.`-separated base64url segments, the first
-/// starting `eyJ` (a base64'd `{"`). Returns the length of the whole token. Minimum
-/// segment lengths keep an `eyJ…` that is not a JWT (a dotted file name) readable.
+/// A bare JWT at the start of `rest`: three or more `.`-separated base64url segments,
+/// the first starting `eyJ` (a base64'd `{"`) — a JWS has three, a JWE (an encrypted
+/// bearer token) five, and a dotted run is hidden WHOLE, so a later segment that happens
+/// to start `eyJ` can never leave the head visible. Returns the length of the whole run.
+/// Minimum segment lengths keep an `eyJ…` that is not a JWT (a dotted file name)
+/// readable.
 fn jwt_at(rest: &str) -> Option<usize> {
     if !rest.starts_with("eyJ") {
         return None;
@@ -222,7 +225,7 @@ fn jwt_at(rest: &str) -> Option<usize> {
         .find(|c: char| !(token_char(c) || c == '.'))
         .unwrap_or(rest.len());
     let segs: Vec<&str> = rest[..run].split('.').collect();
-    (segs.len() == 3 && segs[0].len() >= 10 && segs[1].len() >= 10).then_some(run)
+    (segs.len() >= 3 && segs[0].len() >= 10 && segs[1].len() >= 10).then_some(run)
 }
 
 /// A 40-hex-digit word: the shape of a Weights & Biases API key. Redacted only when the
@@ -560,6 +563,58 @@ fn split_tee_options(s: &str) -> (&str, &str) {
     }
 }
 
+/// How many URLs one word may hold behind its first before the rest of the word is
+/// hidden whole ([`redact_nested_urls`]): each one is a pass over the word's tail, so a
+/// hostile word of thousands of `://` must not cost thousands of passes.
+pub(crate) const MAX_NESTED_URLS: usize = 32;
+
+/// Where the URL scheme in front of a `://` at `sep` starts in `s` (`sep` itself when
+/// no scheme character precedes it — `redact_url` still reads the URL).
+fn scheme_start(s: &str, sep: usize) -> usize {
+    s[..sep]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        .last()
+        .map_or(sep, |(i, _)| i)
+}
+
+/// `u` (a URL [`redact_url`] already redacted, which may carry more text) with every
+/// further URL inside it redacted too: one nested in another's path or query
+/// (`http://proxy/x?u=https://user@host/`), or listed after it (`https://a,https://b`).
+/// Each pass reads the ALREADY-redacted text, so it only ever hides more: a secret query
+/// value that swallowed a nested URL stays `***` whole. Past [`MAX_NESTED_URLS`] the
+/// rest of the word is hidden.
+fn redact_nested_urls(u: String) -> String {
+    let mut done = String::new();
+    let mut tail = u;
+    for _ in 0..=MAX_NESTED_URLS {
+        // `tail` starts with a URL: look past its own `://` for the next one.
+        let Some(first) = tail.find("://") else {
+            break;
+        };
+        let body = &tail[first + 3..];
+        let Some(sep) = body.find("://") else {
+            break;
+        };
+        let (prefix, url) = body.split_at(scheme_start(body, sep));
+        let Some(next) = redact_url(url) else {
+            break;
+        };
+        done.push_str(&tail[..first + 3]);
+        done.push_str(prefix);
+        tail = next;
+    }
+    // Still a URL behind the head after the cap: hide the rest rather than leave it unread.
+    if let Some(first) = tail.find("://") {
+        if tail[first + 3..].contains("://") {
+            tail.truncate(first + 3);
+            tail.push_str("***");
+        }
+    }
+    done + &tail
+}
+
 /// [`redact_url`] for every URL INSIDE a word, not only a word that is one:
 ///
 /// - the value of a `name=value` word (`location=rtmp://…/<key>`, GStreamer's
@@ -594,15 +649,9 @@ fn redact_urls(word: &str) -> Option<String> {
             out.push(part.to_string());
             continue;
         };
-        let scheme_start = rest[..sep]
-            .char_indices()
-            .rev()
-            .take_while(|&(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-            .last()
-            .map_or(sep, |(i, _)| i);
-        let (prefix, url) = rest.split_at(scheme_start);
+        let (prefix, url) = rest.split_at(scheme_start(rest, sep));
         match redact_url(url) {
-            Some(u) => out.push(format!("{opts}{prefix}{u}")),
+            Some(u) => out.push(format!("{opts}{prefix}{}", redact_nested_urls(u))),
             None => out.push(part.to_string()),
         }
     }

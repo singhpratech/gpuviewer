@@ -167,7 +167,7 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 324   210  186  -p gpuviewer-core --lib
+          floor 328   210  186  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
           floor  65    60   63  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
@@ -286,10 +286,10 @@ jobs:
       - run: cargo check --workspace --all-targets --locked
 
   # Coverage-guided fuzzing gates every pull request and push to main, not only the
-  # nightly run: every cargo-fuzz target (fuzz/fuzz_targets, 20) from the generated seed
+  # nightly run: every cargo-fuzz target (fuzz/fuzz_targets, 22) from the generated seed
   # corpora plus the committed crash regressions (fuzz/regressions/<target>/) — 4 s each,
   # and the three deep targets (gpvr, gpvr_rows, proc_meta) 8× that (32 s), each of which
-  # must ALSO report new coverage or the run fails. 17 × 4 s + 3 × 32 s ≈ 2.7 min of
+  # must ALSO report new coverage or the run fails. 19 × 4 s + 3 × 32 s ≈ 2.9 min of
   # libFuzzer: enough to catch a parser that now panics on its own seeds or on the first
   # mutations. The long run (20 s/target, deep 160 s) stays in deep-checks.yml.
   fuzz-smoke:

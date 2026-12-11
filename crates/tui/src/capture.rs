@@ -206,11 +206,12 @@ pub fn capture(root: &Path, out: &Path) -> Result<Capture> {
     // boards' device lines (the whole file is ~1.4 MiB), at the path it was found so the
     // fixture resolves exactly as this machine did.
     if !intel_ids.is_empty() || !amd_ids.is_empty() {
-        for rel in PCI_IDS_PATHS {
+        for rel in gpuviewer_core::pci_ids::PATHS {
             let Ok(ids) = std::fs::read_to_string(root.join(rel)) else {
                 continue;
             };
-            let excerpt = pci_ids_excerpt(&ids, &[("8086", &intel_ids), ("1002", &amd_ids)]);
+            let excerpt =
+                gpuviewer_core::pci_ids::excerpt(&ids, &[("8086", &intel_ids), ("1002", &amd_ids)]);
             put(out, Path::new(rel), excerpt.as_bytes(), &mut cap)?;
             break;
         }
@@ -222,42 +223,6 @@ pub fn capture(root: &Path, out: &Path) -> Result<Capture> {
     }
     write_manifest(out, &cap)?;
     Ok(cap)
-}
-
-/// Where the system PCI id database lives — the order `gpuviewer_core::pci_ids` reads it.
-const PCI_IDS_PATHS: [&str; 3] = [
-    "usr/share/hwdata/pci.ids",
-    "usr/share/misc/pci.ids",
-    "usr/share/pci.ids",
-];
-
-/// The vendor lines of `wanted` plus, under each, the device lines (one tab) of that
-/// vendor's captured ids (case-insensitive) — never subsystem lines or other boards.
-fn pci_ids_excerpt(ids: &str, wanted: &[(&str, &[String])]) -> String {
-    let mut out = String::from("# pci.ids excerpt (gpuviewer doctor --capture)\n");
-    let mut devices: Option<&[String]> = None;
-    for line in ids.lines() {
-        if !line.starts_with('\t') && !line.starts_with('#') && !line.is_empty() {
-            let vendor = line.split(' ').next().unwrap_or("");
-            devices = wanted
-                .iter()
-                .find(|(v, d)| !d.is_empty() && v.eq_ignore_ascii_case(vendor))
-                .map(|(_, d)| *d);
-            if devices.is_some() {
-                out.push_str(line);
-                out.push('\n');
-            }
-        } else if let Some(devs) =
-            devices.filter(|_| line.starts_with('\t') && !line.starts_with("\t\t"))
-        {
-            let id = line[1..].split(' ').next().unwrap_or("");
-            if devs.iter().any(|d| d.eq_ignore_ascii_case(id)) {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-    }
-    out
 }
 
 /// Copy one card directory. `card_level` = the `cardN` dir itself, whose `device` link is

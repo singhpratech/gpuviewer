@@ -112,6 +112,56 @@ fn copy_tree(src: &Path, dst: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
     }
 }
 
+/// A `pci.ids` for a scratch tree, naming its boards (the committed trees carry none, so
+/// `gpuviewer_core::pci_ids::device_name` was unreachable from the tree targets): every
+/// card's `vendor:device` under its vendor, with the same id under another vendor and a
+/// subsystem line as decoys. Appended LAST to the tree's mutable files, so the existing
+/// file indices of a seed keep their meaning and the fuzzer can rewrite the database too.
+fn add_pci_ids(root: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+    use gpuviewer_core::pci_ids::PATHS;
+    if PATHS.iter().any(|p| root.join(p).exists()) {
+        return;
+    }
+    let read_id = |p: PathBuf| {
+        fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().trim_start_matches("0x").to_ascii_lowercase())
+    };
+    let mut ids: Vec<(String, String)> = Vec::new();
+    if let Ok(cards) = fs::read_dir(root.join("sys/class/drm")) {
+        for c in cards.flatten() {
+            let dev = c.path().join("device");
+            if let (Some(v), Some(d)) = (read_id(dev.join("vendor")), read_id(dev.join("device"))) {
+                if !ids.contains(&(v.clone(), d.clone())) {
+                    ids.push((v, d));
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        return;
+    }
+    ids.sort();
+    let mut text = String::from("# pci.ids (gpuviewer fuzz harness)\n");
+    for vendor in ["1002", "10de", "8086"] {
+        text.push_str(&format!("{vendor}  Vendor {vendor}\n"));
+        for (v, d) in &ids {
+            if v == vendor {
+                text.push_str(&format!(
+                    "\t{d}  Board {d} [fuzz]\n\t\t1028 0c06  Subsystem decoy\n"
+                ));
+            } else {
+                text.push_str(&format!("\t{d}  Decoy: {d} under {vendor}\n"));
+            }
+        }
+    }
+    text.push_str("C 03  Display controller\n\t00  VGA compatible controller\n");
+    let db = root.join(PATHS[1]);
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, &text).unwrap();
+    files.push((db, text.into_bytes()));
+}
+
 pub fn trees(prefix: &str) -> Trees {
     let mut names: Vec<_> = fs::read_dir(fixtures_dir())
         .expect("fixtures dir")
@@ -128,6 +178,7 @@ pub fn trees(prefix: &str) -> Trees {
         let dst = scratch().join(&n);
         let mut files = Vec::new();
         copy_tree(&fixtures_dir().join(&n), &dst, &mut files);
+        add_pci_ids(&dst, &mut files);
         t.roots.push(dst);
         t.files.push(files);
     }
