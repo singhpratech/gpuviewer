@@ -167,9 +167,9 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 324   210  186  -p gpuviewer-core --lib
+          floor 326   210  186  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
-          floor  65    60   63  -p gpuviewer-history --lib
+          floor  66    60   63  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc

@@ -365,6 +365,29 @@ fn every_redaction_pattern_is_documented_in_the_guide() {
             "Proxy-Authorization:",
             "an unlisted scheme after an Authorization header",
         ),
+        (
+            "a quoted value with spaces",
+            "a secret argv element with spaces is redacted whole",
+        ),
+        ("`--token=*** ***`", "a glued scheme takes the next word"),
+        (
+            "up to the closing quote",
+            "the quote rule inside one element",
+        ),
+        ("`/home/<user>/`", "the Linux home-directory rule for names"),
+        (
+            "`/Users/<user>/`",
+            "the macOS home-directory rule for names",
+        ),
+        (
+            "`C:\\Users\\<user>\\`",
+            "the Windows home-directory rule for names",
+        ),
+        ("127 bytes", "NVML's cut name"),
+        (
+            "event titles and evidence",
+            "export's home rule for narrations",
+        ),
     ] {
         if !guide.contains(shape) {
             missing.push(what.into());
@@ -716,4 +739,208 @@ fn command_lines_are_capped_in_bytes_as_well_as_chars() {
     assert_eq!(cap_text("abc", 2, 9), "ab…");
     assert_eq!(cap_text("aé", 9, 2), "a…");
     assert_eq!(cap_text("", 0, 0), "");
+}
+
+/// Grading cycle 5 (row 14): a secret value that is ONE argv element with spaces leaked
+/// everything after its first word — `parse_cmdline` flattened argv into words before
+/// redacting, so `--passphrase 'correct horse battery staple'` kept three words of the
+/// passphrase. The cases here are REAL argv splits (`|` = the NUL between elements).
+#[test]
+fn a_secret_argv_element_with_spaces_is_redacted_whole() {
+    for (argv, want) in [
+        (
+            "gpg|--passphrase|correct horse battery LEAK1|-d|KEEP1",
+            "gpg --passphrase *** *** *** *** -d KEEP1",
+        ),
+        (
+            "mysql|--password=two LEAK2|KEEP2",
+            "mysql --password=*** *** KEEP2",
+        ),
+        ("app|--auth=Bearer LEAK3|KEEP3", "app --auth=*** *** KEEP3"),
+        (
+            "app|--auth|Bearer LEAK4|KEEP4",
+            "app --auth Bearer *** KEEP4",
+        ),
+        ("tool|--token=Bearer LEAK5", "tool --token=*** ***"),
+        (
+            "tool|--authorization=Bearer LEAK6",
+            "tool --authorization=*** ***",
+        ),
+        (
+            "app|API_TOKEN=Bearer LEAK7|KEEP7",
+            "app API_TOKEN=*** *** KEEP7",
+        ),
+        (
+            "python|train.py|--hf-token|hf_x LEAK8|--epochs|KEEP8",
+            "python train.py --hf-token *** *** --epochs KEEP8",
+        ),
+        ("env|API_KEY=a b LEAK9|app", "env API_KEY=*** *** *** app"),
+        // A glued scheme owns the next word even as separate elements.
+        (
+            "tool|--token=Bearer|LEAK10|KEEP10",
+            "tool --token=*** *** KEEP10",
+        ),
+        // Header values: the rest of the header's element.
+        (
+            "curl|-H|X-Api-Key: a LEAK11|https://example.com/KEEP11",
+            "curl -H X-Api-Key: *** *** https://example.com/KEEP11",
+        ),
+        (
+            "curl|-H|Authorization: Bearer x LEAK12|KEEP12",
+            "curl -H Authorization: Bearer *** *** KEEP12",
+        ),
+        (
+            "curl|-H|Authorization:Bearer x LEAK13|KEEP13",
+            "curl -H Authorization:Bearer *** *** KEEP13",
+        ),
+        ("mysql|-pa LEAK14|KEEP14", "mysql -p*** *** KEEP14"),
+        (
+            "curl|--user=alice:a LEAK15|KEEP15",
+            "curl --user=*** *** KEEP15",
+        ),
+        // Inside ONE element (a `sh -c` script, a setproctitle line) the boundary is
+        // gone: a value that opens a quote runs to the closing quote, a glued scheme
+        // takes the next word, and everything else stays readable.
+        (
+            "sh|-c|mysql --password='a LEAK16 b' KEEP16",
+            "sh -c mysql --password=*** *** *** KEEP16",
+        ),
+        (
+            "sh|-c|app --password \"x LEAK17\" --epochs KEEP17",
+            "sh -c app --password *** *** --epochs KEEP17",
+        ),
+        (
+            "sh|-c|tool --token=Bearer LEAK18 --epochs KEEP18",
+            "sh -c tool --token=*** *** --epochs KEEP18",
+        ),
+        (
+            "sh|-c|app KEY=\"Bearer LEAK19\" KEEP19",
+            "sh -c app KEY=*** *** KEEP19",
+        ),
+        // A value that is one element without spaces still ends at its element.
+        (
+            "tool|--password|hunter2|--epochs|KEEP20",
+            "tool --password *** --epochs KEEP20",
+        ),
+    ] {
+        let raw = argv.replace('|', "\0");
+        let out = parse_cmdline(raw.as_bytes()).unwrap();
+        assert_eq!(out, want, "{argv:?}");
+        assert!(!out.contains("LEAK"), "{argv:?} -> {out:?}");
+    }
+    // The same shapes as process names (no element boundaries): quotes mark the value.
+    for (name, want) in [
+        (
+            "train --password 'a b LEAK1' --epochs 3",
+            "train --password *** *** *** --epochs 3",
+        ),
+        (
+            "train API_TOKEN=\"Bearer LEAK2\" x",
+            "train API_TOKEN=*** *** x",
+        ),
+        ("train --token=Bearer LEAK3 x", "train --token=*** *** x"),
+    ] {
+        assert_eq!(redact_process_name(name), want, "{name:?}");
+    }
+    // Fuzz: a multi-word secret element after every secret-name shape, with noise
+    // elements around it — no word of the secret survives, and the element after it does.
+    let mut rng = Rng::new(0xE1E7);
+    let shapes = [
+        "--password\0{S}",
+        "--password={S}",
+        "--token=Bearer {S}",
+        "API_TOKEN={S}",
+        "--auth\0Bearer {S}",
+        "-H\0X-Api-Key: {S}",
+    ];
+    for i in 0..3_000 {
+        let words: Vec<String> = (0..1 + i % 4).map(|w| format!("S{i}x{w}LEAK")).collect();
+        let shape = rng.pick(&shapes).replace("{S}", &words.join(" "));
+        let raw = format!("prog\0--a\0{shape}\0KEEPTAIL");
+        let out = parse_cmdline(raw.as_bytes()).unwrap();
+        assert!(!out.contains("LEAK"), "{raw:?} -> {out:?}");
+        assert!(out.ends_with(" KEEPTAIL"), "{raw:?} -> {out:?}");
+    }
+}
+
+/// Grading cycle 5 (row 14): NVML's Linux process name is argv[0] cut at 127 bytes. A
+/// cut just after a '/' left an empty basename, and the fallback kept the WHOLE path —
+/// `/home/<user>/Documents/…/cdbc841b1ffbaedc/` was recorded, reported and exported as
+/// the process name.
+#[test]
+fn a_process_name_never_keeps_a_home_directory() {
+    let user = "Quxzy7user";
+    // The exact shape of the leak: 127 bytes ending in '/'.
+    let mut cut = format!("/home/{user}/Documents/gpuviewer/.claude/worktrees/wf_e6a62dfb-d0e-12/target/debug/build/gpuviewer-gui/");
+    while cut.len() < NVML_NAME_CUT_BYTES - 17 {
+        cut.push('a');
+    }
+    cut.push_str("/cdbc841b1ffbaed/");
+    assert_eq!(cut.len(), NVML_NAME_CUT_BYTES);
+    assert_eq!(argv0_process_name(&cut), "cdbc841b1ffbaed");
+    // At the cut, the untruncated argv[0] from /proc wins.
+    let full = format!("{cut}build-script-build\0--flag\0/home/{user}/x");
+    assert_eq!(
+        nvml_process_name(&cut, Some(full.as_bytes())),
+        "build-script-build"
+    );
+    // No /proc (gone, hidepid): the cut name, still basenamed.
+    assert_eq!(nvml_process_name(&cut, None), "cdbc841b1ffbaed");
+    // Under the cut, /proc is not consulted.
+    assert_eq!(
+        nvml_process_name("/usr/bin/python3", Some(b"other\0")),
+        "python3"
+    );
+    for (raw, want) in [
+        (format!("/home/{user}/"), "***".to_string()),
+        (format!("/home/{user}"), "***".to_string()),
+        (
+            format!("/home/{user}/bin/train --data /home/{user}/d"),
+            "train --data /home/***/d".to_string(),
+        ),
+        (
+            format!("python /Users/{user}/x.py"),
+            "python /Users/***/x.py".to_string(),
+        ),
+        (
+            format!("app --cfg=/var/home/{user}/c.yml"),
+            "app --cfg=/var/home/***/c.yml".to_string(),
+        ),
+        (
+            format!(r"C:\Users\{user}\app.exe --x"),
+            r"C:\Users\***\app.exe --x".to_string(),
+        ),
+        (
+            format!("tool c:/users/{user}/f"),
+            "tool c:/users/***/f".to_string(),
+        ),
+        ("/".into(), "/".into()),
+        ("kworker/0:1".into(), "kworker/0:1".into()),
+        ("/usr/lib/xorg/Xorg".into(), "Xorg".into()),
+    ] {
+        assert_eq!(redact_process_name(&raw), want, "{raw:?}");
+        assert!(!argv0_process_name(&raw).contains(user), "{raw:?}");
+    }
+    // Idempotent: export re-applies it to names capture already cleaned.
+    let once = redact_process_name(&format!("/home/{user}/bin/a /home/{user}/b"));
+    assert_eq!(redact_process_name(&once), once);
+    // Image paths (NVML on Windows, the OS process query): a trailing separator never
+    // keeps the path.
+    assert_eq!(image_name(&format!(r"C:\Users\{user}\proj\")), "proj");
+    assert_eq!(image_name(r"C:\Program Files\App\app.exe"), "app.exe");
+    // Every cut of a home path, at every byte, as argv[0] or as an image path: no
+    // prefix of the user name longer than 2 chars survives (`/home/Qu` is still the
+    // user segment, so it goes too).
+    let path = format!("/home/{user}/projects/train/run.sh --out /home/{user}/o");
+    for end in 1..=path.len() {
+        let name = argv0_process_name(&path[..end]);
+        assert!(!name.contains("Qux"), "{:?} -> {name:?}", &path[..end]);
+        let name = redact_process_name(&path[..end]);
+        assert!(!name.contains("Qux"), "{:?} -> {name:?}", &path[..end]);
+    }
+    let win = format!(r"C:\Users\{user}\projects\app.exe");
+    for end in 1..=win.len() {
+        let name = image_name(&win[..end]);
+        assert!(!name.contains("Qux"), "{:?} -> {name:?}", &win[..end]);
+    }
 }

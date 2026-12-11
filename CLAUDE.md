@@ -151,8 +151,12 @@ the process. In raw mode Ctrl-C arrives as a key, and the event loop quits on it
 
 Process command lines (`core::redact::parse_cmdline`, re-exported by `proc_meta`, every OS)
 have argv0 reduced to its basename and secret-looking argument values redacted to `***`
-**at capture**; process NAMES go through `redact_process_name` too (and `export` re-applies
-it to old recordings); the TUI's environment view (`core::proc_env`) uses the same rules
+**at capture** — a value that is ONE argv element with spaces is redacted whole (words keep
+their element index through `redact_args`); process NAMES go through `redact_process_name`
+too, which also basenames an absolute first word and turns a home path's user segment into
+`***` (`redact::names`; NVML's 127-byte cut name is replaced by `/proc`'s argv[0]), and
+`export` re-applies it to old recordings' names and home-scrubs event titles/evidence
+(`store/scrub.rs`); the TUI's environment view (`core::proc_env`) uses the same rules
 per value (`redact_value_word`). Every pattern must be listed in `docs/guide.md` (pinned by
 `every_redaction_pattern_is_documented_in_the_guide`). `export` writes command lines NULL
 unless `--keep-cmdline` — a `.gpvr` is made to be shared, so redaction is never relied on.
