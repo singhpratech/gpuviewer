@@ -157,23 +157,23 @@ jobs:
             fi
           }
           #     linux win  mac
-          floor 331   225  196  -p gpuviewer-core --lib
+          floor 332   225  196  -p gpuviewer-core --lib
           floor   7     7    7  -p gpuviewer-core --test registry_dedupe
           floor  66    62   65  -p gpuviewer-history --lib
           floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
           floor  24    23   23  -p gpuviewer-tui --lib
-          floor 307   279  280  -p gpuviewer-tui --bin gpuviewer
+          floor 309   279  280  -p gpuviewer-tui --bin gpuviewer
           floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
           floor  30    24   26  -p gpuviewer-tui --test launch_artifacts
-          floor  47    34   44  -p gpuviewer-tui --test packaging
+          floor  49    34   44  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
-          floor   3     3    3  -p gpuviewer-tui --test code_quality
+          floor   4     3    3  -p gpuviewer-tui --test code_quality
           floor  47    41   47  -p gpuviewer-ipc
           floor  65    49   65  -p gpuviewer-tray
-          floor 226   207  219  -p gpuviewer-gui --bin gpuviewer-gui
+          floor 227   207  219  -p gpuviewer-gui --bin gpuviewer-gui
           floor   4     -    -  -p gpuviewer-gui --test no_display
           floor   2     2    2  -p gpuviewer-gui --test closed_stdout
 

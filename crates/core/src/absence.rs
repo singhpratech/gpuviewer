@@ -580,8 +580,8 @@ pub fn why_absent(backend: &str, metric: &str) -> &'static str {
                  has no readable ECC counter or does not retire pages"
             }
             "remapped rows" => {
-                "row remapping needs ECC memory (Ampere+ datacenter boards); this board has \
-                 no readable ECC counter or does not remap rows"
+                "NVML's row remapper (nvmlDeviceGetRemappedRows, Ampere and newer) did not \
+                 answer on this board or driver"
             }
             "pcie throughput" | "pcie rx" => {
                 "not sampled unless opted in (--pcie-throughput: each read blocks ~20 ms), \

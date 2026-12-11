@@ -388,7 +388,12 @@ pub(super) fn recorded_lines(x: &SampleExtras) -> Vec<Line<'static>> {
         },
     );
     push("retired pages", x.retired_pages_max.map(|n| n.to_string()));
-    push("remapped rows", x.remapped_rows_max.map(|n| n.to_string()));
+    let ecc_recorded = x.ecc_uncorr_max.is_some() || x.ecc_corr_max.is_some();
+    push(
+        "remapped rows",
+        x.remapped_rows_max
+            .map(|n| gpuviewer_core::readings::recorded_remap(n, ecc_recorded)),
+    );
     push("BAR1 peak", x.bar1_used_max.map(fmt_bytes));
     push("GTT peak", x.gtt_used_max.map(fmt_bytes));
     if !out.is_empty() {
@@ -626,6 +631,39 @@ mod tests {
         for joined in ["traffic—", "pages—", "rows—"] {
             assert!(!screen.contains(joined), "{joined}:\n{screen}");
         }
+    }
+
+    /// Ship review (cycle 4): a replayed GeForce bucket holds "remapped rows 0" with no
+    /// ECC counter beside it; the panel says so, and stays bare beside a recorded ECC.
+    #[test]
+    fn replayed_remapped_rows_without_ecc_are_tagged() {
+        let text = |x: &SampleExtras| -> String {
+            recorded_lines(x)
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let geforce = SampleExtras {
+            remapped_rows_max: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            text(&geforce).contains("0 (no ECC counter)"),
+            "{}",
+            text(&geforce)
+        );
+        let ecc = SampleExtras {
+            ecc_uncorr_max: Some(0),
+            remapped_rows_max: Some(0),
+            ..Default::default()
+        };
+        assert!(!text(&ecc).contains("no ECC"), "{}", text(&ecc));
     }
 
     #[test]

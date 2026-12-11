@@ -199,7 +199,7 @@ pub unsafe extern "C" fn nvmlDeviceGetFieldValues(
 
 // ---- 0.3.0 metrics ----
 
-/// Row remapping (Ampere+ datacenter) — a call nvml-wrapper 0.12 does not wrap: the
+/// Row remapping (Ampere+; GeForce boards answer it too) — a call nvml-wrapper 0.12 does not wrap: the
 /// backend reaches it through the wrapper's own symbol table, and this proves the raw
 /// call's argument order (correctable, uncorrectable, pending, failure).
 ///
@@ -216,10 +216,12 @@ pub unsafe extern "C" fn nvmlDeviceGetRemappedRows(
     if corr.is_null() || unc.is_null() || pending.is_null() || failure.is_null() {
         return NVML_ERROR_INVALID_ARGUMENT;
     }
+    // geforce: what the real RTX 4090 Laptop (no ECC) answers — SUCCESS, all zeros.
+    let (c, u, p) = if cfg!(geforce) { (0, 0, 0) } else { (3, 1, 1) };
     unsafe {
-        *corr = 3;
-        *unc = 1;
-        *pending = 1;
+        *corr = c;
+        *unc = u;
+        *pending = p;
         *failure = 0;
     }
     NVML_SUCCESS

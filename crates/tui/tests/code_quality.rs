@@ -287,3 +287,118 @@ fn no_networking_api_is_used() {
         }
     }
 }
+
+/// The login, home directory and hostname of the machine running the tests — the same
+/// needles the manual frame dumpers refuse (`manual.rs private_needles`). Generic CI and
+/// container accounts (`runner`, `root`, …) are skipped: those words legitimately appear
+/// in the sources and identify nobody.
+fn private_needles() -> Vec<String> {
+    const GENERIC: &[&str] = &[
+        "root",
+        "runner",
+        "runneradmin",
+        "user",
+        "admin",
+        "administrator",
+        "builder",
+        "ubuntu",
+        "vagrant",
+        "nobody",
+        "localhost",
+    ];
+    let keep = |s: &str| s.len() >= 6 && !GENERIC.contains(&s.to_ascii_lowercase().as_str());
+    let mut v: Vec<String> = Vec::new();
+    for var in ["USER", "LOGNAME", "USERNAME"] {
+        if let Ok(u) = std::env::var(var) {
+            if keep(&u) {
+                v.push(u);
+            }
+        }
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        let h = h.to_string_lossy().into_owned();
+        let last = Path::new(&h)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if keep(&last) {
+            v.push(h);
+        }
+    }
+    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
+        let h = h.trim().to_string();
+        if keep(&h) {
+            v.push(h);
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Cycle-4 ship review: the owner's login (also this machine's hostname) was hard-coded
+/// in three test files that ship inside the gpuviewer-gui and gpuviewer-tui crates.io
+/// tarballs, while the manual frame dumpers refuse any frame containing it. No text file
+/// in the repository may name the login, home directory or hostname of the machine that
+/// runs this test — tests that need a long login use a neutral one ("longusername1").
+#[test]
+fn no_file_names_this_machines_user_home_or_host() {
+    fn walk(dir: &Path, root: &Path, needles: &[String], hits: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            // Build output, git internals (a worktree's `.git` is a FILE naming the
+            // checkout path), local agent state, release staging and locally generated
+            // fuzz corpora are not part of the repository.
+            if ["target", ".git", ".claude", "dist", "artifacts", "corpus"].contains(&name.as_str())
+            {
+                continue;
+            }
+            if p.is_dir() {
+                walk(&p, root, needles, hits);
+                continue;
+            }
+            // Local recordings are gitignored and are never shipped.
+            if [".db", ".db-wal", ".db-shm", ".gpvr", ".lock"]
+                .iter()
+                .any(|x| name.ends_with(x))
+            {
+                continue;
+            }
+            if std::fs::metadata(&p).map_or(true, |m| m.len() > 4 << 20) {
+                continue;
+            }
+            // Binary files (images, GIFs, fonts) are not valid UTF-8 and are skipped.
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            if let Some(i) = text
+                .lines()
+                .position(|l| needles.iter().any(|n| l.contains(n.as_str())))
+            {
+                // Relative: an absolute path would itself carry the home directory.
+                let rel = p.strip_prefix(root).unwrap_or(&p);
+                hits.push(format!("{}:{}", rel.display(), i + 1));
+            }
+        }
+    }
+    let needles = private_needles();
+    if needles.is_empty() {
+        eprintln!("no private needles on this machine (generic CI account) — nothing to check");
+        return;
+    }
+    let root = repo().canonicalize().unwrap_or_else(|_| repo());
+    let mut hits = Vec::new();
+    walk(&root, &root, &needles, &mut hits);
+    // The needles themselves are never printed: the failure message lands in CI logs.
+    assert!(
+        hits.is_empty(),
+        "{} file(s) name this machine's login, home directory or hostname — use a \
+         neutral name:\n{}",
+        hits.len(),
+        hits.join("\n")
+    );
+}

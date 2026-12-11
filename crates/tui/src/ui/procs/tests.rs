@@ -81,7 +81,7 @@ fn enc_and_dec_join_together_and_dropped_columns_are_counted() {
     r.enc = Some(1.0);
     r.dec = Some(0.0);
     r.host_mem = Some(1 << 30);
-    r.user = Some("papapratlinux".into());
+    r.user = Some("longusername1".into());
     let rows = vec![r];
     let cols = table_columns(&rows, false, false);
     for avail in 20..=140 {

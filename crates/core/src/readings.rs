@@ -66,6 +66,24 @@ pub struct VendorRow {
     pub rare: bool,
 }
 
+/// The remapped-rows note beside a readable ECC counter.
+pub const REMAP_NOTE_ECC: &str = "memory rows replaced after errors";
+/// The remapped-rows note with no readable ECC counter (consumer boards): the driver's
+/// own count, never presented as a memory-health check.
+pub const REMAP_NOTE_NO_ECC: &str = "the driver's count; no ECC here — not a health check";
+
+/// A recorded remapped-row count as the replay views and `report` print it: beside a
+/// recorded ECC counter the bare count, else the count tagged "(no ECC counter)" — a
+/// GeForce board's 0 is the driver's count, not a memory-health check (the live note,
+/// [`REMAP_NOTE_NO_ECC`], says the same at length).
+pub fn recorded_remap(rows: u64, ecc_recorded: bool) -> String {
+    if ecc_recorded {
+        rows.to_string()
+    } else {
+        format!("{rows} (no ECC counter)")
+    }
+}
+
 /// `"9 MiB of 16 GiB"`, or the used half alone when the total is unread.
 fn of_total(
     used: Option<u64>,
@@ -320,6 +338,14 @@ pub fn vendor_rows(
     s: &DynamicSample,
     bytes: &dyn Fn(u64) -> String,
 ) -> Vec<VendorRow> {
+    // NVIDIA's row remapper answers on boards without ECC too (a GeForce RTX 4090 Laptop:
+    // 0 / 0). Its count is real, but with no readable ECC counter beside it a zero is
+    // not a verdict on the memory's health — the note says so wherever it is shown.
+    let remap_note = if s.ecc_uncorrected.is_some() || s.ecc_corrected.is_some() {
+        REMAP_NOTE_ECC
+    } else {
+        REMAP_NOTE_NO_ECC
+    };
     let all = [
         VendorRow {
             label: "limiters",
@@ -457,7 +483,7 @@ pub fn vendor_rows(
                 }
                 v
             }),
-            note: "memory rows replaced after errors",
+            note: remap_note,
             rare: true,
         },
         VendorRow {
@@ -863,5 +889,38 @@ mod tests {
                 r.key
             );
         }
+    }
+
+    /// Ship review (cycle 4, rows 3.1/3.2): the GeForce RTX 4090 Laptop's row remapper
+    /// answers without ECC (0 / 0, nothing pending). The count is shown — never hidden
+    /// behind a false "needs ECC" — but with no readable ECC counter its note says a zero
+    /// is the driver's count, not a memory-health check; beside ECC it keeps its plain
+    /// meaning. The structural absence reason no longer blames ECC either.
+    #[test]
+    fn remapped_rows_without_ecc_are_shown_with_an_honest_note() {
+        let geforce = DynamicSample {
+            remapped_rows: Some(RemappedRows::default()),
+            ..Default::default()
+        };
+        let row = |s: &DynamicSample| {
+            vendor_rows("nvidia", s, &b)
+                .into_iter()
+                .find(|r| r.key == "remapped rows")
+                .unwrap()
+        };
+        let r = row(&geforce);
+        assert_eq!(r.value.as_deref(), Some("corr 0 · uncorr 0"));
+        assert_eq!(r.note, REMAP_NOTE_NO_ECC);
+        assert!(r.note.contains("not a health check"));
+        assert_eq!(recorded_remap(0, false), "0 (no ECC counter)");
+        assert_eq!(recorded_remap(4, true), "4");
+        let datacenter = DynamicSample {
+            ecc_uncorrected: Some(0),
+            ..geforce.clone()
+        };
+        assert_eq!(row(&datacenter).note, REMAP_NOTE_ECC);
+        let why = absence::why_absent("nvidia", "remapped rows");
+        assert!(!why.contains("ECC"), "{why}");
+        assert!(why.contains("did not answer"), "{why}");
     }
 }

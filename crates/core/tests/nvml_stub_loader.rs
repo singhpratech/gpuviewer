@@ -65,25 +65,38 @@ fn build_stub(name: &str, cfgs: &[&str]) -> PathBuf {
     out
 }
 
-/// Regression (real RTX 4090 Laptop, 2026-12-09): a board without ECC answered
-/// nvmlDeviceGetRemappedRows with SUCCESS and all zeros. Without an ECC counter that is
-/// not an observation, so remapped rows / retired pages are None — never "0 remapped".
+/// The real RTX 4090 Laptop (no ECC) answers nvmlDeviceGetRemappedRows with SUCCESS and
+/// all zeros, and `nvidia-smi -q -d ROW_REMAPPER` shows its remapper (bank histogram,
+/// 128 banks at Max) to an unprivileged user. Cycle 3 hid that answer behind an ECC gate
+/// and doctor then claimed "row remapping needs ECC memory" — a false cause (ship review
+/// cycle 4, rows 3.1/3.2/5.4). The remapper's answer is collected; with no readable ECC
+/// counter its note says a zero is not a memory-health check. Page retirement stays
+/// ECC-gated: its two causes are ECC error classes.
 #[test]
-fn remapped_rows_and_retired_pages_need_a_readable_ecc_counter() {
+fn remapped_rows_are_read_without_ecc_and_retired_pages_still_need_it() {
     use gpuviewer_core::absence::why_absent_in;
     use gpuviewer_core::nvidia::NvidiaBackend;
-    use gpuviewer_core::GpuBackend;
+    use gpuviewer_core::readings::{vendor_rows, REMAP_NOTE_NO_ECC};
+    use gpuviewer_core::{GpuBackend, RemappedRows};
 
     let mut b = NvidiaBackend::init_from_lib_path(geforce_stub_so().as_os_str()).unwrap();
     let dev = b.devices().remove(0);
     let s = b.refresh_dynamic(&dev).unwrap();
     assert_eq!((s.ecc_uncorrected, s.ecc_corrected), (None, None));
     assert_eq!(
-        s.remapped_rows, None,
-        "zeros without ECC are not an observation"
+        s.remapped_rows,
+        Some(RemappedRows::default()),
+        "the remapper answered: its zeros are the driver's observation"
     );
+    let row = vendor_rows("nvidia", &s, &|n: u64| n.to_string())
+        .into_iter()
+        .find(|r| r.key == "remapped rows")
+        .unwrap();
+    assert_eq!(row.value.as_deref(), Some("corr 0 · uncorr 0"));
+    assert_eq!(row.note, REMAP_NOTE_NO_ECC);
     assert_eq!((s.retired_pages, s.retired_pages_pending), (None, None));
-    assert!(why_absent_in("nvidia", "remapped rows", &s).contains("needs ECC"));
+    assert!(why_absent_in("nvidia", "retired pages", &s).contains("needs ECC"));
+    assert!(!why_absent_in("nvidia", "remapped rows", &s).contains("ECC"));
     // The ECC-equipped stub still reports them (see the 0.3.0 mapping test).
     let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
     let dev = b.devices().remove(0);

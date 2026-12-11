@@ -278,7 +278,7 @@ fn nvlink_states(mut probe: impl FnMut(u32) -> Option<bool>) -> Option<Vec<NvLin
     (!out.is_empty()).then_some(out)
 }
 
-/// `nvmlDeviceGetRemappedRows` (Ampere+ datacenter), which nvml-wrapper 0.12 does not
+/// `nvmlDeviceGetRemappedRows` (Ampere+; GeForce answers too), which nvml-wrapper 0.12 does not
 /// wrap: called through the wrapper's own loaded symbol table, so a driver without the
 /// entry point is `FailedToLoadSymbol` (→ `None`), never a panic — the generated
 /// `NvmlLib::nvmlDeviceGetRemappedRows` method `expect`s the symbol, so it is NOT used.
@@ -760,10 +760,8 @@ impl GpuBackend for NvidiaBackend {
                 nvml_wrapper::enum_wrappers::device::EccCounter::Volatile,
             ),
         );
-        // Page retirement and row remapping act on ECC-detected errors. Without a
-        // readable ECC counter their counts are not observations: a GeForce RTX 4090
-        // Laptop (no ECC) answered nvmlDeviceGetRemappedRows with SUCCESS and all zeros,
-        // which would read as "checked, nothing remapped". Gated → None.
+        // Page retirement's two causes ARE ECC error classes: gated on a readable ECC
+        // counter → None without one. (Row remapping is not gated — see below.)
         let ecc_present = ecc_uncorrected.is_some();
         // Page retirement (pre-Ampere datacenter): both causes must answer, or the sum
         // would understate.
@@ -947,9 +945,11 @@ impl GpuBackend for NvidiaBackend {
             retired_pages_pending: ecc_present
                 .then(|| causes.got("retired_pages_pending", d.are_pages_pending_retired()))
                 .flatten(),
-            remapped_rows: ecc_present
-                .then(|| causes.got("remapped_rows", remapped_rows(&self.nvml, &d)))
-                .flatten(),
+            // NOT ECC-gated: the GeForce RTX 4090 Laptop's remapper answers SUCCESS
+            // (0/0; `nvidia-smi -q -d ROW_REMAPPER` shows its bank histogram, no root).
+            // The gate made doctor claim "needs ECC memory". Without ECC the reading's
+            // note says a zero is not a health check (`readings::REMAP_NOTE_NO_ECC`).
+            remapped_rows: causes.got("remapped_rows", remapped_rows(&self.nvml, &d)),
             bar1_used_bytes: bar1.as_ref().map(|b| b.used),
             bar1_total_bytes: bar1.map(|b| b.total),
             // AMD-only (GTT) / Intel-only (RC6) / AMD-only combined media figure.

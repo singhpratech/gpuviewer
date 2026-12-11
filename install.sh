@@ -14,8 +14,7 @@
 #
 # Environment overrides:
 #   GPUVIEWER_VERSION   install this tag (e.g. v0.1.0) instead of the latest release
-#   GPUVIEWER_BIN_DIR   install dir (default: ~/.local/bin on Linux, ~/.local/bin or
-#                       /usr/local/bin if it is user-writable on macOS)
+#   GPUVIEWER_BIN_DIR   install dir (default: ~/.local/bin, on Linux and macOS alike)
 #   GPUVIEWER_BASE_URL  fetch the archive and SHA256SUMS from this URL instead of the
 #                       GitHub release (a mirror, or http://127.0.0.1:<port> / file://<dir>
 #                       with curl — how release.yml runs this script against the assets
