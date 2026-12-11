@@ -286,10 +286,13 @@ fn auto_dpi_refits_the_window_to_the_default_workspace() {
     assert_eq!(plain.refit, None);
     // Fitted to a monitor smaller than the default at the new scale (×3 on a 5760 px
     // ultra-wide only 1200 tall → 400 layout px tall).
-    let (w, h) = refit_window(Some((5760.0, 1200.0)), 1.0, 1.0, 3.0).unwrap();
+    let (w, h) = refit_window(Some((5760.0, 1200.0)), 1.0, 1.0, 3.0, false).unwrap();
     assert_eq!(w, 1440.0);
     assert!(h <= 400.0 * 0.88 + 0.01, "{h}");
-    assert_eq!(refit_window(Some((3840.0, 2160.0)), 1.0, 2.0, 2.0), None);
+    assert_eq!(
+        refit_window(Some((3840.0, 2160.0)), 1.0, 2.0, 2.0, true),
+        None
+    );
 }
 
 /// Compact mode cut every name at 18 characters, beside empty space. The cut follows the

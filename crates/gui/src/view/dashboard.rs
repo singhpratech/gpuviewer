@@ -379,12 +379,19 @@ pub fn live(app: &App) -> Dash {
         )
     };
     let cpu_hold = app.cpu_hold_ms();
+    let big_hold = app.busy_hold_ms();
     if cpu_hold > 0 {
         // No hardware renderer: every redraw is rasterized on the CPU, so busy frames are
         // batched too (pace.rs) — say how often the picture refreshes, and why.
         source_note.push_str(&format!(
             " · CPU renderer: redrawn every {} s",
             cpu_hold.div_ceil(1000)
+        ));
+    } else if big_hold > 0 {
+        // A 4K-class window: busy frames are batched too, and the caption says so.
+        source_note.push_str(&format!(
+            " · large window: redrawn every {} s",
+            big_hold.div_ceil(1000)
         ));
     } else if app.paced {
         // The pacer is holding quiet frames: say the picture refreshes less often.

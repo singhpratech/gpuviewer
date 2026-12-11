@@ -294,10 +294,12 @@ on this page — the newest run per binary:
 | `gpuviewer-tray` | supervisor + live re-broadcast | 0.02% | 3.5 MiB | soak 2026-12-10 |
 | `gpuviewer` (TUI) | its own live collector beside the tray | 0.57% | 10.2 MiB | soak 2026-12-10 |
 | `gpuviewer-gui` | live via the tray, 1440×900 under Xvfb | 0.84% | 228 MiB | soak 2026-12-09 (NVIDIA + Intel, above) |
+| `gpuviewer-gui` | its own collector (`--no-tray`), 1440×900 under Xvfb | 0.60% | 224 MiB | 2026-12-11 (NVIDIA + Intel, [below](#4k-class-windows-batch-busy-frames-2026-12-11)) |
 
 The GUI was not re-measured on 2026-12-10: the NVIDIA GPU it renders on was in an error
 state that day (see [The GUI by window size](#the-gui-by-window-size)), and a software-
-rendered number would not be the idle cost. The 2026-12-10 numbers had one real device
+rendered number would not be the idle cost; it was on 2026-12-11, with the NVIDIA
+driver working again. The 2026-12-10 numbers had one real device
 (the i915 iGPU), so the recorder and TUI walk the same fdinfo but make no NVML calls;
 compare with the two-device rows in the 75-minute table above.
 
@@ -477,6 +479,38 @@ error state), as the script printed each row:
 
 None is above the damage-tracked "before" numbers; the load differed between the
 sessions, so read this as "full redraws did not make it worse", not as a saving.
+
+### 4K-class windows batch busy frames (2026-12-11)
+
+With the NVIDIA driver working again the GUI renders with wgpu on the RTX 4090 Laptop
+(the process holds `/dev/nvidia0`, ~63–67 MiB of VRAM). Measured with
+`tools/bench-gui.sh`'s method (GUI process alone, its collector child excluded, 60 s
+after a 20 s warm-up, `--no-tray`, a private Xvfb: 1920×1080 screen for 1440×900,
+3840×2160 for 4K, which auto-DPI draws at ×2 = 1920×1080 layout units), load average
+17–33 from other jobs, one run per row:
+
+| data | window | before | after |
+|---|---|---|---|
+| real (NVIDIA + Intel, idle) | 1440×900 | 0.73% | 0.60% |
+| real | 3840×2160 (auto ×2) | 1.42% | 1.31% |
+| `--mock` (3 busy simulated GPUs) | 1440×900 | 1.32% | 1.23% |
+| `--mock` | 1920×1080 (×1, same layout as 4K ×2) | 1.55% | — |
+| `--mock` | 3840×2160 (auto ×2) | 3.82% | 1.35% |
+
+The 1920×1080 row is the diagnosis: the same layout at a quarter of the pixels cost 1.55%,
+so the 4K extra is per pixel (on Xvfb the frame is copied to the X server every redraw),
+not per widget. A busy live frame used to redraw at once whatever the window's size;
+now a hardware-rendered window of at least 4 physical megapixels holds busy frames like
+the CPU renderer does, 2 s at 2880×1880 and 4 s at 3840×2160 (`App::busy_hold_ms`), and
+the chart caption says "large window: redrawn every N s". Smaller windows are unchanged
+(every busy frame redraws). The 1440×900 "after" differences are within run-to-run noise;
+only the 4K mock row changed by design. On a monitor driven by the GPU that renders the
+window there is no per-redraw copy, so this hold costs freshness there without a measured
+saving: a real-monitor 4K run is still owed.
+
+`tools/bench-gui.sh` now waits 6 s after the window maps before resizing it: the GUI fits
+its first window to the monitor once its display report arrives (a 1366×768 panel used to
+get a 1440×940 window), and a resize that came first was undone.
 
 ## Run it yourself
 

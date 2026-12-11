@@ -39,6 +39,9 @@ for _ in $(seq 150); do
   sleep 0.2
 done
 [ -n "$win" ] || { echo "no gpuviewer-gui window" >&2; cat "$scratch/gui.log" >&2; exit 1; }
+# The GUI fits its first window to the monitor when its display report arrives (and
+# auto-DPI refits a 4K one): resize after that, or the fit undoes the requested size.
+sleep 6
 xdotool windowsize "$win" "${size%x*}" "${size#*x}"
 sleep 20
 t0="$(ticks "$gui")"

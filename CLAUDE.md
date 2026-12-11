@@ -337,7 +337,8 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   `gpuviewer_core::proc_signal::send`; 320×240 usable; every "+N more"; auto DPI).
   `pace.rs` batches quiet live frames (≥3 s apart while every device is <5% util with an
   unchanged process set, or always off the dashboards; on the CPU renderer busy frames
-  too, 2–5 s by window size — `App::cpu_hold_ms`, captioned) and doubles as the heartbeat —
+  too, 2–5 s by window size — `App::cpu_hold_ms` — and on wgpu for a ≥4 Mpx window,
+  2–4 s — `App::busy_hold_ms`; both captioned) and doubles as the heartbeat —
   every frame is still folded, only redraws are coalesced (idle CPU). On tiny-skia the
   partial redraw is slower than a whole one and lossy at its edges, so
   `App::window_style` nudges the background by a sub-pixel amount per live delivery

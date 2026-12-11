@@ -57,6 +57,8 @@ mod snapshots;
 mod torture;
 #[cfg(test)]
 mod ux_tests;
+#[cfg(test)]
+mod verify5_tests;
 
 use app::App;
 
