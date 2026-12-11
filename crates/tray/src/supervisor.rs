@@ -488,13 +488,19 @@ fn read_line_bounded(
     }
 }
 
+/// Test override of the readers' line cap (0 = [`MAX_LINE_BYTES`]). Outside the
+/// unix-only test module so every OS's test build compiles [`line_cap`]; only the
+/// serialized supervisor tests set it, and they reset it before releasing the lock.
+#[cfg(test)]
+static LINE_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The cap the child readers apply: [`MAX_LINE_BYTES`]. Tests may lower it
-/// ([`tests::LINE_CAP`]) so the drop path runs without piping 256 MiB through a shell —
+/// ([`LINE_CAP`]) so the drop path runs without piping 256 MiB through a shell —
 /// on a macOS CI runner that alone outran the test's 10 s wait.
 fn line_cap() -> usize {
     #[cfg(test)]
     {
-        let cap = tests::LINE_CAP.load(Ordering::SeqCst);
+        let cap = LINE_CAP.load(Ordering::SeqCst);
         if cap != 0 {
             return cap;
         }
@@ -609,11 +615,6 @@ mod line_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-
-    /// Test override of the readers' line cap (0 = [`MAX_LINE_BYTES`]). Only the
-    /// serialized supervisor tests set it, and they reset it before releasing the lock.
-    pub(super) static LINE_CAP: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
 
     /// A fake `gpuviewer` — a shell script that speaks two NDJSON frames plus a start
     /// mark, then idles until SIGTERM, on which it prints a stop mark and exits 0. Tests
