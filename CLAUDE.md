@@ -181,8 +181,8 @@ the rest (`use super::*;`, items `pub(super)`, re-exported by `pub use <concern>
 its unit tests live in `foo/tests.rs` (`#[cfg(test)] mod tests;`). So: tui
 `collector/{narrate,sink,backoff,lifecycle,tests,scale}.rs`, `app/{run,term,replay,procs,
 tests}.rs`, `main.rs` + `cli.rs`/`ndjson.rs`/`report.rs`/`subcommands.rs`,
-`ui/charts/{panes,fit}.rs`; history `store/{open,migrate,rows,lock,tests}.rs`; core
-`amd/{gpu_metrics,board,fdinfo}.rs`, `intel/fdinfo.rs`, `apple/{parse,metal,cf,iokit,
+`ui/charts/{panes,fit}.rs`, `ui/procs/title.rs`; history `store/{open,migrate,rows,lock,
+scrub,retention,tests}.rs`; core `redact/names.rs`, `amd/{gpu_metrics,board,fdinfo}.rs`, `intel/fdinfo.rs`, `apple/{parse,metal,cf,iokit,
 ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
 `app/{keys,shortcuts,feed,update,loaders}.rs`, `view/dashboard/{render,readings,tracks}.rs`,
 `chart/program.rs`. Module PATHS did not change (`apple::parse`, `collector::scale`, …).
@@ -225,7 +225,7 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   min/max/boost table for i915 and xe; boards libdrm/the Arc table do not name are named
   from the system `pci.ids` through `pci_ids.rs` (root-dir, vendor-scoped, the
   `[vvvv:dddd]` id always kept beside the name; `doctor --capture` copies the matching
-  lines)), `os_capture.rs` (`doctor --capture` on macOS/Windows: IOReport/PerformanceStatistics
+  lines through `pci_ids::excerpt`, which classifies lines by `lookup`'s own rules)), `os_capture.rs` (`doctor --capture` on macOS/Windows: IOReport/PerformanceStatistics
   and raw PDH items in the fixture formats the tests parse), `wddm.rs` (Windows cross-vendor DXGI/PDH/D3DKMT), `apple.rs` (macOS: Tier A
   public Metal, Tier B IOKit `PerformanceStatistics`, Tier C IOReport via `dlopen2` — B/C
   live but labeled hardware-unverified). `wire.rs` is the NDJSON v1 decoder the GUI
@@ -870,7 +870,7 @@ every crate, ipc included, must package AND build from its package as committed;
 order core → history → ipc → tui/gui/tray; on all three OSes, so `cargo install` from
 crates.io is built on Windows and macOS too; what each tarball may hold is a per-crate
 `cargo package --list` allowlist in packaging.rs, and tui excludes the repo-wide
-`tests/packaging.rs`/`code_quality.rs`), and `launch-smoke` (3 OSes: GUI and tray exit 0
+`tests/packaging.rs` + its `tests/packaging/` submodules (`doc_claims.rs`) and `code_quality.rs`), and `launch-smoke` (3 OSes: GUI and tray exit 0
 via `--smoke-exit-after <secs>`, a test-only flag never forwarded to children; the GUI's
 last line must read "smoke OK: window opened: yes" (else exit 1), the tray must log "tray
 icon created" (a failed icon exits 1 under the flag), the recording must carry its stop

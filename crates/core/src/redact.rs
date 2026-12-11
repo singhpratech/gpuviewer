@@ -1096,8 +1096,33 @@ fn redact_args(args: &mut [String], elems: &[usize]) {
 /// shape-based passes as a command-line word: URL credentials/webhook paths, secret
 /// `key=value` pairs and DSN userinfo inside it, then bare vendor tokens. Linux-only, like
 /// its one caller (`/proc/<pid>/environ`).
+///
+/// Repeated to a fixed point: a pass can change how the NEXT one parses the word (a DSN
+/// password hidden as `u:***@host` turns a `?` that ended a URL's authority into a
+/// userinfo the URL rule then reads, and the query after it into one that can hold a
+/// secret-named key). Every pass only hides, so the result is the most-hidden form; a
+/// word still changing after [`MAX_VALUE_PASSES`] is hidden whole, never left half-read.
+/// Found by the `proc_env` cargo-fuzz target (fuzz/regressions/proc_env/reparse-*).
 #[cfg(target_os = "linux")]
 pub(crate) fn redact_value_word(word: &str) -> String {
+    let mut w = word.to_string();
+    for _ in 0..MAX_VALUE_PASSES {
+        let next = value_word_pass(&w);
+        if next == w {
+            return w;
+        }
+        w = next;
+    }
+    "***".to_string()
+}
+
+/// How many times [`redact_value_word`] re-reads a word before it hides it whole.
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_VALUE_PASSES: usize = 4;
+
+/// One pass of [`redact_value_word`].
+#[cfg(target_os = "linux")]
+fn value_word_pass(word: &str) -> String {
     let mut w = redact_urls(word).unwrap_or_else(|| word.to_string());
     for pass in [
         redact_inner_assignments,

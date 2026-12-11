@@ -999,6 +999,31 @@ fn a_url_behind_a_hidden_assignment_is_redacted() {
     assert_eq!(redact_value_word(&w), w, "a second pass finds nothing more");
 }
 
+/// Found by the `proc_env` cargo-fuzz target after the 0.3 lane merge
+/// (fuzz/regressions/proc_env/reparse-*; the inputs minus the target's first, plant-
+/// selector byte): a pass changed how the next one parsed the word — a DSN password
+/// hidden as `u:***@host` became URL userinfo on a re-read, and the query behind it then
+/// held a secret-named key — so a second pass over the shown text hid more than the first.
+/// `redact_value_word` now runs to a fixed point: what is shown is already the most-hidden
+/// form, and a word that never settles is hidden whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_environment_value_is_redacted_to_a_fixed_point() {
+    use crate::proc_env::redact_environ;
+    for raw in [
+        &b"H\x19\x98\x19\x19\x19\x19_=\xff//u:p?://\x8b\xbc?w@T?A=\xff//u:p?://\x8b\xbc?w@T?F\xf2=//u:p?://u:?w@TF\xf2=//u:p?cert://%:?w@T?F\xf2=6"[..],
+        &b"S_=\xff//u:p?://u:?w@HSE\xb6\xff`BS_=\xff/F=0p?:/_URb\xea\xff\xce\xce112CkeyCkyhA=\x04\x00\x00\x00\x00\x00\x00\x00\xbappo\xff\xff\xff\xff1?F2Ck"[..],
+    ] {
+        let out = redact_environ(raw);
+        let again = redact_environ(out.join("\0").as_bytes());
+        assert_eq!(again, out, "a second pass changed what the first showed");
+    }
+    // The shape itself: a DSN password then a secret-named query key behind it.
+    let w = redact_value_word("cert://%:?w@T?Fx=6//u:p?://u:?w@H?a=b&api_key=");
+    assert_eq!(redact_value_word(&w), w);
+    assert!(!w.contains(":?w@"), "{w}");
+}
+
 /// Found by the `proc_env` cargo-fuzz target (fuzz/regressions/proc_env/jwe-chain): a bare
 /// token was a JWT only with EXACTLY three segments, so a five-segment JWE
 /// (`eyJ<header>.<key>.<iv>.<ciphertext>.<tag>`, an encrypted bearer token) was shown

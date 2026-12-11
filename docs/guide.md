@@ -114,7 +114,9 @@ and its history behind it.
   user's is refused even when run as root — only the process the row showed (its start
   time is checked before and after the read), every value the command-line redactor
   would hide replaced with `***` (secret-looking names such as `HF_TOKEN` or
-  `*_PASSWORD`, vendor tokens anywhere in a value, URL credentials, webhook paths), and
+  `*_PASSWORD`, vendor tokens anywhere in a value, URL credentials, webhook paths; each
+  value is re-read until nothing more is hidden, and one that never settles is hidden
+  whole), and
   read only when you press `e`: it is never recorded, streamed or exported. It is the
   environment the process started with (`/proc/<pid>/environ`), Linux only. The redaction
   is pattern matching, like the command line's — look before you screenshot it.
