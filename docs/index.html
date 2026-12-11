@@ -197,6 +197,14 @@
   .terminal .c { color: var(--cyan-brand); }
   .note { font-size: .92rem; color: var(--ink-soft); margin-top: 10px; }
 
+  /* good to know: grouped questions, answered plainly */
+  .faq { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr)); gap: 8px 64px; }
+  .faq h3 { margin: 30px 0 4px; font-size: 1.15rem; padding-bottom: 8px; border-bottom: 2px solid var(--ink); }
+  .faq dl { margin: 0; }
+  .faq dt { font-weight: 600; margin-top: 16px; }
+  .faq dd { margin: 4px 0 0; color: var(--ink-soft); }
+  .faq dd code { color: var(--ink); white-space: nowrap; }
+
   /* tables */
   .table-scroll { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; font-size: .98rem; background: rgba(255,255,255,.5); }
@@ -258,6 +266,7 @@
     <nav aria-label="Sections">
       <a href="#tells">What it tells you</a>
       <a href="#surfaces">Desktop, terminal, tray</a>
+      <a href="#good-to-know">Good to know</a>
       <a href="#compare">Compare</a>
       <a href="#install">Install</a>
       <a href="https://github.com/singhpratech/gpuviewer">GitHub</a>
@@ -388,6 +397,77 @@
         why  <span class="dash">util</span>: a device figure needs every client's
              fdinfo — only your own clients are visible</pre>
           <p class="note">Real output from an Intel laptop iGPU, shortened. Every missing reading names the cause it observed.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="good-to-know">
+      <h2>Good to know</h2>
+      <p class="intro">The details people ask about first. Everything here is how the current release behaves.</p>
+      <div class="faq">
+        <div>
+          <h3>Recording and the tray</h3>
+          <dl>
+            <dt>Does closing the window stop recording?</dt>
+            <dd>No. The desktop app hands recording to <code>gpuviewer-tray</code>, which keeps running in your tray after every window is closed. Recording stops only when you choose <em>Quit (stop recording)</em> from the tray icon.</dd>
+            <dt>Can I pause it?</dt>
+            <dd>Yes: <em>Pause recording</em> in the tray menu. The live view keeps working; nothing is written until you choose <em>Resume recording</em>.</dd>
+            <dt>Can it record from the moment I log in?</dt>
+            <dd>Turn on <em>Start at login</em> in the tray menu or in the app's settings. It uses your desktop's own autostart (an XDG entry on Linux, a LaunchAgent on macOS, the Run key on Windows), with no root and no system service.</dd>
+            <dt>What if I'd rather not run the tray?</dt>
+            <dd>Turn off <em>Keep recording in the tray</em> in settings. The app then records only while its window is open. The terminal UI records while it runs, too, unless you pass <code>--no-persist</code>.</dd>
+            <dt>Opening it twice?</dt>
+            <dd>You get the same window back: a second launch raises the one that's already open. Only one program records into a history file at a time; a second one shows live data and says who is recording.</dd>
+            <dt>I don't see the tray icon on Linux.</dt>
+            <dd>The icon needs a desktop that shows StatusNotifier icons, as KDE, Cinnamon and XFCE do; on GNOME that takes an AppIndicator extension. <code>gpuviewer doctor</code> says whether your session has one.</dd>
+          </dl>
+        </div>
+        <div>
+          <h3>Your history</h3>
+          <dl>
+            <dt>How far back can I scroll?</dt>
+            <dd>10-second detail and per-process rows for 48 hours; 1-minute history and every event for 30 days. Older data is pruned automatically.</dd>
+            <dt>Where is it kept?</dt>
+            <dd>One SQLite file, readable only by you: <code>~/.local/share/gpuviewer/</code> on Linux (or <code>$XDG_DATA_HOME</code>), <code>~/Library/Application Support/gpuviewer/</code> on macOS, <code>%LOCALAPPDATA%\gpuviewer\</code> on Windows.</dd>
+            <dt>How much disk does it use?</dt>
+            <dd>It grows with the number of processes on your GPUs. One GPU with six processes settles around 26 MiB; the <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/guide.md">guide</a> has the measured table.</dd>
+            <dt>What happens while gpuviewer isn't running, or the machine sleeps?</dt>
+            <dd>That time shows as a hatched gap, never as an idle GPU, and the recorder notes that it slept or stalled.</dd>
+            <dt>Does the demo mix into my real history?</dt>
+            <dd>Never. <code>gpuviewer demo</code> and <code>--mock</code> write to their own files, and simulated data is labeled wherever it appears.</dd>
+            <dt>Can I share an incident?</dt>
+            <dd><code>gpuviewer export</code> writes a time window to a <code>.gpvr</code> file that anyone can open with <code>gpuviewer view</code>, no GPU needed. Command lines are left out unless you pass <code>--keep-cmdline</code>.</dd>
+          </dl>
+        </div>
+        <div>
+          <h3>Privacy and safety</h3>
+          <dl>
+            <dt>Does it send anything anywhere?</dt>
+            <dd>No. gpuviewer never opens a network connection; network libraries are banned from its dependencies, and on Linux the CI traces every program (the collector, the desktop app, the tray and the terminal UI) to prove it.</dd>
+            <dt>What about secrets in command lines?</dt>
+            <dd>Tokens, API keys, passwords and URL credentials in a process's arguments are replaced with <code>***</code> the moment they are read, before anything is stored or shown. The guide lists every pattern; anything in an unrecognized shape is not caught, so review before sharing an export with <code>--keep-cmdline</code>.</dd>
+            <dt>Can it end a process?</dt>
+            <dd>Yes, after a confirmation, and only processes that belong to you, even when run as root. It checks the process is still the one you selected, so a recycled pid is never hit. Windows has no gentle stop for another program, so there it ends the process outright and says so.</dd>
+            <dt>Does it need root or administrator rights?</dt>
+            <dd>No. On AMD and Intel, other users' processes are only visible as root; the list then says it shows your processes only.</dd>
+          </dl>
+        </div>
+        <div>
+          <h3>GPUs and drivers</h3>
+          <dl>
+            <dt>Do I need nvidia-smi or CUDA?</dt>
+            <dd>No. NVIDIA support loads NVML, the library inside every NVIDIA driver. AMD and Intel are read straight from the kernel, with nothing extra to install.</dd>
+            <dt>Does watching the GPU cost anything?</dt>
+            <dd>It reads once a second while the GPUs are busy. After a minute of idle it reads every 5 seconds instead, and goes back to once a second the moment anything happens. PCIe traffic reads are off by default because each one blocks; <code>--pcie-throughput</code> turns them on.</dd>
+            <dt>What does "utilization" mean here?</dt>
+            <dd>The driver's duty cycle: how much of the time at least one kernel was running. It is not how much of the GPU's capacity was used, and the app labels it that way.</dd>
+            <dt>Why do some readings show "—"?</dt>
+            <dd>Because the driver won't give them on your hardware. Hover the "—" (or run <code>gpuviewer doctor</code>) to see the reason it observed.</dd>
+            <dt>Macs, WSL2 and per-process data</dt>
+            <dd>macOS does not let any app see which process uses the GPU, so on a Mac gpuviewer shows the whole GPU. Under WSL2 the driver does not report per-process data either, and the app explains the gap.</dd>
+            <dt>Upgrading from 0.2</dt>
+            <dd>The first 0.3 recording upgrades your history file in place, keeping everything. After that an older gpuviewer can still read the file but won't record into it, so upgrade every copy together.</dd>
+          </dl>
         </div>
       </div>
     </section>
