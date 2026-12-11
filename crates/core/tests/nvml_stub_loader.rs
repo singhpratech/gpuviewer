@@ -83,7 +83,18 @@ fn remapped_rows_and_retired_pages_need_a_readable_ecc_counter() {
         "zeros without ECC are not an observation"
     );
     assert_eq!((s.retired_pages, s.retired_pages_pending), (None, None));
-    assert!(why_absent_in("nvidia", "remapped rows", &s).contains("needs ECC"));
+    // Fix round (fix1, row 3.1): the reason must be the OBSERVED one. NVML answered the
+    // remap counters (the stub, like the real board, returns SUCCESS) — the old text,
+    // "needs ECC memory … or does not remap rows", read as though the board had none.
+    assert_eq!(s.absence_cause("remapped_rows"), Some("no_ecc"));
+    let why = why_absent_in("nvidia", "remapped rows", &s);
+    assert!(
+        why.contains("NVML answers the row-remap counters") && why.contains("no readable ECC"),
+        "{why}"
+    );
+    // The geforce stub does not export nvmlDeviceGetRetiredPages: its own cause, not
+    // `no_ecc` (nothing answered).
+    assert_eq!(s.absence_cause("retired_pages"), Some("driver_too_old"));
     // The ECC-equipped stub still reports them (see the 0.3.0 mapping test).
     let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
     let dev = b.devices().remove(0);

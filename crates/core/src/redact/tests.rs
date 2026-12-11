@@ -1107,7 +1107,10 @@ fn a_shell_script_element_keeps_its_program_readable() {
         let raw = argv.replace('|', "\0");
         let out = parse_cmdline(raw.as_bytes()).unwrap();
         assert_eq!(out, want, "{argv:?}");
-        assert!(!out.contains("LEAK") && !out.contains(hf), "{argv:?} -> {out:?}");
+        assert!(
+            !out.contains("LEAK") && !out.contains(hf),
+            "{argv:?} -> {out:?}"
+        );
     }
     // A process name has no element boundaries: unaffected by the script rule.
     assert_eq!(
