@@ -94,8 +94,15 @@ fn a_4k_window_batches_busy_frames_and_says_so() {
     assert!(note.contains("large window: redrawn every 4 s"), "{note}");
     // The STALE check allows for the hold.
     assert!(3 * app.stale_interval_ms() > GPU_HOLD_MAX_MS + crate::pace::TICK_MS);
-    // The default 4K window (2880×1880 physical): the shortest hold.
+    // The default 4K window (2880×1880 physical): 3 s. Held 2 s it measured 1.58–1.73%
+    // of a core over the busy mock (fix round fix1) — too close to the 2% bar.
     let _ = app.update(Message::Resized(1440.0, 940.0));
+    assert_eq!(app.busy_hold_ms(), 3_000);
+    let note = crate::view::dashboard::live(&app).source_note;
+    assert!(note.contains("large window: redrawn every 3 s"), "{note}");
+    // Just past the threshold (4 Mpx): the shortest hold.
+    let _ = app.update(Message::Resized(1300.0, 800.0));
+    assert!(app.physical_mpx() >= crate::app::redraw::GPU_HOLD_FROM_MPX);
     assert_eq!(app.busy_hold_ms(), GPU_HOLD_MIN_MS);
     // An ordinary window redraws every busy frame.
     app.display.monitor_px_w = Some(1920.0);

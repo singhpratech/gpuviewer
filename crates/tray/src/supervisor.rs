@@ -1074,8 +1074,14 @@ while :; do sleep 0.05; done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Fix round (fix1): flaky under `--shuffle` (seed 2: "left: Some(false)" after the
+    /// drop). A flock belongs to the open file DESCRIPTION, and a test forking a child at
+    /// that moment duplicates the descriptor until the child's exec closes it (CLOEXEC),
+    /// so the lock outlived `drop(f)` for that window. Serialized with the forking tests,
+    /// and the "free again" read waits out a fork from any other module — boundedly.
     #[test]
     fn lock_probe_sees_held_and_free_locks() {
+        let _serial = serial();
         let dir = scratch("probe");
         std::fs::create_dir_all(&dir).unwrap();
         let lock = dir.join("x.lock");
@@ -1084,6 +1090,10 @@ while :; do sleep 0.05; done
         f.lock().unwrap();
         assert_eq!(lock_is_free(&lock), Some(false));
         drop(f);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock_is_free(&lock) != Some(true) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(lock_is_free(&lock), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
