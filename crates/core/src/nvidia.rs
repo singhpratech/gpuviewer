@@ -56,8 +56,7 @@ use crate::absence::cause;
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
     now_ms, ClocksEventTime, DeviceId, DeviceLimits, DynamicSample, EngineUtil, MigInstance,
-    MigState, NvLinkState, ProcessKind, ProcessSample, RemappedRows, StaticInfo, ThrottleReasons,
-    Vendor,
+    MigState, NvLinkState, ProcessKind, ProcessSample, StaticInfo, ThrottleReasons, Vendor,
 };
 
 mod extras;
@@ -278,27 +277,15 @@ fn nvlink_states(mut probe: impl FnMut(u32) -> Option<bool>) -> Option<Vec<NvLin
     (!out.is_empty()).then_some(out)
 }
 
-/// `nvmlDeviceGetRemappedRows` (Ampere+ datacenter), which nvml-wrapper 0.12 does not
-/// wrap: called through the wrapper's own loaded symbol table, so a driver without the
-/// entry point is `FailedToLoadSymbol` (→ `None`), never a panic — the generated
-/// `NvmlLib::nvmlDeviceGetRemappedRows` method `expect`s the symbol, so it is NOT used.
-fn remapped_rows(nvml: &Nvml, d: &nvml_wrapper::Device) -> Result<RemappedRows, NvmlError> {
-    let sym = nvml
-        .lib()
-        .nvmlDeviceGetRemappedRows
-        .as_ref()
-        .map_err(|e| NvmlError::FailedToLoadSymbol(e.to_string()))?;
-    let (mut corr, mut unc, mut pending, mut failed) = (0, 0, 0, 0);
-    // SAFETY: `d.handle()` is a live device handle owned by `nvml` (which outlives this
-    // call); the four out-pointers are distinct, initialized locals the call writes once.
-    let ret = unsafe { sym(d.handle(), &mut corr, &mut unc, &mut pending, &mut failed) };
-    nvml_wrapper::error::nvml_try(ret)?;
-    Ok(RemappedRows {
-        correctable: corr,
-        uncorrectable: unc,
-        pending: pending != 0,
-        failed: failed != 0,
-    })
+/// A reading that acts on ECC-detected errors (row remapping, page retirement), asked on
+/// a board whose ECC counter does not answer: never shown — a count there is not backed
+/// by error detection (the RTX 4090 Laptop answers remapped rows with SUCCESS and zeros)
+/// — but the absence records what NVML did: [`cause::NO_ECC`] when it answered, its own
+/// error cause (NOT_SUPPORTED, missing symbol, …) when it did not.
+fn gated_without_ecc<T>(causes: &mut Causes, field: &'static str, r: Result<T, NvmlError>) {
+    if causes.got(field, r).is_some() {
+        causes.note(field, cause::NO_ECC);
+    }
 }
 
 mod hints;
@@ -767,16 +754,24 @@ impl GpuBackend for NvidiaBackend {
         let ecc_present = ecc_uncorrected.is_some();
         // Page retirement (pre-Ampere datacenter): both causes must answer, or the sum
         // would understate.
-        let retired_pages = ecc_present
-            .then(|| {
-                use nvml_wrapper::enum_wrappers::device::RetirementCause::*;
-                let sbe = causes.got("retired_pages", d.retired_pages(MultipleSingleBitEccErrors));
-                let dbe = sbe
-                    .as_ref()
-                    .and_then(|_| causes.got("retired_pages", d.retired_pages(DoubleBitEccError)));
-                sbe.zip(dbe).map(|(a, b)| (a.len() + b.len()) as u64)
-            })
-            .flatten();
+        let retired_pages = if ecc_present {
+            use nvml_wrapper::enum_wrappers::device::RetirementCause::*;
+            let sbe = causes.got("retired_pages", d.retired_pages(MultipleSingleBitEccErrors));
+            let dbe = sbe
+                .as_ref()
+                .and_then(|_| causes.got("retired_pages", d.retired_pages(DoubleBitEccError)));
+            sbe.zip(dbe).map(|(a, b)| (a.len() + b.len()) as u64)
+        } else {
+            // Still asked, so the absence names what was OBSERVED: NVML answering without
+            // an ECC counter (`no_ecc`) is a different fact from NOT_SUPPORTED.
+            use nvml_wrapper::enum_wrappers::device::RetirementCause::MultipleSingleBitEccErrors;
+            gated_without_ecc(
+                &mut causes,
+                "retired_pages",
+                d.retired_pages(MultipleSingleBitEccErrors),
+            );
+            None
+        };
         // PCIe throughput is OPT-IN: each direction's read blocks ~20 ms inside the
         // driver (a byte counter over a 20 ms window) — see `crate::options`.
         let (pcie_tx_kb_s, pcie_rx_kb_s) = if crate::options::pcie_throughput_enabled() {
@@ -947,9 +942,16 @@ impl GpuBackend for NvidiaBackend {
             retired_pages_pending: ecc_present
                 .then(|| causes.got("retired_pages_pending", d.are_pages_pending_retired()))
                 .flatten(),
-            remapped_rows: ecc_present
-                .then(|| causes.got("remapped_rows", remapped_rows(&self.nvml, &d)))
-                .flatten(),
+            remapped_rows: if ecc_present {
+                causes.got("remapped_rows", extras::remapped_rows(&self.nvml, &d))
+            } else {
+                gated_without_ecc(
+                    &mut causes,
+                    "remapped_rows",
+                    extras::remapped_rows(&self.nvml, &d),
+                );
+                None
+            },
             bar1_used_bytes: bar1.as_ref().map(|b| b.used),
             bar1_total_bytes: bar1.map(|b| b.total),
             // AMD-only (GTT) / Intel-only (RC6) / AMD-only combined media figure.

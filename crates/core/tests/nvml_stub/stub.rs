@@ -369,7 +369,7 @@ pub struct MarginTemperatureV1 {
     pub margin: i32,
 }
 
-/// Default: 21 °C to slowdown, ONLY when the caller passes NVML_STRUCT_VERSION(…, 1) —
+/// Default: a 21 °C margin, ONLY when the caller passes NVML_STRUCT_VERSION(…, 1) —
 /// a wrong version is NVML's ARGUMENT_VERSION_MISMATCH. geforce: NOT_SUPPORTED.
 ///
 /// # Safety

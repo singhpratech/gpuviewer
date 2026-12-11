@@ -252,7 +252,9 @@ there is missing here):
   `--password='a b'`, `KEY="Bearer X"` and a header's whole value (`-H 'X-Api-Key: a b'`).
   A glued scheme takes the next word too (`--token=Bearer X` → `--token=*** ***`). Where
   argument boundaries are gone — a `sh -c` script, a name set to a whole command line —
-  a value that opens a quote is redacted up to the closing quote.
+  a value that opens a quote is redacted up to the closing quote (and one ending in a
+  backslash-escaped space runs on with it); the rest of the script stays readable
+  (`sh -c "HF_TOKEN=… python app.py"` → `sh -c HF_TOKEN=*** python app.py`).
 - **Process names** go through the same rules (a program can set its name to its whole
   command line), and `export` re-applies them to every name it copies. A name never
   keeps a home directory: a first word that is an absolute path is reduced to its

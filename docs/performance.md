@@ -9,8 +9,10 @@ row in [Disk](#disk) and the 16-GPU figure in [PCIe throughput](#pcie-throughput
 **The machine** (all real-hardware rows below): a laptop with an NVIDIA GeForce RTX 4090
 Laptop GPU (proprietary driver, NVML) and an Intel iGPU (i915), 20 logical CPUs, 31 GiB
 RAM, Linux 7.0, release builds of 0.3.0. The box was **not** idle: other build and test
-jobs ran alongside for most measurements (load average up to 6–14), so wall-clock
-percentiles carry that noise; CPU time is per-process and much less affected. No AMD GPU, no Windows or macOS hardware was
+jobs ran alongside for most measurements, at a load average anywhere between about 1 and
+65 depending on the run — each table states the load it was taken at, so read its
+wall-clock percentiles with that noise in mind; CPU time is per-process and much less
+affected. No AMD GPU, no Windows or macOS hardware was
 measured — those columns are absent rather than guessed.
 
 ## Per-tick cost on real GPUs
@@ -501,7 +503,8 @@ The 1920×1080 row is the diagnosis: the same layout at a quarter of the pixels 
 so the 4K extra is per pixel (on Xvfb the frame is copied to the X server every redraw),
 not per widget. A busy live frame used to redraw at once whatever the window's size;
 now a hardware-rendered window of at least 4 physical megapixels holds busy frames like
-the CPU renderer does, 2 s at 2880×1880 and 4 s at 3840×2160 (`App::busy_hold_ms`), and
+the CPU renderer does, 2 s at 2880×1880 (3 s since the re-measure below) and 4 s at
+3840×2160 (`App::busy_hold_ms`), and
 the chart caption says "large window: redrawn every N s". Smaller windows are unchanged
 (every busy frame redraws). The 1440×900 "after" differences are within run-to-run noise;
 only the 4K mock row changed by design. On a monitor driven by the GPU that renders the
@@ -511,6 +514,40 @@ saving: a real-monitor 4K run is still owed.
 `tools/bench-gui.sh` now waits 6 s after the window maps before resizing it: the GUI fits
 its first window to the monitor once its display report arrives (a 1366×768 panel used to
 get a 1440×940 window), and a resize that came first was undone.
+
+### Re-measured on the 4K-hold build (2026-12-11, later)
+
+An external check of the build BEFORE the 4K hold (02068d4) measured, with the same
+script, `--mock` 3840×2160 at 3.02–3.72%, `--mock` 2880×1880 at 2.73–2.77% and real
+3840×2160 at 1.72–3.13% (load average 27–50). The same measurement on the build with the
+hold (1439e9b), `tools/bench-gui.sh 60 <size>` on a private Xvfb per run (1920×1080
+screen for 1440×900, 3840×2160 otherwise), up to five runs side by side, load average
+25–40 from other jobs, release binaries built together (`-p gpuviewer-tui -p
+gpuviewer-tray -p gpuviewer-gui` — a GUI built alone unifies features differently and is
+a different binary):
+
+| data | window | GUI CPU (% of one core) | RSS |
+|---|---|---|---|
+| real (NVIDIA + Intel, idle) | 1440×900 | 0.68% | 127 MiB |
+| real | 3840×2160 (auto ×2) | 1.28%, 1.40% | 176–180 MiB |
+| `--mock` | 1440×900 | 1.22% | 126 MiB |
+| `--mock` | 3840×2160 (auto ×2) | 1.27%, 1.62%, 1.67% | 177–281 MiB |
+| `--mock` | 2880×1880 (auto ×2), 2 s hold | 1.58%, 1.73% | 155–158 MiB |
+
+The default 4K window (2880×1880) held busy frames for 2 s and was the closest to the
+2% bar, so its hold is now 3 s (`GPU_HOLD_S_PER_MPX` 0.45 → 0.55: 3 s at 2880×1880, 4 s
+at 3840×2160, 2 s just past 4 Mpx). A/B, three runs of each build at the same time on
+separate Xvfb servers, load average 18–28:
+
+| `--mock` 2880×1880 (auto ×2) | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| 2 s hold (before) | 1.92% | 1.75% | 1.85% |
+| 3 s hold (after) | 1.32% | 1.35% | 1.43% |
+
+Two more 3840×2160 `--mock` runs read per thread (`/proc/<pid>/task/*/stat`, 60 s after
+the same warm-up) totalled 1.32% and 1.60% for the process: 0.75–1.12% on the GUI's
+main thread (update, view, layout, render submission), 0.27–0.33% on the NVIDIA driver's
+`[vkps] Update` thread and 0.20–0.22% on a second GUI thread.
 
 ## Run it yourself
 

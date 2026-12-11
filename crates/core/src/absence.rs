@@ -74,10 +74,14 @@ pub mod cause {
     /// AMD: `gpu_metrics` carries an energy accumulator whose unit is undocumented and
     /// differs by ASIC — present, but not converted rather than guessed.
     pub const UNIT_UNDOCUMENTED: &str = "unit_undocumented";
+    /// NVIDIA: NVML answered a reading that acts on ECC-detected errors (remapped rows,
+    /// retired pages), but the board's ECC counter does not answer — not shown, since
+    /// no error detection backs the count.
+    pub const NO_ECC: &str = "no_ecc";
 
     /// Every code this build emits — the NDJSON spec must list each one (pinned by the
     /// contract suite).
-    pub const ALL: [&str; 25] = [
+    pub const ALL: [&str; 26] = [
         GT_ASLEEP,
         NEEDS_PRIVILEGE,
         NO_CLIENTS,
@@ -103,6 +107,7 @@ pub mod cause {
         PROC_UNREADABLE,
         ENERGY_AS_POWER,
         UNIT_UNDOCUMENTED,
+        NO_ECC,
     ];
 }
 
@@ -385,6 +390,20 @@ pub fn cause_text(backend: &str, metric: &str, code: &str) -> Option<&'static st
             "gpu_metrics carries an energy accumulator, but its unit is undocumented and \
              differs by ASIC — not converted rather than guessed"
         }
+        (_, NO_ECC) if metric == "remapped rows" => {
+            "NVML answers the row-remap counters here, but this board has no readable ECC \
+             counter — remaps act on ECC-detected errors, so gpuviewer shows the counts \
+             only where ECC answers"
+        }
+        (_, NO_ECC) if metric == "retired pages" => {
+            "NVML answers the page-retirement query here, but this board has no readable \
+             ECC counter — retirement acts on ECC-detected errors, so gpuviewer shows the \
+             count only where ECC answers"
+        }
+        (_, NO_ECC) => {
+            "this board has no readable ECC counter, and this reading acts on ECC-detected \
+             errors — shown only where ECC answers"
+        }
         ("nvidia", NOT_SUPPORTED) if metric == "engines" => {
             "NVML returned NOT_SUPPORTED for the JPEG and OFA engines on this board or \
              driver (graphics/compute is the util duty-cycle; encoder and decoder are \
@@ -486,6 +505,7 @@ fn short_cause(code: &str) -> Option<&'static str> {
         PROC_UNREADABLE => "unreadable",
         ENERGY_AS_POWER => "shown as power",
         UNIT_UNDOCUMENTED => "unit undocumented",
+        NO_ECC => "no ECC counter",
         _ => return None,
     })
 }
@@ -576,12 +596,12 @@ pub fn why_absent(backend: &str, metric: &str) -> &'static str {
             }
             "energy counter" => "NVML's energy counter needs Volta or newer",
             "retired pages" => {
-                "page retirement needs ECC memory (pre-Ampere datacenter boards); this board \
-                 has no readable ECC counter or does not retire pages"
+                "shown only where NVML's ECC counter answers (retirement acts on \
+                 ECC-detected errors) and NVML reports retired pages"
             }
             "remapped rows" => {
-                "row remapping needs ECC memory (Ampere+ datacenter boards); this board has \
-                 no readable ECC counter or does not remap rows"
+                "shown only where NVML's ECC counter answers (a remap acts on ECC-detected \
+                 errors) and NVML reports remapped rows"
             }
             "pcie throughput" | "pcie rx" => {
                 "not sampled unless opted in (--pcie-throughput: each read blocks ~20 ms), \

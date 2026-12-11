@@ -898,9 +898,13 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
 }
 
 /// A value word that opens a quote it does not close (`'a`, `--password="a`): the quote
-/// character, so the words up to the closing one are redacted with it.
+/// character, so the words up to the closing one are redacted with it. A value that ends
+/// in a shell-escaped space (`a\` of `PASS=a\ b` in a `sh -c` script) continues too:
+/// a backslash is returned, and the value runs on while each word ends in one.
 fn open_quote(value: &str) -> Option<char> {
-    let q = value.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let Some(q) = value.chars().next().filter(|c| *c == '\'' || *c == '"') else {
+        return value.ends_with('\\').then_some('\\');
+    };
     (value.len() == 1 || !value[1..].ends_with(q)).then_some(q)
 }
 
@@ -912,7 +916,13 @@ fn open_quote(value: &str) -> Option<char> {
 /// --password='a b' db"`).
 fn redact_args(args: &mut [String], elems: &[usize]) {
     debug_assert_eq!(args.len(), elems.len());
-    let starts_elem = |i: usize| i == 0 || elems[i] != elems[i - 1];
+    // A shell's `-c` script is one argv element whose words the SHELL splits: there the
+    // argument boundaries are gone, so a value that starts the element does not own the
+    // rest of it (`sh -c "HF_TOKEN=x python app.py"` keeps `python app.py` readable) —
+    // only the quote rule extends a value, as in a setproctitle line.
+    let scripts = shell_script_elems(args, elems);
+    let starts_elem =
+        |i: usize| (i == 0 || elems[i] != elems[i - 1]) && !scripts.contains(&elems[i]);
     // The argv element whose remaining words are all part of a redacted value.
     let mut value_elem: Option<usize> = None;
     // An open quote inside element `.1`: words up to the one closing it are the value.
@@ -958,7 +968,12 @@ fn redact_args(args: &mut [String], elems: &[usize]) {
         value_elem = None;
         if let Some((q, e)) = value_quote {
             if e == elems[i] {
-                let closes = args[i].ends_with(q);
+                // A backslash continuation ends at the first word without one.
+                let closes = if q == '\\' {
+                    !args[i].ends_with('\\')
+                } else {
+                    args[i].ends_with(q)
+                };
                 args[i] = "***".into();
                 redact_next = false;
                 if closes {
@@ -1139,6 +1154,10 @@ fn value_word_pass(word: &str) -> String {
 /// Process names: argv0/image basenames, the home-directory rule, NVML's cut name.
 mod names;
 pub use names::*;
+
+/// A shell's `-c` command string: the argv element whose words the shell splits.
+mod shell;
+use shell::shell_script_elems;
 
 /// Fixed-seed corpus + fuzz suite: every documented leak shape is redacted, ordinary
 /// command lines stay readable, and nothing panics on hostile bytes.

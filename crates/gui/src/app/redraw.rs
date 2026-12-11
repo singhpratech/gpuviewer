@@ -11,6 +11,8 @@ pub const CPU_HOLD_MAX_MS: u64 = 5_000;
 pub const GPU_HOLD_FROM_MPX: f64 = 4.0;
 pub const GPU_HOLD_MIN_MS: u64 = 2_000;
 pub const GPU_HOLD_MAX_MS: u64 = 4_000;
+/// Seconds of hold per physical megapixel, rounded to whole seconds and clamped.
+pub const GPU_HOLD_S_PER_MPX: f64 = 0.55;
 
 impl App {
     /// The window's style: the theme's, with the background nudged by a sub-pixel amount
@@ -55,6 +57,8 @@ impl App {
     /// [`GPU_HOLD_FROM_MPX`]): presenting a 3840×2160 surface every second measured 3.8%
     /// of a core over the busy mock under Xvfb (1.6% at 1920×1080 with the same layout,
     /// so the extra is per pixel, not per widget); held 3 s it still cost 1.65%, so 4 s.
+    /// The default 4K window (2880×1880, 5.4 Mpx) held 2 s measured 1.58–1.73% — too
+    /// close to the 2% bar — so it holds 3 s ([`GPU_HOLD_S_PER_MPX`]).
     /// Smaller windows redraw every frame.
     pub fn busy_hold_ms(&self) -> u64 {
         if self.cpu_render {
@@ -64,8 +68,9 @@ impl App {
         if mpx < GPU_HOLD_FROM_MPX {
             return 0;
         }
-        // Whole seconds (the caption names them): 4 s at 3840×2160, 2 s at 2880×1880.
-        (((mpx * 0.45).round() as u64) * 1000).clamp(GPU_HOLD_MIN_MS, GPU_HOLD_MAX_MS)
+        // Whole seconds (the caption names them): 4 s at 3840×2160, 3 s at 2880×1880,
+        // 2 s from 4 Mpx.
+        (((mpx * GPU_HOLD_S_PER_MPX).round() as u64) * 1000).clamp(GPU_HOLD_MIN_MS, GPU_HOLD_MAX_MS)
     }
 
     /// The interval the STALE check judges the feed against: the collector's, or long

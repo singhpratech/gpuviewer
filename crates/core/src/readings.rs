@@ -125,12 +125,15 @@ fn fbc_value(s: &DynamicSample) -> Option<String> {
     Some(v)
 }
 
-/// The thermal margin in words: distance to the slowdown threshold, or how far PAST it.
+/// The thermal margin in words: distance to NVML's thermal limit (nvidia-smi's
+/// "T.Limit"), or how far PAST it. Never "to slowdown": on the RTX 4090 Laptop the margin
+/// is measured to the 87 °C target (GPS_CURR), not the 97 °C slowdown threshold the same
+/// screens draw — 64 °C read "23°C to slowdown" beside "slowdown 97".
 fn margin_value(c: f32) -> String {
     if c < 0.0 {
-        format!("{:.0}°C PAST slowdown", -c)
+        format!("{:.0}°C PAST T.Limit", -c)
     } else {
-        format!("{c:.0}°C to slowdown")
+        format!("{c:.0}°C to T.Limit")
     }
 }
 
@@ -346,7 +349,8 @@ pub fn vendor_rows(
             label: "margin",
             key: "thermal margin",
             value: s.temp_margin_c.map(margin_value),
-            note: "distance to the nearest thermal slowdown threshold",
+            note: "NVML's thermal margin (nvidia-smi's T.Limit): distance to the driver's \
+                   current thermal limit, which can sit below the slowdown threshold",
             rare: false,
         },
         VendorRow {
@@ -690,7 +694,7 @@ mod tests {
         let rows = vendor_rows("nvidia", &s, &b);
         let v = |k: &str| rows.iter().find(|r| r.key == k).unwrap().value.clone();
         assert_eq!(v("engines").as_deref(), Some("JPEG 0% · OFA 12%"));
-        assert_eq!(v("thermal margin").as_deref(), Some("21°C to slowdown"));
+        assert_eq!(v("thermal margin").as_deref(), Some("21°C to T.Limit"));
         assert_eq!(v("fb reserved").as_deref(), Some("433 MiB"));
         assert_eq!(v("pcie replays").as_deref(), Some("0"));
         assert_eq!(v("frame capture").as_deref(), Some("0 sessions"));
@@ -707,7 +711,7 @@ mod tests {
         };
         let rows = vendor_rows("nvidia", &past, &b);
         let v = |k: &str| rows.iter().find(|r| r.key == k).unwrap().value.clone();
-        assert_eq!(v("thermal margin").as_deref(), Some("3°C PAST slowdown"));
+        assert_eq!(v("thermal margin").as_deref(), Some("3°C PAST T.Limit"));
         assert_eq!(v("frame capture").as_deref(), Some("1 session · 30 fps"));
         assert_eq!(v("throttle reasons").as_deref(), Some("none active"));
         // Intel: the request and the limiter names; neither is a row on AMD, whose
@@ -861,6 +865,30 @@ mod tests {
                 absence::field_of(r.key).is_some(),
                 "{} has no absence entry",
                 r.key
+            );
+        }
+    }
+    /// Fix round (fix1, row 3.2): NVML's margin is measured to the driver's current
+    /// thermal limit (T.Limit), which on the RTX 4090 Laptop is the 87 °C target, not the
+    /// 97 °C slowdown threshold the Temp chip draws: at 64 °C the screens said "23°C to
+    /// slowdown" beside "slowdown 97". The row must never name the slowdown threshold as
+    /// its reference — neither in its value nor in its note.
+    #[test]
+    fn the_thermal_margin_never_claims_to_measure_to_slowdown() {
+        for c in [-12.0, -0.4, 0.0, 23.0, 28.0, 105.0] {
+            let s = DynamicSample {
+                temp_c: Some(64.0),
+                temp_margin_c: Some(c),
+                ..Default::default()
+            };
+            let rows = vendor_rows("nvidia", &s, &b);
+            let r = rows.iter().find(|r| r.key == "thermal margin").unwrap();
+            let v = r.value.as_deref().unwrap();
+            assert!(v.contains("T.Limit") && !v.contains("slowdown"), "{v}");
+            assert!(
+                !r.note.contains("to the nearest thermal slowdown"),
+                "{}",
+                r.note
             );
         }
     }
