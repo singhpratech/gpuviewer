@@ -28,8 +28,12 @@ fn missing(e: &impl std::fmt::Display) -> NvmlError {
     NvmlError::FailedToLoadSymbol(e.to_string())
 }
 
-/// The distance to the nearest thermal slowdown threshold, °C
-/// (`nvmlDeviceGetMarginTemperature`, R555+ — nvidia-smi's "GPU T.Limit Temp"). A value
+/// The thermal margin, °C: how far the GPU is below its T.Limit
+/// (`nvmlDeviceGetMarginTemperature`, R555+ — exactly nvidia-smi's "GPU T.Limit Temp").
+/// NVML's header calls it the distance to the "nearest slowdown threshold", but on the
+/// dev RTX 4090 Laptop nvidia-smi put the slowdown 2 °C PAST T.Limit and NVML's
+/// absolute slowdown threshold read 97 °C at a 65 °C GPU with margin 22 — so it is shown
+/// as a T.Limit margin, never as "°C to slowdown". A value
 /// outside any physical range (a filler, a garbage read) is no reading.
 pub(super) fn margin_temperature_c(
     nvml: &Nvml,

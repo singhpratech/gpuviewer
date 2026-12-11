@@ -412,3 +412,39 @@ fn short_forms_are_short_and_never_a_catch_all() {
     );
     assert_eq!(short_why_absent("other", "temp", None), None);
 }
+
+/// Checklist 5.4 (regression, real RTX 4090 Laptop): NVML answered the row-remapper
+/// query with SUCCESS, but the board has no ECC counter, so gpuviewer withholds the
+/// count. The reason the doctor / info panel / GUI show must name THAT gate — the old
+/// structural text blamed "datacenter boards" for a reading the driver gave. A GeForce
+/// sample: ECC unread, remapped rows and retired pages noted `NO_ECC` by the backend.
+#[test]
+fn a_withheld_remap_count_names_the_ecc_gate_not_the_hardware() {
+    let mut s = DynamicSample::default();
+    s.note_absent("remapped_rows", cause::NO_ECC);
+    s.note_absent("retired_pages", cause::NO_ECC);
+    let remap = why_absent_in("nvidia", "remapped rows", &s);
+    assert!(
+        remap.contains("NVML answers") && remap.contains("no readable ECC counter"),
+        "{remap}"
+    );
+    assert!(!remap.contains("datacenter"), "{remap}");
+    let retired = why_absent_in("nvidia", "retired pages", &s);
+    assert!(
+        retired.starts_with("not read") && retired.contains("ECC"),
+        "{retired}"
+    );
+    assert_eq!(
+        short_why_absent("nvidia", "remapped rows", Some(&s)),
+        Some("no ECC counter")
+    );
+    // The doctor / info-panel list carries the same text.
+    let listed = absent_with_reasons("nvidia", &s);
+    assert!(listed.contains(&("remapped rows", remap)), "{listed:?}");
+    // The code never leaks onto a metric it has no text for (falls back, never invents).
+    let other = with_cause("fan_pct", cause::NO_ECC);
+    assert_eq!(
+        why_absent_in("nvidia", "fan", &other),
+        why_absent("nvidia", "fan")
+    );
+}

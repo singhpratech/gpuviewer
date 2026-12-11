@@ -211,9 +211,35 @@ pub fn mid(r: &SampleRollup, tier: Tier) -> u64 {
     r.bucket_ms + tier.width_ms() / 2
 }
 
-/// The gap beyond which two buckets are NOT adjacent (a hole between them).
+/// The gap beyond which two buckets are NOT adjacent (a hole between them): more than
+/// one bucket width plus jitter. Adjacent buckets' midpoints are exactly one width
+/// apart; ONE missing 10s bucket puts them two widths apart and must read as a hole —
+/// at 2× width it bridged it, and a process record said "no gaps in the recording"
+/// beside a Live chart that hatched the same 10 s (and the TUI, whose 15 s bridge
+/// already breaks there).
 pub fn bucket_gap(tier: Tier) -> u64 {
-    (2 * tier.width_ms()).max(GAP_BRIDGE_MS)
+    (tier.width_ms() * 3 / 2).max(GAP_BRIDGE_MS)
+}
+
+/// How much of `[from, to)` has no bucket in `rows`: every `tier`-aligned bucket start
+/// between the first and last recorded bucket that is absent, times the width — the
+/// unrecorded time exactly, unlike the midpoint-to-midpoint [`holes`] a chart draws
+/// (which also cover half of each neighbor). The edges before the first and after the
+/// last bucket count only past [`bucket_gap`], as [`holes`] treats them: the bucket in
+/// progress (a run still going) is not written yet, and is not a gap.
+pub fn missing_ms(rows: &[SampleRollup], tier: Tier, from: u64, to: u64) -> u64 {
+    let w = tier.width_ms();
+    let present: std::collections::BTreeSet<u64> = rows.iter().map(|r| r.bucket_ms).collect();
+    let (Some(&first), Some(&last)) = (present.first(), present.last()) else {
+        return to.saturating_sub(from);
+    };
+    let interior = (first..=last)
+        .step_by(w as usize)
+        .filter(|b| !present.contains(b))
+        .count() as u64
+        * w;
+    let edge = |d: u64| if d > bucket_gap(tier) { d } else { 0 };
+    interior + edge(first.saturating_sub(from)) + edge(to.saturating_sub(last + w))
 }
 
 pub fn pts(rows: &[SampleRollup], tier: Tier, f: impl Fn(&SampleRollup) -> Option<f64>) -> Vec<Pt> {
@@ -252,6 +278,27 @@ pub(crate) mod tests {
     use gpuviewer_core::mock::MockBackend;
     use gpuviewer_core::{EventEngine, EventKind, GpuBackend};
     use gpuviewer_history::Recorder;
+
+    /// One missing bucket is a hole (midpoints two widths apart), adjacent buckets are
+    /// not, and `missing_ms` counts exactly the absent buckets — with the bucket still
+    /// in progress at the end forgiven, as `holes` forgives it.
+    #[test]
+    fn a_single_missing_bucket_is_a_hole_and_counts_its_width() {
+        let dev = DeviceId("gap".into());
+        let row = |b: u64| crate::grade3_tests::null_row(&dev, b);
+        let t = 1_780_000_000_000u64;
+        let rows = [row(t), row(t + 10_000), row(t + 30_000)];
+        let h = holes(&rows, Tier::TenSec, t, t + 40_000);
+        assert_eq!(h, vec![(t + 15_000, t + 35_000)], "{h:?}");
+        assert_eq!(missing_ms(&rows, Tier::TenSec, t, t + 40_000), 10_000);
+        // The run still going 8 s into the next, unwritten bucket: not a gap.
+        assert_eq!(missing_ms(&rows, Tier::TenSec, t, t + 48_000), 10_000);
+        // A minute with no bucket at all after the last one is.
+        assert_eq!(missing_ms(&rows, Tier::TenSec, t, t + 100_000), 70_000);
+        let one_min = [row(0), row(120_000)];
+        assert_eq!(holes(&one_min, Tier::OneMin, 0, 180_000).len(), 1);
+        assert_eq!(missing_ms(&one_min, Tier::OneMin, 0, 180_000), 60_000);
+    }
 
     /// Seed a recording the way `gpuviewer demo` does: the real mock sims through the
     /// real event engine and recorder, at 1s steps over `[from, to]`, skipping

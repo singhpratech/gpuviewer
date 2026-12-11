@@ -1,0 +1,25 @@
+# style-digest: 227dd666269b2909
+  0  Intel Raptor Lake-P [Iris Xe Graphics] [8086:a7a0]
+┌ util — needs root (fdinfo) ─ v:util·vram 1/4 ┐┌ ▸ processes · mem↓ · +5 cols ┐
+│100│                                          ││pid     name         mem      │
+│50 │                                          ││                              │
+│0  │                                          ││                              │
+│thr ··········································││                              │
+└ duty-cycle, not saturation ──────────────────┘│                              │
+┌ vram — n/a on this device ───────────────────┐│                              │
+│1G│                                           ││                              │
+│  │                                           ││                              │
+│  │                                           ││                              │
+│0 │                                           ││                              │
+└──────────────────────────────────────────────┘│                              │
+ 22/24 readings unavailable (i: every reason)   │                              │
+┌ power ───────┐┌ temp ────────┐┌ fan · clock ─┐│                              │
+│      —       ││      —       ││fan — · — MHz ││                              │
+└──────────────┘└──────────────┘└──────────────┘└ showing your processes only —┘
+┌ story — what changed and why ────────────────────────────────────────────────┐
+│no events yet — throttling, VRAM pressure, process starts/exits and stalls are│
+│narrated here as they happen (this session records nothing to replay)         │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ gpuviewer  ? help · q quit · p pause · r replay · t timeline

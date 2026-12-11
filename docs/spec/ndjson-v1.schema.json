@@ -569,7 +569,7 @@
             "number",
             "null"
           ],
-          "description": "NVIDIA distance to the nearest thermal slowdown threshold, degC (nvmlDeviceGetMarginTemperature, nvidia-smi 'T.Limit'). Negative past it. Additive (0.3.2)."
+          "description": "NVIDIA thermal margin, degC (nvmlDeviceGetMarginTemperature = nvidia-smi 'GPU T.Limit Temp'): how far below T.Limit, on NVIDIA's T.Limit scale, not a distance to temp_slowdown_c. Negative past it. Additive (0.3.2)."
         },
         "pcie_replay_count": {
           "type": [

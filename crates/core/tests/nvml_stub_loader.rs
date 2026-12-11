@@ -83,7 +83,20 @@ fn remapped_rows_and_retired_pages_need_a_readable_ecc_counter() {
         "zeros without ECC are not an observation"
     );
     assert_eq!((s.retired_pages, s.retired_pages_pending), (None, None));
-    assert!(why_absent_in("nvidia", "remapped rows", &s).contains("needs ECC"));
+    // The stub's remap call answers SUCCESS: the reason names gpuviewer's own ECC gate
+    // (observed cause `no_ecc`), never "needs ECC memory (datacenter boards)" — checklist
+    // 5.4, the same as the real RTX 4090 Laptop.
+    assert_eq!(
+        s.absence_cause("remapped_rows"),
+        Some(gpuviewer_core::absence::cause::NO_ECC)
+    );
+    assert_eq!(
+        s.absence_cause("retired_pages"),
+        Some(gpuviewer_core::absence::cause::NO_ECC)
+    );
+    let why = why_absent_in("nvidia", "remapped rows", &s);
+    assert!(why.contains("NVML answers"), "{why}");
+    assert!(!why.contains("datacenter"), "{why}");
     // The ECC-equipped stub still reports them (see the 0.3.0 mapping test).
     let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
     let dev = b.devices().remove(0);

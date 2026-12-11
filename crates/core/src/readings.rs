@@ -125,12 +125,15 @@ fn fbc_value(s: &DynamicSample) -> Option<String> {
     Some(v)
 }
 
-/// The thermal margin in words: distance to the slowdown threshold, or how far PAST it.
+/// The thermal margin in words: how far below NVIDIA's T.Limit, or how far PAST it.
+/// Never "to slowdown": the margin is on the T.Limit scale, and beside the "slowdown at"
+/// threshold it contradicted it (real RTX 4090 Laptop: "22°C to slowdown" at 65 °C next
+/// to "slowdown at 97°C"; nvidia-smi put the slowdown 2 °C past T.Limit).
 fn margin_value(c: f32) -> String {
     if c < 0.0 {
-        format!("{:.0}°C PAST slowdown", -c)
+        format!("{:.0}°C PAST T.Limit", -c)
     } else {
-        format!("{c:.0}°C to slowdown")
+        format!("{c:.0}°C below T.Limit")
     }
 }
 
@@ -346,7 +349,8 @@ pub fn vendor_rows(
             label: "margin",
             key: "thermal margin",
             value: s.temp_margin_c.map(margin_value),
-            note: "distance to the nearest thermal slowdown threshold",
+            note: "nvidia-smi's T.Limit Temp: °C below the GPU's T.Limit (its own \
+                   scale — not a distance to \"slowdown at\")",
             rare: false,
         },
         VendorRow {
@@ -690,7 +694,7 @@ mod tests {
         let rows = vendor_rows("nvidia", &s, &b);
         let v = |k: &str| rows.iter().find(|r| r.key == k).unwrap().value.clone();
         assert_eq!(v("engines").as_deref(), Some("JPEG 0% · OFA 12%"));
-        assert_eq!(v("thermal margin").as_deref(), Some("21°C to slowdown"));
+        assert_eq!(v("thermal margin").as_deref(), Some("21°C below T.Limit"));
         assert_eq!(v("fb reserved").as_deref(), Some("433 MiB"));
         assert_eq!(v("pcie replays").as_deref(), Some("0"));
         assert_eq!(v("frame capture").as_deref(), Some("0 sessions"));
@@ -707,7 +711,7 @@ mod tests {
         };
         let rows = vendor_rows("nvidia", &past, &b);
         let v = |k: &str| rows.iter().find(|r| r.key == k).unwrap().value.clone();
-        assert_eq!(v("thermal margin").as_deref(), Some("3°C PAST slowdown"));
+        assert_eq!(v("thermal margin").as_deref(), Some("3°C PAST T.Limit"));
         assert_eq!(v("frame capture").as_deref(), Some("1 session · 30 fps"));
         assert_eq!(v("throttle reasons").as_deref(), Some("none active"));
         // Intel: the request and the limiter names; neither is a row on AMD, whose

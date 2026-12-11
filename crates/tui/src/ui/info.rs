@@ -179,25 +179,32 @@ impl Freshness {
     }
 }
 
-/// Greedy word wrap to `width` columns (by chars — the panel text is ASCII-ish prose).
+/// Word wrap to `width` columns (display width). A word wider than a whole line is cut
+/// at a word-safe point and marked "…" ([`super::clip::wrap_words`]) — never clipped
+/// silently by the panel's edge.
 fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(8);
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for word in text.split_whitespace() {
-        let need = if cur.is_empty() { 0 } else { 1 } + word.chars().count();
-        if !cur.is_empty() && cur.chars().count() + need > width {
-            out.push(std::mem::take(&mut cur));
-        }
-        if !cur.is_empty() {
-            cur.push(' ');
-        }
-        cur.push_str(word);
+    super::clip::wrap_words(text, width.max(8))
+}
+
+/// A `label value` row whose value is wider than the value column wraps onto
+/// continuation rows under it (blank label, same style) — a hard clip once showed the
+/// driver as "i915 (in-tree, kernel 7.0.0-42-g" with no sign it went on.
+fn wrap_row(line: Line<'static>, value_w: usize) -> Vec<Line<'static>> {
+    let [label, value] = line.spans.as_slice() else {
+        return vec![line];
+    };
+    if value.width() <= value_w {
+        return vec![line];
     }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+    let blank = Span::styled(" ".repeat(LABEL_W), label.style);
+    wrap(&value.content, value_w)
+        .into_iter()
+        .enumerate()
+        .map(|(k, part)| {
+            let l = if k == 0 { label.clone() } else { blank.clone() };
+            Line::from(vec![l, Span::styled(part, value.style)])
+        })
+        .collect()
 }
 
 /// The panel's lines for `info` and (live) its latest `sample`, wrapped to `text_w`.
@@ -328,6 +335,11 @@ pub(super) fn info_lines(
             ]));
         }
     }
+    // Every row so far is `label value`; a value wider than its column wraps.
+    let mut lines: Vec<Line<'static>> = lines
+        .into_iter()
+        .flat_map(|l| wrap_row(l, note_w.max(8)))
+        .collect();
     // Why each "—" above is a dash: the source's structural reason, grouped. A dash
     // with no reason reads as a broken device; this says which absences are normal.
     let mut groups: Vec<(String, Vec<&'static str>)> = s

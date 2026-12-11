@@ -74,10 +74,15 @@ pub mod cause {
     /// AMD: `gpu_metrics` carries an energy accumulator whose unit is undocumented and
     /// differs by ASIC — present, but not converted rather than guessed.
     pub const UNIT_UNDOCUMENTED: &str = "unit_undocumented";
+    /// NVIDIA: the board has no readable ECC counter, so gpuviewer withholds the
+    /// ECC-derived counts (retired pages, remapped rows) — gpuviewer's own gate, not a
+    /// driver refusal: a GeForce RTX 4090 Laptop answers the row-remapper query with
+    /// zeros that cannot be told from "never checked".
+    pub const NO_ECC: &str = "no_ecc";
 
     /// Every code this build emits — the NDJSON spec must list each one (pinned by the
     /// contract suite).
-    pub const ALL: [&str; 25] = [
+    pub const ALL: [&str; 26] = [
         GT_ASLEEP,
         NEEDS_PRIVILEGE,
         NO_CLIENTS,
@@ -103,6 +108,7 @@ pub mod cause {
         PROC_UNREADABLE,
         ENERGY_AS_POWER,
         UNIT_UNDOCUMENTED,
+        NO_ECC,
     ];
 }
 
@@ -385,6 +391,15 @@ pub fn cause_text(backend: &str, metric: &str, code: &str) -> Option<&'static st
             "gpu_metrics carries an energy accumulator, but its unit is undocumented and \
              differs by ASIC — not converted rather than guessed"
         }
+        (_, NO_ECC) if metric == "remapped rows" => {
+            "NVML answers the row-remapping query on this board, but the board has no \
+             readable ECC counter (ECC off or absent) — remapping acts on ECC-detected \
+             errors, so gpuviewer does not show a count it cannot tell from \"never checked\""
+        }
+        (_, NO_ECC) if metric == "retired pages" => {
+            "not read: this board has no readable ECC counter (ECC off or absent), and \
+             page retirement acts on ECC-detected errors"
+        }
         ("nvidia", NOT_SUPPORTED) if metric == "engines" => {
             "NVML returned NOT_SUPPORTED for the JPEG and OFA engines on this board or \
              driver (graphics/compute is the util duty-cycle; encoder and decoder are \
@@ -486,6 +501,7 @@ fn short_cause(code: &str) -> Option<&'static str> {
         PROC_UNREADABLE => "unreadable",
         ENERGY_AS_POWER => "shown as power",
         UNIT_UNDOCUMENTED => "unit undocumented",
+        NO_ECC => "no ECC counter",
         _ => return None,
     })
 }

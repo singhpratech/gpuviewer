@@ -455,9 +455,9 @@ pub struct DynamicSample {
     /// overstates free VRAM by this much. `None` where unexposed. (0.3.2, additive.)
     #[serde(default)]
     pub mem_reserved_bytes: Option<u64>,
-    /// NVIDIA: how far the GPU is from its nearest thermal slowdown threshold, °C (NVML
-    /// `nvmlDeviceGetMarginTemperature` — nvidia-smi's "GPU T.Limit Temp"). Negative past
-    /// the threshold. `None` where unexposed (older drivers lack the call).
+    /// NVIDIA: how far the GPU is below its T.Limit, °C (NVML
+    /// `nvmlDeviceGetMarginTemperature` — nvidia-smi's "GPU T.Limit Temp"), on NVIDIA's
+    /// T.Limit scale: NOT a distance to `temp_slowdown_c`. Negative past T.Limit. `None` where unexposed (older drivers lack the call).
     #[serde(default)]
     pub temp_margin_c: Option<f32>,
     /// NVIDIA: PCIe link-level replays (retransmissions) since the driver loaded

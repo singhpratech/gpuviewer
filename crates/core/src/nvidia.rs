@@ -760,23 +760,27 @@ impl GpuBackend for NvidiaBackend {
                 nvml_wrapper::enum_wrappers::device::EccCounter::Volatile,
             ),
         );
-        // Page retirement and row remapping act on ECC-detected errors. Without a
-        // readable ECC counter their counts are not observations: a GeForce RTX 4090
-        // Laptop (no ECC) answered nvmlDeviceGetRemappedRows with SUCCESS and all zeros,
-        // which would read as "checked, nothing remapped". Gated → None.
+        // Retirement/remapping count ECC-detected errors: without a readable ECC counter
+        // a count is no observation (an RTX 4090 Laptop answered RemappedRows SUCCESS,
+        // all zeros). Gated → None with gpuviewer's own gate as the cause (`NO_ECC`);
+        // remapping is still ASKED so that reason says NVML answered only when it did.
+        // Retirement (pre-Ampere datacenter): both causes must answer, or it understates.
         let ecc_present = ecc_uncorrected.is_some();
-        // Page retirement (pre-Ampere datacenter): both causes must answer, or the sum
-        // would understate.
-        let retired_pages = ecc_present
-            .then(|| {
-                use nvml_wrapper::enum_wrappers::device::RetirementCause::*;
-                let sbe = causes.got("retired_pages", d.retired_pages(MultipleSingleBitEccErrors));
-                let dbe = sbe
-                    .as_ref()
-                    .and_then(|_| causes.got("retired_pages", d.retired_pages(DoubleBitEccError)));
-                sbe.zip(dbe).map(|(a, b)| (a.len() + b.len()) as u64)
-            })
-            .flatten();
+        let retired_pages = if ecc_present {
+            use nvml_wrapper::enum_wrappers::device::RetirementCause::*;
+            let sbe = causes.got("retired_pages", d.retired_pages(MultipleSingleBitEccErrors));
+            let dbe = sbe
+                .as_ref()
+                .and_then(|_| causes.got("retired_pages", d.retired_pages(DoubleBitEccError)));
+            sbe.zip(dbe).map(|(a, b)| (a.len() + b.len()) as u64)
+        } else {
+            causes.note("retired_pages", cause::NO_ECC);
+            None
+        };
+        let mut remapped_rows = causes.got("remapped_rows", remapped_rows(&self.nvml, &d));
+        if !ecc_present && remapped_rows.take().is_some() {
+            causes.note("remapped_rows", cause::NO_ECC);
+        }
         // PCIe throughput is OPT-IN: each direction's read blocks ~20 ms inside the
         // driver (a byte counter over a 20 ms window) — see `crate::options`.
         let (pcie_tx_kb_s, pcie_rx_kb_s) = if crate::options::pcie_throughput_enabled() {
@@ -947,9 +951,7 @@ impl GpuBackend for NvidiaBackend {
             retired_pages_pending: ecc_present
                 .then(|| causes.got("retired_pages_pending", d.are_pages_pending_retired()))
                 .flatten(),
-            remapped_rows: ecc_present
-                .then(|| causes.got("remapped_rows", remapped_rows(&self.nvml, &d)))
-                .flatten(),
+            remapped_rows,
             bar1_used_bytes: bar1.as_ref().map(|b| b.used),
             bar1_total_bytes: bar1.map(|b| b.total),
             // AMD-only (GTT) / Intel-only (RC6) / AMD-only combined media figure.

@@ -61,9 +61,13 @@ pub(super) fn render_charts(
     // are — not only behind the 'i' panel.
     let why = latest.and_then(|s| absence_summary(&info.backend, s));
     let [top_a, bottom_a, why_a, gauges_a] = chart_layout_why(area, why.is_some());
-    if let Some(text) = why {
+    if let Some(why) = why {
+        // Fitted to the row: a hard clip once read "… (its te" at 220 columns.
         f.render_widget(
-            Line::styled(text, Style::default().fg(Color::Yellow)),
+            Line::styled(
+                why.fit(why_a.width as usize),
+                Style::default().fg(Color::Yellow),
+            ),
             why_a,
         );
     }
@@ -231,13 +235,12 @@ fn chart_layout_why(area: Rect, why: bool) -> [Rect; 4] {
     .areas(area)
 }
 
-/// The metrics that count toward "mostly unavailable" — every per-tick reading except
-/// `util engine`, which only the WDDM source headlines.
-/// "13/23 readings unavailable (i: every reason) · power, temp, fan +5: no Intel hwmon
-/// here…" — when at least half of this tick's readings are absent, the reason shared by
-/// the MOST of them (first-listed on a tie), from the same table `doctor` and the 'i'
-/// panel use. `None` when most readings are present: a couple of dashes need no banner.
-pub(super) fn absence_summary(backend: &str, s: &DynamicSample) -> Option<String> {
+/// "22/24 readings unavailable (i: every reason) · power, power limit, temp +6:
+/// integrated GPU: no hwmon of its own…" — when at least half of this tick's readings
+/// are absent, the reason shared by the MOST of them (first-listed on a tie), from the
+/// same table `doctor` and the 'i' panel use. `None` when most readings are present: a
+/// couple of dashes need no banner. Fitted to its row by [`AbsenceSummary::fit`].
+pub(super) fn absence_summary(backend: &str, s: &DynamicSample) -> Option<AbsenceSummary> {
     let groups = gpuviewer_core::absence::absent_grouped(backend, s);
     let absent: usize = groups.iter().map(|(_, ms)| ms.len()).sum();
     // Out of the readings THIS source could ever give: NVIDIA-only BAR1/MIG/NVLink are
@@ -263,9 +266,94 @@ pub(super) fn absence_summary(backend: &str, s: &DynamicSample) -> Option<String
         0 => String::new(),
         n => format!(" +{n}"),
     };
-    Some(format!(
-        " {absent}/{total} readings unavailable (i: every reason) · {shown}{more}: {why} "
-    ))
+    Some(AbsenceSummary {
+        counts: format!("{absent}/{total}"),
+        list: format!("{shown}{more}"),
+        n: metrics.len(),
+        why: (*why).to_string(),
+    })
+}
+
+/// The absence banner's parts, so it can be worded for the row it gets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AbsenceSummary {
+    /// "22/24".
+    counts: String,
+    /// The top group's first metrics, "+N" for the rest: "power, power limit, temp +6".
+    list: String,
+    /// How many metrics share the top reason.
+    n: usize,
+    /// The reason they share.
+    why: String,
+}
+
+/// The fewest columns of the shared reason worth showing cut ("integrated GPU: no…");
+/// with less room the banner drops the reason and points at 'i' for it.
+const MIN_WHY_COLS: usize = 16;
+
+impl AbsenceSummary {
+    /// The whole banner, unfitted.
+    pub(super) fn full(&self) -> String {
+        format!(
+            " {} readings unavailable (i: every reason) · {}: {}",
+            self.counts, self.list, self.why
+        )
+    }
+
+    /// The banner within `cols` columns, most complete form first: the whole line; the
+    /// shared reason cut at a word ("…"); the metric list folded to a count; then the
+    /// count line alone, shorter each step. Never a mid-word cut, never a silent one.
+    pub(super) fn fit(&self, cols: usize) -> String {
+        use super::clip::{fit_str, pick, width};
+        let full = self.full();
+        if width(&full) <= cols {
+            return full;
+        }
+        let head = format!(" {} readings unavailable (i: every reason)", self.counts);
+        let list_n = if self.n == 1 {
+            "1 of them".to_string()
+        } else {
+            format!("{} of them", self.n)
+        };
+        // The reason's first clause — before a parenthesis or a dash — reads as a
+        // sentence of its own ("integrated GPU: no hwmon of its own…"); a word cut
+        // inside the parenthesis ("… of its own (its…") does not.
+        let clause = self
+            .why
+            .find(" (")
+            .into_iter()
+            .chain(self.why.find(" — "))
+            .min()
+            .map(|i| format!("{}{}", &self.why[..i], super::clip::ELLIPSIS));
+        for list in [self.list.as_str(), list_n.as_str()] {
+            let prefix = format!("{head} · {list}: ");
+            let whole = format!("{prefix}{}", self.why);
+            if width(&whole) <= cols {
+                return whole;
+            }
+            if let Some(clause) = &clause {
+                let short = format!("{prefix}{clause}");
+                if width(&short) <= cols {
+                    return short;
+                }
+            }
+            if width(&prefix) + MIN_WHY_COLS <= cols {
+                let cut = fit_str(&whole, cols);
+                // Only when the cut still says some of the reason.
+                if cut.starts_with(prefix.trim_end()) && width(&cut) > width(&prefix) + 3 {
+                    return cut;
+                }
+            }
+        }
+        pick(
+            &[
+                head,
+                format!(" {} readings unavailable (i: why)", self.counts),
+                format!(" {} unavailable (i: why)", self.counts),
+            ],
+            cols,
+        )
+    }
 }
 
 fn chart_layout(area: Rect) -> [Rect; 3] {

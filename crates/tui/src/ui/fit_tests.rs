@@ -333,3 +333,103 @@ fn empty_story_wraps_and_gauges_keep_units_at_80_columns() {
         }
     }
 }
+
+/// The text of `screen`'s line containing `needle`, up to the first pane border after
+/// it (`│`, or the closing quote `TestBackend` prints) — the row as one pane drew it.
+fn pane_text_from(screen: &str, needle: &str) -> Option<String> {
+    let line = screen.lines().find(|l| l.contains(needle))?;
+    let at = line.find(needle)?;
+    Some(
+        line[at..]
+            .split(['│', '"'])
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_string(),
+    )
+}
+
+/// Checklist 1.5/5.3 (regression, the real i915 iGPU): the live dashboard's absence line
+/// — the one that says why every pane is "—" — was hard-cut mid-word at every width
+/// ("(i: every reason) · power, power l│" at 120, "(its te│" at 220), and the info
+/// panel's driver read "i915 (in-tree, kernel 7.0.0-42-g". At every width from 60 to
+/// 220 columns the line is now whole, or cut between whole words and marked "…"; the
+/// driver is whole across wrapped rows, or marked.
+#[test]
+fn igpu_absence_line_and_info_values_fit_at_every_width() {
+    let full = {
+        let app = crate::goldens::live_igpu_app();
+        let shared = app.collector_shared();
+        let sh = shared.lock().unwrap();
+        super::charts::absence_summary("intel", sh.latest[0].as_ref().unwrap())
+            .expect("the iGPU's panes are mostly '—'")
+            .full()
+    };
+    let words: Vec<&str> = full.split_whitespace().collect();
+    let driver = "i915 (in-tree, kernel 7.0.0-42-generic)";
+    for w in 60..=220u16 {
+        let mut app = crate::goldens::live_igpu_app();
+        let screen = draw(&app, w, 40);
+        let shown = pane_text_from(&screen, " 22/24 ")
+            .unwrap_or_else(|| panic!("no absence line at {w} cols:\n{screen}"));
+        let shown = format!(" {}", shown.trim_start());
+        assert!(
+            shown.starts_with(" 22/24 readings unavailable (i:")
+                || shown.starts_with(" 22/24 unavailable (i:"),
+            "{w}: {shown:?}"
+        );
+        if shown != full {
+            let body = shown.strip_suffix(ELLIPSIS).unwrap_or(&shown);
+            assert!(
+                shown.ends_with(ELLIPSIS)
+                    || body.ends_with("(i: every reason)")
+                    || body.ends_with("(i: why)"),
+                "{w}: cut without a mark: {shown:?}"
+            );
+            // A whole word of the full text (a cut drops a dangling ':' or ',').
+            let bare = |t: &str| t.trim_end_matches([':', ',']).to_string();
+            let last = body.split_whitespace().last().unwrap_or_default();
+            assert!(
+                words.iter().any(|x| bare(x) == bare(last)) || last == "them:",
+                "{w}: the cut ends mid-word ({last:?}): {shown:?}"
+            );
+            assert!(!cuts_a_number(&shown, &full), "{w}: {shown:?}");
+        }
+
+        // The info panel: the driver row and its continuation rows.
+        app.handle_key(KeyCode::Char('i'));
+        let screen = draw(&app, w, 40);
+        let lines: Vec<Vec<char>> = screen.lines().map(|l| l.chars().collect()).collect();
+        let (row, col) = lines
+            .iter()
+            .enumerate()
+            .find_map(|(y, l)| {
+                let s: String = l.iter().collect();
+                s.find("│driver ").map(|b| (y, s[..b].chars().count() + 1))
+            })
+            .unwrap_or_else(|| panic!("no driver row at {w} cols:\n{screen}"));
+        let value_at = col + 14;
+        let cell = |l: &Vec<char>, from: usize| -> String {
+            l.iter()
+                .skip(from)
+                .take_while(|c| **c != '│' && **c != '"')
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        let mut parts = vec![cell(&lines[row], value_at)];
+        for l in &lines[row + 1..] {
+            let label: String = l.iter().skip(col).take(14).collect();
+            if !label.trim().is_empty() {
+                break;
+            }
+            parts.push(cell(l, value_at));
+        }
+        let joined = parts.join(" ");
+        assert!(
+            joined == driver || joined.ends_with(ELLIPSIS),
+            "{w}: the driver is cut without a mark: {joined:?}\n{screen}"
+        );
+        assert!(!cuts_a_number(&joined, driver), "{w}: {joined:?}");
+    }
+}
