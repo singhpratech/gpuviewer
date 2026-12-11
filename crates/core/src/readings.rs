@@ -66,6 +66,25 @@ pub struct VendorRow {
     pub rare: bool,
 }
 
+/// A recorded remapped-row count as the replay views and `report` print it: beside a
+/// recorded ECC counter the bare count, else the count tagged "(no ECC counter)" — on a
+/// board without ECC the driver's count is not a memory-health check. (Live, such a
+/// count is withheld with the `no_ecc` absence cause; a recording can still carry one.)
+pub fn recorded_remap(rows: u64, ecc_recorded: bool) -> String {
+    if ecc_recorded {
+        rows.to_string()
+    } else {
+        format!("{rows} (no ECC counter)")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_recorded_remap_without_ecc_is_tagged() {
+    assert_eq!(recorded_remap(0, false), "0 (no ECC counter)");
+    assert_eq!(recorded_remap(4, true), "4");
+}
+
 /// `"9 MiB of 16 GiB"`, or the used half alone when the total is unread.
 fn of_total(
     used: Option<u64>,

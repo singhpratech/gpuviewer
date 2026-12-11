@@ -414,7 +414,7 @@
               "type": "null"
             }
           ],
-          "description": "NVML row-remapping state (Ampere+ datacenter boards). null where unsupported. Additive (0.3.0)."
+          "description": "NVML row-remapping state (Ampere+; boards without ECC answer it too). null where unsupported. Additive (0.3.0)."
         },
         "bar1_used_bytes": {
           "type": [

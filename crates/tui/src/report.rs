@@ -153,7 +153,11 @@ impl HealthSummary {
             out.push_str(&format!(", retired pages {n}"));
         }
         if let Some(n) = self.remapped_rows {
-            out.push_str(&format!(", remapped rows {n}"));
+            let ecc = self.ecc_uncorr.is_some() || self.ecc_corr.is_some();
+            out.push_str(&format!(
+                ", remapped rows {}",
+                gpuviewer_core::readings::recorded_remap(n, ecc)
+            ));
         }
         if let Some(b) = self.bar1_peak {
             out.push_str(&format!(", BAR1 peak {}", fmt_mem(Some(b))));

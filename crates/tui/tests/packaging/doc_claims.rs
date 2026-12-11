@@ -203,3 +203,84 @@ fn every_doc_describes_the_homebrew_bump_as_it_works_today() {
         }
     }
 }
+
+/// Speed superlatives in `text` (case-insensitive), each as "line N: word". Quoting the
+/// rule itself — `no "fastest"` in the honesty contract — is not a claim.
+fn speed_superlatives(text: &str) -> Vec<String> {
+    const BANNED: &[&str] = &["fastest", "blazing", "lightning-fast", "lightning fast"];
+    let mut hits = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let lower = line.to_lowercase();
+        for word in BANNED {
+            let mut from = 0;
+            while let Some(at) = lower[from..].find(word) {
+                let abs = from + at;
+                if !lower[..abs].ends_with("no \"") {
+                    hits.push(format!("line {}: {word}", i + 1));
+                }
+                from = abs + word.len();
+            }
+        }
+    }
+    hits
+}
+
+/// Ship review (cycle 4): docs/honesty.md says the marketing follows the same rules —
+/// no benchmark claims, no "fastest" — yet the Pages site said "the fastest way to find
+/// out what you get on your machine is to run it" (the README already said "quickest").
+/// No user-facing doc, the site and the launch drafts included, uses a speed superlative.
+#[test]
+fn no_user_facing_doc_claims_to_be_the_fastest() {
+    assert_eq!(
+        speed_superlatives("so the Fastest way\nno \"fastest\", no numbers\nblazing"),
+        ["line 1: fastest", "line 3: blazing"]
+    );
+    for f in USER_FACING_DOCS {
+        let hits = speed_superlatives(&read(f));
+        assert!(
+            hits.is_empty(),
+            "{f} makes a speed claim the honesty contract bans (docs/honesty.md): {hits:?}"
+        );
+    }
+}
+
+/// Ship review (cycle 4): install.sh's header promised "~/.local/bin or /usr/local/bin
+/// if it is user-writable on macOS" while the code always installs to
+/// `$HOME/.local/bin` — and a curl|sh script's header is exactly what a careful user
+/// reads before running it. The documented default must be the code's default, and
+/// every directory the header entry names must be one the code can pick.
+#[test]
+fn install_sh_documents_the_bin_dir_it_really_uses() {
+    let s = read("install.sh");
+    let code: String = s
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        code.contains("bin_dir=\"${GPUVIEWER_BIN_DIR:-$HOME/.local/bin}\""),
+        "install.sh's bin-dir default moved; update this test and the header together"
+    );
+    let start = s
+        .find("#   GPUVIEWER_BIN_DIR")
+        .expect("install.sh documents GPUVIEWER_BIN_DIR");
+    let rest = &s[start + 1..];
+    let entry = &s[start..start + 1 + rest.find("#   GPUVIEWER_").unwrap_or(rest.len())];
+    assert!(
+        entry.contains("default: ~/.local/bin"),
+        "the header states the default: {entry}"
+    );
+    for word in entry.split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == '(') {
+        if let Some(dir) = word
+            .strip_prefix('~')
+            .or(word.starts_with('/').then_some(word))
+        {
+            assert!(
+                code.contains(dir),
+                "install.sh's header names {word}, which the code never installs to: {entry}"
+            );
+        }
+    }
+    let guide = read("docs/packaging/installing.md");
+    assert!(guide.contains("**install.sh** installs to `~/.local/bin`"));
+}

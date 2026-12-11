@@ -2353,7 +2353,7 @@ fn process_table_shows_or_counts_every_enabled_column_and_z_widens_it() {
     use super::{MouseButton, MouseEventKind};
     let mut app = App::new(test_collector(None));
     let mut p = gpu_proc(4242, "trainer", 4, 50.0);
-    p.user = Some("papapratlinux".into());
+    p.user = Some("longusername1".into());
     p.enc_pct = Some(3.0);
     p.dec_pct = Some(1.0);
     p.host_mem_bytes = Some(2 << 30);
@@ -2374,7 +2374,7 @@ fn process_table_shows_or_counts_every_enabled_column_and_z_widens_it() {
         assert!(h.contains(col), "{col} missing at 200 cols: {h}");
     }
     assert!(
-        wide.contains("papapratlinux"),
+        wide.contains("longusername1"),
         "the user is not cut:\n{wide}"
     );
     assert!(!wide.contains("hidden (z"), "{wide}");

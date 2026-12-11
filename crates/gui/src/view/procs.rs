@@ -288,7 +288,7 @@ pub fn visible_keys(app: &App) -> Vec<ProcKey> {
 const W_PID: f32 = 62.0;
 /// The User column fits the longest name listed, between these many mono 13 px
 /// characters ("User" itself, and a cap). A longer name is ellipsized with the full name
-/// on hover — it used to run into the VRAM column; a fixed 9 cut "paprat…" beside a
+/// on hover — it used to run into the VRAM column; a fixed 9 cut "longuse…" beside a
 /// Process column with hundreds of spare pixels.
 const USER_CHARS_MIN: usize = 5;
 pub const USER_CHARS_MAX: usize = 16;
@@ -995,14 +995,14 @@ mod tests {
         assert!(shown.ends_with('…'));
     }
 
-    /// Cycle-2 grading: a 12-character login was cut to "paprat…" by a fixed 9-char
+    /// Cycle-2 grading: a 12-character login was cut to "longuse…" by a fixed 9-char
     /// column while the Process column had hundreds of spare pixels. The column now
     /// fits the longest listed name (up to the cap); a list of short names keeps it narrow.
     #[test]
     fn the_user_column_fits_the_longest_name() {
-        let n = user_chars(["root", "papapratlinux", "alice"].into_iter());
-        assert_eq!(n, "papapratlinux".len());
-        assert_eq!(crate::fmt::ellipsize("papapratlinux", n), "papapratlinux");
+        let n = user_chars(["root", "longusername1", "alice"].into_iter());
+        assert_eq!(n, "longusername1".len());
+        assert_eq!(crate::fmt::ellipsize("longusername1", n), "longusername1");
         assert_eq!(user_chars(["ab"].into_iter()), USER_CHARS_MIN);
         assert_eq!(user_chars(std::iter::empty()), USER_CHARS_MIN);
         assert!(user_width(USER_CHARS_MIN) < 60.0);

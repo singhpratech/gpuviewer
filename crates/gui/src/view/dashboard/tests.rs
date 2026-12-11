@@ -115,3 +115,34 @@ fn vendor_readings_are_legend_chips() {
     assert_eq!(d.readings[0].label, "Util");
     assert_eq!(d.readings[5].label, "Fan");
 }
+
+/// Ship review (cycle 4): a replayed bucket from a board without ECC (the GeForce RTX
+/// 4090 Laptop's remapper answers 0) shows its remapped-row count with the caveat that
+/// no ECC counter backs it; beside a recorded ECC counter the chip stays plain.
+#[test]
+fn replayed_remapped_rows_without_ecc_say_so() {
+    use gpuviewer_history::SampleExtras;
+    let dev = gpuviewer_core::DeviceId("mock:0000:01:00.0".into());
+    let row = |extra: SampleExtras| SampleRollup {
+        extra,
+        ..crate::grade3_tests::null_row(&dev, 0)
+    };
+    let chip = |r: &SampleRollup| {
+        super::readings::recorded_readings(Some(r), Units::default(), Pal::DARK)
+            .into_iter()
+            .find(|c| c.label == "Remapped rows")
+            .expect("a remapped-rows chip")
+    };
+    let geforce = chip(&row(SampleExtras {
+        remapped_rows_max: Some(0),
+        ..Default::default()
+    }));
+    assert_eq!(geforce.value.as_deref(), Some("0"));
+    assert!(geforce.sub.contains("no ECC counter"), "{}", geforce.sub);
+    let ecc = chip(&row(SampleExtras {
+        ecc_uncorr_max: Some(0),
+        remapped_rows_max: Some(0),
+        ..Default::default()
+    }));
+    assert_eq!(ecc.sub, "10s max");
+}

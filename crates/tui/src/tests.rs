@@ -323,3 +323,22 @@ fn report_weights_util_by_frames_and_peaks_memory_by_max() {
     assert_eq!(d["mem_max_bytes"].as_u64(), Some(12 << 30), "{json}");
     assert!(text.contains("mem max 12.0 GiB"), "{text}");
 }
+
+/// Ship review (cycle 4, rows 3.1/3.2): the RTX 4090 Laptop's row remapper answers
+/// without ECC, so a GeForce recording now holds "remapped rows 0". The digest prints
+/// that count, tagged "(no ECC counter)" when the window recorded no ECC counter — a
+/// zero there is the driver's count, not a memory-health check; beside ECC it is bare.
+#[test]
+fn report_tags_remapped_rows_recorded_without_ecc() {
+    let geforce = report::HealthSummary {
+        remapped_rows: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(geforce.text(), ", remapped rows 0 (no ECC counter)");
+    let datacenter = report::HealthSummary {
+        ecc_uncorr: Some((0, 0)),
+        remapped_rows: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(datacenter.text(), ", ECC uncorr. 0, remapped rows 2");
+}

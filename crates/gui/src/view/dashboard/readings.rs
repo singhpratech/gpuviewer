@@ -198,7 +198,15 @@ pub(super) fn recorded_readings(
         out.push(chip("Retired pages", n.to_string(), "10s max"));
     }
     if let Some(n) = x.remapped_rows_max {
-        out.push(chip("Remapped rows", n.to_string(), "10s max"));
+        let ecc = x.ecc_uncorr_max.is_some() || x.ecc_corr_max.is_some();
+        // A board without ECC (GeForce) answers the remapper with zeros: the count is
+        // real, but not a memory-health check — the same caveat as the live note.
+        let sub = if ecc {
+            "10s max"
+        } else {
+            "10s max · no ECC counter"
+        };
+        out.push(chip("Remapped rows", n.to_string(), sub));
     }
     if let Some(b) = x.bar1_used_max {
         out.push(chip(
