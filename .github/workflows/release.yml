@@ -84,7 +84,9 @@ jobs:
           ## Install
           Every archive and package carries all three programs: `gpuviewer` (terminal UI +
           CLI), `gpuviewer-gui` (desktop window app) and `gpuviewer-tray` (background
-          recorder). Homebrew: `brew install singhpratech/tap/gpuviewer`.
+          recorder). Homebrew: `brew install singhpratech/tap/gpuviewer`, once the tap's
+          formula has been bumped to this release (its `bump.yml` is run by hand after
+          publishing; `brew info singhpratech/tap/gpuviewer` shows the version it has).
 
           Prebuilt binaries are **not code-signed**. Full install notes:
           [docs/packaging/installing.md](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md).

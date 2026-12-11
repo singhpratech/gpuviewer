@@ -167,7 +167,7 @@ jobs:
           floor 307   279  280  -p gpuviewer-tui --bin gpuviewer
           floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
           floor  30    24   26  -p gpuviewer-tui --test launch_artifacts
-          floor  45    34   44  -p gpuviewer-tui --test packaging
+          floor  47    34   44  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
           floor   2     -    -  -p gpuviewer-tui --test no_network
           floor   3     3    3  -p gpuviewer-tui --test code_quality

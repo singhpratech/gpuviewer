@@ -9,6 +9,10 @@
 
 use std::path::{Path, PathBuf};
 
+// The user-facing doc claims (platforms, the Homebrew bump): tests/packaging/doc_claims.rs.
+#[path = "packaging/doc_claims.rs"]
+mod doc_claims;
+
 const BINS: [&str; 3] = ["gpuviewer", "gpuviewer-tray", "gpuviewer-gui"];
 const DESKTOP: [&str; 3] = [
     "gpuviewer.desktop",
@@ -1640,6 +1644,10 @@ fn every_crate_tarball_holds_only_allowlisted_files() {
                     "{repo_wide} reads ../../ and cannot run from the tarball"
                 );
             }
+            assert!(
+                !list.iter().any(|f| f.starts_with("tests/packaging/")),
+                "packaging.rs's submodules read ../../ too and cannot ship"
+            );
         }
     }
 }

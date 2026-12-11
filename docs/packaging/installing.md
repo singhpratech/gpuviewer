@@ -16,8 +16,11 @@ Prebuilt binaries are published on [GitHub Releases](https://github.com/singhpra
 They are **not code-signed**: signing costs (Apple Developer ID, Windows certificates)
 are not justified yet. Integrity is covered instead by per-target `SHA256SUMS-<target>`
 files plus GitHub build-provenance attestations on every artifact
-([verify](#verify-what-you-downloaded)). Platforms ship per the roadmap: Linux from v1,
-Windows from v1.5, macOS Apple Silicon from v2.
+([verify](#verify-what-you-downloaded)). Prebuilt binaries cover Linux x86_64, Windows
+x86_64 and macOS on Apple Silicon; Intel Macs (Homebrew does it for you) and other
+architectures [build from source](#build-from-source-always-works). How far each platform
+has been checked on real hardware is in the README's
+[platform table](../../README.md#platform-support).
 
 | Channel | Platforms | Command |
 |---|---|---|
@@ -42,7 +45,7 @@ and builds from source on Intel Macs (Rust is pulled in automatically). Homebrew
 `brew upgrade` picks up a new release once the tap's formula has been bumped to it. The
 tap's `bump.yml` workflow does that: it is run by hand on release day and is also
 scheduled daily as a backstop (GitHub may delay or skip scheduled runs, so the schedule is
-not a promise of when). It reads the latest GitHub release, takes each platform's checksum
+not a promise of when). Publishing a release does not bump the formula by itself yet. It reads the latest GitHub release, takes each platform's checksum
 from the release's own `SHA256SUMS-<target>` asset, and commits the new formula only after
 `brew audit`, `brew install` and `brew test` pass on Linux; the macOS install and test (the
 tap's `test.yml`) run right after that commit.
@@ -79,7 +82,7 @@ your shell profile.
 
 macOS bonus: `curl` does **not** set the `com.apple.quarantine` attribute, so the
 script path sidesteps the Gatekeeper friction described under
-[macOS](#macos-apple-silicon--from-v2). No "Open Anyway" prompt, no `xattr` dance.
+[macOS](#macos-apple-silicon). No "Open Anyway" prompt, no `xattr` dance.
 
 ## Linux (x86_64, glibc 2.35 or newer)
 
@@ -141,7 +144,7 @@ install -m755 gpuviewer gpuviewer-gui gpuviewer-tray ~/.local/bin/
 cp -r share/. ~/.local/share/      # optional: app-menu entries + icons
 ```
 
-## Windows (x86_64), from v1.5
+## Windows (x86_64)
 
 Use the [one-liner](#one-line-install), or unzip
 `gpuviewer-<ver>-x86_64-pc-windows-msvc.zip`. It holds `gpuviewer-gui.exe` (the window
@@ -153,7 +156,7 @@ shortcut in `%APPDATA%\Microsoft\Windows\Start Menu\Programs`.
 
 SmartScreen flags each unsigned exe on first launch: choose **More info → Run anyway**.
 
-## macOS (Apple Silicon), from v2
+## macOS (Apple Silicon)
 
 **Easiest:** `brew install singhpratech/tap/gpuviewer`, or the curl one-liner. Neither
 sets the quarantine attribute.

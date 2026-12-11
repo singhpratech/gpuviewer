@@ -52,9 +52,10 @@ irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | 
 Or download a `.deb`, `.rpm`, AppImage (Linux), `.zip` (Windows) or `.tar.gz` from
 [Releases](https://github.com/singhpratech/gpuviewer/releases) — each with SHA256 checksums
 and build-provenance attestations. The Homebrew tap's formula is moved to a new release by
-the tap's bump workflow (run on release day, with a daily schedule as a backstop): it takes
-the checksums from the release's SHA256SUMS and runs `brew audit`, `install` and `test` on
-Linux before committing, then tests on macOS. No root, no daemon, no kernel module. Details:
+the tap's bump workflow, run by hand on release day with a daily schedule as a backstop
+(publishing a release does not trigger it yet): it takes the checksums from the release's
+SHA256SUMS and runs `brew audit`, `install` and `test` on Linux before committing, then
+tests on macOS. No root, no daemon, no kernel module. Details:
 [install guide](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md).
 
 **NVIDIA: `nvidia-smi` is not required**, and neither is the CUDA toolkit. gpuviewer reads
