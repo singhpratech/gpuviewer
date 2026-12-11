@@ -9,8 +9,10 @@ row in [Disk](#disk) and the 16-GPU figure in [PCIe throughput](#pcie-throughput
 **The machine** (all real-hardware rows below): a laptop with an NVIDIA GeForce RTX 4090
 Laptop GPU (proprietary driver, NVML) and an Intel iGPU (i915), 20 logical CPUs, 31 GiB
 RAM, Linux 7.0, release builds of 0.3.0. The box was **not** idle: other build and test
-jobs ran alongside for most measurements (load average up to 6–14), so wall-clock
-percentiles carry that noise; CPU time is per-process and much less affected. No AMD GPU, no Windows or macOS hardware was
+jobs ran alongside for most measurements, at a load average anywhere between about 1 and
+65 depending on the run — each table states the load it was taken at, so read its
+wall-clock percentiles with that noise in mind; CPU time is per-process and much less
+affected. No AMD GPU, no Windows or macOS hardware was
 measured — those columns are absent rather than guessed.
 
 ## Per-tick cost on real GPUs

@@ -1046,3 +1046,72 @@ fn a_jwe_and_longer_dotted_tokens_are_redacted_whole() {
     // A dotted name too short to be a token stays readable, as before.
     assert_eq!(redact_vendor_tokens("eyJ.a.b"), None);
 }
+
+/// Fix round (fix1): eb4e3f1 let a value that STARTS an argv element own the whole
+/// element — right for `--password|a b c`, wrong for a shell's `-c` script, whose words
+/// the shell splits. `sh -c "HF_TOKEN=… python app.py --port 7860"` (a common container
+/// entrypoint) became `sh -c HF_TOKEN=*** *** *** *** ***`, hiding which program runs.
+/// In a script only the quote rule (and a backslash-escaped space) extends a value, as
+/// docs/guide.md says; outside one, an element that IS the value is still redacted whole.
+#[test]
+fn a_shell_script_element_keeps_its_program_readable() {
+    let hf = concat!("hf_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+    for (argv, want) in [
+        (
+            format!("/bin/sh|-c|HF_TOKEN={hf} python app.py --port 7860"),
+            "sh -c HF_TOKEN=*** python app.py --port 7860".to_string(),
+        ),
+        (
+            "sh|-c|WANDB_API_KEY=LEAK1 exec python train.py --epochs 3".into(),
+            "sh -c WANDB_API_KEY=*** exec python train.py --epochs 3".into(),
+        ),
+        (
+            "bash|-lc|--password=LEAK2 python run.py".into(),
+            "bash -lc --password=*** python run.py".into(),
+        ),
+        // Options before -c, behind a launcher, and `-o name` taking its own value.
+        (
+            "env|FOO=1|/usr/bin/bash|--login|-o|pipefail|-euc|API_KEY=LEAK3 ./serve".into(),
+            "env FOO=1 /usr/bin/bash --login -o pipefail -euc API_KEY=*** ./serve".into(),
+        ),
+        // The quote rule still runs to the closing quote inside a script…
+        (
+            "sh|-c|PASS='a LEAK4 b' python app.py".into(),
+            "sh -c PASS=*** *** *** python app.py".into(),
+        ),
+        // …and a shell-escaped space keeps the value going.
+        (
+            "sh|-c|PASS=a\\ LEAK5\\ b python app.py".into(),
+            "sh -c PASS=*** *** *** python app.py".into(),
+        ),
+        // A glued scheme still takes the next word.
+        (
+            "sh|-c|TOKEN=Bearer LEAK6 python app.py".into(),
+            "sh -c TOKEN=*** *** python app.py".into(),
+        ),
+        // Not a script: an element that IS the value is still redacted whole.
+        (
+            "env|API_KEY=a b LEAK7|app".into(),
+            "env API_KEY=*** *** *** app".into(),
+        ),
+        (
+            "sh|--password|a b LEAK8|x".into(),
+            "sh --password *** *** *** x".into(),
+        ),
+        // The element after the script is the shell's $0, not a script.
+        (
+            "sh|-c|true|API_KEY=a LEAK9".into(),
+            "sh -c true API_KEY=*** ***".into(),
+        ),
+    ] {
+        let raw = argv.replace('|', "\0");
+        let out = parse_cmdline(raw.as_bytes()).unwrap();
+        assert_eq!(out, want, "{argv:?}");
+        assert!(!out.contains("LEAK") && !out.contains(hf), "{argv:?} -> {out:?}");
+    }
+    // A process name has no element boundaries: unaffected by the script rule.
+    assert_eq!(
+        redact_process_name("sh -c API_KEY=x python app.py"),
+        "sh -c API_KEY=*** python app.py"
+    );
+}
