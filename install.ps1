@@ -1,4 +1,4 @@
-# gpuviewer one-line installer — Windows (x86_64).
+# gpuviewer one-line installer — Windows (x86_64 and ARM64).
 #
 #   irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex
 #
@@ -32,19 +32,24 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Repo   = 'singhpratech/gpuviewer'
-$Target = 'x86_64-pc-windows-msvc'
+$Target = $null  # set from the machine's architecture below
 
 # Windows PowerShell 5.1 defaults to TLS 1.0 on older boxes; GitHub requires 1.2+.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-# PROCESSOR_ARCHITECTURE reflects the *host process* arch: a 32-bit PowerShell on 64-bit
-# Windows reports 'x86'. PROCESSOR_ARCHITEW6432 is set only in that WOW64 case and carries
-# the true machine arch, so prefer it when present — otherwise an x64 box is wrongly rejected.
-$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-if ($arch -ne 'AMD64') {
-    # x64 emulation on ARM64 Windows may work, but GPU monitoring against an ARM64
-    # driver stack is unvalidated — be honest rather than silently install.
-    throw "no prebuilt Windows $arch binary (x86_64 only) - build from source: cargo install --locked --git https://github.com/$Repo gpuviewer-tui"
+# The MACHINE's architecture, not this PowerShell process's: an x64 PowerShell running
+# under emulation on an ARM64 PC reports PROCESSOR_ARCHITECTURE=AMD64, and a 32-bit one on
+# x64 reports 'x86' (with the true arch in PROCESSOR_ARCHITEW6432). OSArchitecture (.NET
+# 4.7.1+, present on supported Windows) answers for the OS; the variables are the fallback.
+$arch = $null
+try { $arch = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture } catch { }
+if (-not $arch) {
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+}
+switch -Regex ($arch) {
+    '^(X64|AMD64)$' { $Target = 'x86_64-pc-windows-msvc' }
+    '^(Arm64|ARM64)$' { $Target = 'aarch64-pc-windows-msvc' }
+    default { throw "no prebuilt Windows $arch binary (x86_64 and ARM64 only) - build from source: cargo install --locked --git https://github.com/$Repo gpuviewer-tui" }
 }
 
 # --- resolve version -----------------------------------------------------------------

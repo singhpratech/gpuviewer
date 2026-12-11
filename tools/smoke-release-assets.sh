@@ -87,13 +87,17 @@ esac
 
 # --- 3. Linux: the .deb's and the AppImage's binaries --------------------------------
 case "$TARGET" in
-  x86_64-*-linux-*)
-    deb="$DIST/gpuviewer_${V}-1_amd64.deb"
+  x86_64-*-linux-* | aarch64-*-linux-*)
+    case "$TARGET" in
+      x86_64-*) debarch=amd64 rpmarch=x86_64 ;;
+      *) debarch=arm64 rpmarch=aarch64 ;;
+    esac
+    deb="$DIST/gpuviewer_${V}-1_${debarch}.deb"
     if [ -f "$deb" ]; then
       dpkg-deb -x "$deb" "$work/deb"
       runs "$work/deb/usr/bin"
     fi
-    rpm="$DIST/gpuviewer-${V}-1.x86_64.rpm"
+    rpm="$DIST/gpuviewer-${V}-1.${rpmarch}.rpm"
     if [ -f "$rpm" ]; then
       case "$(python3 -I "$REPO_ROOT/tools/rpm-ls.py" --compressor "$rpm")" in
         zstd) unz() { zstd -dc; } ;;
@@ -108,7 +112,7 @@ case "$TARGET" in
     elif [ "${CI:-}" = true ]; then
       fail "missing $rpm"
     fi
-    for img in "$DIST"/gpuviewer-"$V"-x86_64.AppImage; do
+    for img in "$DIST"/gpuviewer-"$V"-"$rpmarch".AppImage; do
       [ -f "$img" ] || continue
       chmod +x "$img"
       out=$(cd "$work" && APPIMAGE_EXTRACT_AND_RUN=1 "$img" --version) || fail "AppImage --version exited $?"

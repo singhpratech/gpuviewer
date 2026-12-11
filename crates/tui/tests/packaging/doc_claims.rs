@@ -103,7 +103,7 @@ fn user_docs_name_platforms_not_roadmap_milestones() {
     let flat = install.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         flat.contains(
-            "Prebuilt binaries cover Linux x86_64, Windows x86_64 and macOS on Apple Silicon"
+            "Prebuilt binaries cover Linux x86_64 and ARM64, Windows x86_64 and ARM64, and macOS on Apple Silicon"
         ),
         "the install guide states the shipped platforms plainly"
     );
@@ -127,7 +127,7 @@ fn user_docs_name_platforms_not_roadmap_milestones() {
             anchors.push(slug(line.trim_start_matches('#')));
         }
     }
-    for heading in ["windows-x86_64", "macos-apple-silicon"] {
+    for heading in ["windows-x86_64-and-arm64", "macos-apple-silicon"] {
         assert!(anchors.iter().any(|a| a == heading), "{anchors:?}");
     }
     let mut links = 0;

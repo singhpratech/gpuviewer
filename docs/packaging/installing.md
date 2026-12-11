@@ -16,9 +16,9 @@ Prebuilt binaries are published on [GitHub Releases](https://github.com/singhpra
 They are **not code-signed**: signing costs (Apple Developer ID, Windows certificates)
 are not justified yet. Integrity is covered instead by per-target `SHA256SUMS-<target>`
 files plus GitHub build-provenance attestations on every artifact
-([verify](#verify-what-you-downloaded)). Prebuilt binaries cover Linux x86_64, Windows
-x86_64 and macOS on Apple Silicon; Intel Macs (Homebrew does it for you) and other
-architectures [build from source](#build-from-source-always-works). How far each platform
+([verify](#verify-what-you-downloaded)). Prebuilt binaries cover Linux x86_64 and ARM64,
+Windows x86_64 and ARM64, and macOS on Apple Silicon; Intel Macs (Homebrew does it for
+you) and other architectures [build from source](#build-from-source-always-works). How far each platform
 has been checked on real hardware is in the README's
 [platform table](../../README.md#platform-support).
 
@@ -26,8 +26,8 @@ has been checked on real hardware is in the README's
 |---|---|---|
 | [Homebrew](#homebrew-macos-and-linux) | macOS (Apple Silicon, Intel from source), Linux x86_64 | `brew install singhpratech/tap/gpuviewer` |
 | [One-line script](#one-line-install) | Linux x86_64, macOS Apple Silicon, Windows x86_64 | `curl … install.sh \| sh` / `irm … install.ps1 \| iex` |
-| [.deb / .rpm](#linux-x86_64-glibc-235-or-newer) | Debian/Ubuntu, Fedora/RHEL family | `sudo apt install ./gpuviewer_<ver>-1_amd64.deb` |
-| [AppImage](#appimage) | any x86_64 Linux with glibc ≥ 2.35 | `./gpuviewer-<ver>-x86_64.AppImage` |
+| [.deb / .rpm](#linux-x86_64-and-arm64-glibc-235-or-newer) | Debian/Ubuntu, Fedora/RHEL family | `sudo apt install ./gpuviewer_<ver>-1_amd64.deb` (`_arm64` on ARM) |
+| [AppImage](#appimage) | any x86_64 or ARM64 Linux with glibc ≥ 2.35 | `./gpuviewer-<ver>-x86_64.AppImage` (`-aarch64` on ARM) |
 | [tar.gz / zip](#archives) | all three | extract and run |
 | [AUR, winget](#aur-and-winget) | Arch, Windows | drafts, not submitted yet |
 | [crates.io](#build-from-source-always-works) | anywhere Rust 1.95+ runs | `cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray` |
@@ -53,12 +53,12 @@ tap's `test.yml`) run right after that commit.
 ## One-line install
 
 ```sh
-# Linux (x86_64) / macOS (Apple Silicon)
+# Linux (x86_64, ARM64) / macOS (Apple Silicon)
 curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh
 ```
 
 ```powershell
-# Windows (x86_64)
+# Windows (x86_64, ARM64)
 irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex
 ```
 
@@ -84,14 +84,14 @@ macOS bonus: `curl` does **not** set the `com.apple.quarantine` attribute, so th
 script path sidesteps the Gatekeeper friction described under
 [macOS](#macos-apple-silicon). No "Open Anyway" prompt, no `xattr` dance.
 
-## Linux (x86_64, glibc 2.35 or newer)
+## Linux (x86_64 and ARM64, glibc 2.35 or newer)
 
 Built on Ubuntu 22.04, so the binaries need glibc ≥ 2.35 (Ubuntu 22.04+, Debian 12+,
 Fedora 36+). RHEL 9 ships glibc 2.34, so [build from source](#build-from-source-always-works)
 there.
 
-- **deb**: `sudo apt install ./gpuviewer_<ver>-1_amd64.deb`
-- **rpm**: `sudo dnf install ./gpuviewer-<ver>-1.x86_64.rpm`
+- **deb**: `sudo apt install ./gpuviewer_<ver>-1_amd64.deb` (ARM64: `_arm64.deb`)
+- **rpm**: `sudo dnf install ./gpuviewer-<ver>-1.x86_64.rpm` (ARM64: `.aarch64.rpm`)
 
 Both packages install all three binaries to `/usr/bin`, three app-menu entries
 (**gpuviewer**, the window app; **gpuviewer (terminal)**; **gpuviewer tray**) and the
@@ -132,7 +132,7 @@ option after moving it).
 
 ### Archives
 
-`gpuviewer-<ver>-x86_64-unknown-linux-gnu.tar.gz` holds the three binaries, the README
+`gpuviewer-<ver>-x86_64-unknown-linux-gnu.tar.gz` (ARM64: `aarch64-unknown-linux-gnu`) holds the three binaries, the README
 and licenses, plus a `share/` tree (`applications/*.desktop`,
 `icons/hicolor/…/gpuviewer.png|svg`) laid out to copy straight into `~/.local/share` or
 `/usr/share`:
@@ -144,7 +144,7 @@ install -m755 gpuviewer gpuviewer-gui gpuviewer-tray ~/.local/bin/
 cp -r share/. ~/.local/share/      # optional: app-menu entries + icons
 ```
 
-## Windows (x86_64)
+## Windows (x86_64 and ARM64)
 
 Use the [one-liner](#one-line-install), or unzip
 `gpuviewer-<ver>-x86_64-pc-windows-msvc.zip`. It holds `gpuviewer-gui.exe` (the window

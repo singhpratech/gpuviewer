@@ -902,7 +902,8 @@ here because libsqlite3-sys's bundled C build needs a target C toolchain):
 Release = push tag `v<ver>` (must equal the workspace version — the draft job fails fast on
 mismatch) → `.github/workflows/release.yml` builds a **draft** release (tar.gz/deb/rpm/AppImage/
 zip + per-target `SHA256SUMS` + build-provenance attestations); `verify-assets` downloads the
-draft and runs `tools/verify-release-assets.sh`: the 9 asset names (a stable contract —
+draft and runs `tools/verify-release-assets.sh`: the 16 asset names (a stable contract — Linux and Windows each for x86_64 AND ARM64,
+built natively on `ubuntu-22.04-arm`/`windows-11-arm`, macOS for Apple Silicon;
 install scripts, the Homebrew tap's formula and the `packaging/` AUR/winget drafts
 resolve them) AND their contents. **Every asset carries all three binaries**
 (`gpuviewer`, `gpuviewer-tray`, `gpuviewer-gui`), built with explicit

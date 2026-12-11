@@ -46,7 +46,8 @@ case "$os" in
   Linux)
     case "$arch" in
       x86_64) target="x86_64-unknown-linux-gnu" ;;
-      *) fail "no prebuilt Linux $arch binary yet (only x86_64) — build from source:
+      aarch64) target="aarch64-unknown-linux-gnu" ;;
+      *) fail "no prebuilt Linux $arch binary (x86_64 and aarch64 only) — build from source:
   cargo install --locked --git https://github.com/$REPO gpuviewer-tui" ;;
     esac
     ;;

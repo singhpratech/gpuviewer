@@ -21,7 +21,7 @@
 #
 # Usage:  tools/make-appimage.sh [path-to-gpuviewer-binary]
 #   VERSION=<x.y.z>   override version (default: gpuviewer-tui manifest version)
-#   ARCH=<x86_64>     target arch token used in the output name and embedded runtime
+#   ARCH=<x86_64|aarch64>  target arch token used in the output name and embedded runtime
 #   OUT=<dir>         output directory (default: <repo>/dist)
 #   APPIMAGETOOL=<f>  use this appimagetool AppImage instead of downloading (CI passes a
 #                     pre-fetched, SHA-verified copy; the download path below SHA-verifies too)
@@ -32,11 +32,17 @@ set -eu
 # Pinned appimagetool — a VERSIONED tag, never the rolling "continuous" build, so this
 # SHA stays valid across releases (SHA-pin culture, same as the action pins in CI).
 APPIMAGETOOL_VERSION=1.9.1
-APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+APPIMAGETOOL_SHA256_X86_64=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+APPIMAGETOOL_SHA256_AARCH64=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BIN="${1:-$REPO_ROOT/target/release/gpuviewer}"
-ARCH="${ARCH:-x86_64}"
+ARCH="${ARCH:-$(uname -m)}"
+case "$ARCH" in
+  x86_64) APPIMAGETOOL_SHA256=$APPIMAGETOOL_SHA256_X86_64 ;;
+  aarch64 | arm64) ARCH=aarch64; APPIMAGETOOL_SHA256=$APPIMAGETOOL_SHA256_AARCH64 ;;
+  *) echo "error: no pinned appimagetool for ARCH=$ARCH (x86_64 or aarch64)" >&2; exit 1 ;;
+esac
 OUT="${OUT:-$REPO_ROOT/dist}"
 VERSION="${VERSION:-$(cargo pkgid -p gpuviewer-tui --manifest-path "$REPO_ROOT/Cargo.toml" | sed 's/.*[@#]//')}"
 
@@ -157,7 +163,7 @@ else
   echo "downloading appimagetool ${APPIMAGETOOL_VERSION} ($ARCH)..."
   curl -fsSL "$url" -o "$tool"
   got=$(sha256sum "$tool" | awk '{print $1}')
-  if [ "$ARCH" = x86_64 ] && [ "$got" != "$APPIMAGETOOL_SHA256" ]; then
+  if [ "$got" != "$APPIMAGETOOL_SHA256" ]; then
     echo "error: appimagetool SHA256 mismatch" >&2
     echo "  expected $APPIMAGETOOL_SHA256" >&2
     echo "  got      $got" >&2

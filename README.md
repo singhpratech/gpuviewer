@@ -108,7 +108,9 @@ nvidia-smi, nvtop, nvitop, btop and Task Manager are good at showing you *right 
 | Linux | NVIDIA | **Verified** on an RTX 4090 Laptop |
 | Linux | Intel (i915, xe) | **Verified** on an i915 iGPU; xe and Arc tested against fixtures |
 | Linux | AMD | **Fixture-tested**; not yet run on a real AMD card |
+| Linux on ARM64 | NVIDIA, AMD, Intel | **Builds and passes CI** natively on an ARM64 runner, the desktop app included; not yet run on real ARM hardware |
 | Windows | NVIDIA, AMD, Intel | **Builds and runs in CI**, including the desktop app opening a window; not yet run on a real Windows GPU |
+| Windows on ARM64 | any GPU Windows reports | **Builds and passes CI** natively on an ARM64 runner, the desktop app included; not yet run on a real ARM laptop |
 | macOS | Apple Silicon (device level) | **Live, unverified**; readings are labeled unverified in the app until tested on a real Mac |
 
 Missing drivers degrade instead of failing, so the quickest way to find out what you get is to run it. Have hardware we haven't verified? Run `gpuviewer doctor` and [send a hardware report](https://github.com/singhpratech/gpuviewer/issues/new?template=hardware-report.yml): it lists what this build sees on your machine, with your home directory shown as `~`.

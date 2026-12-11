@@ -227,18 +227,55 @@ fn release_workflow_builds_and_ships_all_three_everywhere() {
     assert!(wf.contains("tools/make-appimage.sh target/release/gpuviewer"));
 }
 
+/// The release asset NAMES are a stable contract (install scripts, the Homebrew tap's
+/// formula and the packaging drafts resolve them): Linux and Windows for x86_64 and ARM64,
+/// macOS for Apple Silicon — 16 files. On unix the verifier itself is asked which names it
+/// expects, so this pins what it really checks, not how the script is written.
 #[test]
-fn verify_script_still_expects_the_nine_stable_asset_names() {
+fn verify_script_expects_the_sixteen_stable_asset_names() {
     let v = read("tools/verify-release-assets.sh");
-    let block = &v[v.find("# --- 1. presence").unwrap()..v.find("# --- 2. checksums").unwrap()];
-    let names = block
-        .lines()
-        .filter(|l| l.trim_start().starts_with("\""))
-        .count();
-    assert_eq!(
-        names, 9,
-        "the release asset NAMES are a stable contract: {block}"
-    );
+    assert!(v.contains("LINUX_TARGETS=\"x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu\""));
+    assert!(v.contains("WIN_TARGETS=\"x86_64-pc-windows-msvc aarch64-pc-windows-msvc\""));
+    assert!(v.contains("MAC=aarch64-apple-darwin"));
+    #[cfg(unix)]
+    {
+        let _serial = exec_serial();
+        let dir = std::env::temp_dir().join(format!("gpv-verify-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(repo().join("tools/verify-release-assets.sh"))
+            .args(["--only-present"])
+            .arg(&dir)
+            .arg("0.3.0")
+            .output()
+            .expect("run the verifier");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{out:?}");
+        let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("skip: "))
+            .map(|l| l.split(' ').next().unwrap().to_string())
+            .collect();
+        let want = [
+            "gpuviewer-0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+            "gpuviewer_0.3.0-1_amd64.deb",
+            "gpuviewer-0.3.0-1.x86_64.rpm",
+            "gpuviewer-0.3.0-x86_64.AppImage",
+            "SHA256SUMS-x86_64-unknown-linux-gnu",
+            "gpuviewer-0.3.0-aarch64-unknown-linux-gnu.tar.gz",
+            "gpuviewer_0.3.0-1_arm64.deb",
+            "gpuviewer-0.3.0-1.aarch64.rpm",
+            "gpuviewer-0.3.0-aarch64.AppImage",
+            "SHA256SUMS-aarch64-unknown-linux-gnu",
+            "gpuviewer-0.3.0-x86_64-pc-windows-msvc.zip",
+            "SHA256SUMS-x86_64-pc-windows-msvc",
+            "gpuviewer-0.3.0-aarch64-pc-windows-msvc.zip",
+            "SHA256SUMS-aarch64-pc-windows-msvc",
+            "gpuviewer-0.3.0-aarch64-apple-darwin.tar.gz",
+            "SHA256SUMS-aarch64-apple-darwin",
+        ];
+        assert_eq!(names, want, "the release asset NAMES are a stable contract");
+    }
 }
 
 #[test]
@@ -1125,7 +1162,13 @@ fn shipped_desktop_binaries_are_launched_in_release_builds() {
         );
     }
     assert!(rel.contains("tools/smoke-launch.sh \"$x/gpuviewer-$v-$TARGET\""));
-    assert!(rel.contains("tools/smoke-launch-appimage.sh \"dist/gpuviewer-$v-x86_64.AppImage\""));
+    assert!(rel.contains(
+        "tools/smoke-launch-appimage.sh \"dist/gpuviewer-$v-${{ matrix.arch }}.AppImage\""
+    ));
+    // Both Linux arches and both Windows arches are built natively on their own runners.
+    for runner in ["runner: ubuntu-22.04-arm", "runner: windows-11-arm"] {
+        assert!(rel.contains(runner), "release.yml builds on {runner}");
+    }
     assert_eq!(rel.matches("tools/smoke-launch-native.sh ").count(), 2);
 
     let appimage = read("tools/smoke-launch-appimage.sh");
