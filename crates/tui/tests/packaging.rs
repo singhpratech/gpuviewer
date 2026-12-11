@@ -2271,16 +2271,15 @@ fn site_and_draft_narrations_are_gpuviewers_own_words() {
     }
 
     // --- the site's hero ----------------------------------------------------------
+    // The recorder strip is written by tools/site-hero.py from a real `gpuviewer demo`
+    // recording: simulated hardware, the app's real narration engine. It must say so,
+    // and every event on it must be gpuviewer's own wording with numbers that agree.
     let site = read("docs/index.html").replace("\r\n", "\n");
-    let head = between(&site, "<div class=\"rec-head\">", "</div>");
     assert!(
-        head.contains("Illustration — a simulated night, not a recording"),
-        "the hero tape must say it is an illustration: {head}"
+        site.contains("Simulated GPU from <code>gpuviewer demo</code>"),
+        "the hero strip must say its GPU is simulated"
     );
-    assert!(
-        !head.contains("Recording<") && !head.contains("recorded<"),
-        "{head}"
-    );
+    assert!(read("tools/site-hero.py").contains("history-demo.db"));
     for lie in [
         "actually happened",
         "because it is a recording",
@@ -2288,17 +2287,23 @@ fn site_and_draft_narrations_are_gpuviewers_own_words() {
     ] {
         assert!(!site.contains(lie), "site still says {lie:?}");
     }
-    let script = between(&site, "var EVENTS = [", "\n  ];");
-    let mut events: Vec<(u32, String, String, String)> = Vec::new();
-    for entry in script.split("{ t:").skip(1) {
-        let t: u32 = entry[..entry.find(',').unwrap()].trim().parse().unwrap();
-        let kind = between(entry, "kind: '", "'").to_string();
-        let title = between(entry, "title: '", "'").to_string();
-        let ev = between(entry, "ev: '", "'").to_string();
-        events.push((t, kind, title, ev));
-    }
+    let blob = between(&site, "window.HERO=", ";\n/* hero-data:end */");
+    let hero: serde_json::Value = serde_json::from_str(blob).expect("hero data is JSON");
+    let events: Vec<(u64, String, String, String, String)> = hero["e"]
+        .as_array()
+        .expect("hero events")
+        .iter()
+        .map(|e| {
+            let s = |i: usize| e[i].as_str().unwrap().to_string();
+            (e[0].as_u64().unwrap(), s(1), s(2), s(3), s(4))
+        })
+        .collect();
     assert!(events.len() >= 6, "{events:?}");
-    for (_, kind, title, ev) in &events {
+    assert!(
+        !hero["s"].as_array().unwrap().is_empty(),
+        "the strip has samples"
+    );
+    for (_, kind, conf, title, ev) in &events {
         let shape = SHAPES
             .iter()
             .find(|s| s.kind == kind.as_str())
@@ -2311,29 +2316,50 @@ fn site_and_draft_narrations_are_gpuviewers_own_words() {
             matches_any(shape.evidence, ev),
             "site {kind} evidence is not gpuviewer's wording: {ev:?}"
         );
+        let inferred = matches!(kind.as_str(), "idle_gap" | "vram_pressure");
+        assert_eq!(
+            conf,
+            if inferred { "likely" } else { "fact" },
+            "{kind} tier"
+        );
         if kind == "vram_pressure" {
             vram_numbers_agree(title, ev).unwrap_or_else(|e| panic!("site: {e}"));
         }
         if kind == "idle_gap" {
             // The gap's own span (ms) is the duration both sentences state.
             let dur = between(title, "sat idle ", " while");
-            assert_eq!(between(ev, " over ", " ("), dur);
+            assert_eq!(between(ev, " over ", " ("), dur, "{ev}");
             let (a, b) = between(ev, " (", " ms)").split_once("..").unwrap();
             let span_s = (b.parse::<u64>().unwrap() - a.parse::<u64>().unwrap()) / 1000;
-            assert_eq!(format!("{}m {}s", span_s / 60, span_s % 60), dur);
+            assert_eq!(format!("{span_s}s"), dur, "{ev}");
         }
     }
-    // A throttle episode's stated length is the distance between its two ticks.
-    let at = |k: &str| events.iter().find(|e| e.1 == k).unwrap();
-    let (start, end) = (at("throttle_start"), at("throttle_end"));
-    let held = &end.2[end.2.find(" after ").unwrap() + " after ".len()..];
-    assert_eq!(held, format!("{}m 0s", end.0 - start.0));
-    // The card's static (no-JS) read-back is the event the playhead opens on.
-    let opens: u32 = between(&site, "var at = ", ";").trim().parse().unwrap();
-    let first = events.iter().rev().find(|e| e.0 <= opens).unwrap();
-    assert!(site.contains(&format!("id=\"r-kind\">{}<", first.1)));
-    assert!(site.contains(&format!("id=\"r-title\">{}<", first.2)));
-    assert!(site.contains(&format!("id=\"r-ev\">{}<", first.3)));
+    // A throttle episode's stated length is the distance between its own two events.
+    let mut open: Option<u64> = None;
+    let mut episodes = 0;
+    for (t, kind, _, title, _) in &events {
+        match kind.as_str() {
+            "throttle_start" => open = Some(*t),
+            "throttle_end" => {
+                if let Some(s) = open.take() {
+                    let held = &title[title.find(" after ").unwrap() + " after ".len()..];
+                    assert_eq!(held, format!("{}s", t - s), "{title}");
+                    episodes += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(episodes >= 2, "only {episodes} throttle episodes checked");
+    // The static (no-JS) read-back shows what was narrated just before the playhead.
+    let opens = hero["opens"].as_u64().unwrap();
+    let newest = events.iter().rev().find(|e| e.0 <= opens).unwrap();
+    let story = between(&site, "id=\"r-story\">", "</div>\n");
+    assert!(
+        story.contains(&newest.3.replace('&', "&amp;")),
+        "the read-back opens on {:?}: {story}",
+        newest.3
+    );
 
     // --- every quoted narration in the docs and the launch drafts -----------------
     let mut pages: Vec<String> = [

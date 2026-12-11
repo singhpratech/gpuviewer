@@ -30,7 +30,7 @@ crates.io page except gui/tray, which carry their own `crates/{gui,tray}/README.
 the long-form material lives in `docs/guide.md` (views, subcommands, full key map, config,
 retention), `docs/architecture.md` (workspace, testing, roadmap, the journey) and
 `docs/honesty.md` (the full honesty contract), `docs/performance.md` (measured cost only,
-each number with its command — re-measure, never estimate). `docs/index.html` is the Pages site. The
+each number with its command — re-measure, never estimate). `docs/index.html` is the Pages site (one self-contained file, "chart-recorder paper" design; self-hosted Fira fonts in `docs/assets/fonts/`, no third-party requests); its hero strip is REAL `gpuviewer demo` data written by `tools/site-hero.py <history-demo.db>` — never edit the `hero-data` block by hand, and `site_and_draft_narrations_are_gpuviewers_own_words` checks every event on it. The
 honesty contract applies to marketing too: no invented numbers, no "fastest", and the
 README's platform table states hardware-verification status per platform (verified:
 RTX 4090 Laptop + an i915 Intel iGPU; AMD/xe/Arc fixture-only; Windows compile+CI;
