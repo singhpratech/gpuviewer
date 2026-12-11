@@ -522,8 +522,8 @@ GUI (`crates/gui/src/app.rs` `on_key` + `SHORTCUTS`, the `?` list — pinned by
 ←→ step 10 s in Replay), Tab focus processes ↔ events, ↑↓ in the focused pane, `j``k`
 processes and `w``s` events in any focus, Enter opens, `K` end process, `+`/`-`/Ctrl+0
 chart zoom (on Live while following now `+`/`-` stay anchored at now, like the TUI; the range presets are buttons, no key), `t`/`r`/`o`, Ctrl+1-4 screens, Ctrl+,
-settings (Cmd on macOS), Esc, `?`; Shift+←→ pans the chart (and the timeline) a quarter
-window; a process pane narrower than `view::procs::TABLE_MIN_W` scrolls the table
+settings (Cmd on macOS), Esc, `?`; Shift+←→ pans the chart a quarter window (the
+timeline half a rung); a process pane narrower than `view::procs::TABLE_MIN_W` scrolls the table
 sideways (Shift+wheel; the plain wheel still scrolls the page); TUI-parity keys `/ S R x u Space a d f e i p q` (`i` GPU facts dialog, `e` the
 event in full, `p` freezes the live chart — the caption says "held at"); the `?` list
 names the TUI-only keys (`T`, `m`, `!`, `c`/`v`, `F2`/`C`, `z`, Ctrl-C) with a reason
