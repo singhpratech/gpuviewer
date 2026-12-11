@@ -30,23 +30,30 @@ Some choices that might interest people here:
 - Processes that exited stay visible, and each one has a lifetime record: peak VRAM, how
   long it was seen, and device energy while it ran (labeled as whole-GPU energy — no
   driver can measure one process's energy).
-- No vendor SDK is linked: NVML is loaded at runtime, AMD and Intel are read from sysfs and
-  fdinfo. Rust, one unprivileged binary per program, no daemon.
+- No vendor SDK is linked: NVML is loaded at runtime (nvidia-smi and CUDA are not needed),
+  AMD and Intel are read from sysfs and fdinfo, and on Windows every vendor is also read
+  through the OS's own GPU counters. Rust, one unprivileged binary per program, no daemon,
+  and it never opens a network connection (on Linux, CI traces every program to check).
+- Native builds for Linux and Windows on x86_64 and ARM64, and for Apple Silicon Macs.
 - There is a terminal UI, an iced desktop app, and a tray that keeps recording after you
   close the windows. `--json` gives an NDJSON stream of frames and events.
 
 Honest status: I've run it on an RTX 4090 laptop and an Intel iGPU on Linux. AMD is tested
-against synthetic sysfs fixtures only; Windows builds and passes CI but hasn't run on real
-hardware; the Apple Silicon backend is unverified until I test it on a Mac. If you have
-one of those, `gpuviewer doctor` output in an issue would help a lot.
+against synthetic sysfs fixtures only. Windows and the ARM64 builds pass the full test
+suite in CI, including the desktop app opening a window, but haven't run on real GPU
+hardware yet; the Apple Silicon backend is unverified until I test it on a Mac. If you
+have one of those, `gpuviewer doctor` output in a hardware-report issue would help a lot.
 
 Try it without a GPU: `gpuviewer demo` seeds 8 hours of simulated history and opens at a
 throttle event.
 
-Screenshot: https://raw.githubusercontent.com/singhpratech/gpuviewer/main/docs/assets/gui-dashboard.png
+Website (with a draggable strip of the demo's real narration):
+https://singhpratech.github.io/gpuviewer/
 
-Install: `brew install singhpratech/tap/gpuviewer`, `cargo install gpuviewer-tui
-gpuviewer-gui gpuviewer-tray`, or packages from the releases page.
+Install: `curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh`
+(Linux, macOS), `irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex`
+(Windows), `brew install singhpratech/tap/gpuviewer`, or `cargo install gpuviewer-tui
+gpuviewer-gui gpuviewer-tray`; .deb, .rpm, AppImage and .zip on the releases page.
 
 I'd especially like to hear where a narration is wrong or misleading — that's the thing I
 care most about getting right.
