@@ -4,7 +4,7 @@ All notable changes to gpuviewer. Versions follow [Semantic Versioning](https://
 the NDJSON stream is versioned separately (`docs/spec/ndjson-v1.md` — additive fields only
 within v1).
 
-## 0.3.0 — unreleased
+## 0.3.0 — 2026-12-11
 
 The release that makes gpuviewer a GPU **task manager that remembers what happened and
 tells you why**: three programs (CLI/TUI, desktop window, tray recorder) over one recording.
