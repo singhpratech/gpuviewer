@@ -90,6 +90,7 @@
   .hero h1 .time { font-family: var(--mono); font-weight: 500; letter-spacing: -0.09em; }
   .hero .lede { max-width: 46ch; margin: 0; font-size: 1.22rem; color: var(--ink-soft); }
   .hero .lede strong { color: var(--ink); font-weight: 600; }
+  .hero .runs { margin: 14px 0 0; font-weight: 600; max-width: 46ch; }
   .cta { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 30px; align-items: stretch; }
   .cmd {
     display: grid; grid-template-columns: 1fr auto; max-width: 100%; align-items: center; gap: 14px;
@@ -280,6 +281,7 @@
       <p class="lede"><strong>The GPU task manager that remembers what happened and tells you why.</strong>
         gpuviewer records your GPUs and every process on them while it runs, and says in plain
         English what went wrong: throttling, VRAM running out, a GPU sitting idle while your job held it.</p>
+      <p class="runs">Runs natively on Windows, Linux and macOS, on both x86_64 and ARM64, with NVIDIA, AMD, Intel and Apple GPUs.</p>
       <div class="cta">
         <div class="cmd" role="group" aria-label="Install command">
           <span><span class="prompt">$ </span><span id="install-cmd"><span class="nw">cargo install</span> <span class="nw">gpuviewer-tui</span> <span class="nw">gpuviewer-gui</span> <span class="nw">gpuviewer-tray</span></span></span>
@@ -455,6 +457,10 @@
         <div>
           <h3>GPUs and drivers</h3>
           <dl>
+            <dt>Does it work on Windows?</dt>
+            <dd>Yes, natively, on x86_64 and ARM64. One PowerShell line installs it with a Start-menu shortcut; the tray lives in the notification area and can start at login. NVIDIA GPUs are read through NVML, and AMD, Intel and NVIDIA alike through Windows' own GPU counters, per-process VRAM included. No admin rights needed.</dd>
+            <dt>Does it run on ARM?</dt>
+            <dd>Yes, natively. Windows on ARM laptops, ARM64 Linux machines (NVIDIA Grace and DGX Spark-class systems, ARM boards) and Apple Silicon Macs each get their own build, and the full test suite and the desktop app run on ARM64 machines in CI. The install scripts pick the right build for you.</dd>
             <dt>Do I need nvidia-smi or CUDA?</dt>
             <dd>No. NVIDIA support loads NVML, the library inside every NVIDIA driver. AMD and Intel are read straight from the kernel, with nothing extra to install.</dd>
             <dt>Does watching the GPU cost anything?</dt>
@@ -501,9 +507,9 @@
             <tr><td>Linux</td><td>NVIDIA</td><td><span class="status verified">Verified</span> on an RTX 4090 Laptop</td></tr>
             <tr><td>Linux</td><td>Intel (i915, xe)</td><td><span class="status verified">Verified</span> on an i915 iGPU; xe and Arc tested against captured fixtures</td></tr>
             <tr><td>Linux</td><td>AMD</td><td><span class="status partial">Fixture-tested</span> not yet run on a real AMD card</td></tr>
-            <tr><td>Linux on ARM64</td><td>NVIDIA, AMD, Intel</td><td><span class="status partial">Builds and passes CI</span> natively on an ARM64 runner, the desktop app included; not yet run on real ARM hardware</td></tr>
-            <tr><td>Windows</td><td>NVIDIA, AMD, Intel</td><td><span class="status partial">Builds and runs in CI</span> the app opens a window on a Windows runner; not yet run on a real Windows GPU</td></tr>
-            <tr><td>Windows on ARM64</td><td>any GPU Windows reports</td><td><span class="status partial">Builds and passes CI</span> natively on an ARM64 runner, the desktop app included; not yet run on a real ARM laptop</td></tr>
+            <tr><td>Linux on ARM64</td><td>NVIDIA, AMD, Intel</td><td><span class="status partial">Native build, tested in CI</span> the full test suite and the desktop app run on ARM64 machines; awaiting the first report from real ARM hardware</td></tr>
+            <tr><td>Windows</td><td>NVIDIA, AMD, Intel</td><td><span class="status partial">Native build, tested in CI</span> the full test suite, the desktop app and the tray run on Windows machines; awaiting the first report from a real Windows GPU</td></tr>
+            <tr><td>Windows on ARM64</td><td>any GPU Windows reports</td><td><span class="status partial">Native build, tested in CI</span> the full test suite and the desktop app run on ARM64 machines; awaiting the first report from a real ARM laptop</td></tr>
             <tr><td>macOS</td><td>Apple Silicon, device level</td><td><span class="status partial">Live, unverified</span> readings are labeled unverified until tested on a real Mac</td></tr>
           </tbody>
         </table>
@@ -517,19 +523,20 @@
       before anything is installed. Every channel installs all three programs: <code>gpuviewer</code> (terminal and CLI), <code>gpuviewer-gui</code> (desktop app) and <code>gpuviewer-tray</code> (background recorder). No root, no daemon, no kernel module. NVIDIA needs only its driver: not nvidia-smi, not CUDA.</p>
       <div class="install">
         <div>
-          <h3>Linux</h3>
+          <h3>Linux, x86_64 and ARM64</h3>
 <pre><span class="cm"># .deb, .rpm and AppImage on the Releases page, or:</span>
 curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh</pre>
+          <p>The script picks the build for your machine.</p>
         </div>
         <div>
-          <h3>macOS and Linux with Homebrew</h3>
+          <h3>Homebrew (Apple Silicon Macs, x86_64 Linux)</h3>
 <pre>brew install singhpratech/tap/gpuviewer</pre>
           <p>The tap is updated by hand on release day.</p>
         </div>
         <div>
-          <h3>Windows</h3>
+          <h3>Windows, x86_64 and ARM64</h3>
 <pre>irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex</pre>
-          <p>Or download the .zip from Releases.</p>
+          <p>The script picks the build for your PC, including Windows on ARM laptops. Or download the .zip from Releases.</p>
         </div>
         <div>
           <h3>From source (Rust 1.95+)</h3>

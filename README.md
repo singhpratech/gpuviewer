@@ -12,6 +12,7 @@
   <a href="https://github.com/singhpratech/gpuviewer/releases"><img alt="release" src="https://img.shields.io/github/v/release/singhpratech/gpuviewer?label=release" /></a>
   <a href="#license"><img alt="license: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" /></a>
   <a href="#platform-support"><img alt="platforms: Linux, Windows, macOS" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-informational" /></a>
+  <a href="#platform-support"><img alt="architectures: x86_64 and ARM64" src="https://img.shields.io/badge/arch-x86__64%20%7C%20ARM64-informational" /></a>
 </p>
 
 <p align="center">
@@ -46,16 +47,16 @@ $ gpuviewer report
 - 👻 **It keeps the processes that left.** Exited processes stay listed with how long they ran and their peak VRAM. Any row opens a lifetime record and rewinds to the moment it appeared.
 - 🟰 **A blank is a blank, never a zero.** A reading the driver won't give is "—" with the reason it observed. Time nobody recorded is a gap, never a flat line. Facts and inferences are labeled differently, and every inference shows its evidence.
 - 🖥️ **A desktop app, a terminal UI and a tray recorder, all reading one history.** Close every window and the tray keeps recording; open the terminal UI over SSH tomorrow and scroll back.
-- 🌐 **NVIDIA, AMD, Intel and Apple in one tool**, on Linux, Windows and macOS. [What has been verified where](#platform-support) is stated honestly.
+- 🌐 **NVIDIA, AMD, Intel and Apple in one tool**, on Windows, Linux and macOS, with native x86_64 and ARM64 builds: Windows on ARM laptops, ARM64 Linux and Apple Silicon included. [What has been verified where](#platform-support) is stated honestly.
 
 ## Install
 
 Every channel installs all three programs: `gpuviewer` (terminal UI and CLI), `gpuviewer-gui` (desktop app) and `gpuviewer-tray` (background recorder).
 
 ```sh
-brew install singhpratech/tap/gpuviewer                                                   # macOS, Linux
-curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh   # Linux, macOS
-irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex        # Windows (PowerShell)
+brew install singhpratech/tap/gpuviewer                                                   # Apple Silicon macOS, x86_64 Linux
+curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh   # Linux, macOS (x86_64, ARM64)
+irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex        # Windows (x86_64, ARM64)
 cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray                                   # from source, Rust 1.95+
 ```
 
@@ -108,9 +109,9 @@ nvidia-smi, nvtop, nvitop, btop and Task Manager are good at showing you *right 
 | Linux | NVIDIA | **Verified** on an RTX 4090 Laptop |
 | Linux | Intel (i915, xe) | **Verified** on an i915 iGPU; xe and Arc tested against fixtures |
 | Linux | AMD | **Fixture-tested**; not yet run on a real AMD card |
-| Linux on ARM64 | NVIDIA, AMD, Intel | **Builds and passes CI** natively on an ARM64 runner, the desktop app included; not yet run on real ARM hardware |
-| Windows | NVIDIA, AMD, Intel | **Builds and runs in CI**, including the desktop app opening a window; not yet run on a real Windows GPU |
-| Windows on ARM64 | any GPU Windows reports | **Builds and passes CI** natively on an ARM64 runner, the desktop app included; not yet run on a real ARM laptop |
+| Linux on ARM64 | NVIDIA, AMD, Intel | **Native build, tested in CI**: the full test suite and the desktop app run on ARM64 machines; awaiting the first report from real ARM hardware |
+| Windows | NVIDIA, AMD, Intel | **Native build, tested in CI**: the full test suite, the desktop app and the tray run on Windows machines; awaiting the first report from a real Windows GPU |
+| Windows on ARM64 | any GPU Windows reports | **Native build, tested in CI**: the full test suite and the desktop app run on ARM64 machines; awaiting the first report from a real ARM laptop |
 | macOS | Apple Silicon (device level) | **Live, unverified**; readings are labeled unverified in the app until tested on a real Mac |
 
 Missing drivers degrade instead of failing, so the quickest way to find out what you get is to run it. Have hardware we haven't verified? Run `gpuviewer doctor` and [send a hardware report](https://github.com/singhpratech/gpuviewer/issues/new?template=hardware-report.yml): it lists what this build sees on your machine, with your home directory shown as `~`.
