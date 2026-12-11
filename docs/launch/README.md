@@ -6,8 +6,10 @@ hardware-verification status stated plainly.
 
 Before posting any of them:
 
-- the 0.3.0 release, crates.io packages and Homebrew tap must be live (every draft tells
-  people to install);
+- the 0.3.0 release and crates.io packages must be live, and the Homebrew formula must
+  be at 0.3.0 — the tap's `bump.yml` is run by hand on release day (the release does not
+  bump it by itself yet), so check `brew info singhpratech/tap/gpuviewer` first (every
+  draft tells people to install);
 - re-check the platform table in the README — if the AMD, Windows or Apple status has
   changed, update the drafts to match;
 - post from the maintainer's own account, disclose that you are the author, and answer

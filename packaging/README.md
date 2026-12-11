@@ -16,10 +16,12 @@ Every draft installs the whole product: `gpuviewer` (CLI/TUI), `gpuviewer-gui` a
 | [`aur/PKGBUILD`](aur/PKGBUILD) + [`aur/.SRCINFO`](aur/.SRCINFO) | AUR package `gpuviewer-bin` (prebuilt release tarball) | an AUR account with an SSH key; `git push` to `ssh://aur@aur.archlinux.org/gpuviewer-bin.git` |
 | [`winget/manifests/s/singhpratech/gpuviewer/0.3.0/`](winget/manifests/s/singhpratech/gpuviewer/0.3.0/) | winget (`winget install singhpratech.gpuviewer`) | a GitHub account to open a PR against `microsoft/winget-pkgs` (or `wingetcreate submit`) |
 
-[`homebrew-tap/`](homebrew-tap/) is different: the tap already exists and bumps itself;
-that directory stages its next workflows (SHA-pinned actions, bump on the release's
-`repository_dispatch`, a CI-exercised bump path) until the owner copies them over — its
-README says how.
+[`homebrew-tap/`](homebrew-tap/) is different: the tap already exists, and its `bump.yml`
+moves the formula when it is run by hand on release day (a daily schedule is only a
+backstop GitHub may delay or skip). That directory stages its next workflows (SHA-pinned
+actions, bump on the release's `repository_dispatch`, a CI-exercised bump path) until the
+owner copies them over and adds the dispatch secret — its README says how. Until then a
+release does not bump the formula by itself.
 
 ## Before submitting, per release
 
