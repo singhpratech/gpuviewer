@@ -492,7 +492,8 @@ fn read_line_bounded(
 /// ([`tests::LINE_CAP`]) so the drop path runs without piping 256 MiB through a shell —
 /// on a macOS CI runner that alone outran the test's 10 s wait.
 fn line_cap() -> usize {
-    #[cfg(test)]
+    // `tests` is unix-only: a bare `cfg(test)` here broke the Windows test build.
+    #[cfg(all(test, unix))]
     {
         let cap = tests::LINE_CAP.load(Ordering::SeqCst);
         if cap != 0 {
