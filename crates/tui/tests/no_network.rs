@@ -1,6 +1,6 @@
 //! "No network calls", enforced at runtime (the dependency half is `deny.toml`'s ban list,
-//! checked by CI's `deny` job). Linux: a running collector is sampled through `/proc`
-//! while it works, and every socket it holds must be absent from the kernel's inet
+//! checked by CI's `deny` job). Linux: a running collector and the interactive TUI (in a
+//! pty) are sampled through `/proc` while they work, and every socket it holds must be absent from the kernel's inet
 //! tables (`/proc/<pid>/net/{tcp,tcp6,udp,udp6,raw,raw6}`) — Unix sockets (the tray's
 //! viewer endpoint) and netlink are local; an AF_INET/AF_INET6 socket is a network one.
 #![cfg(target_os = "linux")]
@@ -117,5 +117,121 @@ fn a_recording_collector_opens_no_network_socket() {
     }
     let _ = child.kill();
     let _ = child.wait();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Drain a non-blocking pty master for `dur`, appending what the TUI drew to `screen`.
+fn pump(term: &mut std::fs::File, screen: &mut Vec<u8>, dur: Duration) {
+    let until = Instant::now() + dur;
+    let mut buf = [0u8; 65536];
+    while Instant::now() < until {
+        match std::io::Read::read(term, &mut buf) {
+            Ok(n) if n > 0 => screen.extend_from_slice(&buf[..n]),
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// The interactive TUI — the path the `--json` sampler above never exercises — run in a
+/// real pty, recording, and driven through the overview, the info panel, help, the
+/// timeline, a drill into replay and back to live: sampled through `/proc` after every
+/// key, it never holds an inet socket. (`tools/trace-no-inet.sh` traces the same walk
+/// with `strace -f` in CI's launch-smoke, which also catches a socket opened and closed
+/// between two samples.)
+#[test]
+fn the_interactive_tui_opens_no_network_socket() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    let dir = scratch_dir("no-network-tui");
+    let (mut master, mut slave) = (-1, -1);
+    let ws = libc::winsize {
+        ws_row: 40,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty writes two fresh fds; null name/termios are allowed.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &ws,
+        )
+    };
+    assert_eq!(rc, 0, "openpty");
+    for fd in [master, slave] {
+        // SAFETY: plain fcntl on fds this test owns; a leaked master would keep the
+        // terminal (and another test's child) alive.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // SAFETY: both fds were just returned by openpty and are owned only here.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let mut cmd = bin_hermetic(&dir);
+    cmd.args(["--mock", "--interval", "200"])
+        .env("TERM", "xterm-256color")
+        .env_remove("NO_COLOR")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(Stdio::null());
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn gpuviewer");
+    drop(cmd);
+    drop(slave);
+    let pid = child.id();
+    let mut term = std::fs::File::from(master);
+    let fd = term.as_raw_fd();
+    // SAFETY: plain fcntl on an fd this test owns.
+    unsafe {
+        libc::fcntl(
+            fd,
+            libc::F_SETFL,
+            libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
+        )
+    };
+    let mut screen = Vec::new();
+    pump(&mut term, &mut screen, Duration::from_secs(3));
+    // overview on/off, info on/off, help on/off, timeline, Enter = replay there, back to live.
+    for key in ["o", "o", "i", "i", "?", "?", "t", "\r", "r"] {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the TUI exited before {key:?}"
+        );
+        std::io::Write::write_all(&mut term, key.as_bytes()).unwrap();
+        pump(&mut term, &mut screen, Duration::from_millis(600));
+        assert_no_inet(pid, &format!("the TUI after {key:?}"));
+    }
+    std::io::Write::write_all(&mut term, b"q").unwrap();
+    let t = Instant::now();
+    let status = loop {
+        pump(&mut term, &mut screen, Duration::from_millis(50));
+        if let Some(s) = child.try_wait().unwrap() {
+            break Some(s);
+        }
+        if t.elapsed() > Duration::from_secs(20) {
+            break None;
+        }
+    };
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let drawn = String::from_utf8_lossy(&screen);
+    // The keys really drove it: a green sample of a TUI stuck on its first screen proves
+    // nothing about the timeline and replay paths.
+    for view in ["TIMELINE", "REPLAY"] {
+        assert!(drawn.contains(view), "the TUI never drew {view}");
+    }
+    let status = status.expect("the TUI did not quit on 'q' within 20 s");
+    assert!(status.success(), "the TUI exited {status}");
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -839,8 +839,9 @@ exporter, cluster views, macOS per-process GPU (OS-prohibited — see below).
   any); no source file past 1,200 lines without an entry + reason in `LONG_FILES` (a file
   over its entry, or back under 1,200 while listed, fails — split rather than raise); no
   networking API (`std::net`, HTTP client crates) anywhere. `tools/trace-no-inet.sh`
-  (launch-smoke, Linux) `strace -f`s the collector, doctor, the GUI + child and the tray +
-  child and fails on any AF_INET/INET6/PACKET syscall, with a `/dev/tcp` control run.
+  (launch-smoke, Linux) `strace -f`s the collector, doctor, the interactive TUI (pty via
+  `script`, keys through timeline/replay), the GUI + child and the tray + child and fails on
+  any AF_INET/INET6/PACKET syscall, with a `/dev/tcp` control run.
 - Real-hardware smoke tests are a manual pre-release checklist (`docs/release-checklist.md`),
   not CI.
 
