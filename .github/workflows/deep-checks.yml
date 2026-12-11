@@ -33,9 +33,9 @@ permissions:
   contents: read
 
 jobs:
-  # ~13.7 minutes of libFuzzer across all 20 targets (fuzz/run-all.sh: 20 s each, the
+  # ~14.3 minutes of libFuzzer across all 22 targets (fuzz/run-all.sh: 20 s each, the
   # three deep targets gpvr/gpvr_rows/proc_meta 160 s and required to add coverage:
-  # 17 × 20 s + 3 × 160 s = 820 s), seeded from the committed fixtures plus a real NDJSON
+  # 19 × 20 s + 3 × 160 s = 860 s), seeded from the committed fixtures plus a real NDJSON
   # stream, report and exported .gpvr (fuzz/seed-corpora.sh), plus the committed crash
   # regressions (fuzz/regressions/). A crash fails the job and uploads nothing secret: the
   # crashing input is printed by libFuzzer (base64 for short inputs) in the log.

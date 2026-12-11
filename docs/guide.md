@@ -209,8 +209,11 @@ there is missing here):
   and `rist` URLs, and bare Twitch keys (`live_` + channel id + key → `live_***`). A URL
   is found wherever it sits in a word: as the value of a `name=value` word (GStreamer's
   `rtmpsink location=rtmp://…/***`, `srtsink uri=srt://…?streamid=***`,
-  `--output=rtmp://…/***`), and in every output of ffmpeg's tee muxer
-  (`rtmp://a/live/***|[f=flv]rtmp://b/app/***`).
+  `--output=rtmp://…/***`), in every output of ffmpeg's tee muxer
+  (`rtmp://a/live/***|[f=flv]rtmp://b/app/***`), and behind another URL in the same
+  word — nested in its path or query or listed after it
+  (`http://proxy/x?u=https://***@github.com/r`, `https://a/x,ftp://***@b/`); a word
+  holding more than 32 URLs behind its first has the rest hidden (`…://***`).
 - **Tool password flags.** `-p` of `mysql`, `mysqldump`, `mysqladmin`, `mysqlimport`,
   `mysqlshow`, `mariadb`, `mariadb-dump` and `sshpass` (attached too: `-pHUNTER2`);
   `-a` of `redis-cli`/`valkey-cli`; `-U user%pw` of `smbclient`; `curl -u`/`-U`/`--user`/
@@ -229,7 +232,8 @@ there is missing here):
   `pypi-`; Replicate `r8_`; Google `AIza`; Slack `xoxb-`, `xoxa-`, `xoxp-`, `xapp-`,
   `xoxe-`, `xoxs-`; AWS `AKIA` + exactly 16 upper-case letters/digits; xAI `xai-`;
   Grafana `glsa_`; DigitalOcean `dop_v1_`/`doo_v1_`/`dor_v1_`; SendGrid `SG.….…` keys;
-  Telegram bot tokens (`123456:…`); and bare JWTs (`eyJ….….…` → `eyJ***`).
+  Telegram bot tokens (`123456:…`); and bare JWTs and JWEs (`eyJ….….…`, three or more
+  dotted segments → `eyJ***`).
 - **Secrets inside a word.** Secret-named `key=value` pairs anywhere in a word
   (`client=OpenAI(api_key='…')`, an Azure connection string's `AccountKey=…;`) and DSN
   userinfo outside a URL (`app:pw@tcp(db:3306)/x`, `--database=root:pw@host`).

@@ -26,7 +26,7 @@ targets=("$@")
 max_len() {
   case "$1" in
     gpvr) echo 262144 ;;
-    ndjson_frame | sysfs_amd | sysfs_intel) echo 65536 ;;
+    ndjson_frame | sysfs_amd | sysfs_intel | pci_ids) echo 65536 ;;
     *) echo 8192 ;;
   esac
 }

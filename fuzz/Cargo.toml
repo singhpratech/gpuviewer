@@ -169,3 +169,17 @@ path = "fuzz_targets/wddm_capture.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pci_ids"
+path = "fuzz_targets/pci_ids.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proc_env"
+path = "fuzz_targets/proc_env.rs"
+test = false
+doc = false
+bench = false

@@ -944,3 +944,80 @@ fn a_process_name_never_keeps_a_home_directory() {
         assert!(!name.contains("Qux"), "{:?} -> {name:?}", &win[..end]);
     }
 }
+
+/// Found by the `proc_env` cargo-fuzz target (a second redaction pass found a secret the
+/// first left visible): only the FIRST `scheme://` of a word was a URL, so credentials in
+/// a URL nested in another's path or query (a proxy/redirect parameter, a login
+/// `return_to`) were shown — `https://LEAK@host` userinfo with no `:` is no DSN, so no
+/// later rule caught it. Every further URL in a word goes through the same rules, on the
+/// already-redacted text, so a secret query value that swallowed a nested URL stays
+/// hidden whole.
+#[test]
+fn every_url_in_a_word_is_redacted_not_only_the_first() {
+    for (raw, want) in [
+        (
+            "git\0clone\0http://proxy/x?u=https://LEAK1@github.com/r",
+            "git clone http://proxy/x?u=https://***@github.com/r",
+        ),
+        (
+            "app\0--next=https://a/login?return_to=https://LEAK2:LEAK3@b/c?token=LEAK4",
+            "app --next=https://a/login?return_to=https://***@b/c?token=***",
+        ),
+        (
+            "app\0https://a/?token=https://LEAK5@b/",
+            "app https://a/?token=***",
+        ),
+        (
+            "app\0https://a/x,ftp://u:LEAK6@b/,https://KEEP@c.example",
+            "app https://a/x,ftp://***@b/,https://***@c.example",
+        ),
+    ] {
+        assert_eq!(
+            parse_cmdline(raw.as_bytes()).as_deref(),
+            Some(want),
+            "{raw:?}"
+        );
+    }
+    // A word of many URLs: past MAX_NESTED_URLS the rest is hidden, never left unread.
+    let many: String = (0..MAX_NESTED_URLS + 5)
+        .map(|i| format!("https://LEAK{i}@h{i}/"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let out = redact_urls(&many).unwrap();
+    assert!(!out.contains("LEAK"), "{out}");
+    assert!(out.ends_with("://***"), "{out}");
+    assert_eq!(out.matches("://").count(), MAX_NESTED_URLS + 2, "{out}");
+}
+
+/// The fuzz input itself (fuzz/regressions/proc_env/url-behind-a-hidden-assignment): an inner `key=`
+/// assignment hid the first URL, which left a second one behind it unredacted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_url_behind_a_hidden_assignment_is_redacted() {
+    let w = redact_value_word("x=0_12CkeyhA=*uu\u{fffd}://u\u{fffd}ppos\u{fffd}'res://LEAK@pw");
+    assert!(!w.contains("LEAK"), "{w}");
+    assert_eq!(redact_value_word(&w), w, "a second pass finds nothing more");
+}
+
+/// Found by the `proc_env` cargo-fuzz target (fuzz/regressions/proc_env/jwe-chain): a bare
+/// token was a JWT only with EXACTLY three segments, so a five-segment JWE
+/// (`eyJ<header>.<key>.<iv>.<ciphertext>.<tag>`, an encrypted bearer token) was shown
+/// whole — or, when a later segment happened to start `eyJ`, only its tail was hidden
+/// and a second pass found the head. A dotted `eyJ…` run of three or more segments goes.
+#[test]
+fn a_jwe_and_longer_dotted_tokens_are_redacted_whole() {
+    let jwe = concat!(
+        "eyJhbGciOiJSU0EtT0FFUCIsImVuYyI6IkEyNTZHQ00ifQ",
+        ".OKOawDo13gRp2ojaHV7LFpZcgV7T6DVZKTyKOMTYUmKoTCVJRgckCL9kiMT03JGeipsEdY3mx_etLbbWSrFr05kLzcSr4qKAq7YN7e9jwQRb23nfa6c9d-StnImGyFDbSv04uVuxIp5Zms1gNxKKK2Da14B8S4rzVRltdYwam_lDp5XnZAYpQdb76FdIKLaVmqgfwX7XWRxv2322i-vDxRfqNzo_tETKzpVLzfiwQyeyPGLBIO56YJ7eObdv0je81860ppamavo35UgoRdbYaBcoh9QcfylQr66oc6vFWXRcZ_ZT2LawVCWTIy3brGPi6UklfCpIMfIjf7iGdXKHzg",
+        ".48V1_ALb6US04U3b",
+        ".5eym8TW_c8SuK0ltJ3rpYIzOeDQz7TALvtu6UG9oMo4vpzs9tX_EFShS8iB7j6jiSdiwkIr3ajwQzaBtQD_A",
+        ".XFBoMYUZodetZdvTiFvSkQ",
+    );
+    let out = parse_cmdline(format!("app\0decrypt\0{jwe}\0KEEP").as_bytes()).unwrap();
+    assert_eq!(out, "app decrypt eyJ*** KEEP");
+    // The fuzz shape: a later segment starting `eyJ` once hid only the tail.
+    let chain = "eyJSRLas-kI.CRo_ecNas-kI.eyJSRLas-kI.CRo_ecNas-kI.CENO_";
+    assert_eq!(redact_vendor_tokens(chain).as_deref(), Some("eyJ***"));
+    // A dotted name too short to be a token stays readable, as before.
+    assert_eq!(redact_vendor_tokens("eyJ.a.b"), None);
+}
