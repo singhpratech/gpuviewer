@@ -349,13 +349,14 @@ fn spawn_child(
         readers.push(std::thread::spawn(move || {
             let mut r = BufReader::new(out);
             let mut line = Vec::new();
+            let cap = line_cap();
             loop {
                 // Bytes, not `read_line`: a non-UTF-8 line made `read_line` fail, which
                 // ended this reader, closed the pipe and killed the child on its next
                 // write. Junk is just another line that does not parse. Bounded, not
                 // `read_until`: a child (or anything posing as one) that never writes a
                 // newline would otherwise grow this buffer without limit.
-                match read_line_bounded(&mut r, &mut line, line_cap()) {
+                match read_line_bounded(&mut r, &mut line, cap) {
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Line) => {
                         let mut kind = crate::broadcast::Kind::NotV1;
@@ -371,7 +372,7 @@ fn spawn_child(
                         }
                     }
                     Ok(LineRead::TooLong(n)) => {
-                        let note = too_long_note("stdout", n);
+                        let note = too_long_note("stdout", n, cap);
                         log!("{note}");
                         set(&status, |s| s.notice = Some(note));
                     }
@@ -389,8 +390,9 @@ fn spawn_child(
             // the pipe under the child), and bounded for the same reason too.
             let mut r = BufReader::new(err);
             let mut line = Vec::new();
+            let cap = line_cap();
             loop {
-                match read_line_bounded(&mut r, &mut line, line_cap()) {
+                match read_line_bounded(&mut r, &mut line, cap) {
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Line) => {
                         let line = String::from_utf8_lossy(&line);
@@ -399,7 +401,7 @@ fn spawn_child(
                         set(&status, |s| s.push_stderr(line));
                     }
                     Ok(LineRead::TooLong(n)) => {
-                        let note = too_long_note("stderr", n);
+                        let note = too_long_note("stderr", n, cap);
                         log!("{note}");
                         set(&status, |s| s.push_stderr(&note));
                     }
@@ -517,12 +519,14 @@ fn cap_text(cap: usize) -> String {
     }
 }
 
-/// The status/stderr note for a discarded over-long line.
-fn too_long_note(stream: &str, bytes: u64) -> String {
+/// The status/stderr note for a discarded over-long line, naming the cap the reader
+/// applied (passed in, never re-read: a test lowering the override must not change the
+/// note another test checks).
+fn too_long_note(stream: &str, bytes: u64, cap: usize) -> String {
     format!(
         "gpuviewer-tray: discarded a {bytes}-byte line from gpuviewer's {stream} (over the \
          {} line limit)",
-        cap_text(line_cap())
+        cap_text(cap)
     )
 }
 
@@ -605,7 +609,7 @@ mod line_tests {
             read_all(b"abcd\n", 4, 2),
             vec![(LineRead::TooLong(5), Vec::new())]
         );
-        let note = too_long_note("stdout", 2_000_000);
+        let note = too_long_note("stdout", 2_000_000, MAX_LINE_BYTES);
         assert!(
             note.contains("2000000-byte") && note.contains("stdout") && note.contains("256 MiB")
         );
