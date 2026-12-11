@@ -100,10 +100,6 @@
   }
   .cmd .nw { white-space: nowrap; }
   .cmd .prompt { color: var(--cyan-brand); user-select: none; }
-  .cmd button {
-    font: 500 .85rem var(--sans); color: var(--plate); background: var(--cyan-brand);
-    border: 0; border-radius: 4px; padding: 6px 11px; cursor: pointer;
-  }
   .cmd button:hover { background: #a9e3ff; }
   .cta .alt { align-self: center; color: var(--ink-soft); }
 
@@ -191,7 +187,7 @@
   .honest li::before { content: "—"; position: absolute; left: 0; color: var(--orange-ink); font-weight: 700; }
   .terminal {
     background: var(--plate); color: #d6dee6; border-radius: 8px; padding: 20px 22px;
-    font: .86rem/1.65 var(--mono); overflow-x: auto; margin: 0;
+    font: .86rem/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 0;
   }
   .terminal .k { color: #8fa1b3; }
   .terminal .dash { color: var(--orange); }
@@ -221,13 +217,23 @@
   .foot { font-size: .9rem; color: var(--ink-soft); margin-top: 12px; max-width: var(--measure); }
 
   /* install */
-  .install { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 28px 40px; }
+  /* four cards of one size: equal rows, an equal command box, the note below it */
+  .install { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); grid-auto-rows: 1fr; gap: 28px 40px; }
+  .install .card { display: flex; flex-direction: column; }
   .install h3 { margin: 0 0 10px; font-size: 1.15rem; }
-  .install pre {
-    margin: 0; background: var(--plate); color: #e8eef3; border-radius: 6px;
-    padding: 14px 16px; font: .9rem/1.6 var(--mono); overflow-x: auto;
+  .install .code {
+    display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: start;
+    min-height: 6.4em; background: var(--plate); color: #e8eef3; border-radius: 6px;
+    padding: 14px 14px 14px 16px;
   }
-  .install pre .cm { color: #7d8d9c; }
+  .install .code code {
+    font: .9rem/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: inherit;
+  }
+  .install .code button, .cmd button {
+    font: 500 .85rem var(--sans); color: var(--plate); background: var(--cyan-brand);
+    border: 0; border-radius: 4px; padding: 6px 11px; cursor: pointer;
+  }
+  .install .code button:hover { background: #a9e3ff; }
   .install p { margin: 10px 0 0; color: var(--ink-soft); font-size: .95rem; }
 
   footer { margin-top: 110px; padding: 36px 0 56px; border-top: 2px solid var(--ink); display: flex; flex-wrap: wrap; gap: 16px 40px; font-size: .95rem; color: var(--ink-soft); }
@@ -522,25 +528,25 @@
       <p class="intro">The install scripts verify a SHA-256 checksum
       before anything is installed. Every channel installs all three programs: <code>gpuviewer</code> (terminal and CLI), <code>gpuviewer-gui</code> (desktop app) and <code>gpuviewer-tray</code> (background recorder). No root, no daemon, no kernel module. NVIDIA needs only its driver: not nvidia-smi, not CUDA.</p>
       <div class="install">
-        <div>
+        <div class="card">
           <h3>Linux, x86_64 and ARM64</h3>
-<pre><span class="cm"># .deb, .rpm and AppImage on the Releases page, or:</span>
-curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh</pre>
-          <p>The script picks the build for your machine.</p>
+          <div class="code"><code id="cmd-linux">curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh</code><button type="button" data-copy="cmd-linux">Copy</button></div>
+          <p>The script picks the build for your machine. Or take the .deb, .rpm or AppImage from Releases.</p>
         </div>
-        <div>
+        <div class="card">
           <h3>Homebrew (Apple Silicon Macs, x86_64 Linux)</h3>
-<pre>brew install singhpratech/tap/gpuviewer</pre>
+          <div class="code"><code id="cmd-brew">brew install singhpratech/tap/gpuviewer</code><button type="button" data-copy="cmd-brew">Copy</button></div>
           <p>The tap is updated by hand on release day.</p>
         </div>
-        <div>
+        <div class="card">
           <h3>Windows, x86_64 and ARM64</h3>
-<pre>irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex</pre>
-          <p>The script picks the build for your PC, including Windows on ARM laptops. Or download the .zip from Releases.</p>
+          <div class="code"><code id="cmd-win">irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex</code><button type="button" data-copy="cmd-win">Copy</button></div>
+          <p>Run it in PowerShell. It picks the build for your PC, Windows on ARM laptops included. Or take the .zip from Releases.</p>
         </div>
-        <div>
+        <div class="card">
           <h3>From source (Rust 1.95+)</h3>
-<pre>cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray</pre>
+          <div class="code"><code id="cmd-cargo">cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray</code><button type="button" data-copy="cmd-cargo">Copy</button></div>
+          <p>Linux, Windows and macOS; builds all three programs.</p>
         </div>
       </div>
       <p class="foot">Every release asset carries SHA256 checksums and build-provenance attestations. More in the <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md">install guide</a>, the <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/manual/README.md">animated manual</a> and the <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/guide.md">user guide</a>.</p>
@@ -649,7 +655,7 @@ window.HERO={"t0":1797000660000,"span":900000,"opens":670,"s":[[0,95.2,82.9,56,4
 
   // copy button
   document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent); b.textContent = 'Copied'; }
+    try { await navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent.trim()); b.textContent = 'Copied'; }
     catch { b.textContent = 'Select and copy'; }
     setTimeout(() => (b.textContent = 'Copy'), 1600);
   }));
