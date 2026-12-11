@@ -185,7 +185,7 @@ reason — all of it is calls into OS interfaces, none is a performance trick:
 | `tray/src/{endpoint,autostart,supervisor}.rs` | the Windows named pipe (owner+DACL, overlapped writes), the HKCU Run key, sending SIGTERM to the child |
 | `tui/src/{signals,app/run}.rs` | signal-hook handler registration (SIGTERM/SIGINT/SIGHUP/SIGXFSZ), writing the terminal-restore sequence to fd 1 from the second-signal exit, `poll(2)` on stdin, `isatty` |
 | `tui/src/doctor.rs` | glibc's `gnu_get_libc_version` and reading its static C string (`CStr::from_ptr`) for the `doctor` platform line |
-| tests and examples only | `core/tests/nvml_stub/stub.rs` (the C-ABI NVML stub), `core/src/apple/tests.rs` (CF objects handed to the parser), `core/examples/macos_probe.rs` (the manual IOReport/IOKit capture), `history/src/tests.rs` (env vars), `tui/tests/launch_artifacts.rs` (a pty pair and `setrlimit` for the hang-up and `ulimit -f` tests) |
+| tests and examples only | `core/tests/nvml_stub/stub.rs` (the C-ABI NVML stub), `core/src/apple/tests.rs` (CF objects handed to the parser), `core/examples/macos_probe.rs` (the manual IOReport/IOKit capture), `history/src/tests.rs` (env vars), `tui/tests/launch_artifacts.rs` (a pty pair and `setrlimit` for the hang-up and `ulimit -f` tests), `tui/tests/no_network.rs` (a pty pair to drive the interactive TUI while its sockets are sampled) |
 
 `crates/tui/tests/code_quality.rs` fails when a file gains `unsafe` without a row here,
 or a row names a file that no longer has any.

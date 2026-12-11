@@ -169,7 +169,7 @@ jobs:
           floor  30    24   26  -p gpuviewer-tui --test launch_artifacts
           floor  47    34   44  -p gpuviewer-tui --test packaging
           floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
-          floor   2     -    -  -p gpuviewer-tui --test no_network
+          floor   3     -    -  -p gpuviewer-tui --test no_network
           floor   3     3    3  -p gpuviewer-tui --test code_quality
           floor  47    41   47  -p gpuviewer-ipc
           floor  65    49   65  -p gpuviewer-tray
@@ -455,7 +455,7 @@ jobs:
           sudo apt-get install -y -qq xvfb xdotool x11-utils x11-apps dbus libxkbcommon-x11-0 strace
           tools/smoke-launch.sh target/release
       - if: runner.os == 'Linux'
-        name: No network, traced (strace -f over collector, doctor, GUI + child, tray + child)
+        name: No network, traced (strace -f over collector, doctor, interactive TUI, GUI + child, tray + child)
         run: tools/trace-no-inet.sh target/release
       - if: runner.os != 'Linux'
         name: GUI and tray prove a window, an icon and a stop mark on the native desktop
