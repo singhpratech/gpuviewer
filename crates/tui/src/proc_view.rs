@@ -255,6 +255,9 @@ pub struct ProcRows {
     pub exited_hidden: usize,
     /// Exits pushed past the ledger's cap — "+N older".
     pub exited_older: usize,
+    /// Rows (live and exited) the `/` filter hides — the title says how many, so a
+    /// filtered list never reads as the whole one.
+    pub filtered_out: usize,
 }
 
 impl ProcRows {
@@ -606,6 +609,7 @@ impl ProcView {
     pub fn live_rows(&self, shared: &Shared, selected: usize) -> ProcRows {
         let needle = self.needle();
         let devs = self.devices(selected, shared.processes.len());
+        let mut filtered_out = 0;
         let mut live: Vec<ProcRow> = devs
             .iter()
             .flat_map(|&d| {
@@ -613,7 +617,7 @@ impl ProcView {
                     .iter()
                     .map(move |p| ProcRow::from_sample(d, p))
             })
-            .filter(|r| r.matches(&needle))
+            .filter(|r| r.matches(&needle) || count(&mut filtered_out))
             .collect();
         sort_rows(&mut live, self.sort, self.reverse);
         if self.tree {
@@ -630,7 +634,7 @@ impl ProcView {
             .exited()
             .filter(|e| devs.contains(&e.rec.dev))
             .map(ProcRow::from_exited)
-            .filter(|r| r.matches(&needle))
+            .filter(|r| r.matches(&needle) || count(&mut filtered_out))
             .collect();
         let exited_older = if self.all_gpus {
             shared.ledger.exited_dropped(None)
@@ -648,6 +652,7 @@ impl ProcView {
             exited,
             exited_hidden,
             exited_older,
+            filtered_out,
         }
     }
 
@@ -656,6 +661,7 @@ impl ProcView {
     pub fn replay_rows(&self, w: &ReplayWindow, selected: usize) -> ProcRows {
         let needle = self.needle();
         let devs = self.devices(selected, w.processes.len());
+        let mut filtered_out = 0;
         let mut live: Vec<ProcRow> = devs
             .iter()
             .flat_map(|&d| {
@@ -663,14 +669,21 @@ impl ProcView {
                     .iter()
                     .map(move |p| ProcRow::from_rollup(d, p))
             })
-            .filter(|r| r.matches(&needle))
+            .filter(|r| r.matches(&needle) || count(&mut filtered_out))
             .collect();
         sort_rows(&mut live, self.sort, self.reverse);
         ProcRows {
             live,
+            filtered_out,
             ..Default::default()
         }
     }
+}
+
+/// Count one row the filter rejected; always `false` (the row stays out).
+fn count(n: &mut usize) -> bool {
+    *n += 1;
+    false
 }
 
 /// The live popup's detail for `key`, from the session ledger: the attached process, or

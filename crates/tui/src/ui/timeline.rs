@@ -107,26 +107,54 @@ pub(super) fn render_timeline(f: &mut Frame, app: &App, shared: &Shared, w: &Tim
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let cursor_col = timeline_col_of(app.timeline_cursor_ms, w.from_ms, span_ms, ncols);
+    // Columns holding ANY recorded bucket, whatever it carries: a recorded column with no
+    // value is not a hole, and must not be drawn as one (checklist row 5).
+    let recorded_cols: Vec<bool> =
+        timeline_columns(samples, w.from_ms, w.to_ms, bucket_w_ms, ncols, |_| {
+            Some(0.0)
+        })
+        .iter()
+        .map(Option::is_some)
+        .collect();
+    let info = shared.infos.get(app.selected);
+    let backend = info.map_or("", |i| i.backend.as_str());
+    let now = super::live_now(shared, app.selected);
+    let why = |metric: &str| super::recorded::recorded_why(backend, metric, now);
+    let strip_w = util_a.width.saturating_sub(2) as usize;
 
     // util strip: per-column peak of each bucket's recorded max.
     let util_cols = timeline_columns(samples, w.from_ms, w.to_ms, bucket_w_ms, ncols, |r| {
         r.util_max.map(f64::from)
     });
     let util_top = util_cols.iter().flatten().copied().fold(100.0, f64::max);
+    let util_title = super::clip::pick(
+        &[
+            format!(" util % — peak per col, 1 col ≈ {col_label} — TIMELINE "),
+            format!(" util % — 1 col ≈ {col_label} — TIMELINE "),
+            " util % — TIMELINE ".into(),
+            " util TIMELINE ".into(),
+        ],
+        strip_w,
+    );
     render_timeline_strip(
         f,
         util_a,
-        &util_cols,
+        &Strip {
+            cols: &util_cols,
+            recorded: &recorded_cols,
+            absent: absent_note(&util_cols, &recorded_cols, || {
+                super::recorded::long(why("util"), "util")
+            }),
+        },
         util_top,
         Color::Cyan,
-        format!(" util % — peak per col, 1 col ≈ {col_label} — TIMELINE "),
+        util_title,
         None,
     );
 
     // VRAM strip, scaled to the device total — but never below the observed peak: a
     // value painted off the top of the chart would vanish, and a vanished column reads
     // as a recording gap.
-    let info = shared.infos.get(app.selected);
     let total_label = info
         .and_then(|i| i.mem_total_bytes)
         .map(fmt_bytes)
@@ -143,21 +171,68 @@ pub(super) fn render_timeline(f: &mut Frame, app: &App, shared: &Shared, w: &Tim
         .flatten()
         .copied()
         .fold(total_gib.max(1.0), f64::max);
+    let vram_title = super::clip::pick(
+        &[
+            format!(" vram / {total_label} — peak per col, 1 col ≈ {col_label} — TIMELINE "),
+            format!(" vram / {total_label} — 1 col ≈ {col_label} — TIMELINE "),
+            format!(" vram / {total_label} — TIMELINE "),
+            " vram TIMELINE ".into(),
+        ],
+        strip_w,
+    );
     render_timeline_strip(
         f,
         vram_a,
-        &vram_cols,
+        &Strip {
+            cols: &vram_cols,
+            recorded: &recorded_cols,
+            absent: absent_note(&vram_cols, &recorded_cols, || {
+                super::recorded::long(why("vram used"), "vram")
+            }),
+        },
         vram_top,
         Color::Magenta,
-        format!(" vram / {total_label} — peak per col, 1 col ≈ {col_label} — TIMELINE "),
+        vram_title,
         // Same §5.4 label as the live/replay chart — the qualified number is the same.
         info.and_then(|i| i.source_caveat.as_deref()),
     );
 
     super::young_history(f, util_a, app, w.recorded_since);
     render_timeline_lane(f, lane_a, w, ncols, cursor_col);
-    render_timeline_status(f, status_a, app, w, &util_cols, &vram_cols, cursor_col);
+    let readout = |cols: &[Option<f64>], fmt: &dyn Fn(f64) -> String, metric: &str| {
+        match cols.get(cursor_col).copied().flatten() {
+            Some(v) => fmt(v),
+            // Recorded, but no value: say what is known about why, as replay does.
+            None if recorded_cols.get(cursor_col).copied().unwrap_or(false) => {
+                format!("— {}", super::recorded::short(why(metric)))
+            }
+            // Nothing recorded here: a gap stays a gap, even in text.
+            None => "—".into(),
+        }
+    };
+    let util = readout(&util_cols, &|v| format!("{v:.0}%"), "util");
+    let vram = readout(&vram_cols, &|v| format!("{v:.1} GiB"), "vram used");
+    render_timeline_status(f, status_a, app, w, &util, &vram);
     render_footer(f, footer_a, app, shared);
+}
+
+/// One strip's columns: the metric per column, which columns hold any recorded bucket,
+/// and — when the recorded ones ALL lack the metric — the sentence saying why.
+struct Strip<'a> {
+    cols: &'a [Option<f64>],
+    recorded: &'a [bool],
+    absent: Option<String>,
+}
+
+/// The "recorded, but no util reading — …" sentence when the window holds recorded
+/// columns and none carries a value; `None` otherwise (a value somewhere, or nothing
+/// recorded at all — a plain hole).
+fn absent_note(
+    cols: &[Option<f64>],
+    recorded: &[bool],
+    why: impl FnOnce() -> String,
+) -> Option<String> {
+    (recorded.iter().any(|&r| r) && cols.iter().all(Option::is_none)).then(why)
 }
 
 /// One solid strip: each rendered column is an independent half-block bar (commit
@@ -167,15 +242,21 @@ pub(super) fn render_timeline(f: &mut Frame, app: &App, shared: &Shared, w: &Tim
 /// so no quantization can fake a gap or paper over one; the axes carry no labels because
 /// a label gutter would shrink the paint area and break that mapping. A recorded zero
 /// still paints the bottom half-block — visibly different from a hole.
+///
+/// A column that holds a recorded bucket WITHOUT this metric is not a hole: it gets a
+/// dim "·" on the baseline, and when every recorded column lacks the metric the strip
+/// says why in words (`Strip::absent`) — an iGPU's VRAM strip once looked exactly like a
+/// recording gap.
 fn render_timeline_strip(
     f: &mut Frame,
     area: Rect,
-    cols: &[Option<f64>],
+    strip: &Strip,
     y_max: f64,
     color: Color,
     title: String,
     caveat: Option<&str>,
 ) {
+    let cols = strip.cols;
     let pts: Vec<(f64, f64)> = cols
         .iter()
         .enumerate()
@@ -198,6 +279,34 @@ fn render_timeline_strip(
         .x_axis(Axis::default().bounds([0.0, (cols.len().max(2) - 1) as f64]))
         .y_axis(Axis::default().bounds([0.0, y_max.max(1.0)]));
     f.render_widget(chart, area);
+
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let dim = Style::default().fg(Color::DarkGray);
+    let base_y = inner.bottom() - 1;
+    for (c, v) in cols.iter().enumerate().take(inner.width as usize) {
+        if v.is_none() && strip.recorded.get(c).copied().unwrap_or(false) {
+            let x = inner.x + c as u16;
+            if let Some(cell) = f.buffer_mut().cell_mut((x, base_y)) {
+                cell.set_symbol("·").set_style(dim);
+            }
+        }
+    }
+    if let Some(note) = &strip.absent {
+        let text = super::clip::fit_str(note, inner.width.saturating_sub(2) as usize);
+        let row = Rect {
+            y: inner.y + inner.height.saturating_sub(1) / 2,
+            height: 1,
+            ..inner
+        };
+        f.render_widget(
+            ratatui::widgets::Paragraph::new(Line::styled(text, dim.italic()))
+                .alignment(ratatui::layout::Alignment::Center),
+            row,
+        );
+    }
 }
 
 /// The event lane: one marker cell per strip column. Facts keep their story-feed
@@ -268,29 +377,29 @@ fn lane_marker(e: &Event) -> (String, Style) {
 }
 
 /// Cursor readout under the lane: wall-clock, the strips' values at the cursor column
-/// ("—" when the column is blank — a gap stays a gap even in text), and the window's
-/// nearest event rendered with its story-feed styling (so "likely" stays labeled).
+/// (`util`/`vram`, already worded: a value, "—" for a gap, or why a recorded column has
+/// none), and the window's nearest event rendered with its story-feed styling (so
+/// "likely" stays labeled). Fitted to the row: cut between whole words with "…", the
+/// nearest event going first — a hard clip once read "ollama (pid 777" for pid 7777.
 fn render_timeline_status(
     f: &mut Frame,
     area: Rect,
     app: &App,
     w: &TimelineWindow,
-    util_cols: &[Option<f64>],
-    vram_cols: &[Option<f64>],
-    cursor_col: usize,
+    util: &str,
+    vram: &str,
 ) {
-    let util = util_cols
-        .get(cursor_col)
-        .copied()
-        .flatten()
-        .map(|v| format!("{v:.0}%"))
-        .unwrap_or_else(|| "—".into());
-    let vram = vram_cols
-        .get(cursor_col)
-        .copied()
-        .flatten()
-        .map(|v| format!("{v:.1} GiB"))
-        .unwrap_or_else(|| "—".into());
+    f.render_widget(timeline_status_line(app, w, util, vram, area.width), area);
+}
+
+/// [`render_timeline_status`]'s line, fitted to `width` columns.
+pub(super) fn timeline_status_line(
+    app: &App,
+    w: &TimelineWindow,
+    util: &str,
+    vram: &str,
+    width: u16,
+) -> Line<'static> {
     let mut spans = vec![
         Span::styled(
             format!(" cursor {} ", fmt_clock(app.timeline_cursor_ms)),
@@ -311,7 +420,7 @@ fn render_timeline_status(
         ));
         spans.extend(event_line(e).spans);
     }
-    f.render_widget(Line::from(spans), area);
+    super::clip::fit_spans(spans, width as usize, Style::default())
 }
 
 #[cfg(test)]

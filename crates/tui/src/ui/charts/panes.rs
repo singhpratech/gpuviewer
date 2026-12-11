@@ -23,7 +23,9 @@ pub(super) struct PanelCtx<'a> {
     pub(super) x: XAxis<'a>,
     pub(super) hint: PanelHint,
     pub(super) live: bool,
-    /// The latest live sample (its observed absence causes); `None` in replay.
+    /// The device's latest live sample (its observed absence causes). Live: the reason
+    /// legends give. Replay: only today's cause, labeled "now" (`None` when the device is
+    /// not being collected).
     pub(super) latest: Option<&'a DynamicSample>,
     pub(super) util_engine: Option<&'a str>,
     pub(super) mem_headline: String,
@@ -152,6 +154,17 @@ pub(super) fn render_panel(
                 &vram_pts,
                 &VramChartCtx {
                     headline: &ctx.mem_headline,
+                    absent: {
+                        let avail = ctx.explain(
+                            availability(ctx.rows, |r| r.mem_gib.is_some(), true),
+                            "vram used",
+                        );
+                        if avail.is_absent() || avail == Avail::NoData {
+                            avail.why().into_owned()
+                        } else {
+                            String::new()
+                        }
+                    },
                     x_bounds: ctx.x.bounds,
                     title_tag: ctx.tag,
                     sample_w_s: ctx.x.trail_s,
@@ -182,8 +195,14 @@ pub(super) fn util_pane(ctx: &PanelCtx) -> Pane {
         .unwrap_or_default();
     let headline = s.value.clone().unwrap_or_else(|| "—".into());
     let why = match s.avail {
-        Avail::Unreported | Avail::Absent(_) | Avail::LiveOnly => format!(" {}", s.avail.why()),
-        Avail::Data | Avail::NoData => String::new(),
+        // No rows at all says so too ("no data"): a replay cursor in a recording gap
+        // once read a bare "util — REPLAY", the same as a reading nobody explained.
+        Avail::Unreported
+        | Avail::Absent(_)
+        | Avail::NotRecordedNow(_)
+        | Avail::LiveOnly
+        | Avail::NoData => format!(" {}", s.avail.why()),
+        Avail::Data => String::new(),
     };
     let (y_bounds, y_labels) = pct_axis();
     Pane {

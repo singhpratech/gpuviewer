@@ -164,7 +164,7 @@ jobs:
           floor   1     1    1  -p gpuviewer-history --test db_growth
           floor   1     1    1  -p gpuviewer-history --test real_enospc
           floor  24    23   23  -p gpuviewer-tui --lib
-          floor 294   279  280  -p gpuviewer-tui --bin gpuviewer
+          floor 307   279  280  -p gpuviewer-tui --bin gpuviewer
           floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
           floor  30    24   26  -p gpuviewer-tui --test launch_artifacts
           floor  45    34   44  -p gpuviewer-tui --test packaging

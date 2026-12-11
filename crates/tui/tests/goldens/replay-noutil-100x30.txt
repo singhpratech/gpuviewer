@@ -1,6 +1,6 @@
-# style-digest: a594860f9e9499bb
+# style-digest: 01ba2d41656557a7
   0  Intel UHD Graphics 770
-┌ util — not recorded REPLAY ───────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ · +2 cols hidden┐
+┌ util — not recorded REPLAY ───────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ · +2 cols (z) ──┐
 │100│                                                        ││pid     name         mem       util │
 │50 │                                                        ││                                    │
 │0  │                                                        ││                                    │
@@ -8,7 +8,7 @@
 │ -5m                        cursor                       +5m││                                    │
 │thr throttle unobserved in this window                      ││                                    │
 └ duty-cycle: time ≥1 kernel resident, not saturation ───────┘│                                    │
-┌ vram — / ? REPLAY ─────────────────────────────────────────┐│                                    │
+┌ vram — not recorded REPLAY ────────────────────────────────┐│                                    │
 │1G│                                                         ││                                    │
 │  │                                                         ││                                    │
 │  │                                                         ││                                    │

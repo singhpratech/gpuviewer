@@ -17,6 +17,9 @@ use crate::collector::Shared;
 use crate::proc_view::{live_detail, ProcDetail, ProcRow, ProcRows, ProcSort, ProcView};
 use crate::setup::{ProcCol, ViewLayout};
 
+mod title;
+use title::*;
+
 /// A process-table column. Declaration order is display order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Col {
@@ -326,16 +329,24 @@ fn more_label(above: usize, below: usize) -> Option<String> {
     Some(format!(" +{} more {arrows} ", above + below))
 }
 
-/// Draw `rows` as a table inside `block`, scrolled to keep `selected` visible.
+/// The columns a table draws, and whether its name cells carry the GPU ([`gpu_tagged`]).
+struct TableCols<'a> {
+    cols: &'a [(Col, u16)],
+    gpu_tag: bool,
+}
+
+/// Draw `rows` as a table inside `block`, scrolled to keep `selected` visible. A name
+/// wider than its column ends in "…" (a bare clip read as the whole command line).
 fn render_table(
     f: &mut Frame,
     area: Rect,
     mut block: Block<'_>,
-    cols: &[(Col, u16)],
+    table: &TableCols,
     rows: &[ProcRow],
     selected: Option<usize>,
     now: u64,
 ) {
+    let (cols, gpu_tag) = (table.cols, table.gpu_tag);
     let visible = area.height.saturating_sub(3) as usize; // borders + header
     let offset = scroll_offset(rows.len(), visible, selected);
     let shown = rows.len().saturating_sub(offset).min(visible);
@@ -351,10 +362,26 @@ fn render_table(
             _ => Constraint::Length(w),
         })
         .collect();
-    let header = Row::new(cols.iter().map(|&(c, _)| c.header())).style(
+    let header = Row::new(cols.iter().map(|&(c, _)| match c {
+        Col::Name if gpu_tag => "[gpu] name",
+        c => c.header(),
+    }))
+    .style(
         Style::default()
             .add_modifier(Modifier::BOLD)
             .fg(Color::DarkGray),
+    );
+    // The name column takes what the fixed columns leave (1-cell spacing between).
+    let fixed: u16 = cols
+        .iter()
+        .filter(|&&(c, _)| c != Col::Name)
+        .map(|&(_, w)| w + 1)
+        .sum();
+    let name_w = usize::from(
+        area.width
+            .saturating_sub(2)
+            .saturating_sub(fixed)
+            .max(NAME_MIN),
     );
     let body: Vec<Row> = rows
         .iter()
@@ -362,7 +389,13 @@ fn render_table(
         .skip(offset)
         .take(shown)
         .map(|(i, r)| {
-            let row = Row::new(cols.iter().map(|&(c, _)| cell(c, r, now)));
+            let row = Row::new(cols.iter().map(|&(c, _)| match c {
+                Col::Name if gpu_tag => {
+                    super::clip::fit_name(&format!("[{}] {}", r.key.dev, cell(c, r, now)), name_w)
+                }
+                Col::Name => super::clip::fit_name(&cell(c, r, now), name_w),
+                c => cell(c, r, now),
+            }));
             if Some(i) == selected {
                 row.style(Style::default().add_modifier(Modifier::REVERSED))
             } else if r.exit.is_some() {
@@ -375,48 +408,6 @@ fn render_table(
     f.render_widget(Table::new(body, widths).header(header).block(block), area);
 }
 
-/// " processes · mem↓ · all GPUs · /filter▏ " — `sort_shown` = the sorted column is on
-/// screen; when it is not (the pane shrank, or setup hid it) the title says so instead of
-/// ordering rows by an invisible value without a word.
-fn proc_title(v: &ProcView, mark: &str, sort_shown: bool, hidden_cols: usize) -> String {
-    let mut t = format!(" {mark}processes · {}", v.sort.label(v.reverse));
-    if !sort_shown {
-        t.push_str(" (column off-screen · S)");
-    }
-    // Enabled columns the width dropped: counted, with the way to get them back.
-    if hidden_cols > 0 {
-        let s = if hidden_cols == 1 { "" } else { "s" };
-        if v.maximized {
-            t.push_str(&format!(
-                " · +{hidden_cols} col{s} hidden (widen the terminal)"
-            ));
-        } else {
-            t.push_str(&format!(" · +{hidden_cols} col{s} hidden (z widens)"));
-        }
-    } else if v.maximized {
-        t.push_str(" · full width (z)");
-    }
-    if !v.marks.is_empty() {
-        t.push_str(&format!(" · {} marked", v.marks.len()));
-    }
-    if v.tree {
-        t.push_str(" · tree");
-    }
-    if v.all_gpus {
-        t.push_str(" · all GPUs");
-    }
-    if v.filter_editing && v.filter_fresh {
-        // The old needle is selected: say that typing replaces it.
-        t.push_str(&format!(" · /[{}]▏ typing replaces · → keeps", v.filter));
-    } else if v.filter_editing {
-        t.push_str(&format!(" · /{}▏", v.filter));
-    } else if !v.filter.is_empty() {
-        t.push_str(&format!(" · filter \"{}\"", v.filter));
-    }
-    t.push(' ');
-    t
-}
-
 /// The process pane's block, with the `process_hint` (WSL2 driver limitation, privilege
 /// wall) surfaced right where the user is looking for the missing rows. The hint applies
 /// in replay too: the recording only ever held what the collector could see.
@@ -424,8 +415,7 @@ fn proc_block(info: &StaticInfo, app: &App, fit: &PaneFit) -> Block<'static> {
     let mut block = super::pane_block(app, Focus::Procs).title(proc_title(
         &app.procs,
         super::focus_mark(app, Focus::Procs),
-        fit.sort_shown,
-        fit.hidden,
+        fit,
     ));
     if let Some(hint) = &info.process_hint {
         block = block.title_bottom(Line::styled(
@@ -467,26 +457,6 @@ fn shown_cols(app: &App, rows: &ProcRows, pane_w: u16, replay: bool) -> Vec<Col>
     .into_iter()
     .map(|(c, _)| c)
     .collect()
-}
-
-/// What the title says about the columns at this pane width.
-struct PaneFit {
-    /// The active sort's column is on screen.
-    sort_shown: bool,
-    /// Enabled columns that did not fit.
-    hidden: usize,
-}
-
-fn pane_fit(app: &App, rows: &ProcRows, pane_w: u16, replay: bool) -> PaneFit {
-    let (chosen, hidden) = fit_layout(
-        pane_w.saturating_sub(2),
-        &table_columns(&rows.live, app.procs.all_gpus, replay),
-        &app.layout,
-    );
-    PaneFit {
-        sort_shown: sort_col(app.procs.sort).is_none_or(|c| chosen.iter().any(|&(x, _)| x == c)),
-        hidden: hidden.len(),
-    }
 }
 
 /// The sort keys whose column the process pane shows at the last drawn size (`S` cycles
@@ -619,7 +589,11 @@ fn render_live_and_exited(
         &app.layout,
     );
     let live_sel = sel.filter(|&s| s < n_live);
-    render_table(f, live_a, block, &cols, &rows.live, live_sel, now);
+    let table = TableCols {
+        cols: &cols,
+        gpu_tag: gpu_tagged(app.procs.all_gpus, &cols),
+    };
+    render_table(f, live_a, block, &table, &rows.live, live_sel, now);
 
     if let Some(ex_a) = ex_a {
         let mut ex_block = Block::default()
@@ -638,7 +612,11 @@ fn render_live_and_exited(
             &exited_columns(app.procs.all_gpus),
         );
         let ex_sel = sel.and_then(|s| s.checked_sub(n_live));
-        render_table(f, ex_a, ex_block, &cols, &rows.exited, ex_sel, now);
+        let table = TableCols {
+            cols: &cols,
+            gpu_tag: gpu_tagged(app.procs.all_gpus, &cols),
+        };
+        render_table(f, ex_a, ex_block, &table, &rows.exited, ex_sel, now);
     }
 }
 

@@ -29,6 +29,7 @@ pub(crate) fn empty_story_text(app: &App, shared: &Shared) -> &'static str {
 
 pub(super) fn render_story(f: &mut Frame, area: Rect, app: &App, shared: &Shared) {
     let cap = area.height.saturating_sub(2) as usize;
+    let inner_w = area.width.saturating_sub(2) as usize;
     let sel = app.story_selected;
     // Newest first; skip just enough of the newest rows to keep the selection visible.
     let skip = live_story_skip(app, cap);
@@ -55,7 +56,7 @@ pub(super) fn render_story(f: &mut Frame, area: Rect, app: &App, shared: &Shared
         .skip(skip)
         .take(cap)
         .map(|(i, e)| {
-            let mut line = event_line(e);
+            let mut line = fitted_event_line(e, inner_w);
             if Some(i) == sel {
                 line = line.style(Style::default().add_modifier(Modifier::REVERSED));
             }
@@ -64,22 +65,33 @@ pub(super) fn render_story(f: &mut Frame, area: Rect, app: &App, shared: &Shared
         .collect();
     // Cold start: an empty feed says what will appear here and why it is empty, rather
     // than a blank box that reads as "broken".
+    // Wrapped, not clipped: it is a sentence to read whole ("…stalls are" was all an
+    // 80-column feed showed of it).
     let items = if items.is_empty() {
         let text = empty_story_text(app, shared);
-        vec![ListItem::new(Line::styled(
-            text,
-            Style::default().fg(Color::DarkGray).italic(),
-        ))]
+        let lines: Vec<Line> = super::clip::wrap_words(text, inner_w)
+            .into_iter()
+            .map(|l| Line::styled(l, Style::default().fg(Color::DarkGray).italic()))
+            .collect();
+        vec![ListItem::new(lines)]
     } else {
         items
     };
 
     let mark = super::focus_mark(app, Focus::Story);
+    let filter = app
+        .story_filter
+        .label()
+        .map(|l| format!(" [{l}]"))
+        .unwrap_or_default();
     let block = super::pane_block(app, Focus::Story)
-        .title(match app.story_filter.label() {
-            Some(l) => format!(" {mark}story — what changed and why [{l}] "),
-            None => format!(" {mark}story — what changed and why "),
-        })
+        .title(super::clip::pick(
+            &[
+                format!(" {mark}story — what changed and why{filter} "),
+                format!(" {mark}story{filter} "),
+            ],
+            inner_w,
+        ))
         .title_style(Style::default().add_modifier(Modifier::BOLD));
     f.render_widget(List::new(items).block(with_more(block, more)), area);
 }
@@ -161,6 +173,7 @@ pub(super) fn live_story_skip(app: &App, cap: usize) -> usize {
 
 pub(super) fn render_story_replay(f: &mut Frame, area: Rect, app: &App, w: &ReplayWindow) {
     let cap = area.height.saturating_sub(2) as usize;
+    let inner_w = area.width.saturating_sub(2) as usize;
     let (rows, skip) = replay_story_rows(app, w, cap);
     // Chronological: earlier rows scroll off the top, later ones are cut at the bottom.
     // Only events are counted; the cursor marker, when cut, is named on its own.
@@ -183,7 +196,7 @@ pub(super) fn render_story_replay(f: &mut Frame, area: Rect, app: &App, w: &Repl
         .into_iter()
         .map(|idx| {
             let line = match idx {
-                Some(i) => event_line(&w.events[i]),
+                Some(i) => fitted_event_line(&w.events[i], inner_w),
                 None => cursor_line(app.cursor_ms),
             };
             (idx, line)
@@ -200,16 +213,20 @@ pub(super) fn render_story_replay(f: &mut Frame, area: Rect, app: &App, w: &Repl
         })
         .collect();
 
+    let mark = super::focus_mark(app, Focus::Story);
+    let filter = app
+        .story_filter
+        .label()
+        .map(|l| format!(" [{l}]"))
+        .unwrap_or_default();
+    let (from, to) = (fmt_clock(w.from_ms), fmt_clock(w.to_ms));
     let block = super::pane_block(app, Focus::Story)
-        .title(format!(
-            " {}story — events {}–{}{} ",
-            super::focus_mark(app, Focus::Story),
-            fmt_clock(w.from_ms),
-            fmt_clock(w.to_ms),
-            app.story_filter
-                .label()
-                .map(|l| format!(" [{l}]"))
-                .unwrap_or_default()
+        .title(super::clip::pick(
+            &[
+                format!(" {mark}story — events {from}–{to}{filter} "),
+                format!(" {mark}story{filter} "),
+            ],
+            inner_w,
         ))
         .title_style(Style::default().add_modifier(Modifier::BOLD));
     f.render_widget(List::new(items).block(with_more(block, more)), area);
@@ -223,6 +240,13 @@ fn cursor_line(cursor_ms: u64) -> Line<'static> {
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     )
+}
+
+/// [`event_line`] fitted to a feed row of `cols` columns: cut between whole words and
+/// marked "…" — a hard clip ended a row on "likely full in ~6" (the text went on "min"),
+/// a number that is not the one narrated.
+pub(super) fn fitted_event_line(e: &Event, cols: usize) -> Line<'static> {
+    super::clip::fit_spans(event_line(e).spans, cols, Style::default())
 }
 
 pub(super) fn event_line(e: &Event) -> Line<'static> {

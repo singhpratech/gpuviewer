@@ -121,18 +121,41 @@ impl Freshness {
         }
     }
 
-    /// The panel title, carrying the staleness words where the eye lands.
-    fn title(self) -> String {
-        match self {
-            Freshness::Current => " info (i close) ".into(),
-            Freshness::Replay => " info — REPLAY: static facts + recorded (i close) ".into(),
-            Freshness::Paused => " info — PAUSED: frozen readings (i close) ".into(),
-            Freshness::Lost(at) => format!(
-                " info — STALE · LOST since {} (i close) ",
-                super::fmt_clock(at)
-            ),
-            Freshness::Stopped => " info — STALE: collection stopped (i close) ".into(),
-        }
+    /// The panel title, carrying the staleness words where the eye lands — the longest
+    /// wording that fits `cols` (a cut "(i c┐" once ended the REPLAY title at 80
+    /// columns). Every wording keeps the state word: REPLAY / PAUSED / STALE.
+    fn title(self, cols: usize) -> String {
+        let forms: Vec<String> = match self {
+            Freshness::Current => vec![" info (i close) ".into(), " info ".into()],
+            Freshness::Replay => vec![
+                " info — REPLAY: static facts + recorded (i close) ".into(),
+                " info — REPLAY (i close) ".into(),
+                " info — REPLAY ".into(),
+                " REPLAY ".into(),
+            ],
+            Freshness::Paused => vec![
+                " info — PAUSED: frozen readings (i close) ".into(),
+                " info — PAUSED (i close) ".into(),
+                " info — PAUSED ".into(),
+                " PAUSED ".into(),
+            ],
+            Freshness::Lost(at) => {
+                let at = super::fmt_clock(at);
+                vec![
+                    format!(" info — STALE · LOST since {at} (i close) "),
+                    format!(" info — STALE · LOST since {at} "),
+                    format!(" STALE · LOST {at} "),
+                    " STALE ".into(),
+                ]
+            }
+            Freshness::Stopped => vec![
+                " info — STALE: collection stopped (i close) ".into(),
+                " info — STALE: stopped (i close) ".into(),
+                " info — STALE ".into(),
+                " STALE ".into(),
+            ],
+        };
+        super::clip::pick(&forms, cols)
     }
 
     fn title_style(self) -> Style {
@@ -411,7 +434,13 @@ pub(super) fn render_info(
         .borders(Borders::ALL)
         .title(Line::from(vec![
             Span::styled(mark, Style::default().fg(Color::Cyan)),
-            Span::styled(fresh.title(), fresh.title_style()),
+            Span::styled(
+                fresh.title(
+                    (area.width.saturating_sub(2) as usize)
+                        .saturating_sub(super::clip::width(mark)),
+                ),
+                fresh.title_style(),
+            ),
         ]));
     if scroll.focused {
         block = block.border_style(

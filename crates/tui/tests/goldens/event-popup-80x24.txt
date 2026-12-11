@@ -1,8 +1,8 @@
-# style-digest: d0ba26707bc2940c
+# style-digest: 78a561f82fccb9d6
   0  GeForce RTX 409…  │  1  Radeon RX 7900 …  │  2  Intel Arc A770 …
-┌ util 94% REPLAY ────── v:util·vram 1/4 · ±5m ┐┌ processes · mem↓ · +3 cols hi┐
+┌ util 94% REPLAY ────── v:util·vram 1/4 · ±5m ┐┌ processes · mem↓ · +3 cols ──┐
 │100│⠈⠉⠉⠙⡆⢸⠉⠉⠉⠙⡆⣸⠉⠉⠉⠉⢳ ⡏⠉⠉⠉⢳                   ││pid     name         mem      │
-│50 │    ⣿⠉    ⣇⡇    ⢸⡏⠁   ⢸⣀                  ││4521    python train 19.6 GiB │
+│50 │    ⣿⠉    ⣇⡇    ⢸⡏⠁   ⢸⣀                  ││4521    python trai… 19.6 GiB │
 │   └──────────────────────────────────────────││1203    Xorg         420 MiB  │
 │ -5m                  cursor               +5m││                              │
 │thr┌ event ───────────────────────────────────────────────────────────────┐   │
@@ -18,7 +18,7 @@
 └───│new compute client in process list                                    │───┘
 ┌ ▸ └ Enter seek here · Esc close ─────────────────────────────────────────┘───┐
 │19:58:32 · GPU0 stopped throttling after 43s                                  │
-│19:58:46 · likely GPU0 sat idle 17s while python (pid 4521) stayed attached — │
+│19:58:46 · likely GPU0 sat idle 17s while python (pid 4521) stayed attached…  │
 │19:59:23 ⚠ GPU0 began throttling (thermal) — clocks 2507→1759 MHz             │
 │19:59:32 · ollama (pid 7777) attached to GPU1, using 11.3 GiB                 │
 └──────────────────────────────────────────────────── ↑ +11 earlier · cursor ↓ ┘

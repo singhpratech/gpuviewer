@@ -148,6 +148,7 @@ pub(super) fn render_charts_replay(
     app: &App,
     w: &ReplayWindow,
     info: &StaticInfo,
+    now: Option<&DynamicSample>,
 ) {
     let [top_a, bottom_a, gauges_a] = chart_layout(area);
 
@@ -173,7 +174,7 @@ pub(super) fn render_charts_replay(
         },
         hint: panel_hint(app, "±5m"),
         live: false,
-        latest: None,
+        latest: now,
         util_engine: None,
         mem_headline: at_rollup
             .and_then(|r| r.mem_avg)
@@ -437,6 +438,9 @@ enum Avail {
     Unreported,
     /// [`Avail::Unreported`], with the reason the legend shows.
     Absent(&'static str),
+    /// Replay: rows exist, none carries it, and the device lacks it NOW too — "not
+    /// recorded · now <today's cause>" (see `ui::recorded`).
+    NotRecordedNow(&'static str),
     /// Only rollup rows exist and the rollups never record this metric.
     LiveOnly,
 }
@@ -448,19 +452,23 @@ const UNAVAILABLE_SEE_INFO: &str = "unavailable (i: why)";
 const NOT_RECORDED: &str = "not recorded";
 
 impl Avail {
-    fn why(self) -> &'static str {
+    fn why(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Avail::Data => "",
-            Avail::NoData => "no data",
-            Avail::Unreported => UNAVAILABLE_SEE_INFO,
-            Avail::Absent(why) => why,
-            Avail::LiveOnly => "live only",
+            Avail::Data => "".into(),
+            Avail::NoData => "no data".into(),
+            Avail::Unreported => UNAVAILABLE_SEE_INFO.into(),
+            Avail::Absent(why) => why.into(),
+            Avail::NotRecordedNow(now) => format!("{NOT_RECORDED} · now {now}").into(),
+            Avail::LiveOnly => "live only".into(),
         }
     }
 
     /// Drawn nothing because the source did not report it (any reason).
     fn is_absent(self) -> bool {
-        matches!(self, Avail::Unreported | Avail::Absent(_))
+        matches!(
+            self,
+            Avail::Unreported | Avail::Absent(_) | Avail::NotRecordedNow(_)
+        )
     }
 }
 
@@ -468,8 +476,10 @@ impl Avail {
 /// observed on the latest sample (the same one the 'i' panel and `doctor` name — a
 /// sleeping GT or a privilege wall is not "n/a on this device"), else the structural
 /// one where it names a single cause, else a neutral pointer at the 'i' panel. Replay
-/// says only "not recorded": the cause observed now need not have held then.
-/// `metric` is the `absence::METRICS` name.
+/// says "not recorded" — the cause observed now need not have held then — plus, where
+/// the device is collected now and still lacks it, today's cause labeled "now", or the
+/// device fact itself for an integrated GPU (`ui::recorded`). `latest` is the device's
+/// live sample in both modes. `metric` is the `absence::METRICS` name.
 fn explain(
     avail: Avail,
     metric: &str,
@@ -482,7 +492,14 @@ fn explain(
             gpuviewer_core::absence::short_why_absent(backend, metric, latest)
                 .unwrap_or(UNAVAILABLE_SEE_INFO),
         ),
-        Avail::Unreported => Avail::Absent(NOT_RECORDED),
+        Avail::Unreported => {
+            use super::recorded::{recorded_why, RecordedWhy};
+            match recorded_why(backend, metric, latest) {
+                RecordedWhy::Device(short, _) => Avail::Absent(short),
+                RecordedWhy::Now(Some(now), _) => Avail::NotRecordedNow(now),
+                _ => Avail::Absent(NOT_RECORDED),
+            }
+        }
         other => other,
     }
 }
@@ -826,6 +843,10 @@ fn bucket_at(samples: &[SampleRollup], cursor_ms: u64) -> Option<&SampleRollup> 
 /// Per-mode inputs to the shared VRAM chart: live and replay differ only in these.
 struct VramChartCtx<'a> {
     headline: &'a str,
+    /// Why no VRAM line is drawn: the window holds no rows ("no data"), or its rows carry
+    /// no VRAM (an iGPU has none; the same reason wording as every other legend). Empty
+    /// when there is a line.
+    absent: String,
     x_bounds: [f64; 2],
     title_tag: &'a str,
     sample_w_s: f64,
@@ -867,11 +888,24 @@ fn render_vram_chart(
     let ds = style_datasets(&segs, ctx.style, Color::Magenta);
     let y_max = if total_gib > 0.0 { total_gib } else { 1.0 };
     let y_max_label = format!("{y_max:.0}G");
-    let mut block = Block::default().borders(Borders::ALL).title(fit_title(
+    let body = if ctx.absent.is_empty() {
         vec![Span::raw(format!(
             " vram {} / {total_label} ",
             ctx.headline
-        ))],
+        ))]
+    } else {
+        // Rows, but no VRAM reading in them: say why, rather than an empty chart under
+        // "— / ?" that reads like a recording gap.
+        vec![
+            Span::raw(" vram — "),
+            Span::styled(
+                format!("{} ", ctx.absent),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]
+    };
+    let mut block = Block::default().borders(Borders::ALL).title(fit_title(
+        body,
         ctx.title_tag,
         usize::from(area.width.saturating_sub(2)),
     ));

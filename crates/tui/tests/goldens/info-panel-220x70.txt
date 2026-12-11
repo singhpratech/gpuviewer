@@ -1,6 +1,6 @@
 # style-digest: c769c3e02c8786ce
   0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
-┌ util 94% REPLAY ──────────────────────────────── v:util·vram 1/4 · ±5m ┐┌ ▸ info — REPLAY: static facts + recorded (i┐┌ processes · mem↓ ────────────────────────────────────────────────────────────────────────────────┐
+┌ util 94% REPLAY ──────────────────────────────── v:util·vram 1/4 · ±5m ┐┌ ▸ info — REPLAY (i close) ─────────────────┐┌ processes · mem↓ ────────────────────────────────────────────────────────────────────────────────┐
 │100│ ⣀⡀      ⣀⣀⡀  ⢀⣀                                                    ││live readings are not recorded              ││pid     name                                                           type mem       util  cpu   │
 │   │  ⠉⠉⠉⢹   ⡇ ⠧⠏⠉⠉⢸   ⡖⠋⠉⠉⠉⠉⢹   ⡏⠧⠼⠉⠙⠲⠤⡄                               ││backend       file                          ││4521    python train.py --config configs/llama-7b.yaml                 C    19.6 GiB  96%   180%  │
 │   │     ⢸   ⡇     ⢸⣀  ⡇     ⢸   ⡇      ⡇                               ││driver        —                             ││1203    Xorg                                                           G    420 MiB   2%    6%    │
@@ -51,7 +51,7 @@
 │0  │                                                                    ││                                            ││                                                                                                  │
 └────────────────────────────────────────────────────────────────────────┘│                                            ││                                                                                                  │
 ┌ power ────────────────┐┌ temp ────────────────┐┌ fan · clock ──────────┐│                                            ││                                                                                                  │
-│         313W          ││86°C ⚠ THROTTLING · sc││██fan 75% · 1802 MHz   ││                                            ││                                                                                                  │
+│         313W          ││86°C ⚠ THR · scale n/a││██fan 75% · 1802 MHz   ││                                            ││                                                                                                  │
 └───────────────────────┘└──────────────────────┘└───────────────────────┘│                                            ││                                                                                                  │
                                                                           │                                            ││                                                                                                  │
                                                                           │                                            ││                                                                                                  │

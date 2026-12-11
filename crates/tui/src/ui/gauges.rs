@@ -5,6 +5,8 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Borders, Gauge};
 use ratatui::Frame;
 
+use super::clip::pick;
+
 /// The temp gauge's fill, or `None` when there is nothing to be a fraction OF.
 ///
 /// A gauge's fill is a claim about proportion — "this far toward the limit". When the
@@ -110,7 +112,9 @@ pub(super) struct GaugeValues {
     pub(super) pstate: Option<u8>,
 }
 
-/// Gauge row: power · temp · fan/clock.
+/// Gauge row: power · temp · fan/clock. Each label is the longest of its wordings that
+/// fits the gauge (`clip::pick`): a hard clip once showed "86°C ⚠ THROTTL" and
+/// "fan 76% · 1789" — the clock's unit gone — at 80 columns.
 pub(super) fn render_gauges(f: &mut Frame, area: Rect, v: &GaugeValues) {
     let [pw_a, tp_a, fc_a] = Layout::horizontal([
         Constraint::Ratio(1, 3),
@@ -118,53 +122,32 @@ pub(super) fn render_gauges(f: &mut Frame, area: Rect, v: &GaugeValues) {
         Constraint::Ratio(1, 3),
     ])
     .areas(area);
+    let fit = |forms: &[String], a: Rect| pick(forms, a.width.saturating_sub(2) as usize);
 
-    let (p_ratio, p_label, p_color) = power_gauge(v);
+    let (p_ratio, p_labels, p_color) = power_gauge(v);
     f.render_widget(
         Gauge::default()
             .block(Block::default().borders(Borders::ALL).title(" power "))
             .ratio(p_ratio)
             .gauge_style(Style::default().fg(p_color))
-            .label(p_label),
+            .label(fit(&p_labels, pw_a)),
         pw_a,
     );
 
-    let (t_ratio, t_label, t_color) = temp_gauge(v);
+    let (t_ratio, t_labels, t_color) = temp_gauge(v);
     f.render_widget(
         Gauge::default()
             .block(Block::default().borders(Borders::ALL).title(" temp "))
             .ratio(t_ratio)
             .gauge_style(Style::default().fg(t_color))
-            .label(t_label),
+            .label(fit(&t_labels, tp_a)),
         tp_a,
     );
 
-    let fan = v
-        .fan_pct
-        .map(|p| format!("fan {p:.0}%"))
-        .unwrap_or_else(|| "fan —".into());
-    let clk = v
-        .sm_clock_mhz
-        .map(|c| format!("{c} MHz"))
-        .unwrap_or_else(|| "— MHz".into());
     let fan_ratio = v
         .fan_pct
         .map(|p| (p as f64 / 100.0).clamp(0.0, 1.0))
         .unwrap_or(0.0);
-    // The link only shows where a source reports it (NVML); elsewhere it is omitted
-    // rather than printed as "—" — the gauge row has no room for a column of dashes.
-    let link = v
-        .pcie
-        .map(|(g, w)| format!(" · Gen{g} x{w}"))
-        .unwrap_or_default();
-    let pstate = pstate_label(v.pstate);
-    // Sync boost / another limiter holds the clocks: said on the clock gauge, the only
-    // place it is true of.
-    let limited = if v.throttle.is_some_and(|t| t.other) {
-        " ⚠ LIMITED"
-    } else {
-        ""
-    };
     f.render_widget(
         Gauge::default()
             .block(
@@ -174,37 +157,89 @@ pub(super) fn render_gauges(f: &mut Frame, area: Rect, v: &GaugeValues) {
             )
             .ratio(fan_ratio)
             .gauge_style(Style::default().fg(Color::Blue))
-            .label(format!("{fan} · {clk}{limited}{pstate}{link}")),
+            .label(fit(&fan_clock_labels(v), fc_a)),
         fc_a,
     );
 }
 
-/// The power gauge's (fill, label, color): "⚠ CAPPED" in red while the software power
-/// cap holds the clocks — the power story told on the power gauge.
-fn power_gauge(v: &GaugeValues) -> (f64, String, Color) {
-    let capped = v.throttle.is_some_and(|t| t.power_cap);
-    let mark = if capped { " ⚠ CAPPED" } else { "" };
-    let (ratio, label) = match (v.power_mw, v.power_limit_mw) {
-        (Some(p), Some(lim)) if lim > 0 => (
-            (p as f64 / lim as f64).clamp(0.0, 1.0),
-            format!(
-                "{:.0}W / {:.0}W{mark}",
-                p as f64 / 1000.0,
-                lim as f64 / 1000.0
-            ),
-        ),
-        (Some(p), _) => (0.0, format!("{:.0}W{mark}", p as f64 / 1000.0)),
-        _ => (0.0, format!("—{mark}")),
+/// The fan · clock gauge's wordings, longest first: the link and the P-state go first,
+/// then the units tighten ("1789MHz"), then the "fan" word — the box title already
+/// says which reading is which. A number never loses its unit.
+fn fan_clock_labels(v: &GaugeValues) -> Vec<String> {
+    let fan = v
+        .fan_pct
+        .map(|p| format!("fan {p:.0}%"))
+        .unwrap_or_else(|| "fan —".into());
+    let fan_c = v
+        .fan_pct
+        .map(|p| format!("{p:.0}%"))
+        .unwrap_or_else(|| "—".into());
+    let clk = v
+        .sm_clock_mhz
+        .map(|c| format!("{c} MHz"))
+        .unwrap_or_else(|| "— MHz".into());
+    let clk_c = v
+        .sm_clock_mhz
+        .map(|c| format!("{c}MHz"))
+        .unwrap_or_else(|| "—MHz".into());
+    // The link only shows where a source reports it (NVML); elsewhere it is omitted
+    // rather than printed as "—" — the gauge row has no room for a column of dashes.
+    let link = v
+        .pcie
+        .map(|(g, w)| format!(" · Gen{g} x{w}"))
+        .unwrap_or_default();
+    let pstate = pstate_label(v.pstate);
+    // Sync boost / another limiter holds the clocks: said on the clock gauge, the only
+    // place it is true of.
+    let other = v.throttle.is_some_and(|t| t.other);
+    let (limited, limited_s) = if other {
+        (" ⚠ LIMITED", " ⚠ LIM")
+    } else {
+        ("", "")
     };
-    let color = if capped { Color::Red } else { Color::Yellow };
-    (ratio, label, color)
+    vec![
+        format!("{fan} · {clk}{limited}{pstate}{link}"),
+        format!("{fan} · {clk}{limited}{pstate}"),
+        format!("{fan} · {clk}{limited}"),
+        format!("{fan} · {clk_c}{limited_s}"),
+        format!("{fan_c} · {clk_c}{limited_s}"),
+    ]
 }
 
-/// The temp gauge's (fill, label, color). Red and "⚠ THROTTLING" ONLY for a thermal or
-/// hardware-slowdown reason: a power cap alone is not a temperature story.
-fn temp_gauge(v: &GaugeValues) -> (f64, String, Color) {
+/// The power gauge's (fill, wordings longest first, color): "⚠ CAPPED" in red while the
+/// software power cap holds the clocks — the power story told on the power gauge.
+fn power_gauge(v: &GaugeValues) -> (f64, Vec<String>, Color) {
+    let capped = v.throttle.is_some_and(|t| t.power_cap);
+    let marks: [&str; 3] = if capped {
+        [" ⚠ CAPPED", " ⚠ CAP", " ⚠"]
+    } else {
+        [""; 3]
+    };
+    let w = |mw: u32| format!("{:.0}W", mw as f64 / 1000.0);
+    let (ratio, labels) = match (v.power_mw, v.power_limit_mw) {
+        (Some(p), Some(lim)) if lim > 0 => (
+            (p as f64 / lim as f64).clamp(0.0, 1.0),
+            vec![
+                format!("{} / {}{}", w(p), w(lim), marks[0]),
+                format!("{}/{}{}", w(p), w(lim), marks[1]),
+                format!("{}{}", w(p), marks[1]),
+                format!("{}{}", w(p), marks[2]),
+            ],
+        ),
+        (Some(p), _) => (0.0, marks.iter().map(|m| format!("{}{m}", w(p))).collect()),
+        _ => (0.0, marks.iter().map(|m| format!("—{m}")).collect()),
+    };
+    let color = if capped { Color::Red } else { Color::Yellow };
+    (ratio, labels, color)
+}
+
+/// The temp gauge's (fill, wordings longest first, color). Red and "⚠ THROTTLING" ONLY
+/// for a thermal or hardware-slowdown reason: a power cap alone is not a temperature
+/// story. Every wording keeps the flag (or "thr n/a"): the narrow forms shorten it, and
+/// where even that does not fit the cut is marked "…", never silently quiet.
+fn temp_gauge(v: &GaugeValues) -> (f64, Vec<String>, Color) {
     let Some(t) = v.temp_c else {
-        return (0.0, "—".into(), Color::Green);
+        return (0.0, vec!["—".into()], Color::Green);
     };
     // A gauge's FILL is a claim about proportion: "this far toward the limit". Making
     // one up when the limit is unknown (this was `unwrap_or(95.0)`) puts a number on
@@ -214,18 +249,20 @@ fn temp_gauge(v: &GaugeValues) -> (f64, String, Color) {
     // as "no scale" rather than "cold".
     let scale = temp_gauge_ratio(t, v.temp_slowdown_c);
     let thermal = v.throttle.is_some_and(|t| t.thermal);
-    let throttle_note = match v.throttle {
-        Some(_) if thermal => " ⚠ THROTTLING",
-        Some(_) => "",
+    let (note, note_s) = match v.throttle {
+        Some(_) if thermal => (" ⚠ THROTTLING", " ⚠ THR"),
+        Some(_) => ("", ""),
         // Unobservable ≠ quiet: say so where the flag would appear.
-        None => " · throttle n/a",
+        None => (" · throttle n/a", " · thr n/a"),
     };
-    let label = match scale {
-        Some(_) => format!("{t:.0}°C{throttle_note}"),
-        None => format!("{t:.0}°C{throttle_note} · scale n/a"),
-    };
+    let no_scale = if scale.is_some() { "" } else { " · scale n/a" };
+    let labels = vec![
+        format!("{t:.0}°C{note}{no_scale}"),
+        format!("{t:.0}°C{note_s}{no_scale}"),
+        format!("{t:.0}°C{note_s}"),
+    ];
     let color = if thermal { Color::Red } else { Color::Green };
-    (scale.unwrap_or(0.0), label, color)
+    (scale.unwrap_or(0.0), labels, color)
 }
 
 #[cfg(test)]
@@ -259,10 +296,10 @@ mod tests {
         });
         let v = values(Some(cap));
         let (_, label, color) = temp_gauge(&v);
-        assert!(!label.contains("THROTTLING"), "{label}");
+        assert!(!label[0].contains("THROTTLING"), "{label:?}");
         assert_eq!(color, Color::Green);
         let (_, plabel, pcolor) = power_gauge(&v);
-        assert_eq!(plabel, "80W / 80W ⚠ CAPPED");
+        assert_eq!(plabel[0], "80W / 80W ⚠ CAPPED");
         assert_eq!(pcolor, Color::Red);
 
         // Sync boost / other: neither the temp nor the power gauge.
@@ -271,8 +308,8 @@ mod tests {
             ..Default::default()
         });
         let v = values(Some(other));
-        assert!(!temp_gauge(&v).1.contains('⚠'));
-        assert!(!power_gauge(&v).1.contains('⚠'));
+        assert!(!temp_gauge(&v).1.iter().any(|l| l.contains('⚠')));
+        assert!(!power_gauge(&v).1.iter().any(|l| l.contains('⚠')));
         assert!(other.other);
 
         // Thermal (and the hw brake) do mark the temp gauge.
@@ -288,12 +325,12 @@ mod tests {
         ] {
             let v = values(Some(GaugeThrottle::from_reasons(r)));
             let (_, label, color) = temp_gauge(&v);
-            assert!(label.contains("⚠ THROTTLING"), "{label}");
+            assert!(label[0].contains("⚠ THROTTLING"), "{label:?}");
             assert_eq!(color, Color::Red);
-            assert!(!power_gauge(&v).1.contains("CAPPED"));
+            assert!(!power_gauge(&v).1[0].contains("CAPPED"));
         }
         // Unobservable stays "n/a" — never an implied all-clear.
-        assert!(temp_gauge(&values(None)).1.contains("throttle n/a"));
+        assert!(temp_gauge(&values(None)).1[0].contains("throttle n/a"));
     }
 
     /// Replay splits a recorded bucket the same way: a power-only bucket never marks
@@ -341,6 +378,49 @@ mod tests {
             "a v2 row that recorded throttling stays a fact after migration, even though \
              it never recorded an observed count"
         );
+    }
+
+    /// Checklist 1.5: at 80 columns a gauge is 14 cells inside, and a hard clip showed
+    /// "86°C ⚠ THROTTL" and "fan 76% · 1789" (the clock's unit gone). At every width
+    /// the label is a whole wording or cut between words, and a number keeps its unit.
+    #[test]
+    fn narrow_gauges_keep_numbers_with_their_units() {
+        use crate::ui::clip::{cuts_a_number, pick, width};
+        let hot = GaugeThrottle::from_reasons(ThrottleReasons {
+            thermal: true,
+            ..Default::default()
+        });
+        let v = GaugeValues {
+            power_mw: Some(329_000),
+            power_limit_mw: Some(450_000),
+            temp_c: Some(86.0),
+            temp_slowdown_c: Some(90.0),
+            throttle: Some(hot),
+            fan_pct: Some(76.0),
+            sm_clock_mhz: Some(1789),
+            pcie: Some((4, 16)),
+            pstate: Some(2),
+        };
+        for labels in [
+            power_gauge(&v).1,
+            temp_gauge(&v).1,
+            super::fan_clock_labels(&v),
+        ] {
+            for w in 0..60 {
+                let got = pick(&labels, w);
+                assert!(width(&got) <= w, "{w}: {got}");
+                assert!(!cuts_a_number(&got, &labels[0]), "{w}: {got}");
+                for (num, unit) in [("1789", "MHz"), ("86", "°C"), ("329", "W")] {
+                    if let Some(i) = got.find(num) {
+                        let rest = got[i + num.len()..].trim_start();
+                        assert!(rest.starts_with(unit), "{w}: {num} without {unit}: {got}");
+                    }
+                }
+            }
+        }
+        assert_eq!(pick(&temp_gauge(&v).1, 14), "86°C ⚠ THR");
+        assert_eq!(pick(&super::fan_clock_labels(&v), 14), "76% · 1789MHz");
+        assert_eq!(pick(&power_gauge(&v).1, 14), "329W / 450W");
     }
 
     /// The P-state shows only when reported, and verbatim: P0 is a real reading (maximum
