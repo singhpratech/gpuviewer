@@ -355,7 +355,7 @@ fn spawn_child(
                 // write. Junk is just another line that does not parse. Bounded, not
                 // `read_until`: a child (or anything posing as one) that never writes a
                 // newline would otherwise grow this buffer without limit.
-                match read_line_bounded(&mut r, &mut line, MAX_LINE_BYTES) {
+                match read_line_bounded(&mut r, &mut line, line_cap()) {
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Line) => {
                         let mut kind = crate::broadcast::Kind::NotV1;
@@ -390,7 +390,7 @@ fn spawn_child(
             let mut r = BufReader::new(err);
             let mut line = Vec::new();
             loop {
-                match read_line_bounded(&mut r, &mut line, MAX_LINE_BYTES) {
+                match read_line_bounded(&mut r, &mut line, line_cap()) {
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Line) => {
                         let line = String::from_utf8_lossy(&line);
@@ -488,12 +488,35 @@ fn read_line_bounded(
     }
 }
 
+/// The cap the child readers apply: [`MAX_LINE_BYTES`]. Tests may lower it
+/// ([`tests::LINE_CAP`]) so the drop path runs without piping 256 MiB through a shell —
+/// on a macOS CI runner that alone outran the test's 10 s wait.
+fn line_cap() -> usize {
+    #[cfg(test)]
+    {
+        let cap = tests::LINE_CAP.load(Ordering::SeqCst);
+        if cap != 0 {
+            return cap;
+        }
+    }
+    MAX_LINE_BYTES
+}
+
+/// "256 MiB", or "65536 bytes" for a cap that is not a whole MiB (a test's).
+fn cap_text(cap: usize) -> String {
+    if cap.is_multiple_of(1 << 20) {
+        format!("{} MiB", cap >> 20)
+    } else {
+        format!("{cap} bytes")
+    }
+}
+
 /// The status/stderr note for a discarded over-long line.
 fn too_long_note(stream: &str, bytes: u64) -> String {
     format!(
         "gpuviewer-tray: discarded a {bytes}-byte line from gpuviewer's {stream} (over the \
-         {} MiB line limit)",
-        MAX_LINE_BYTES >> 20
+         {} line limit)",
+        cap_text(line_cap())
     )
 }
 
@@ -586,6 +609,11 @@ mod line_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Test override of the readers' line cap (0 = [`MAX_LINE_BYTES`]). Only the
+    /// serialized supervisor tests set it, and they reset it before releasing the lock.
+    pub(super) static LINE_CAP: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
 
     /// A fake `gpuviewer` — a shell script that speaks two NDJSON frames plus a start
     /// mark, then idles until SIGTERM, on which it prints a stop mark and exits 0. Tests
@@ -785,6 +813,18 @@ while :; do sleep 0.05; done
     #[test]
     fn an_over_long_child_line_is_dropped_with_a_note() {
         let _serial = serial();
+        // The drop path at a small cap: piping the real 256 MiB cap through `tr` outran
+        // the 10 s wait on a macOS CI runner. The real cap's size is pinned by the scale
+        // test below (a ~82 MB frame must fit under it).
+        const CAP: usize = 64 * 1024;
+        LINE_CAP.store(CAP, Ordering::SeqCst);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                LINE_CAP.store(0, Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset;
         let dir = scratch("sup-longline");
         let bin = fake_gpuviewer(
             &dir,
@@ -792,7 +832,7 @@ while :; do sleep 0.05; done
                 "trap 'exit 0' TERM\necho '{FRAME}'\n\
                  head -c {n} /dev/zero | tr '\\0' 'x'\necho\necho '{FRAME}'\n\
                  while :; do sleep 0.05; done\n",
-                n = MAX_LINE_BYTES + 4096
+                n = CAP + 4096
             ),
         );
         // A live viewer must see the two frames and nothing of the discarded line.
