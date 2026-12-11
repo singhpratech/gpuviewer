@@ -428,3 +428,66 @@ fn a_windows_path_wraps_inside_a_narrow_settings_box() {
         assert!(w <= 280.5, "{font:?}: a path row is {w} px in a 280 px box");
     }
 }
+
+/// Verification (row 2.1, real RTX 4090 Laptop at 320×240): the overview card read
+/// "NVID" — cut mid-word, no ellipsis — beside the "IDLE · low-power cadence" badge. The
+/// name was asked for 6 characters at the least ("NVIDI…") where only ~3 fit, and the
+/// clip then cut that. The mock never reached the idle badge, so no suite saw it. A real
+/// name beside the longest badges, at every width from 320 px: the name is drawn whole
+/// or ends in "…", keeps a readable stem, its ink fits its box, nothing is cut, and the
+/// badge is drawn whole.
+#[test]
+fn a_long_gpu_name_beside_the_idle_badge_is_ellipsized_never_cut() {
+    use crate::live::tests::{frame, sample};
+    use crate::procs::Feed;
+    use crate::snapshots::fully_visible;
+    const NAME: &str = "NVIDIA GeForce RTX 4090 Laptop GPU";
+    const BADGE: &str = "IDLE · low-power cadence";
+    let mut failures = Vec::new();
+    for w in (320..=1040).step_by(40).chain([1440]) {
+        let w = w as f32;
+        let h = 240.0;
+        let mut app = app_on(Screen::Overview, false);
+        app.model = Default::default();
+        app.win_w = w;
+        // An idle GPU on the collector's announced low-power cadence: the idle badge.
+        for i in 0..3u64 {
+            let ts = app.now() + i * 5_000;
+            let mut f = frame(ts, Some(sample(ts, 1.0, Some(false), 210)), Some(vec![]));
+            f.devices[0].name = NAME.into();
+            f.cadence_ms = Some(5_000);
+            let _ = app.update(Message::Feed(Feed::Line(crate::wire::Line::Frame(
+                Box::new(f),
+            ))));
+        }
+        let mut sim = simulator((w, h), view::view(&app));
+        assert!(
+            fully_visible(&mut sim, BADGE, w, h + 400.0),
+            "{w}: the idle badge is drawn whole (precondition)"
+        );
+        let mut name = None;
+        let _ = sim.find(|c: Candidate<'_>| {
+            if let Candidate::Text { content, .. } = c {
+                if content.starts_with("NVID") {
+                    name = Some(content.to_string());
+                }
+            }
+            None::<()>
+        });
+        let name = name.expect("the GPU name is drawn");
+        if name != NAME {
+            let stem = name.strip_suffix('…');
+            match stem {
+                Some(s) if NAME.starts_with(s) && s.chars().count() >= 8 => {}
+                _ => failures.push(format!("{w}: name drawn as {name:?}")),
+            }
+        }
+        for c in clipped_sideways(&mut sim, w) {
+            failures.push(format!("{w}: cut {c}"));
+        }
+        for c in overflowing_texts(&mut sim) {
+            failures.push(format!("{w}: overflows {c}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

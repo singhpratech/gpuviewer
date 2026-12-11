@@ -125,25 +125,35 @@ pub fn view(app: &App) -> El<'_> {
                 None,
             ),
         };
+        // The name takes what the badge leaves, on one line, ellipsized to the room it
+        // has. When the badge would leave it fewer than `NAME_MIN_CHARS`, the badge
+        // drops to its own line instead ("NVID" beside "IDLE · low-power cadence" at
+        // 320 px told nobody which GPU it was).
+        let label = badge_label(c);
+        let inline = badge_inline(inner_w, &label);
+        let name = container(
+            semi(
+                fmt::ellipsize(&c.name, name_chars(inner_w, inline.then_some(&*label))),
+                15.0,
+                dimc(pal.text),
+            )
+            .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true);
+        let head = row![
+            idx_badge(c.idx, dimc(vendor_color(c.vendor, pal)), pal),
+            name
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        let head: El<'_> = if inline {
+            head.push(badge).into()
+        } else {
+            column![head, badge].spacing(6).into()
+        };
         let body = column![
-            row![
-                idx_badge(c.idx, dimc(vendor_color(c.vendor, pal)), pal),
-                // The name takes what the badge leaves, on one line (clipped, never
-                // pushing the badge onto two lines).
-                container(
-                    semi(
-                        fmt::ellipsize(&c.name, name_chars(inner_w, &badge_label(c))),
-                        15.0,
-                        dimc(pal.text)
-                    )
-                    .wrapping(iced::widget::text::Wrapping::None)
-                )
-                .width(Length::Fill)
-                .clip(true),
-                badge,
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+            head,
             // A reading never breaks inside itself ("320 / W"): each is one line, and
             // on a narrow card the row reflows whole readings onto the next line.
             row![
@@ -283,15 +293,27 @@ pub const CARD_MAX_W: f32 = 460.0;
 /// The grid's spacing.
 pub const CARD_GAP: f32 = 14.0;
 
-/// How many characters of a GPU name fit beside the index chip and a `badge` in a card
-/// `inner_w` px wide (15 px semibold measures ~7.5 px a character on "GeForce RTX 4090
-/// (mock)"; 8 leaves room for wider capitals; the badge's 11 px mono is 6.6 px plus its
-/// padding): cut by the room it has, with an ellipsis — never mid-glyph.
-pub fn name_chars(inner_w: f32, badge: &str) -> usize {
-    let badge_w = badge.chars().count() as f32 * 6.6 + 22.0;
-    ((inner_w - 24.0 - 20.0 - badge_w) / 8.0)
+/// The fewest characters of a GPU name a card keeps beside its badge ("NVIDIA G…");
+/// with less room the badge goes on its own line under the name.
+pub const NAME_MIN_CHARS: usize = 9;
+
+/// How many characters of a GPU name fit beside the index chip — and `badge`, when it
+/// shares the line — in a card `inner_w` px wide (15 px semibold measures ~7.5 px a
+/// character on "GeForce RTX 4090 (mock)"; 8 leaves room for wider capitals; the badge's
+/// 11 px mono is 6.6 px plus its padding and the row's spacing): cut by the room it has,
+/// with an ellipsis — never mid-glyph. Never more than fits: a floor above the room
+/// (it was 6) asked for more than the box held and the clip cut the name mid-word.
+pub fn name_chars(inner_w: f32, badge: Option<&str>) -> usize {
+    let badge_w = badge.map_or(0.0, |b| b.chars().count() as f32 * 6.6 + 22.0 + 10.0);
+    ((inner_w - 24.0 - 10.0 - badge_w) / 8.0)
         .floor()
-        .clamp(6.0, 60.0) as usize
+        .clamp(1.0, 60.0) as usize
+}
+
+/// Whether `badge` shares the name's line in a card `inner_w` px wide: only while the
+/// name keeps [`NAME_MIN_CHARS`] beside it.
+pub fn badge_inline(inner_w: f32, badge: &str) -> bool {
+    name_chars(inner_w, Some(badge)) >= NAME_MIN_CHARS
 }
 
 /// The neutral badge of a card with no observed all-clear.

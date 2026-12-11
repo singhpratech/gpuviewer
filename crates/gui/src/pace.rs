@@ -11,7 +11,7 @@
 //! - On the CPU renderer (tiny-skia, no hardware adapter) busy Live frames are held too,
 //!   for `App::cpu_hold_ms` (2–5 s by window size): every redraw there rasterizes the
 //!   window on the CPU. So is a 4K-class window on a hardware renderer
-//!   (`App::busy_hold_ms`, 2–4 s): presenting its 4–8 Mpx surface each second cost
+//!   (`App::busy_hold_ms`, 4–5 s): presenting its 4–8 Mpx surface each second cost
 //!   3.8% of a core on Xvfb. The chart caption says so, and the STALE check allows for it.
 //! - Nothing is held longer than [`HOLD_MS`] (checked every [`TICK_MS`]), so the newest
 //!   frame on screen is at most `HOLD_MS + TICK_MS` old — inside the 5 s floor of the
