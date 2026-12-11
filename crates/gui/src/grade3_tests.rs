@@ -94,7 +94,7 @@ fn a_report_card_without_readings_says_recorded_but_unreported() {
 }
 
 /// The hero chart's on-screen height, found by its widget id.
-fn hero_h(sim: &mut iced_test::Simulator<'_, crate::app::Message>) -> f32 {
+pub(crate) fn hero_h(sim: &mut iced_test::Simulator<'_, crate::app::Message>) -> f32 {
     use iced_test::selector::Candidate;
     let want = iced::widget::Id::from(crate::view::dashboard::HERO_CHART_ID);
     sim.find(move |c: Candidate<'_>| match c {

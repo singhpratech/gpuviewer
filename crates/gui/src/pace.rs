@@ -10,7 +10,9 @@
 //!   live chart ([`Mode::Background`]).
 //! - On the CPU renderer (tiny-skia, no hardware adapter) busy Live frames are held too,
 //!   for `App::cpu_hold_ms` (2–5 s by window size): every redraw there rasterizes the
-//!   window on the CPU. The chart caption says so, and the STALE check allows for it.
+//!   window on the CPU. So is a 4K-class window on a hardware renderer
+//!   (`App::busy_hold_ms`, 2–4 s): presenting its 4–8 Mpx surface each second cost
+//!   3.8% of a core on Xvfb. The chart caption says so, and the STALE check allows for it.
 //! - Nothing is held longer than [`HOLD_MS`] (checked every [`TICK_MS`]), so the newest
 //!   frame on screen is at most `HOLD_MS + TICK_MS` old — inside the 5 s floor of the
 //!   STALE threshold, which therefore still only fires for a collector that went quiet.
@@ -71,12 +73,12 @@ impl Pace {
         }
     }
 
-    /// How long busy Live frames may be held (`App::cpu_hold_ms`; 0 = never).
-    pub fn set_cpu_hold(&self, ms: u64) {
+    /// How long busy Live frames may be held (`App::busy_hold_ms`; 0 = never).
+    pub fn set_busy_hold(&self, ms: u64) {
         self.1.store(ms, Ordering::Relaxed);
     }
 
-    pub fn cpu_hold(&self) -> u64 {
+    pub fn busy_hold(&self) -> u64 {
         self.1.load(Ordering::Relaxed)
     }
 }
@@ -101,20 +103,28 @@ pub struct Pacer {
     last_delivery: Option<u64>,
     quiet_run: u32,
     last_pids: Option<BTreeSet<(String, u32)>>,
-    /// The CPU renderer's hold for busy Live frames (see [`Pacer::set_cpu_hold`]).
-    cpu_hold_ms: u64,
+    /// The hold for busy Live frames (see [`Pacer::set_busy_hold`]).
+    busy_hold_ms: u64,
+    /// The hold the frames held now were taken for: the shortest of theirs.
+    held_limit: u64,
 }
 
 impl Pacer {
-    /// On the CPU renderer every redraw rasterizes the window on the CPU: hold BUSY Live
-    /// frames too, for up to `ms` (0 = hold only quiet ones). Events still go at once.
-    pub fn set_cpu_hold(&mut self, ms: u64) {
-        self.cpu_hold_ms = ms;
+    /// When every redraw is expensive (the CPU renderer, a 4K-class window) hold BUSY
+    /// Live frames too, for up to `ms` (0 = hold only quiet ones). Events still go at once.
+    pub fn set_busy_hold(&mut self, ms: u64) {
+        self.busy_hold_ms = ms;
     }
 
-    /// The longest a frame is held now.
-    fn hold_ms(&self) -> u64 {
-        HOLD_MS.max(self.cpu_hold_ms)
+    /// How long a frame may be held: a quiet frame (or any frame on a screen with no
+    /// live chart) up to [`HOLD_MS`] or the busy hold if longer; a busy frame for the
+    /// busy hold exactly — the caption names that period, so it must be the real one.
+    fn hold_ms(&self, quiet: bool) -> u64 {
+        if quiet {
+            HOLD_MS.max(self.busy_hold_ms)
+        } else {
+            self.busy_hold_ms
+        }
     }
 
     /// One item from the source at `now_ms`; returns what to deliver now (0, 1 or 2
@@ -124,15 +134,19 @@ impl Pacer {
             Feed::Tick => self.tick(now_ms),
             Feed::Line(Line::Ignored) => Vec::new(),
             Feed::Line(Line::Frame(f)) => {
-                let quiet = self.observe(&f);
+                let quiet = self.observe(&f) || mode == Mode::Background;
+                let limit = self.hold_ms(quiet);
                 let recent = self
                     .last_delivery
-                    .is_some_and(|t| now_ms.saturating_sub(t) < self.hold_ms());
-                let cpu = self.cpu_hold_ms > 0;
-                let hold = recent && (mode == Mode::Background || quiet || cpu);
+                    .is_some_and(|t| now_ms.saturating_sub(t) < limit);
+                let hold = recent && limit > 0;
                 self.held.push(Feed::Line(Line::Frame(f)));
                 if hold {
-                    self.held_since.get_or_insert(now_ms);
+                    if self.held_since.is_none() {
+                        self.held_since = Some(now_ms);
+                        self.held_limit = limit;
+                    }
+                    self.held_limit = self.held_limit.min(limit);
                     Vec::new()
                 } else {
                     self.flush(now_ms).into_iter().collect()
@@ -151,9 +165,10 @@ impl Pacer {
     /// The periodic wake-up: flush a hold that is due, else a heartbeat when the window
     /// has heard nothing for [`HEARTBEAT_MS`].
     pub fn tick(&mut self, now_ms: u64) -> Vec<Feed> {
+        let limit = self.held_limit;
         if self
             .held_since
-            .is_some_and(|t| now_ms.saturating_sub(t) >= self.hold_ms())
+            .is_some_and(|t| now_ms.saturating_sub(t) >= limit)
         {
             return self.flush(now_ms).into_iter().collect();
         }
@@ -238,7 +253,7 @@ pub fn paced_stream(arg: &(ChildSpec, Pace)) -> impl Stream<Item = Feed> + use<>
                     return;
                 }
                 let now = start.elapsed().as_millis() as u64;
-                pacer.set_cpu_hold(pace.cpu_hold());
+                pacer.set_busy_hold(pace.busy_hold());
                 for out in pacer.push(item, now, pace.get()) {
                     if out_tx.unbounded_send(out).is_err() {
                         // The window is gone: dropping the input ends the feed (and the
@@ -384,7 +399,7 @@ mod tests {
     #[test]
     fn the_cpu_renderer_holds_busy_frames_but_never_events() {
         let mut p = Pacer::default();
-        p.set_cpu_hold(5_000);
+        p.set_busy_hold(5_000);
         let mut deliveries = 0;
         let mut frames = 0;
         let mut oldest_held = 0u64;
@@ -415,6 +430,47 @@ mod tests {
             let out = p.push(frame(s * 1000, Some(90.0), &[7]), s * 1000, Mode::Live);
             assert_eq!(frames_in(&out), 1);
         }
+    }
+
+    /// The caption names the busy hold ("redrawn every 2 s"), so a busy frame is held
+    /// for that long — not for [`HOLD_MS`] whenever the busy hold is shorter (a 2 s CPU
+    /// hold used to redraw every 3–4 s).
+    #[test]
+    fn a_busy_hold_shorter_than_hold_ms_is_the_real_period() {
+        let mut p = Pacer::default();
+        p.set_busy_hold(2_000);
+        let mut longest = 0u64;
+        let mut frames = 0;
+        let mut last = None::<u64>;
+        for s in 0..30u64 {
+            let now = s * 1000;
+            let mut out = p.push(frame(now, Some(90.0), &[7]), now, Mode::Live);
+            out.extend(p.tick(now + 500));
+            if frames_in(&out) > 0 {
+                if let Some(l) = last {
+                    longest = longest.max(now + 500 - l);
+                }
+                last = Some(now + 500);
+            }
+            frames += frames_in(&out);
+        }
+        frames += frames_in(&p.tick(40_000));
+        assert_eq!(frames, 30, "every frame arrives");
+        assert!(
+            longest <= 2_000 + TICK_MS,
+            "deliveries {longest} ms apart with a 2 s hold"
+        );
+        // Quiet frames still wait the longer of the two.
+        let mut p = Pacer::default();
+        p.set_busy_hold(2_000);
+        for s in 0..4u64 {
+            let _ = p.push(frame(s * 1000, Some(0.0), &[7]), s * 1000, Mode::Live);
+        }
+        assert!(p
+            .push(frame(4_000, Some(0.0), &[7]), 4_000, Mode::Live)
+            .is_empty());
+        assert!(p.tick(5_500).is_empty(), "quiet: held up to HOLD_MS");
+        assert_eq!(frames_in(&p.tick(6_000)), 2, "then delivered");
     }
 
     #[test]

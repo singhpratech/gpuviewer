@@ -345,7 +345,8 @@ ioreport,backend_impl}.rs`, `wddm/{pdh,adapters,backend_impl}.rs`; gui
   `gpuviewer_core::proc_signal::send`; 320×240 usable; every "+N more"; auto DPI).
   `pace.rs` batches quiet live frames (≥3 s apart while every device is <5% util with an
   unchanged process set, or always off the dashboards; on the CPU renderer busy frames
-  too, 2–5 s by window size — `App::cpu_hold_ms`, captioned) and doubles as the heartbeat —
+  too, 2–5 s by window size — `App::cpu_hold_ms` — and on wgpu for a ≥4 Mpx window,
+  2–4 s — `App::busy_hold_ms`; both captioned) and doubles as the heartbeat —
   every frame is still folded, only redraws are coalesced (idle CPU). On tiny-skia the
   partial redraw is slower than a whole one and lossy at its edges, so
   `App::window_style` nudges the background by a sub-pixel amount per live delivery
@@ -529,8 +530,8 @@ GUI (`crates/gui/src/app.rs` `on_key` + `SHORTCUTS`, the `?` list — pinned by
 ←→ step 10 s in Replay), Tab focus processes ↔ events, ↑↓ in the focused pane, `j``k`
 processes and `w``s` events in any focus, Enter opens, `K` end process, `+`/`-`/Ctrl+0
 chart zoom (on Live while following now `+`/`-` stay anchored at now, like the TUI; the range presets are buttons, no key), `t`/`r`/`o`, Ctrl+1-4 screens, Ctrl+,
-settings (Cmd on macOS), Esc, `?`; Shift+←→ pans the chart (and the timeline) a quarter
-window; a process pane narrower than `view::procs::TABLE_MIN_W` scrolls the table
+settings (Cmd on macOS), Esc, `?`; Shift+←→ pans the chart a quarter window (the
+timeline half a rung); a process pane narrower than `view::procs::TABLE_MIN_W` scrolls the table
 sideways (Shift+wheel; the plain wheel still scrolls the page); TUI-parity keys `/ S R x u Space a d f e i p q` (`i` GPU facts dialog, `e` the
 event in full, `p` freezes the live chart — the caption says "held at"); the `?` list
 names the TUI-only keys (`T`, `m`, `!`, `c`/`v`, `F2`/`C`, `z`, Ctrl-C) with a reason

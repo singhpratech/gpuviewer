@@ -568,6 +568,8 @@ pub struct App {
     pub display: Display,
     /// The window size (layout units) last requested after a scale change (tests read it).
     pub refit: Option<(f32, f32)>,
+    /// The first display report was handled (the window's first fit happens once).
+    pub display_fitted: bool,
     /// The open window (from its open/rescale events), for raise requests.
     pub window_id: Option<iced::window::Id>,
     /// Tells the live feed's pacer what the window shows (see `pace.rs`).
@@ -713,6 +715,7 @@ impl App {
             kill: None,
             display: Display::default(),
             refit: None,
+            display_fitted: false,
             window_id: None,
             pace: crate::pace::Pace::default(),
             paced: false,
@@ -888,12 +891,12 @@ impl App {
         }
         let task = self.dispatch(msg);
         // The live feed's pacer holds quiet frames harder on screens with no live chart,
-        // and — on the CPU renderer — busy ones too (`cpu_hold_ms`).
+        // and — on the CPU renderer or a 4K-class window — busy ones too (`busy_hold_ms`).
         self.pace.set(match self.screen {
             Screen::Live | Screen::Overview => crate::pace::Mode::Live,
             _ => crate::pace::Mode::Background,
         });
-        self.pace.set_cpu_hold(self.cpu_hold_ms());
+        self.pace.set_busy_hold(self.busy_hold_ms());
         task
     }
 
@@ -959,11 +962,14 @@ impl App {
                 // A new interface scale keeps the window's physical size, so a 4K panel
                 // at ×2 opened a 720×470 compact layout. Refit it to the default
                 // workspace at the new scale (within the monitor).
+                let first = !self.display_fitted;
+                self.display_fitted = true;
                 let fit = crate::settings::refit_window(
                     monitor.map(|m| (m.width, m.height)),
                     scale_then,
                     before,
                     self.ui_scale(),
+                    first,
                 );
                 self.refit = fit;
                 if let (Some(id), Some((w, h))) = (id, fit) {

@@ -951,6 +951,42 @@ fn a_resize_clears_the_hover() {
     assert!(s.at.is_none());
 }
 
+/// Cycle-5 verification (a real window, xdotool): a plain wheel over the hero scrolled
+/// the PAGE, and the hover tooltip stayed drawn where the pointer had been — over the
+/// drawer that had scrolled under it — until the pointer moved. A wheel the page takes
+/// drops the hover like a resize does; the next pointer move restores it.
+#[test]
+fn a_page_scroll_under_the_pointer_clears_the_hover() {
+    let c = gesture_chart();
+    let mut s = ChartState::default();
+    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+    });
+    let _ = c.handle(&mut s, &moved(40.0), B, at(40.0));
+    assert!(s.at.is_some());
+    let r = c.handle(&mut s, &wheel, B, at(40.0));
+    assert!(r.is_some(), "redraws without the tooltip");
+    assert!(s.at.is_none(), "the page scrolls: no frozen tooltip");
+    // A second wheel while the hint is up still drops a hover a move brought back.
+    let _ = c.handle(&mut s, &moved(30.0), B, at(30.0));
+    assert!(s.at.is_some());
+    assert!(c.handle(&mut s, &wheel, B, at(30.0)).is_some());
+    assert!(s.at.is_none());
+    // A wheel elsewhere (another part of the page) drops a stale hover too.
+    s.at = Some(Point::new(10.0, 10.0));
+    assert!(c.handle(&mut s, &wheel, B, at(500.0)).is_some());
+    assert!(s.at.is_none());
+    // An engaged chart zooms and keeps its hover.
+    let _ = c.handle(&mut s, &PRESS, B, at(50.0));
+    let _ = c.handle(&mut s, &RELEASE, B, at(50.0));
+    let _ = c.handle(&mut s, &moved(50.0), B, at(50.0));
+    assert!(matches!(
+        msg(c.handle(&mut s, &wheel, B, at(50.0))),
+        Some(M::G(Gesture::Zoom { .. }))
+    ));
+    assert!(s.at.is_some());
+}
+
 /// Cycle-3 grading: canvas text (x-axis labels, the empty-state note) was drawn over the
 /// hover tooltip ("fan — not rec00:19ded"): a renderer draws a layer's text after all
 /// its shapes. The tooltip is in its own layer now. Differential: the tooltip's box must

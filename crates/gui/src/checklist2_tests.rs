@@ -843,7 +843,7 @@ fn the_cpu_renderer_batches_redraws_by_window_size_and_says_so() {
     assert_eq!(app.cpu_hold_ms(), crate::app::redraw::CPU_HOLD_MAX_MS);
     let _ = app.update(Message::ToggleSeries(Metric::Fan));
     assert_eq!(
-        app.pace.cpu_hold(),
+        app.pace.busy_hold(),
         crate::app::redraw::CPU_HOLD_MAX_MS,
         "the pacer is told"
     );

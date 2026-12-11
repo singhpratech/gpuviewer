@@ -258,13 +258,17 @@ impl<Message> TimeChart<Message> {
                     // The wheel turned elsewhere (the page scrolling): a later wheel
                     // that finds this chart under the pointer is still the page's.
                     state.engaged = false;
-                    return None;
+                    return state.at.take().map(|_| canvas::Action::request_redraw());
                 };
                 if !state.modifiers.command() && !state.engaged {
-                    // Not captured: the page scrolls. Say how to zoom instead.
+                    // Not captured: the page scrolls. Say how to zoom instead. The chart
+                    // moves under a pointer that did not: drop the hover (crosshair and
+                    // tooltip) — it stayed drawn where the pointer USED to be, over the
+                    // drawer, until the pointer moved again. The next move restores it.
                     let shown = state.hint_until.is_some();
+                    let hovered = state.at.take().is_some();
                     state.hint_until = Some(std::time::Instant::now() + WHEEL_HINT);
-                    return (!shown).then(canvas::Action::request_redraw);
+                    return (!shown || hovered).then(canvas::Action::request_redraw);
                 }
                 let lines = match delta {
                     mouse::ScrollDelta::Lines { y, .. } => *y,
