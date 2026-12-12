@@ -1,0 +1,25 @@
+# style-digest: 454cc2cb95763e9d
+  0  Intel UHD Graphics 770
+┌ util — not recorded REPLAY ─ v:util·vram 1/4 ┐┌ ▸ processes · mem↓ · +3 cols ┐
+│100│                                          ││pid     name         mem      │
+│50 │                                          ││                              │
+│   └──────────────────────────────────────────││                              │
+│ -5m                  cursor               +5m││                              │
+│thr throttle unobserved in this window        ││                              │
+└ duty-cycle, not saturation ──────────────────┘│                              │
+┌ vram — not recorded REPLAY ──────────────────┐│                              │
+│1G│                                           ││                              │
+│  │                                           ││                              │
+│  │                                           ││                              │
+│0 │                                           ││                              │
+└──────────────────────────────────────────────┘│                              │
+┌ power ───────┐┌ temp ────────┐┌ fan · clock ─┐│                              │
+│      —       ││      —       ││fan — · 600MHz││                              │
+└──────────────┘└──────────────┘└──────────────┘└──────────────────────────────┘
+┌ story — events 12:04:50–12:14:50 ────────────────────────────────────────────┐
+│── cursor 12:09:50 ──                                                         │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ REPLAY 12:09:50  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub

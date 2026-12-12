@@ -31,25 +31,74 @@ use nvml_wrapper::Nvml;
 /// toolchain) keeps the spawn hermetic under rustup; plain `rustc` is the fallback.
 fn stub_so() -> &'static Path {
     static STUB: OnceLock<PathBuf> = OnceLock::new();
-    STUB.get_or_init(|| {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/nvml_stub/stub.rs");
-        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("libgpv_nvml_stub.so");
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let output = Command::new(rustc)
-            .arg("--edition=2021")
-            .arg("--crate-type=cdylib")
-            .arg("-o")
-            .arg(&out)
-            .arg(&src)
-            .output()
-            .expect("spawn rustc to build the NVML stub cdylib");
-        assert!(
-            output.status.success(),
-            "rustc failed to build the NVML stub:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        out
-    })
+    STUB.get_or_init(|| build_stub("libgpv_nvml_stub.so", &[]))
+}
+
+/// The same stub built with `--cfg geforce`: no ECC counter exported (a consumer board),
+/// everything else identical — including a remapped-rows call that answers SUCCESS with
+/// zeros, as the real RTX 4090 Laptop driver did.
+fn geforce_stub_so() -> &'static Path {
+    static STUB: OnceLock<PathBuf> = OnceLock::new();
+    STUB.get_or_init(|| build_stub("libgpv_nvml_stub_geforce.so", &["geforce"]))
+}
+
+fn build_stub(name: &str, cfgs: &[&str]) -> PathBuf {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/nvml_stub/stub.rs");
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let mut cmd = Command::new(rustc);
+    cmd.arg("--edition=2021").arg("--crate-type=cdylib");
+    for c in cfgs {
+        cmd.arg("--cfg").arg(c);
+    }
+    let output = cmd
+        .arg("-o")
+        .arg(&out)
+        .arg(&src)
+        .output()
+        .expect("spawn rustc to build the NVML stub cdylib");
+    assert!(
+        output.status.success(),
+        "rustc failed to build the NVML stub:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    out
+}
+
+/// Regression (real RTX 4090 Laptop, 2026-12-09): a board without ECC answered
+/// nvmlDeviceGetRemappedRows with SUCCESS and all zeros. Without an ECC counter that is
+/// not an observation, so remapped rows / retired pages are None — never "0 remapped".
+#[test]
+fn remapped_rows_and_retired_pages_need_a_readable_ecc_counter() {
+    use gpuviewer_core::absence::why_absent_in;
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::GpuBackend;
+
+    let mut b = NvidiaBackend::init_from_lib_path(geforce_stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!((s.ecc_uncorrected, s.ecc_corrected), (None, None));
+    assert_eq!(
+        s.remapped_rows, None,
+        "zeros without ECC are not an observation"
+    );
+    assert_eq!((s.retired_pages, s.retired_pages_pending), (None, None));
+    // Fix round (fix1, row 3.1): the reason must be the OBSERVED one. NVML answered the
+    // remap counters (the stub, like the real board, returns SUCCESS) — the old text,
+    // "needs ECC memory … or does not remap rows", read as though the board had none.
+    assert_eq!(s.absence_cause("remapped_rows"), Some("no_ecc"));
+    let why = why_absent_in("nvidia", "remapped rows", &s);
+    assert!(
+        why.contains("NVML answers the row-remap counters") && why.contains("no readable ECC"),
+        "{why}"
+    );
+    // The geforce stub does not export nvmlDeviceGetRetiredPages: its own cause, not
+    // `no_ecc` (nothing answered).
+    assert_eq!(s.absence_cause("retired_pages"), Some("driver_too_old"));
+    // The ECC-equipped stub still reports them (see the 0.3.0 mapping test).
+    let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    assert!(b.refresh_dynamic(&dev).unwrap().remapped_rows.is_some());
 }
 
 /// The backend's per-metric rule (`nvidia.rs::opt`): any error is absence, never failure.
@@ -107,6 +156,130 @@ fn stub_init_via_lib_path_and_graceful_per_symbol_degradation() {
     drop(nvml);
 }
 
+/// The real `NvidiaBackend::refresh_dynamic` against the partial stub: every 0.3 metric
+/// maps exactly — a passed-through value where the stub answers (energy counter, P2), a
+/// per-FIELD NOT_SUPPORTED inside a successful batch call (memory temp), and missing
+/// symbols (utilization → mem-bandwidth busy, fan RPM) — all `None`, never an `Err` and
+/// never a fabricated 0.
+#[test]
+fn backend_maps_new_metrics_through_a_partial_nvml() {
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::GpuBackend;
+
+    let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str())
+        .expect("the backend initializes on the stub");
+    let devs = b.devices();
+    // No nvmlDeviceGetPciInfo in the stub → the honest non-PCI fallback id.
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0].0, "nvml:0");
+
+    let s = b
+        .refresh_dynamic(&devs[0])
+        .expect("a partial NVML is a sample with gaps, never an error");
+    assert_eq!(
+        s.energy_mj,
+        Some(123_456_789),
+        "counter passes through in mJ"
+    );
+    assert_eq!(s.pstate, Some(2), "NVML_PSTATE_2 → P2");
+    assert_eq!(s.temp_mem_c, None, "per-field NOT_SUPPORTED → None");
+    assert_eq!(s.fan_rpm, None, "missing nvmlDeviceGetFanSpeedRPM → None");
+    assert_eq!(
+        s.mem_bw_util_pct, None,
+        "missing nvmlDeviceGetUtilizationRates → None for util AND memory busy"
+    );
+    assert_eq!(s.util_pct, None);
+    // NVML has no public junction/voltage source at all.
+    assert_eq!((s.temp_junction_c, s.voltage_mv), (None, None));
+    // The pre-existing metrics degrade the same way.
+    assert_eq!((s.temp_c, s.fan_pct, s.mem_used_bytes), (None, None, None));
+    assert_eq!(s.throttle, None, "unobservable, never asserted quiet");
+}
+
+/// The 0.3.0 NVML readings and their observed absence causes against the stub: the raw
+/// (unwrapped) remapped-rows call, BAR1, per-domain clocks, MIG NOT_SUPPORTED, missing
+/// NVLink and PCIe-throughput symbols, and the opt-in switch.
+#[test]
+fn backend_maps_031_metrics_and_names_why_the_rest_are_absent() {
+    use gpuviewer_core::absence::{cause, why_absent_in};
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::{GpuBackend, RemappedRows};
+
+    let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    gpuviewer_core::set_pcie_throughput(false);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(
+        s.remapped_rows,
+        Some(RemappedRows {
+            correctable: 3,
+            uncorrectable: 1,
+            pending: true,
+            failed: false,
+        })
+    );
+    // ECC present (0 uncorrected is an observation here), corrected from its own type.
+    assert_eq!((s.ecc_uncorrected, s.ecc_corrected), (Some(0), Some(7)));
+    assert_eq!(
+        (s.bar1_used_bytes, s.bar1_total_bytes),
+        (Some(42 << 20), Some(256 << 20))
+    );
+    // Each clock domain from its own NVML domain — never the SM clock re-labeled.
+    assert_eq!(
+        (
+            s.graphics_clock_mhz,
+            s.sm_clock_mhz,
+            s.mem_clock_mhz,
+            s.video_clock_mhz
+        ),
+        (Some(1500), Some(1495), Some(9001), Some(1305))
+    );
+    // MIG NOT_SUPPORTED (a GeForce answer) and no NVLink symbol at all: None, not [].
+    assert_eq!((s.mig.clone(), s.nvlink.clone()), (None, None));
+    // Opt-in off: no blocking sample taken, and the cause says how to turn it on.
+    assert_eq!((s.pcie_tx_kb_s, s.pcie_rx_kb_s), (None, None));
+    assert_eq!(s.absence_cause("pcie_tx_kb_s"), Some(cause::OPT_IN));
+    assert!(why_absent_in("nvidia", "pcie throughput", &s).contains("--pcie-throughput"));
+    // NVML counts 0 fans: an OBSERVED cause, for both fan fields.
+    assert_eq!(s.absence_cause("fan_pct"), Some(cause::NO_FAN));
+    assert_eq!(s.absence_cause("fan_rpm"), Some(cause::NO_FAN));
+    assert!(why_absent_in("nvidia", "fan", &s).contains("0 fans"));
+    // A missing entry point is an older driver, not "this board".
+    assert_eq!(s.absence_cause("util_pct"), Some(cause::DRIVER_TOO_OLD));
+    assert!(why_absent_in("nvidia", "util", &s).contains("older driver"));
+
+    // Opted in, against a driver without the call: still None, now for that reason.
+    gpuviewer_core::set_pcie_throughput(true);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    gpuviewer_core::set_pcie_throughput(false);
+    assert_eq!(s.pcie_tx_kb_s, None);
+    assert_eq!(s.absence_cause("pcie_tx_kb_s"), Some(cause::DRIVER_TOO_OLD));
+}
+
+/// Cycle-3 grading (row 1): nvitop's %GMBW — the per-process memory-BANDWIDTH share —
+/// was in every NVML utilization sample (`memUtil`) and never read. The real
+/// `refresh_processes` against the stub (the variant that exports a process list) reads
+/// each of the sample's four values into its own field (distinct values, so a slot
+/// mix-up fails).
+#[test]
+fn per_process_memory_bandwidth_is_read_from_the_utilization_sample() {
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::GpuBackend;
+
+    let mut b = NvidiaBackend::init_from_lib_path(geforce_stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    let procs = b.refresh_processes(&dev).expect("a process list");
+    let p = procs
+        .iter()
+        .find(|p| p.pid == 4_000_042)
+        .unwrap_or_else(|| panic!("the stub's process: {procs:?}"));
+    assert_eq!(p.mem_bytes, Some(1 << 30));
+    assert_eq!(
+        (p.util_pct, p.mem_bw_util_pct, p.enc_pct, p.dec_pct),
+        (Some(55.0), Some(23.0), Some(4.0), Some(2.0))
+    );
+}
+
 #[test]
 fn missing_library_is_an_error_not_a_panic() {
     // The no-driver case: load failure is a normal, reportable outcome (the backend maps
@@ -114,4 +287,164 @@ fn missing_library_is_an_error_not_a_panic() {
     let missing = std::ffi::OsStr::new("/nonexistent/libgpv-no-such-nvml.so.1");
     let r = Nvml::builder().lib_path(missing).init();
     assert!(r.is_err(), "a missing library must be Err, got Ok");
+}
+
+/// Cycle-3 grading: the NVML readings that need no root but were never collected. The
+/// default stub answers JPEG (17%), the thermal margin (21 °C, only with the right struct
+/// version) and the PCIe replay counter (5); OFA returns NOT_SUPPORTED (so it is simply
+/// not listed); FBC statistics and memory_info_v2 are MISSING symbols — an older driver,
+/// named as such, never a 0.
+#[test]
+fn cycle3_readings_pass_through_and_missing_symbols_name_the_driver() {
+    use gpuviewer_core::absence::{cause, why_absent_in};
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::{EngineUtil, GpuBackend};
+
+    let mut b = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(
+        s.engines,
+        Some(vec![EngineUtil {
+            name: "JPEG".into(),
+            pct: 17.0
+        }]),
+        "JPEG read; OFA NOT_SUPPORTED is not listed as 0%"
+    );
+    assert_eq!(
+        s.temp_margin_c,
+        Some(21.0),
+        "struct version accepted by the stub"
+    );
+    assert_eq!(s.pcie_replay_count, Some(5));
+    assert_eq!(
+        (s.fbc_sessions, s.fbc_fps, s.fbc_latency_us),
+        (None, None, None)
+    );
+    assert_eq!(s.absence_cause("fbc_sessions"), Some(cause::DRIVER_TOO_OLD));
+    assert_eq!(s.mem_reserved_bytes, None);
+    assert_eq!(
+        s.absence_cause("mem_reserved_bytes"),
+        Some(cause::DRIVER_TOO_OLD)
+    );
+    assert!(why_absent_in("nvidia", "frame capture", &s).contains("older driver"));
+}
+
+/// Cycle-3 regression (false reason): "engines" was explained as "NVML has no per-engine
+/// busy breakdown beyond util/enc/dec" — but NVML has JPEG and OFA calls. Now the reason
+/// is keyed on what the driver returned: both NOT_SUPPORTED (this geforce stub) says
+/// exactly that. The same variant flips the rest: margin NOT_SUPPORTED, replay counter
+/// MISSING, and FBC, memory_info_v2 and per-process memory-controller share answering.
+#[test]
+fn cycle3_engines_reason_follows_the_nvml_return_code() {
+    use gpuviewer_core::absence::{cause, why_absent_in};
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::GpuBackend;
+
+    let mut b = NvidiaBackend::init_from_lib_path(geforce_stub_so().as_os_str()).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.engines, None);
+    assert_eq!(s.absence_cause("engines"), Some(cause::NOT_SUPPORTED));
+    let why = why_absent_in("nvidia", "engines", &s);
+    assert!(
+        why.contains("NOT_SUPPORTED for the JPEG and OFA engines"),
+        "{why}"
+    );
+    assert!(!why.contains("no per-engine"), "{why}");
+
+    assert_eq!(s.temp_margin_c, None);
+    // NOT_SUPPORTED is the structural reason (no observed code is noted for it).
+    assert_eq!(s.absence_cause("temp_margin_c"), None);
+    assert!(why_absent_in("nvidia", "thermal margin", &s).contains("NOT_SUPPORTED"));
+    assert_eq!(s.pcie_replay_count, None);
+    assert_eq!(
+        s.absence_cause("pcie_replay_count"),
+        Some(cause::DRIVER_TOO_OLD)
+    );
+    assert_eq!(
+        (s.fbc_sessions, s.fbc_fps, s.fbc_latency_us),
+        (Some(1), Some(30), Some(1_500))
+    );
+    assert_eq!(s.mem_reserved_bytes, Some(433 << 20));
+    assert_eq!(s.mem_used_bytes, Some(1 << 30), "used is not reserved");
+
+    let procs = b.refresh_processes(&dev).unwrap();
+    let p = procs
+        .iter()
+        .find(|p| p.pid == 4_000_042)
+        .expect("the stub's compute process");
+    assert_eq!(p.util_pct, Some(55.0));
+    assert_eq!(p.mem_bw_util_pct, Some(23.0), "memUtil, not smUtil");
+}
+
+/// The stub answering like the faulted RTX 4090 Laptop (2026-12-10): count 1, and
+/// nvmlDeviceGetHandleByIndex_v2(0) = 999 "Unknown Error".
+fn faulted_stub_so() -> &'static Path {
+    static STUB: OnceLock<PathBuf> = OnceLock::new();
+    STUB.get_or_init(|| build_stub("libgpv_nvml_stub_faulted.so", &["faulted"]))
+}
+
+/// Count 2: index 0 opens, index 1 answers 999.
+fn partly_faulted_stub_so() -> &'static Path {
+    static STUB: OnceLock<PathBuf> = OnceLock::new();
+    STUB.get_or_init(|| build_stub("libgpv_nvml_stub_partly.so", &["partly_faulted"]))
+}
+
+/// Checklist 3.1/3.2/5.4: a board NVML COUNTS but cannot open was swallowed by the
+/// handle loop and reported as "NVML loaded but no devices" — the silent-at-launch
+/// class, so the faulted GPU vanished from every surface without a word. It is now a
+/// launch-visible failure naming the observed NVML error.
+#[test]
+fn a_counted_board_whose_handle_fails_is_a_named_failure_not_no_devices() {
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::{launch_warnings, BackendError};
+
+    let e = match NvidiaBackend::init_from_lib_path(faulted_stub_so().as_os_str()) {
+        Ok(_) => panic!("a backend with no openable device must not initialize"),
+        Err(e) => e,
+    };
+    let BackendError::Unavailable(why) = &e else {
+        panic!("must be a failure (printed at launch), got {e:?}")
+    };
+    assert!(
+        why.contains("NVML counts 1 NVIDIA GPU but could not open it"),
+        "{why}"
+    );
+    assert!(
+        why.contains("index 0: Unknown Error"),
+        "the observed NVML error: {why}"
+    );
+    assert!(!why.contains("no devices"), "{why}");
+    let lines = launch_warnings(&[("nvidia", e)]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("gpuviewer: nvidia backend skipped: unavailable: NVML counts"),
+        "{lines:?}"
+    );
+}
+
+/// One board opens, one does not: the good one is served and the other is named — at
+/// launch and in doctor — never silently dropped.
+#[test]
+fn a_board_that_fails_beside_a_working_one_is_named_as_unserved() {
+    use gpuviewer_core::nvidia::NvidiaBackend;
+    use gpuviewer_core::{unserved_warnings, GpuBackend};
+
+    let mut b = NvidiaBackend::init_from_lib_path(partly_faulted_stub_so().as_os_str())
+        .unwrap_or_else(|e| panic!("index 0 opens: {e}"));
+    assert_eq!(b.devices().len(), 1, "only the board that opened is served");
+    let notes = b.unserved();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("index 1 (of 2 NVML counts) could not be opened: Unknown Error"),
+        "{notes:?}"
+    );
+    let backends: Vec<Box<dyn GpuBackend>> = vec![Box::new(b)];
+    let lines = unserved_warnings(&backends);
+    assert_eq!(lines.len(), 1);
+    assert!(gpuviewer_core::is_launch_warning(&lines[0]), "{lines:?}");
+    // The healthy stub serves its board with nothing to name.
+    let ok = NvidiaBackend::init_from_lib_path(stub_so().as_os_str()).unwrap();
+    assert!(ok.unserved().is_empty());
 }

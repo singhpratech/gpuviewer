@@ -9,6 +9,9 @@
     },
     {
       "$ref": "#/$defs/eventLine"
+    },
+    {
+      "$ref": "#/$defs/reportLine"
     }
   ],
   "$defs": {
@@ -18,7 +21,10 @@
         "v",
         "type",
         "ts_ms",
-        "devices"
+        "devices",
+        "host",
+        "cadence_ms",
+        "unmonitored"
       ],
       "properties": {
         "v": {
@@ -37,6 +43,51 @@
           "items": {
             "$ref": "#/$defs/device"
           }
+        },
+        "host": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/host"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whole-host CPU/RAM this tick (additive). null when the host could not be read at all \u2014 an object is only emitted when at least one metric was observed."
+        },
+        "cadence_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Sleep before the next frame, ms: the interval, or up to 5x it (<= 10 s) under adaptive idle backoff. Judge staleness against max(3*cadence_ms, 5 s). Additive (0.3.0)."
+        },
+        "unmonitored": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/unmonitored"
+          },
+          "description": "Present but not monitored this session: every backend that failed to start and every board an initialized backend could not open, with the observed cause. [] when nothing is missing. Additive (0.3.0)."
+        }
+      }
+    },
+    "unmonitored": {
+      "type": "object",
+      "required": [
+        "backend",
+        "reason",
+        "backend_failed"
+      ],
+      "properties": {
+        "backend": {
+          "type": "string",
+          "description": "The backend's registry name (nvidia, amd, intel, wddm, apple)."
+        },
+        "reason": {
+          "type": "string",
+          "description": "The observed cause, as the backend worded it."
+        },
+        "backend_failed": {
+          "type": "boolean",
+          "description": "true: the whole backend failed to start; false: one board it enumerated could not be opened."
         }
       }
     },
@@ -88,6 +139,17 @@
               "type": "null"
             }
           ]
+        },
+        "info": {
+          "description": "The device's static facts (additive). null only if the source exposes none.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/deviceInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -109,7 +171,32 @@
         "power_limit_mw",
         "pcie_gen",
         "pcie_width",
-        "ecc_uncorrected"
+        "ecc_uncorrected",
+        "mem_bw_util_pct",
+        "energy_mj",
+        "pstate",
+        "fan_rpm",
+        "temp_junction_c",
+        "temp_mem_c",
+        "voltage_mv",
+        "engines",
+        "ecc_corrected",
+        "retired_pages",
+        "retired_pages_pending",
+        "remapped_rows",
+        "bar1_used_bytes",
+        "bar1_total_bytes",
+        "gtt_used_bytes",
+        "gtt_total_bytes",
+        "graphics_clock_mhz",
+        "video_clock_mhz",
+        "pcie_tx_kb_s",
+        "pcie_rx_kb_s",
+        "media_pct",
+        "rc6_pct",
+        "mig",
+        "nvlink",
+        "absence"
       ],
       "properties": {
         "ts_ms": {
@@ -209,7 +296,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Current PCIe link generation. Drops at idle by design (link power management). null where unexposed \u2014 only NVML reports it."
+          "description": "Current PCIe link generation. Drops at idle by design (link power management). Reported by NVML, and (0.3.0) for AMD discrete boards from the slot-side bridge above the card's internal switch; null elsewhere (Intel, AMD APUs, unwalkable topologies)."
         },
         "pcie_width": {
           "type": [
@@ -225,7 +312,322 @@
             "null"
           ],
           "minimum": 0,
-          "description": "Uncorrectable ECC memory errors since the driver loaded (volatile counter). null on parts without ECC or with it disabled \u2014 never 0 for 'no ECC'."
+          "description": "Uncorrectable ECC memory errors since the driver loaded (NVML volatile counter; AMD RAS umc block 'ue' since 0.3.0). null on parts without ECC or with it disabled \u2014 never 0 for 'no ECC'."
+        },
+        "mem_bw_util_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Memory-controller busy percent (NVML utilization.memory): the fraction of the sample period device memory was being read or written. A duty-cycle, NOT bandwidth saturation. null where unexposed."
+        },
+        "energy_mj": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Cumulative DEVICE energy counter, millijoules since the driver loaded (NVML total energy consumption); resets with the driver, so only deltas within one session mean anything. Per-process energy is not measurable \u2014 never attribute this to a process. null where unexposed."
+        },
+        "pstate": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 15,
+          "description": "Performance state P0..P15 (0 = maximum performance). null where the source has no P-state notion."
+        },
+        "fan_rpm": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Fan tachometer speed, RPM (distinct from fan_pct, the commanded duty). null where unexposed and on fanless parts."
+        },
+        "temp_junction_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Junction (hotspot) temperature, degrees C. null where unexposed."
+        },
+        "temp_mem_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Memory (VRAM/HBM) temperature, degrees C. null where unexposed."
+        },
+        "voltage_mv": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Core voltage, millivolts. null where unexposed."
+        },
+        "engines": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/engineUtil"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-engine busy percent for sources that expose engines separately \u2014 filled today by the Intel backend only (NVIDIA, AMD, WDDM and Apple emit null). null means this source offers no per-engine split here \u2014 never [] standing in for unknown."
+        },
+        "ecc_corrected": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Corrected (single-bit) ECC memory errors since the driver loaded \u2014 NVML volatile counter, or the AMD RAS umc block's 'ce'. null where ECC is absent/disabled \u2014 never 0 for 'no ECC'. Additive (0.3.0)."
+        },
+        "retired_pages": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Pages retired so far, single-bit plus double-bit causes (NVML, pre-Ampere datacenter boards). null where the board has no page retirement. Additive (0.3.0)."
+        },
+        "retired_pages_pending": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "true when a page retirement waits for the next driver reload. null where unexposed. Additive (0.3.0)."
+        },
+        "remapped_rows": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/remappedRows"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "NVML row-remapping state (Ampere+; boards without ECC answer it too). null where unsupported. Additive (0.3.0)."
+        },
+        "bar1_used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "BAR1 (CPU-visible VRAM aperture) in use, bytes (NVML). Not VRAM usage. Additive (0.3.0)."
+        },
+        "bar1_total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "BAR1 aperture size, bytes (256 MiB without Resizable BAR). Additive (0.3.0)."
+        },
+        "gtt_used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "AMD GTT (system memory mapped for the GPU) in use, bytes. Never added to mem_used_bytes. Additive (0.3.0)."
+        },
+        "gtt_total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "AMD GTT size, bytes. Additive (0.3.0)."
+        },
+        "graphics_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Graphics-domain clock, MHz (NVML GRAPHICS), read from its own domain \u2014 never sm_clock_mhz relabeled. Additive (0.3.0)."
+        },
+        "video_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Video (encode/decode) clock, MHz (NVML VIDEO). Additive (0.3.0)."
+        },
+        "pcie_tx_kb_s": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "PCIe transmit throughput, KB/s (NVML; a 20 ms device-side sample). OPT-IN: null unless gpuviewer runs with --pcie-throughput / pcie_throughput = true, because each read blocks ~20 ms. Additive (0.3.0)."
+        },
+        "pcie_rx_kb_s": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "PCIe receive throughput, KB/s. Same opt-in as pcie_tx_kb_s. Additive (0.3.0)."
+        },
+        "media_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Combined video (VCN/multimedia) engine busy percent where the source cannot split encode from decode (AMD gpu_metrics average_mm_activity / busiest vcn_activity instance). encoder_pct/decoder_pct stay null beside it. Additive (0.3.0)."
+        },
+        "rc6_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Percent of the last interval the Intel GT spent in RC6 (power-gated sleep): i915 per-GT rc6_residency_ms, xe gtidle idle_residency_ms. null on the first sample and on other vendors. Additive (0.3.0)."
+        },
+        "mig": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/migState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "NVIDIA MIG mode, device-level only. null where MIG is unsupported (every GeForce board). Additive (0.3.0)."
+        },
+        "nvlink": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/nvlinkState"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-link NVLink up/down. null on boards without NVLink \u2014 never [] for 'none'. Additive (0.3.0)."
+        },
+        "encoder_sessions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Active NVENC encoder sessions (NVML encoder stats). 0 is an observed 'none'; null where unexposed. Additive (0.3.1)."
+        },
+        "encoder_fps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Average fps across the active encoder sessions. null when no session runs (nothing to average \u2014 never 0). Additive (0.3.1)."
+        },
+        "encoder_latency_us": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Average encode latency across the active sessions, microseconds. null when no session runs. Additive (0.3.1)."
+        },
+        "throttle_detail": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "The source's own names for the limiters active now, finer than the throttle buckets (Intel PL1/PL2/PL4/RATL/VR/PROCHOT reason files; NVIDIA clocks-event bit names). [] is an observed 'none active'; null where throttle is null or the source names nothing finer. Additive (0.3.2)."
+        },
+        "mem_reserved_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "NVIDIA framebuffer memory the driver reserves (NVML nvmlMemory_v2_t reserved), bytes: neither used nor free. Additive (0.3.2)."
+        },
+        "temp_margin_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "NVIDIA thermal margin, degC (nvmlDeviceGetMarginTemperature, nvidia-smi 'T.Limit'): distance to the driver's current thermal limit, which can sit below the slowdown threshold. Negative past it. Additive (0.3.2)."
+        },
+        "pcie_replay_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "NVIDIA PCIe replay (retransmission) counter since driver load. A rising count is link trouble. Additive (0.3.2)."
+        },
+        "fbc_sessions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "NVIDIA active frame-buffer-capture (NvFBC) sessions. 0 is an observed 'none'. Additive (0.3.2)."
+        },
+        "fbc_fps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Average capture fps across the active FBC sessions; null when none runs (never 0). Additive (0.3.2)."
+        },
+        "fbc_latency_us": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Average capture latency across the active FBC sessions, microseconds; null when none runs. Additive (0.3.2)."
+        },
+        "requested_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel: the frequency the driver requests for the GT (i915 gt_cur_freq_mhz, xe cur_freq), MHz, beside the measured sm_clock_mhz. Only while the GT is awake (cause gt_asleep otherwise). Additive (0.3.2)."
+        },
+        "clocks_event": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/clocksEventTime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Share of the last interval each clocks-event (throttle) reason held the clocks, from NVML's cumulative duration counters differenced between ticks. null on the first sample (cause first_sample) and where no counter is readable. Additive (0.3.1)."
+        },
+        "absence": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Observed cause for metrics that are null THIS sample: sample field name -> cause code (open set, e.g. 'gt_asleep', 'needs_privilege', 'no_clients', 'kernel_too_old', 'opt_in', 'driver_too_old'). Present only where the backend saw WHY; a field missing here falls back to the structural per-source reason. Additive (0.3.0)."
         }
       }
     },
@@ -257,6 +659,23 @@
         }
       }
     },
+    "engineUtil": {
+      "type": "object",
+      "required": [
+        "name",
+        "pct"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Engine name as the source reports it (e.g. render, video, 3D, Copy). Open set \u2014 never an enum, never normalized across vendors."
+        },
+        "pct": {
+          "type": "number",
+          "description": "This engine's busy percent (duty-cycle). Nominally 0-100; engine-derived sources can exceed 100 (see the sample util_pct description) \u2014 no maximum is enforced."
+        }
+      }
+    },
     "process": {
       "type": "object",
       "required": [
@@ -267,7 +686,14 @@
         "util_pct",
         "cpu_pct",
         "container",
-        "cmdline"
+        "cmdline",
+        "user",
+        "start_ms",
+        "ppid",
+        "host_mem_bytes",
+        "enc_pct",
+        "dec_pct",
+        "mem_bw_util_pct"
       ],
       "properties": {
         "pid": {
@@ -319,6 +745,118 @@
             "null"
           ],
           "description": "Command line with argv0 reduced to its basename and secret-looking argument values redacted as ***, capped at 240 chars. null when unreadable or unsupported on this OS."
+        },
+        "user": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Owning user's name. null when unreadable or unresolvable \u2014 never a guessed name."
+        },
+        "start_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Process start time, unix epoch ms, from the OS's own record of the process \u2014 not when gpuviewer first saw it. null when unreadable."
+        },
+        "ppid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Parent pid (/proc/<pid>/stat). null when unreadable. Additive (0.3.0)."
+        },
+        "host_mem_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Host (CPU-side) resident memory, bytes. Never GPU memory. Additive (0.3.0)."
+        },
+        "enc_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Per-process video encoder share, percent (NVML, Linux). Additive (0.3.0)."
+        },
+        "dec_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Per-process video decoder share, percent (NVML, Linux). Additive (0.3.0)."
+        },
+        "mem_bw_util_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "This process's share of the GPU's memory bandwidth (memory-controller busy time), percent: NVML per-process memUtil (Linux), nvitop's %GMBW. Not memory used. Same weak semantics under concurrency as util_pct. Additive (0.3.2)."
+        },
+        "gpu_sysmem_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "GPU buffers this process holds in SYSTEM RAM (Intel fdinfo: i915 system0 6.8+, xe system + gtt). Never VRAM, never added to mem_bytes. null where the source has no such region. Additive (0.3.1)."
+        },
+        "absence": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Observed cause per null process column: field name -> cause code (open set: no_util_sample, first_sample, proc_unreadable, integrated, not_supported, query_failed, ...). Omitted when nothing was observed. Additive (0.3.1)."
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "required": [
+        "ts_ms",
+        "cpu_pct",
+        "mem_used_bytes",
+        "mem_total_bytes"
+      ],
+      "properties": {
+        "ts_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The frame's timestamp (one timestamp per collection frame)."
+        },
+        "cpu_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Whole-host CPU busy percent across ALL cores, 0-100 (unlike process cpu_pct, which is percent of ONE core). null until two readings exist to difference, and where unreadable."
+        },
+        "mem_used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Host RAM in use (total minus available), bytes. null where unreadable."
+        },
+        "mem_total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Host RAM total, bytes. null where unreadable."
         }
       }
     },
@@ -394,6 +932,607 @@
         },
         "evidence": {
           "type": "string"
+        }
+      }
+    },
+    "deviceInfo": {
+      "type": "object",
+      "required": [
+        "vendor",
+        "backend",
+        "driver_version",
+        "power_limit_mw",
+        "max_sm_clock_mhz",
+        "temp_slowdown_c",
+        "pcie_max_gen",
+        "pcie_max_width",
+        "process_hint",
+        "source_caveat"
+      ],
+      "properties": {
+        "vendor": {
+          "enum": [
+            "nvidia",
+            "amd",
+            "intel",
+            "apple",
+            "unknown"
+          ]
+        },
+        "backend": {
+          "type": "string"
+        },
+        "driver_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "power_limit_mw": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "max_sm_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "temp_slowdown_c": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "pcie_max_gen": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "pcie_max_width": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "process_hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_caveat": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "$ref": "#/$defs/deviceLimits",
+          "description": "Once-read limits and thresholds: power-limit range, target / max-operating / critical / shutdown temperatures, top clocks, persistence and compute mode. Every member nullable. Additive (0.3.1)."
+        }
+      }
+    },
+    "deviceLimits": {
+      "type": "object",
+      "properties": {
+        "power_limit_default_mw": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "The board's default power limit, mW."
+        },
+        "power_limit_min_mw": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Lowest settable power limit, mW."
+        },
+        "power_limit_max_mw": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest settable power limit, mW."
+        },
+        "temp_target_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "NVIDIA GPU target temperature (GPS_CURR, else ACOUSTIC_CURR), \u00b0C."
+        },
+        "temp_max_op_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "NVIDIA max operating temperature (GPU_MAX), \u00b0C."
+        },
+        "temp_mem_max_op_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "NVIDIA memory max operating temperature (MEM_MAX), \u00b0C."
+        },
+        "temp_shutdown_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Hardware shutdown temperature: NVIDIA SHUTDOWN; amdgpu edge temp*_emergency, \u00b0C."
+        },
+        "temp_crit_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "amdgpu edge critical (temp*_crit) \u2014 neither the slowdown knee nor the shutdown point, \u00b0C."
+        },
+        "temp_junction_crit_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "amdgpu junction critical, \u00b0C."
+        },
+        "temp_junction_shutdown_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "amdgpu junction shutdown (emergency), \u00b0C."
+        },
+        "temp_mem_crit_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "amdgpu memory critical, \u00b0C."
+        },
+        "temp_mem_shutdown_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "amdgpu memory shutdown (emergency), \u00b0C."
+        },
+        "max_mem_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest memory clock, MHz."
+        },
+        "max_video_clock_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest video-engine clock, MHz."
+        },
+        "persistence_mode": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "NVIDIA persistence mode (Linux)."
+        },
+        "clock_floor_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel hardware frequency floor RPn (i915 gt_RPn_freq_mhz, xe rpn_freq), MHz. Additive (0.3.2)."
+        },
+        "clock_efficient_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel efficient frequency RP1/RPe (i915 gt_RP1_freq_mhz, xe rpe_freq), MHz. Additive (0.3.2)."
+        },
+        "clock_min_cap_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel user-set minimum frequency cap (gt_min_freq_mhz / min_freq), MHz. Additive (0.3.2)."
+        },
+        "clock_max_cap_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel user-set maximum frequency cap (gt_max_freq_mhz / max_freq), MHz; below RP0 it caps the GPU. Additive (0.3.2)."
+        },
+        "clock_boost_mhz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Intel i915 boost frequency (gt_boost_freq_mhz), MHz; xe has none. Additive (0.3.2)."
+        },
+        "compute_mode": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "NVIDIA compute mode: default, exclusive process, exclusive thread, prohibited."
+        },
+        "absence": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Observed cause per null limit: field name -> cause code."
+        }
+      }
+    },
+    "reportLine": {
+      "type": "object",
+      "description": "The single object `gpuviewer report --json` prints. Not part of the --json stream.",
+      "required": [
+        "v",
+        "type",
+        "from_ms",
+        "to_ms",
+        "devices",
+        "events"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "type": {
+          "const": "report"
+        },
+        "from_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "to_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reportDevice"
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "ts_ms",
+              "device",
+              "kind",
+              "severity",
+              "confidence",
+              "title",
+              "evidence"
+            ]
+          }
+        }
+      }
+    },
+    "reportDevice": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "has_samples",
+        "util_avg_pct",
+        "util_max_pct",
+        "temp_max_c",
+        "mem_max_bytes",
+        "throttle_buckets",
+        "throttle_observed_buckets",
+        "bucket_s"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "has_samples": {
+          "type": "boolean"
+        },
+        "util_avg_pct": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "util_max_pct": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "temp_max_c": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mem_max_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "throttle_buckets": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Buckets with throttling observed. null when throttling was never observable in the window \u2014 never 0 for 'unknown'."
+        },
+        "throttle_observed_buckets": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bucket_s": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "enum": [
+            10,
+            60,
+            null
+          ]
+        },
+        "ecc_uncorrected_first": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Earliest recorded volatile uncorrected ECC count in the window (cumulative driver counter). null when never recorded. Additive (schema v5 recordings)."
+        },
+        "ecc_uncorrected_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest recorded volatile uncorrected ECC count in the window. null when never recorded. Additive."
+        },
+        "ecc_corrected_first": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Earliest recorded corrected ECC count in the window. null when never recorded. Additive."
+        },
+        "ecc_corrected_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest recorded corrected ECC count in the window. null when never recorded. Additive."
+        },
+        "retired_pages_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest retired-page count recorded in the window. null when never recorded. Additive."
+        },
+        "remapped_rows_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Highest remapped-row count (correctable + uncorrectable) recorded in the window. null when never recorded. Additive."
+        },
+        "bar1_used_max_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Peak BAR1 aperture use recorded in the window, bytes. null when never recorded. Additive."
+        },
+        "gtt_used_max_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Peak GTT use recorded in the window, bytes. null when never recorded. Additive."
+        }
+      }
+    },
+    "remappedRows": {
+      "type": "object",
+      "required": [
+        "correctable",
+        "uncorrectable",
+        "pending",
+        "failed"
+      ],
+      "properties": {
+        "correctable": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "uncorrectable": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending": {
+          "type": "boolean"
+        },
+        "failed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "migState": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "pending_enabled",
+        "instances"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "pending_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Mode after the next GPU reset, only when it differs from enabled."
+        },
+        "instances": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/migInstance"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "MIG devices; null when MIG is off or the list was unreadable."
+        }
+      }
+    },
+    "migInstance": {
+      "type": "object",
+      "required": [
+        "index",
+        "name",
+        "mem_used_bytes",
+        "mem_total_bytes"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mem_used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "mem_total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "nvlinkState": {
+      "type": "object",
+      "required": [
+        "link",
+        "active"
+      ],
+      "properties": {
+        "link": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "active": {
+          "type": "boolean"
+        }
+      }
+    },
+    "clocksEventTime": {
+      "type": "object",
+      "properties": {
+        "sw_power_cap_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "SW power cap share of the interval, %."
+        },
+        "sync_boost_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Sync boost share of the interval, %."
+        },
+        "sw_thermal_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "SW thermal slowdown share of the interval, %."
+        },
+        "hw_thermal_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "HW thermal slowdown share of the interval, %."
+        },
+        "hw_power_brake_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "HW power brake share of the interval, %."
         }
       }
     }

@@ -8,11 +8,28 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpuviewer_core::{
-    all_backends, normalize_pci_id, now_ms, Confidence, DeviceId, DynamicSample, Event,
-    EventEngine, EventKind, GpuBackend, ProcessSample, Severity, StaticInfo,
+    all_backends, now_ms, Confidence, DeviceId, DynamicSample, Event, EventEngine, EventKind,
+    GpuBackend, HostSample, HostSampler, ProcessSample, Severity, StaticInfo,
 };
-use gpuviewer_history::{DataSource, HistoryStore, Recorder, SqliteStore, WriteTransition};
+use gpuviewer_history::{
+    BackgroundRecorder, DataSource, HistoryStore, Recorder, SqliteStore, StoreError,
+    WriteTransition, WRITER_DRAIN_GRACE,
+};
 use serde::Serialize;
+
+mod lifecycle;
+
+mod backoff;
+pub use backoff::*;
+
+mod sink;
+pub use sink::*;
+
+mod narrate;
+pub use narrate::*;
+
+mod recording;
+pub use recording::*;
 
 /// One collection tick's output for one device.
 #[derive(Serialize)]
@@ -37,6 +54,24 @@ pub struct Frame {
     pub ts_ms: u64,
     pub devices: Vec<FrameDevice>,
     pub events: Vec<Event>,
+    /// Whole-host CPU/RAM for this tick, stamped with the frame's `ts_ms`. `None` when
+    /// the host reading observed nothing at all ([`observed_host`]) — an object of nulls
+    /// is not emitted as if it were a reading.
+    pub host: Option<HostSample>,
+}
+
+/// A host reading as the frame carries it: stamped with the frame's timestamp (one
+/// timestamp per collection frame), and `None` when every metric is absent — "could not
+/// read the host" travels as one `null`, never as an object that looks like a reading.
+pub fn observed_host(mut sample: HostSample, frame_ts_ms: u64) -> Option<HostSample> {
+    if sample.cpu_pct.is_none()
+        && sample.mem_used_bytes.is_none()
+        && sample.mem_total_bytes.is_none()
+    {
+        return None;
+    }
+    sample.ts_ms = frame_ts_ms;
+    Some(sample)
 }
 
 // `normalize_pci_id` (cross-backend dedupe key) moved to `gpuviewer-core::model` per
@@ -122,337 +157,6 @@ pub enum TickOutcome {
     },
 }
 
-/// Best-effort one-liner from a panic payload: `panic!`, `assert!`, and the built-in
-/// index/overflow panics all carry `&str` or `String`; anything else is named rather
-/// than displayed — the message must never be swallowed entirely.
-fn panic_summary(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "non-string panic payload".into()
-    }
-}
-
-/// The `device_lost` fact. Severity is CRITICAL — the per-device analog of the
-/// collector's own Critical stop fact: this device's recording ends here (until a
-/// return), and a device vanishing under load almost always took its workload with it,
-/// which is exactly the incident a flight recorder exists to capture. Confidence is
-/// FACT: the claim is precisely "N consecutive probes produced nothing", which was
-/// observed; the CAUSE is deliberately not asserted — driver reset, device removal, and
-/// library death are indistinguishable from this side of the probe, and a guessed cause
-/// would break the two-tier honesty contract.
-fn device_lost_event(di: usize, id: &DeviceId, h: &ProbeHealth, at_ms: u64) -> Event {
-    let wall = Duration::from_millis(at_ms.saturating_sub(h.first_fail_ms));
-    let last_good = match h.last_good_ms {
-        Some(ts) => format!("last good data {}", fmt_clock(ts)),
-        None => "it never answered this session".to_string(),
-    };
-    let last_good_ev = match h.last_good_ms {
-        Some(ts) => format!("last good sample at {ts} ms ({})", fmt_clock(ts)),
-        None => "no good sample this session".to_string(),
-    };
-    let errors = if h.first_error == h.last_error {
-        format!("error: {}", h.last_error)
-    } else {
-        format!(
-            "first error: {}; last error: {}",
-            h.first_error, h.last_error
-        )
-    };
-    Event {
-        ts_ms: at_ms,
-        device: id.clone(),
-        kind: EventKind::DeviceLost,
-        severity: Severity::Critical,
-        confidence: Confidence::Fact,
-        title: format!(
-            "GPU{di} stopped answering — device lost after {} consecutive failed probes; \
-             {last_good}",
-            h.consecutive_failures
-        ),
-        evidence: format!(
-            "refresh_dynamic for {id} failed {} consecutive ticks over {} of wall time \
-             (the threshold counts ticks; a failing probe pins full cadence, so only the \
-             gap into the first failure can be backoff-stretched); {last_good_ev}; \
-             {errors}; cause not asserted — driver reset, device removal, and library \
-             death look identical from here",
-            h.consecutive_failures,
-            fmt_dur(wall),
-        ),
-    }
-}
-
-/// The `device_returned` fact — the recovery edge, so the story has both ends. Severity
-/// is INFO: good news plainly stated (the Critical loss already alerted; alarming again
-/// on recovery would teach users to tune the feed out). Still a FACT: "the probe
-/// succeeded again" is observed.
-fn device_returned_event(
-    di: usize,
-    id: &DeviceId,
-    h: &ProbeHealth,
-    lost_at_ms: u64,
-    ts_ms: u64,
-) -> Event {
-    // The hole as the user experienced it runs from the last GOOD data, not from the
-    // (later) loss declaration — the data went quiet before the verdict did.
-    let gap_start = h.last_good_ms.unwrap_or(h.first_fail_ms);
-    let gap = Duration::from_millis(ts_ms.saturating_sub(gap_start));
-    Event {
-        ts_ms,
-        device: id.clone(),
-        kind: EventKind::DeviceReturned,
-        severity: Severity::Info,
-        confidence: Confidence::Fact,
-        title: format!(
-            "GPU{di} answering again — device returned; {} of data are missing",
-            fmt_dur(gap)
-        ),
-        evidence: format!(
-            "refresh_dynamic for {id} succeeded after {} consecutive failures; declared \
-             lost at {}; nothing was collected between {} and {} — the gap stays blank \
-             in history, never zero-filled",
-            h.consecutive_failures,
-            fmt_clock(lost_at_ms),
-            fmt_clock(gap_start),
-            fmt_clock(ts_ms),
-        ),
-    }
-}
-
-/// The `recording_started` fact — the session-boundary mark on the recording's left edge.
-/// WHY: the timeline renders unrecorded time blank, and without boundary marks a blank
-/// stretch is ambiguous — "the GPU sat idle from 02:00–08:00" and "gpuviewer wasn't
-/// running" look identical, an honesty hole for a product whose thesis is the trustworthy
-/// recording. Info severity (routine lifecycle, not an alarm), FACT (the session opening
-/// is observed). `dangling_start_ms` is the previous session's start mark when it has no
-/// matching stop: that session died without flushing (crash, kill, power loss), and the
-/// asymmetry is itself flight-recorder information — narrated here because the dead
-/// session, by definition, could not narrate it.
-/// Narrate a persistence edge as a fact. The recorder deliberately never propagates a
-/// write error (a full disk must not take the live view down), but the silence that used
-/// to accompany that was a promise the product could not keep: "scroll back to 02:14"
-/// fails badly if the last hour was never written and nothing said so.
-fn recording_degraded_event(ts_ms: u64, anchor: DeviceId, t: &WriteTransition) -> Event {
-    let (severity, title, evidence) = match t {
-        WriteTransition::Degraded { error } => (
-            Severity::Critical,
-            "recording degraded — history writes are failing".to_string(),
-            format!(
-                "the live view keeps running, but nothing is reaching the history \
-                 database, so this period will NOT be replayable; first error: {error}"
-            ),
-        ),
-        WriteTransition::Recovered { lost } => (
-            Severity::Warning,
-            format!("recording resumed — {lost} write(s) were lost"),
-            format!(
-                "history writes are succeeding again; the {lost} write(s) that failed are \
-                 gone and that span stays blank in replay rather than being backfilled"
-            ),
-        ),
-    };
-    Event {
-        ts_ms,
-        device: anchor,
-        kind: EventKind::RecordingDegraded,
-        severity,
-        confidence: Confidence::Fact,
-        title,
-        evidence,
-    }
-}
-
-fn recording_started_event(
-    ts_ms: u64,
-    anchor: DeviceId,
-    interval: Duration,
-    backend_list: &str,
-    n_devices: usize,
-    db_name: &str,
-    dangling_start_ms: Option<u64>,
-) -> Event {
-    let title = match dangling_start_ms {
-        Some(_) => "recording started — previous session ended without a stop mark \
-                    (crash, kill, or power loss)"
-            .to_string(),
-        None => format!(
-            "recording started — gpuviewer {}",
-            env!("CARGO_PKG_VERSION")
-        ),
-    };
-    let devices_word = if n_devices == 1 { "device" } else { "devices" };
-    let mut evidence = format!(
-        "gpuviewer {}; interval {}; backends: {backend_list} ({n_devices} {devices_word}); \
-         db {db_name}",
-        env!("CARGO_PKG_VERSION"),
-        fmt_dur(interval),
-    );
-    if let Some(prev) = dangling_start_ms {
-        evidence.push_str(&format!(
-            "; the previous session's start mark at {} has no matching stop — it died \
-             without flushing (crash, kill, or power loss), so where its recording \
-             actually ends is unknown and the gap size is unknowable",
-            fmt_stamp(prev)
-        ));
-    }
-    Event {
-        ts_ms,
-        device: anchor,
-        kind: EventKind::RecordingStarted,
-        severity: Severity::Info,
-        confidence: Confidence::Fact,
-        title,
-        evidence,
-    }
-}
-
-/// Wall-clock time the OS did not run us across one inter-tick gap (wall advance minus
-/// monotonic advance) before it is narrated as a suspend. NTP slews, never steps, under
-/// normal operation, and a scheduling hiccup shows up in BOTH clocks — so a divergence
-/// this large is the host sleeping, or a manual/forward wall-clock step. The narration is
-/// `Likely` for exactly that second possibility.
-pub const SUSPEND_MIN_MS: u64 = 30_000;
-
-/// The `host_suspended` inference: the machine slept between two ticks. Info — a laptop
-/// lid closing is normal life, not a fault — but it must be narrated, because the hole it
-/// leaves on the timeline is otherwise indistinguishable from the GPU sitting idle, or
-/// from gpuviewer not running.
-fn host_suspended_event(
-    prev_wall_ms: u64,
-    now_wall_ms: u64,
-    mono_gap: Duration,
-    unseen_ms: u64,
-    anchor: DeviceId,
-) -> Event {
-    let unseen = Duration::from_millis(unseen_ms);
-    Event {
-        ts_ms: now_wall_ms,
-        device: anchor,
-        kind: EventKind::HostSuspended,
-        severity: Severity::Info,
-        confidence: Confidence::Likely,
-        title: format!(
-            "host likely asleep for {} ({}–{}) — nothing was recorded; the gap is the \
-             machine suspended, not the GPU idle",
-            fmt_dur(unseen),
-            fmt_clock(prev_wall_ms),
-            fmt_clock(now_wall_ms),
-        ),
-        evidence: format!(
-            "wall clock advanced {} between ticks while the monotonic clock advanced {}; the \
-             {} difference is time the OS did not run gpuviewer — a system suspend, or a \
-             forward wall-clock step (manual or NTP), which this check cannot tell apart",
-            fmt_dur(Duration::from_millis(
-                now_wall_ms.saturating_sub(prev_wall_ms)
-            )),
-            fmt_dur(mono_gap),
-            fmt_dur(unseen),
-        ),
-    }
-}
-
-/// The user paused collection with `p`: a deliberate hole, narrated so the timeline's
-/// blank stretch carries its cause. Reuses `collector_stall` (it asserts exactly "the
-/// recording has a hole") at Info severity — no new wire kind.
-fn paused_event(paused_at_ms: u64, now_ms: u64, anchor: DeviceId) -> Event {
-    let dur = Duration::from_millis(now_ms.saturating_sub(paused_at_ms));
-    Event {
-        ts_ms: now_ms,
-        device: anchor,
-        kind: EventKind::CollectorStall,
-        severity: Severity::Info,
-        confidence: Confidence::Fact,
-        title: format!(
-            "collection was paused for {} (since {}) — the recording has a hole there",
-            fmt_dur(dur),
-            fmt_clock(paused_at_ms)
-        ),
-        evidence: format!(
-            "the user paused collection at {} and resumed at {}; no samples were taken \
-             in between",
-            fmt_stamp(paused_at_ms),
-            fmt_stamp(now_ms)
-        ),
-    }
-}
-
-/// Repeats of the same Xid code on the same device inside this window are folded into a
-/// count carried by the next narration.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const XID_REPEAT_WINDOW_MS: u64 = 60_000;
-
-/// Xid codes NVIDIA documents as fatal to the running context or the device (fallen off
-/// the bus, double-bit ECC, uncontained ECC, NVLink failure, GSP timeouts, row-remap
-/// failure). Severity is presentation only; the narration quotes the driver either way.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const XID_CRITICAL: &[u32] = &[48, 64, 74, 79, 95, 119, 120, 154];
-
-/// The `xid_error` fact: the driver's own words, attributed, never reinterpreted.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn xid_event(
-    di: usize,
-    id: &DeviceId,
-    x: &gpuviewer_core::kmsg::XidRecord,
-    folded: u32,
-    at_ms: u64,
-) -> Event {
-    // Lift the optional `pid=…, name=…` prefix out of the description for the title.
-    let mut pid = None;
-    let mut pname = None;
-    let mut rest = x.detail.as_str();
-    loop {
-        let r = rest.trim_start();
-        if let Some(v) = r.strip_prefix("pid=") {
-            let (val, tail) = v.split_once(',').unwrap_or((v, ""));
-            pid = Some(val.trim().to_string());
-            rest = tail;
-        } else if let Some(v) = r.strip_prefix("name=") {
-            let (val, tail) = v.split_once(',').unwrap_or((v, ""));
-            pname = Some(val.trim().to_string());
-            rest = tail;
-        } else {
-            rest = r;
-            break;
-        }
-    }
-    let who = match (pname, pid) {
-        (Some(n), Some(p)) => format!(" ({n} pid {p})"),
-        (None, Some(p)) => format!(" (pid {p})"),
-        _ => String::new(),
-    };
-    let desc = if rest.is_empty() {
-        String::new()
-    } else {
-        format!(": {rest}")
-    };
-    Event {
-        ts_ms: at_ms,
-        device: id.clone(),
-        kind: EventKind::XidError,
-        severity: if XID_CRITICAL.contains(&x.code) {
-            Severity::Critical
-        } else {
-            Severity::Warning
-        },
-        confidence: Confidence::Fact,
-        title: format!("GPU{di} driver reported Xid {}{desc}{who}", x.code),
-        evidence: format!(
-            "kernel log: {}{}",
-            x.raw,
-            if folded > 0 {
-                format!(
-                    " — {folded} earlier repeat{} of this Xid in the previous minute folded",
-                    if folded == 1 { "" } else { "s" }
-                )
-            } else {
-                String::new()
-            }
-        ),
-    }
-}
-
 /// A single backend `refresh_dynamic` probe taking longer than this is worth a one-line
 /// Info note ("nvidia probe took 1.2s — driver slow to respond"): NVML/sysfs calls can block
 /// (PCIe-throughput queries, a sleeping GPU waking) and a slow probe foreshadows a stall.
@@ -477,6 +181,21 @@ pub struct EngineConfig {
     /// Shell command run for every emitted event (`sh -c CMD`; `cmd /C CMD` on Windows),
     /// or `None`.
     pub on_event: Option<String>,
+    /// A database ANOTHER instance is recording into (this session lost its instance lock
+    /// before the engine was built). Never written here — it only gives replay and the
+    /// timeline something to read, read-only and lock-free, so a TUI opened next to a
+    /// background recorder (`gpuviewer-tray`, a `--json` service) can still rewind.
+    pub replay_db_path: Option<PathBuf>,
+    /// The caller's own recording open of `db_path` (main.rs's explicit-`--db` preflight)
+    /// already found the file corrupt and quarantined it. The engine's reopen then sees a
+    /// fresh, healthy file and would report no reset — silently starting history over.
+    /// Set, it narrates the `history_reset` fact exactly as an engine-side reset does.
+    pub preflight_reset: bool,
+    /// A session that does not record (`--no-persist`) still replays history already on
+    /// disk: `db_path` (else the default file for its flavor), read-only and lock-free,
+    /// when it exists and holds this session's kind of data ([`existing_history`]).
+    /// Off by default — only the interactive TUI has a replay to offer.
+    pub replay_existing: bool,
 }
 
 impl Default for EngineConfig {
@@ -487,8 +206,22 @@ impl Default for EngineConfig {
             db_path: None,
             interval: Duration::from_millis(1000),
             on_event: None,
+            replay_db_path: None,
+            preflight_reset: false,
+            replay_existing: false,
         }
     }
+}
+
+/// What became of the recording's partial tail at shutdown — the stop mark states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TailState {
+    /// Flushed and confirmed written.
+    Written,
+    /// The writer drained, but writes were failing (full disk, read-only file).
+    Failed,
+    /// The writer had not drained within [`WRITER_DRAIN_GRACE`].
+    Unfinished,
 }
 
 pub struct Engine {
@@ -496,10 +229,19 @@ pub struct Engine {
     /// (backend index, device id, static info)
     devices: Vec<(usize, DeviceId, StaticInfo)>,
     event_engine: EventEngine,
-    /// SQLite recorder, present only when persistence opened successfully.
-    recorder: Option<Recorder>,
-    /// Path of the open store, for the UI/replay (`None` when not persisting).
+    /// The state directory whose `signals/` notes say which pids this user ended from
+    /// gpuviewer (`gpuviewer_ipc::signals`); `None` for a simulation (its pids are
+    /// invented, and a real note must never attach to one).
+    signal_dir: Option<PathBuf>,
+    /// SQLite recorder, present only when persistence opened successfully (and this
+    /// session holds the instance lock). The fold runs on the tick; the writes run on the
+    /// recorder's own writer thread, so a large boundary flush never stretches a tick.
+    recorder: Option<BackgroundRecorder>,
+    /// The database replay reads: the open store's path when recording, or — for a lock
+    /// loser — the file the lock holder is recording into. `None` when neither exists.
     db_path: Option<PathBuf>,
+    /// For a lock loser: the holder label of the process recording into `db_path`.
+    recorded_by: Option<String>,
     /// The configured interval, for the stall threshold.
     interval: Duration,
     /// Monotonic instant the last tick finished — the basis for stall-gap detection.
@@ -548,6 +290,8 @@ pub struct Engine {
     /// Latched once [`Engine::finish`] wrote the stop mark, so the explicit shutdown paths
     /// and `Drop` (which both call it) can never record the session's end twice.
     finished: bool,
+    /// Whole-host CPU/RAM sampler, read once per tick (never recorded to SQLite).
+    host: HostSampler,
 }
 
 impl Engine {
@@ -568,42 +312,27 @@ impl Engine {
     ) -> Self {
         let mut devices = Vec::new();
         let mut event_engine = EventEngine::new();
-        // Normalized PCI address → name of the backend that registered it first.
-        let mut seen_pci: HashMap<String, &'static str> = HashMap::new();
-
-        for (bi, b) in backends.iter_mut().enumerate() {
-            for id in b.devices() {
-                // Cross-backend dedupe by PCI address (settled CLAUDE.md decision). First
-                // backend wins: registry order is nvidia → amd → intel, so the richest
-                // source for a device is canonical.
-                let pci_key = normalize_pci_id(&id.0);
-                if let Some(key) = &pci_key {
-                    if let Some(first) = seen_pci.get(key.as_str()) {
-                        eprintln!(
-                            "gpuviewer: {id} ({}) duplicates a device already registered by {first}; skipping",
-                            b.name()
-                        );
-                        continue;
-                    }
-                }
-                match b.static_info(&id) {
-                    Ok(info) => {
-                        if let Some(key) = pci_key {
-                            seen_pci.insert(key, b.name());
-                        }
-                        event_engine.register_device(id.clone(), format!("GPU{}", devices.len()));
-                        event_engine.register_pcie_max(
-                            id.clone(),
-                            info.pcie_max_gen,
-                            info.pcie_max_width,
-                        );
-                        devices.push((bi, id, info));
-                    }
-                    Err(e) => {
-                        eprintln!("gpuviewer: skipping {id} ({}): {e}", b.name());
-                    }
+        // Discovery + cross-backend PCI dedupe live in core (`discover_devices` — the
+        // function the registry-dedupe tests drive): first backend in registry order wins.
+        let (kept, skipped) = gpuviewer_core::discover_devices(&mut backends);
+        for skip in skipped {
+            match skip {
+                gpuviewer_core::DiscoverySkip::Duplicate(name, id, first) => eprintln!(
+                    "gpuviewer: {id} ({name}) duplicates a device already registered by {first}; skipping"
+                ),
+                gpuviewer_core::DiscoverySkip::NoInfo(name, id, e) => {
+                    eprintln!("gpuviewer: skipping {id} ({name}): {e}")
                 }
             }
+        }
+        for d in kept {
+            event_engine.register_device(d.id.clone(), format!("GPU{}", devices.len()));
+            event_engine.register_pcie_max(
+                d.id.clone(),
+                d.info.pcie_max_gen,
+                d.info.pcie_max_width,
+            );
+            devices.push((d.backend, d.id, d.info));
         }
 
         let mock_in_use = backends.iter().any(|b| b.name() == "mock");
@@ -621,6 +350,8 @@ impl Engine {
         let session_start_ms = now_ms();
         let mut recorder = None;
         let mut db_path = None;
+        // Set when another process holds this database's recording lock: who it is.
+        let mut recorded_by = None;
         let mut pending_reset = None;
         let mut pending_session_start = None;
         if config.persist {
@@ -645,7 +376,7 @@ impl Engine {
                             info.mem_total_bytes,
                         );
                     }
-                    if was_reset {
+                    if was_reset || config.preflight_reset {
                         // Fold a one-shot HistoryReset into the first tick: the gap from a
                         // quarantined-and-recreated file must not masquerade as device idleness.
                         let path_note = db_path
@@ -719,14 +450,40 @@ impl Engine {
                         &db_name,
                         dangling,
                     );
+                    // Written synchronously, before the writer thread exists: the mark
+                    // must be on disk even if the first tick never completes.
                     rec.record_events(std::slice::from_ref(&start_ev));
                     pending_session_start = Some(start_ev);
-                    recorder = Some(rec);
+                    recorder = Some(rec.into_background());
                 }
                 Err(e) => {
+                    // gpuviewer-tray parses this line (`already recording` + the lock
+                    // path) to know its child lost the lock — keep its wording.
                     eprintln!("gpuviewer: history persistence disabled (store open failed): {e}");
+                    // Someone else is recording into this very file: this session writes
+                    // nothing, but replay can still read it (open_readonly takes no lock).
+                    if let StoreError::Locked { path } = e {
+                        if let Some(note) = tray_handoff_note(&path) {
+                            eprintln!("gpuviewer: {note}");
+                        }
+                        recorded_by = Some(recorder_label(&path));
+                        db_path = Some(path);
+                    }
                 }
             }
+        }
+        // The caller already lost the lock (main.rs's explicit---db preflight): same
+        // replay-only fallback, decided before the engine was built.
+        if db_path.is_none() {
+            if let Some(p) = &config.replay_db_path {
+                recorded_by = Some(recorder_label(p));
+            }
+            db_path = config.replay_db_path;
+        }
+        // --no-persist records nothing, but history already on disk is still history:
+        // replay and the timeline read it read-only and lock-free, as a lock loser does.
+        if db_path.is_none() && !config.persist && config.replay_existing {
+            db_path = existing_history(config.db_path.as_deref(), mock_in_use);
         }
 
         let sink = config.on_event.map(EventSink::new);
@@ -743,8 +500,10 @@ impl Engine {
             backends,
             devices,
             event_engine,
+            signal_dir: (!config.force_mock).then(gpuviewer_ipc::state_dir),
             recorder,
             db_path,
+            recorded_by,
             interval: config.interval,
             last_tick_end: None,
             last_tick_end_wall_ms: None,
@@ -762,11 +521,29 @@ impl Engine {
             session_start_ms,
             frames_folded: 0,
             finished: false,
+            host: HostSampler::new(),
         }
     }
 
     pub fn static_infos(&self) -> Vec<StaticInfo> {
         self.devices.iter().map(|(_, _, i)| i.clone()).collect()
+    }
+
+    /// Each device's driver-interface facts (`GpuBackend::interface_notes`), in the same
+    /// order as [`Self::static_infos`] — for `gpuviewer doctor`, never the tick.
+    pub fn interface_notes(&mut self) -> Vec<Vec<(&'static str, String)>> {
+        let Self {
+            backends, devices, ..
+        } = self;
+        devices
+            .iter()
+            .map(|(bi, id, _)| {
+                backends
+                    .get_mut(*bi)
+                    .map(|b| b.interface_notes(id))
+                    .unwrap_or_default()
+            })
+            .collect()
     }
 
     /// Whether the data on screen is simulated — true when the mock backend is active
@@ -776,10 +553,18 @@ impl Engine {
         self.backends.iter().any(|b| b.name() == "mock")
     }
 
-    /// The on-disk history path, for the UI/replay. `None` when not persisting (or the store
-    /// failed to open).
+    /// The on-disk history path, for the UI/replay: this session's own recording, or the
+    /// lock holder's file when another instance records (replay reads it read-only).
+    /// `None` when there is neither (`--no-persist`, or a store that failed to open).
     pub fn db_path(&self) -> Option<PathBuf> {
         self.db_path.clone()
+    }
+
+    /// Who records into [`Self::db_path`] when it is NOT this session: the holder label
+    /// of the process that holds the recording lock ("gpuviewer-tray" for the tray's
+    /// recorder, else "gpuviewer"). `None` when this session records, or nobody does.
+    pub fn recorded_by(&self) -> Option<String> {
+        self.recorded_by.clone()
     }
 
     pub fn tick(&mut self) -> Frame {
@@ -796,6 +581,9 @@ impl Engine {
             // a stall warning). The suspend/stall checks are skipped for this one gap: it
             // is already explained.
             events.push(paused_event(paused_at, now_wall, self.anchor_device()));
+            // The host CPU baseline is from before the pause: differencing against it
+            // would report the pause-long average as this tick's CPU%. Start over.
+            self.host.reset_baseline();
         } else if let (Some(prev_end), Some(prev_wall)) =
             (self.last_tick_end, self.last_tick_end_wall_ms)
         {
@@ -846,6 +634,15 @@ impl Engine {
         // the story feed only see events that travel in a frame.
         if let Some(start) = self.pending_session_start.take() {
             events.push(start);
+        }
+
+        // Signals this user sent from gpuviewer (here or from another gpuviewer process):
+        // the exit they cause is narrated with them.
+        if let Some(dir) = &self.signal_dir {
+            for n in gpuviewer_ipc::signals::read(dir, now_wall) {
+                self.event_engine
+                    .note_signal(n.pid, n.start_ms, &n.sig, n.ts_ms);
+            }
         }
 
         for (di, (bi, id, info)) in self.devices.iter().enumerate() {
@@ -958,18 +755,14 @@ impl Engine {
             events.extend(self.xid_events(&ids, records, now_ms()));
         }
 
-        // Persistence edges: the recorder swallowed any write error above, so ask it
-        // whether its ability to record just changed and narrate the edge. Done before
-        // the events are persisted below, so the degraded fact is itself in the batch —
-        // if THAT write also fails, the event still reaches the live story feed and
-        // `--on-event`, which is the point.
-        if let Some(rec) = &mut self.recorder {
-            if let Some(t) = rec.take_write_transition() {
-                if let Some((_, anchor, _)) = self.devices.first() {
-                    events.push(recording_degraded_event(now_ms(), anchor.clone(), &t));
-                }
-            }
-        }
+        // Persistence edges: the recorder never propagates a write error, so ask it
+        // whether its ability to record changed and narrate each edge. Done before the
+        // events are persisted below, so the degraded fact is itself in the batch — if
+        // THAT write also fails, the event still reaches the live story feed and
+        // `--on-event`, which is the point. The writes run on the recorder's own thread,
+        // so an edge surfaces on the first tick after the write that caused it; every
+        // edge queued since the last tick is narrated, oldest first.
+        events.extend(self.drain_write_transitions());
 
         // Persist and side-channel the events derived this tick.
         if let Some(rec) = &mut self.recorder {
@@ -985,10 +778,13 @@ impl Engine {
         self.last_tick_end_wall_ms = Some(now_ms());
         self.frames_folded += 1;
 
+        let ts_ms = now_ms();
+        let host = observed_host(self.host.sample(), ts_ms);
         Frame {
-            ts_ms: now_ms(),
+            ts_ms,
             devices: frame_devices,
             events,
+            host,
         }
     }
 
@@ -1083,179 +879,6 @@ impl Engine {
             .map(|(_, id, _)| id.clone())
             .unwrap_or_else(|| DeviceId("collector".into()))
     }
-
-    /// [`Engine::tick`] behind a panic firewall — the fix for the audit's tick-panic
-    /// frozen-UI hole (docs/research/06-production-platform-deepdive.md §1.3): a panic
-    /// anywhere in a tick (a backend parsing edge case, an arithmetic overflow in a
-    /// decoder) used to kill the collector thread while the TUI kept rendering the last
-    /// `Shared` snapshot forever — stale data masquerading as live, the worst possible
-    /// failure for a product whose thesis is honest recording.
-    ///
-    /// Policy: drop the panicked tick, narrate it as a `CollectorStall` FACT (that kind
-    /// asserts exactly "the recording has a hole"), and keep collecting — a one-off panic
-    /// is the same per-tick weather as `NVML_ERROR_NOT_SUPPORTED` or a blocked probe, and
-    /// losing the whole flight recording to one bad frame would contradict the product.
-    /// [`MAX_CONSECUTIVE_PANICS`] panics in a row mean the fault is deterministic, not
-    /// weather: the outcome turns `fatal` and the caller must stop, loudly. Any clean
-    /// tick resets the count.
-    pub fn tick_guarded(&mut self) -> TickOutcome {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.tick())) {
-            Ok(frame) => {
-                self.consecutive_panics = 0;
-                TickOutcome::Frame(frame)
-            }
-            Err(payload) => {
-                self.consecutive_panics += 1;
-                let summary = panic_summary(payload.as_ref());
-                let fatal = self.consecutive_panics >= MAX_CONSECUTIVE_PANICS;
-                // The default panic hook already printed the thread/location line at
-                // unwind time; this adds the collector's own framing. Either way the
-                // payload reaches stderr — a swallowed panic message would be its own
-                // honesty bug.
-                eprintln!(
-                    "gpuviewer: collector tick panicked ({}/{MAX_CONSECUTIVE_PANICS} \
-                     consecutive): {summary} (run with RUST_BACKTRACE=1 for a backtrace)",
-                    self.consecutive_panics
-                );
-                let event = self.panic_event(&summary, fatal);
-                // Record the fact while the recorder is still reachable — behind its own
-                // firewall: if the panic originated inside the recorder fold or the sink,
-                // recording the narration would panic again, and the narration must not
-                // take down the narrator. stderr above remains the floor.
-                let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some(rec) = &mut self.recorder {
-                        rec.record_events(std::slice::from_ref(&event));
-                    }
-                    if let Some(sink) = &mut self.sink {
-                        sink.fire(&event);
-                    }
-                }));
-                if recorded.is_err() {
-                    eprintln!(
-                        "gpuviewer: recording the panic event panicked too — the event \
-                         reaches the live view only; stderr holds the full trail"
-                    );
-                }
-                TickOutcome::Panicked {
-                    event,
-                    summary,
-                    fatal,
-                }
-            }
-        }
-    }
-
-    /// The `CollectorStall` fact for one panicked tick — reusing the existing kind (it is
-    /// exactly "the recording has a hole") keeps the NDJSON contract untouched. Warning
-    /// while collection will retry; Critical when this panic spent the budget and
-    /// collection stops here.
-    fn panic_event(&self, summary: &str, fatal: bool) -> Event {
-        let anchor = self.anchor_device();
-        let n = self.consecutive_panics;
-        if fatal {
-            Event {
-                ts_ms: now_ms(),
-                device: anchor,
-                kind: EventKind::CollectorStall,
-                severity: Severity::Critical,
-                confidence: Confidence::Fact,
-                title: format!("collection STOPPED — collector panicked {n} ticks in a row"),
-                evidence: format!(
-                    "panic: {summary}; {n} consecutive tick panics spent the \
-                     {MAX_CONSECUTIVE_PANICS}-tick budget — collection will not resume \
-                     and the recording ends here; run with RUST_BACKTRACE=1 for a backtrace"
-                ),
-            }
-        } else {
-            Event {
-                ts_ms: now_ms(),
-                device: anchor,
-                kind: EventKind::CollectorStall,
-                severity: Severity::Warning,
-                confidence: Confidence::Fact,
-                // The count is in the TITLE, not just the evidence: two consecutive
-                // panics can land in the same millisecond, and the event log's dedupe
-                // key is (ts, device, kind, title) — identical titles would collapse two
-                // distinct dropped frames into one narration. Distinct events must
-                // narrate distinctly.
-                title: format!(
-                    "collector tick panicked ({n}/{MAX_CONSECUTIVE_PANICS}) — frame \
-                     dropped, the recording has a hole"
-                ),
-                evidence: format!(
-                    "panic: {summary}; consecutive panic {n} of {MAX_CONSECUTIVE_PANICS} \
-                     tolerated, collection retries next tick; run with RUST_BACKTRACE=1 \
-                     for a backtrace"
-                ),
-            }
-        }
-    }
-
-    /// End the recording session cleanly: write the `recording_stopped` mark, fire it
-    /// through `--on-event`, and flush the partial rollup tail. Returns the stop event
-    /// when one was written by THIS call so the `--json` path can put it on the stream
-    /// while stdout is still open; the TUI path records it without emitting (the session
-    /// is over, nobody is watching the feed).
-    ///
-    /// Idempotent — explicit shutdown paths and `Drop` may both arrive here, and the
-    /// session's end must land exactly once. A SIGKILL/OOM-kill/power loss skips this
-    /// entirely and writes nothing: that is exactly the asymmetry the next session's
-    /// unclean-start narration covers.
-    pub fn finish(&mut self) -> Option<Event> {
-        let stop = if self.recorder.is_some() && !self.finished {
-            self.finished = true;
-            let ev = self.stop_event();
-            if let Some(rec) = &mut self.recorder {
-                rec.record_events(std::slice::from_ref(&ev));
-            }
-            if let Some(sink) = &mut self.sink {
-                sink.fire(&ev);
-            }
-            Some(ev)
-        } else {
-            None
-        };
-        self.flush();
-        stop
-    }
-
-    /// The `recording_stopped` fact — the session-boundary mark on the recording's right
-    /// edge, twin of `recording_started`. Info/FACT for the same reasons; the evidence
-    /// spells out what the mark means for the timeline: time past it is "gpuviewer not
-    /// running", never "the GPU sat idle".
-    fn stop_event(&self) -> Event {
-        let now = now_ms();
-        let dur = Duration::from_millis(now.saturating_sub(self.session_start_ms));
-        let frames_word = if self.frames_folded == 1 {
-            "frame"
-        } else {
-            "frames"
-        };
-        Event {
-            ts_ms: now,
-            device: self.anchor_device(),
-            kind: EventKind::RecordingStopped,
-            severity: Severity::Info,
-            confidence: Confidence::Fact,
-            title: format!("recording stopped — clean shutdown after {}", fmt_dur(dur)),
-            evidence: format!(
-                "session started {}; {} {frames_word} folded over {}; the partial rollup \
-                 tail was flushed; time between this mark and the next recording_started \
-                 is gpuviewer not running, not the GPU sitting idle",
-                fmt_stamp(self.session_start_ms),
-                self.frames_folded,
-                fmt_dur(dur),
-            ),
-        }
-    }
-
-    /// Persist every device's partial (uncrossed) bucket. Call on shutdown so the last,
-    /// incomplete 10s/1m window is not lost. A no-op when not persisting.
-    pub fn flush(&mut self) {
-        if let Some(rec) = &mut self.recorder {
-            rec.flush();
-        }
-    }
 }
 
 impl Drop for Engine {
@@ -1263,391 +886,6 @@ impl Drop for Engine {
         // The tail of the recording (and its stop mark) would otherwise be lost on a clean
         // exit — `finish` is idempotent, so paths that already called it lose nothing.
         let _ = self.finish();
-    }
-}
-
-/// Fire-and-forget runner for the `--on-event` shell command. Each emitted event spawns the
-/// platform shell (`sh -c CMD`; `cmd /C CMD` on Windows) with the event surfaced through
-/// `GPV_EVENT_*` environment variables; the child is reaped lazily (a `try_wait` sweep on
-/// the next fire) so a slow hook never blocks a tick.
-///
-/// Rate-capped at [`SINK_MAX_PER_MIN`] spawns per rolling minute: a throttle-flapping GPU can
-/// produce a burst of events, and an unbounded fan-out of curl/notify-send processes would be
-/// its own denial of service. Beyond the cap, events are dropped with a one-time warning per
-/// minute.
-pub struct EventSink {
-    cmd: String,
-    /// Live children awaiting reap, with their spawn instant; swept (non-blocking) on each
-    /// fire, and killed once they outlive [`SINK_HOOK_TIMEOUT`].
-    children: Vec<(Child, Instant)>,
-    /// Spawn timestamps inside the current rolling 60s window.
-    window: Vec<Instant>,
-    /// Whether the "rate cap hit" warning was already printed in the current over-cap burst.
-    warned: bool,
-}
-
-/// At most this many `--on-event` spawns per rolling minute.
-const SINK_MAX_PER_MIN: usize = 60;
-
-/// At most this many hooks alive at once. The per-minute cap bounds spawns, not
-/// survivors: a hook that never exits (a `curl` against a dead host with no timeout, a
-/// `read` waiting on a tty) used to accumulate one live child per event — up to ~86k a
-/// day. Beyond this many, new events are dropped (with a warning) until some exit.
-const SINK_MAX_LIVE: usize = 16;
-
-/// A hook still running after this long is killed and reaped. Hooks are notifications;
-/// one that runs for a minute is wedged, and leaving it would pin the live-children cap.
-const SINK_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
-
-impl EventSink {
-    pub fn new(cmd: String) -> Self {
-        Self {
-            cmd,
-            children: Vec::new(),
-            window: Vec::new(),
-            warned: false,
-        }
-    }
-
-    /// Spawn the hook for one event, unless the per-minute cap is exceeded.
-    pub fn fire(&mut self, event: &Event) {
-        self.reap();
-
-        let now = Instant::now();
-        self.window
-            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
-        if self.children.len() >= SINK_MAX_LIVE {
-            if !self.warned {
-                self.warned = true;
-                eprintln!(
-                    "gpuviewer: --on-event has {SINK_MAX_LIVE} hooks still running — dropping \
-                     event hooks until some exit (hooks are killed after {}s)",
-                    SINK_HOOK_TIMEOUT.as_secs()
-                );
-            }
-            return;
-        }
-        if self.window.len() >= SINK_MAX_PER_MIN {
-            if !self.warned {
-                self.warned = true;
-                eprintln!(
-                    "gpuviewer: --on-event rate cap ({SINK_MAX_PER_MIN}/min) hit — dropping \
-                     further event hooks this minute"
-                );
-            }
-            return;
-        }
-        self.warned = false;
-
-        let json = serde_json::to_string(event).unwrap_or_default();
-        // The hook runs through the OS's native shell. WHY a dedicated Windows branch
-        // instead of `sh` everywhere: Git-for-Windows drops an sh.exe onto the PATH of CI
-        // runners and many dev boxes, so a Unix-only dispatch would pass CI green and then
-        // fail on exactly the user machines that have no sh at all.
-        //
-        // WHY raw_arg instead of args(["/C", ..]): std's argument quoting targets
-        // CommandLineToArgvW, but cmd.exe parses its line with its own rules. A hook
-        // command containing spaces gets wrapped in quotes with its inner quotes
-        // backslash-escaped — cmd understands neither, so e.g. a quoted redirect target
-        // decays into a broken path (the first Windows CI run failed exactly there).
-        // raw_arg hands the user's command to cmd verbatim, as if typed after `cmd /C `.
-        #[cfg(windows)]
-        let mut command = {
-            use std::os::windows::process::CommandExt;
-            let mut c = Command::new("cmd");
-            c.arg("/C");
-            c.raw_arg(&self.cmd);
-            c
-        };
-        #[cfg(not(windows))]
-        let mut command = {
-            let mut c = Command::new("sh");
-            c.args(["-c", &self.cmd]);
-            c
-        };
-        command
-            .env("GPV_EVENT_KIND", env_token(event.kind))
-            .env("GPV_EVENT_SEVERITY", env_token(event.severity))
-            .env("GPV_EVENT_CONFIDENCE", env_token(event.confidence))
-            .env("GPV_EVENT_TITLE", &event.title)
-            .env("GPV_EVENT_EVIDENCE", &event.evidence)
-            .env("GPV_EVENT_DEVICE", &event.device.0)
-            .env("GPV_EVENT_TS_MS", event.ts_ms.to_string())
-            .env("GPV_EVENT_JSON", json);
-        match command.spawn() {
-            Ok(child) => {
-                self.window.push(now);
-                self.children.push((child, now));
-            }
-            Err(e) => eprintln!("gpuviewer: --on-event spawn failed: {e}"),
-        }
-    }
-
-    /// Reap any finished children without blocking — a hook that is still running stays in the
-    /// list and is checked again next time, unless it outlived [`SINK_HOOK_TIMEOUT`], in which
-    /// case it is killed and reaped now.
-    fn reap(&mut self) {
-        let now = Instant::now();
-        self.children.retain_mut(|(c, spawned)| {
-            if matches!(c.try_wait(), Ok(Some(_))) {
-                return false;
-            }
-            if now.duration_since(*spawned) >= SINK_HOOK_TIMEOUT {
-                let _ = c.kill();
-                let _ = c.wait();
-                return false;
-            }
-            true
-        });
-    }
-
-    /// Hooks currently alive (test visibility for the live cap; the never-exiting-hook
-    /// fixture is `sleep`, so unix-only).
-    #[cfg(all(test, unix))]
-    fn live(&self) -> usize {
-        self.children.len()
-    }
-
-    /// Block until every live hook has exited (tests only).
-    #[cfg(test)]
-    fn wait_all(&mut self) {
-        for (c, _) in &mut self.children {
-            let _ = c.wait();
-        }
-        self.children.clear();
-    }
-
-    /// Kill every live hook (tests only — the never-exiting-hook fixture, unix-only).
-    #[cfg(all(test, unix))]
-    fn kill_all(&mut self) {
-        for (c, _) in &mut self.children {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        self.children.clear();
-    }
-}
-
-impl Drop for EventSink {
-    fn drop(&mut self) {
-        // Best-effort reap on shutdown; we do not block on a long-running hook.
-        self.reap();
-    }
-}
-
-/// Serialize an enum to its bare wire token (the same `snake_case`/`lowercase` spelling the
-/// NDJSON contract uses), for the `GPV_EVENT_*` environment. Infallible for these C-like enums.
-fn env_token<T: Serialize>(v: T) -> String {
-    serde_json::to_string(&v)
-        .ok()
-        .map(|s| s.trim_matches('"').to_string())
-        .unwrap_or_default()
-}
-
-/// Format a duration as a compact human string for narration ("1.2s", "8s", "3m 20s").
-fn fmt_dur(d: Duration) -> String {
-    let ms = d.as_millis() as u64;
-    if ms < 10_000 {
-        format!("{:.1}s", ms as f64 / 1000.0)
-    } else {
-        let s = (ms + 500) / 1000;
-        if s >= 60 {
-            format!("{}m {}s", s / 60, s % 60)
-        } else {
-            format!("{s}s")
-        }
-    }
-}
-
-/// Format a unix-millis instant as a wall HH:MM:SS for the "last good frame at …" narration.
-fn fmt_clock(ms: u64) -> String {
-    use chrono::{Local, TimeZone};
-    Local
-        .timestamp_millis_opt(ms as i64)
-        .single()
-        .map(|t| t.format("%H:%M:%S").to_string())
-        .unwrap_or_else(|| "--:--:--".into())
-}
-
-/// Date + time of day, for session-boundary narration: a dangling start mark can be days
-/// old, where a bare HH:MM:SS would be ambiguous.
-fn fmt_stamp(ms: u64) -> String {
-    use chrono::{Local, TimeZone};
-    Local
-        .timestamp_millis_opt(ms as i64)
-        .single()
-        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_else(|| "????-??-?? --:--:--".into())
-}
-
-/// Whether a single device's frame reads as idle for the adaptive-backoff decision. Pure so
-/// the backoff state machine is unit-tested without a tick loop.
-///
-/// `util_pct`, when reported, is authoritative: below the threshold AND no attached process
-/// itself showing real GPU use → idle. When the device CANNOT report utilization — Intel
-/// never does (the device-level PMU needs root/CAP_PERFMON; intel.rs hardcodes honest
-/// `None`), so the old "None → not idle" rule pinned the whole loop at full cadence forever
-/// on any machine containing such a device, killing the bottom #1291 mitigation exactly
-/// where it matters (docs/research/06-production-platform-deepdive.md, "cross-cutting
-/// defect") — fall back to activity signals the device DOES report, via
-/// [`util_less_activity`]. With no signal at all the device is backoff-eligible: unknown
-/// must not mean "busy". The worry behind the old rule — backing off through a throttle
-/// onset — is covered by the fallback: an onset asserts a throttle reason and moves clocks,
-/// both of which snap the cadence back. No utilization value is fabricated anywhere;
-/// absence stays absence in everything rendered or recorded.
-///
-/// A failed probe (`sample` = `None`) still reads as NOT idle: that is a fault to watch at
-/// full rate, not an unknown-but-quiet device.
-pub fn device_is_idle(
-    prev: Option<&DynamicSample>,
-    sample: Option<&DynamicSample>,
-    procs: &[ProcessSample],
-) -> bool {
-    let Some(s) = sample else { return false };
-    // An attached process provably computing holds full cadence regardless of how (or
-    // whether) the device-level story is told.
-    if procs
-        .iter()
-        .any(|p| p.util_pct.map(|u| u >= IDLE_UTIL_PCT).unwrap_or(false))
-    {
-        return false;
-    }
-    match s.util_pct {
-        Some(util) => util < IDLE_UTIL_PCT,
-        None => !util_less_activity(prev, s),
-    }
-}
-
-/// Activity signals for a device that cannot report utilization. Every check is a genuine
-/// observation already carried by the model — nothing here invents a util number.
-fn util_less_activity(prev: Option<&DynamicSample>, s: &DynamicSample) -> bool {
-    // Video engines busy: encode/decode is real work even with zero 3D/compute load.
-    if s.encoder_pct.map(|u| u >= IDLE_UTIL_PCT).unwrap_or(false)
-        || s.decoder_pct.map(|u| u >= IDLE_UTIL_PCT).unwrap_or(false)
-    {
-        return true;
-    }
-    // An asserted throttle reason means the device is being limited, hence working.
-    // (`None` — throttle unobservable on this source — asserts nothing either way.)
-    if s.throttle.is_some_and(|t| t.any()) {
-        return true;
-    }
-    // The remaining signals are deltas against the last good sample; with no baseline yet
-    // there is nothing to compare (the streak threshold absorbs the first tick anyway).
-    let Some(p) = prev else { return false };
-    // VRAM moved since we last looked: something allocated or freed.
-    if let (Some(a), Some(b)) = (p.mem_used_bytes, s.mem_used_bytes) {
-        if a.abs_diff(b) >= IDLE_MEM_DELTA_BYTES {
-            return true;
-        }
-    }
-    // Clocks moved past wobble — or the device left a parked state where the actual
-    // frequency reads as absent (Intel act-freq is None inside RC6): it woke up to work.
-    match (p.sm_clock_mhz, s.sm_clock_mhz) {
-        (Some(a), Some(b)) => a.abs_diff(b) > IDLE_CLOCK_JITTER_MHZ,
-        (None, Some(_)) => true,
-        _ => false,
-    }
-}
-
-/// A device counts as idle below this util (device or any process). Matches the "low-power
-/// cadence" wedge: a desktop GPU at <5% with nothing computing is genuinely asleep.
-const IDLE_UTIL_PCT: f32 = 5.0;
-
-/// VRAM movement between consecutive good samples below this is allocator churn (a desktop
-/// compositor recycles small buffers constantly), not activity worth full cadence.
-const IDLE_MEM_DELTA_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Clock movement at or below this is sensor wobble around a parked frequency. Any real
-/// load (or throttle onset) shifts clocks by hundreds of MHz, so the signal still catches
-/// a wake-up within one tick.
-const IDLE_CLOCK_JITTER_MHZ: u32 = 25;
-
-/// Consecutive all-idle ticks before the cadence stretches.
-pub const BACKOFF_AFTER_IDLE_TICKS: u32 = 60;
-
-/// Idle cadence is this multiple of the configured interval, capped at [`BACKOFF_CAP`].
-const BACKOFF_MULTIPLIER: u32 = 5;
-const BACKOFF_CAP: Duration = Duration::from_secs(10);
-
-/// The effective sleep for the next loop iteration given how many consecutive all-idle ticks
-/// have elapsed. ANY non-idle tick resets `idle_streak` to 0 ([`Backoff::observe`]'s job),
-/// which snaps the cadence back to the configured interval instantly. Pure for unit testing.
-///
-/// WHY this exists (CLAUDE.md / bottom #1291): polling has side effects — NVIDIA temp polling
-/// keeps GPUs awake and AMD GRBM register reads break GFXOFF. On a genuinely idle GPU the
-/// fast 1 Hz cadence is pure harm: it prevents the deep sleep states it is trying to observe.
-/// Stretching to 5× (≤10s) once a GPU has sat idle a full minute lets it sleep while still
-/// catching a wake-up within one stretched tick.
-pub fn effective_interval(interval: Duration, idle_streak: u32) -> Duration {
-    if idle_streak >= BACKOFF_AFTER_IDLE_TICKS {
-        (interval * BACKOFF_MULTIPLIER).min(BACKOFF_CAP)
-    } else {
-        interval
-    }
-}
-
-/// The adaptive-backoff state machine: consecutive all-idle ticks stretch the cadence
-/// ([`effective_interval`]); any non-idle tick snaps it back instantly. Owns the
-/// previous-sample baseline that [`device_is_idle`]'s util-less fallback diffs against —
-/// kept off `Shared` so the whole policy is a plain value a scripted-stream test drives
-/// without threads, locks, or a clock. The footer never lies about the result: it renders
-/// the same `effective_interval_ms` atomic the loop actually sleeps on.
-pub struct Backoff {
-    /// `--no-backoff` → false: always the configured interval, streak irrelevant.
-    enabled: bool,
-    interval: Duration,
-    /// Consecutive all-idle ticks; any non-idle tick resets it to 0.
-    idle_streak: u32,
-    /// Last good sample per device (collection order) — the delta baseline. Carried across
-    /// failed-probe ticks: "VRAM moved since we last could look" is still activity.
-    prev: Vec<Option<DynamicSample>>,
-}
-
-impl Backoff {
-    pub fn new(enabled: bool, interval: Duration, devices: usize) -> Self {
-        Self {
-            enabled,
-            interval,
-            idle_streak: 0,
-            prev: vec![None; devices],
-        }
-    }
-
-    /// Fold one tick's frame in; returns the sleep before the next tick.
-    pub fn observe(&mut self, frame: &Frame) -> Duration {
-        let mut all_idle = true;
-        for (i, fd) in frame.devices.iter().enumerate() {
-            let prev = self.prev.get(i).and_then(Option::as_ref);
-            // Unobservable processes fall back to an empty slice for the IDLE decision
-            // only: device_is_idle reads process util as one activity signal among
-            // several, and an absent list must not by itself vote "busy" (which would
-            // pin a genuinely idle GPU at full poll rate) nor "idle" on its own — the
-            // device-level signals still decide. Nothing here is narrated or persisted.
-            let procs = fd.processes.as_deref().unwrap_or(&[]);
-            if !device_is_idle(prev, fd.sample.as_ref(), procs) {
-                all_idle = false;
-            }
-            if let (Some(slot), Some(s)) = (self.prev.get_mut(i), &fd.sample) {
-                *slot = Some(s.clone());
-            }
-        }
-        if !self.enabled {
-            return self.interval;
-        }
-        if all_idle {
-            self.idle_streak = self.idle_streak.saturating_add(1);
-        } else {
-            self.idle_streak = 0;
-        }
-        effective_interval(self.interval, self.idle_streak)
-    }
-
-    /// A paused tick observes nothing: do not let the idle streak grow (it would back off
-    /// on resume against stale state) and poll the pause flag at the configured interval.
-    pub fn skip(&mut self) -> Duration {
-        self.idle_streak = 0;
-        self.interval
     }
 }
 
@@ -1671,8 +909,13 @@ pub struct Shared {
     /// True when the data is simulated (mock backend active) — drives the footer's
     /// "(mock data)" tag, which must track the actual data source.
     pub mock: bool,
-    /// The on-disk history path (`None` when not persisting), for the replay view.
+    /// The on-disk history path for the replay view — this session's recording, or the
+    /// file another instance holds the recording lock on (`None` when there is neither).
     pub db_path: Option<PathBuf>,
+    /// When another process holds the recording lock on `db_path`: its holder label
+    /// ("gpuviewer-tray" when the tray records). The live footer names it, so a session
+    /// that records nothing never looks like it is recording.
+    pub recorded_by: Option<String>,
     /// The configured tick interval in millis — the footer compares the effective cadence
     /// against this to decide whether low-power backoff is active.
     pub interval_ms: u64,
@@ -1697,6 +940,15 @@ pub struct Shared {
     /// deliberately NOT [`Shared::stopped`] — the other devices are still collecting, so
     /// the footer must not claim collection stopped.
     pub lost: Vec<Option<u64>>,
+    /// The latest tick's host (CPU/RAM) reading, replaced every frame: `None` when that
+    /// tick could not read the host (or before the first tick, and always in
+    /// [`Collector::stationary`] sessions — a recording carries no host data). Not kept
+    /// across a failed read, so a frozen host value can never pass for current.
+    pub host: Option<HostSample>,
+    /// This session's process memory (per-pid series, observed lifetimes, device energy
+    /// while each ran, the recently-exited list), folded alongside `processes` — see
+    /// [`crate::proc_ledger`]. Empty in [`Collector::stationary`] sessions.
+    pub ledger: crate::proc_ledger::ProcLedger,
 }
 
 pub struct Collector {
@@ -1731,6 +983,7 @@ impl Collector {
         let n = infos.len();
         let mock = engine.mock_in_use();
         let db_path = engine.db_path();
+        let recorded_by = engine.recorded_by();
         let effective_interval_ms = Arc::new(AtomicU64::new(interval.as_millis() as u64));
         let shared = Arc::new(Mutex::new(Shared {
             infos,
@@ -1740,11 +993,21 @@ impl Collector {
             history: HistoryStore::new(1800, 5000),
             mock,
             db_path,
+            recorded_by,
             interval_ms: interval.as_millis() as u64,
             effective_interval_ms: Arc::clone(&effective_interval_ms),
             tick_seq: 0,
             stopped: None,
             lost: vec![None; n],
+            host: None,
+            // A real session asks the OS whether a process that left the GPU exited;
+            // a mock's pids are simulated and must never be looked up.
+            ledger: if mock {
+                crate::proc_ledger::ProcLedger::default()
+            } else {
+                crate::proc_ledger::ProcLedger::default()
+                    .with_liveness_probe(gpuviewer_core::proc_signal::still_running)
+            },
         }));
         let paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1791,6 +1054,7 @@ impl Collector {
                                     // Same lie, same rule — keep the last good list.
                                     if let Some(procs) = &fd.processes {
                                         sh.processes[i] = procs.clone();
+                                        sh.ledger.observe(&i, sample, procs);
                                     }
                                 }
                             }
@@ -1810,6 +1074,7 @@ impl Collector {
                                     }
                                 }
                             }
+                            sh.host = frame.host;
                             sh.history.push_events(frame.events);
                             // Publish the tick AFTER its data is folded in, so a reader
                             // seeing the new seq always sees the new frame too.
@@ -1919,11 +1184,14 @@ impl Collector {
                 // A recording's provenance is unstated — never label it mock (or live).
                 mock: false,
                 db_path,
+                recorded_by: None,
                 interval_ms: 1000,
                 effective_interval_ms: Arc::new(AtomicU64::new(1000)),
                 tick_seq: 0,
                 stopped: None,
                 lost: vec![None; n],
+                host: None,
+                ledger: crate::proc_ledger::ProcLedger::default(),
             })),
             paused: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
@@ -1948,1992 +1216,12 @@ pub(crate) fn test_collector(db_path: Option<PathBuf>) -> Collector {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use gpuviewer_core::{BackendError, ProcessKind, ThrottleReasons, Vendor};
-    use gpuviewer_history::Tier;
-
-    fn sample(util: Option<f32>) -> DynamicSample {
-        DynamicSample {
-            ts_ms: 1_000,
-            util_pct: util,
-            util_engine: None,
-            mem_used_bytes: None,
-            power_mw: None,
-            temp_c: None,
-            fan_pct: None,
-            sm_clock_mhz: None,
-            mem_clock_mhz: None,
-            encoder_pct: None,
-            decoder_pct: None,
-            // Most scripted ticks model an observing source that sees no throttle;
-            // the bare-sample "no signal at all" test overrides this to None.
-            throttle: Some(ThrottleReasons::default()),
-            power_limit_mw: None,
-            pcie_gen: None,
-            pcie_width: None,
-            ecc_uncorrected: None,
-        }
-    }
-
-    fn proc(util: Option<f32>) -> ProcessSample {
-        ProcessSample {
-            pid: 1,
-            name: "x".into(),
-            kind: ProcessKind::Compute,
-            mem_bytes: None,
-            util_pct: util,
-            cpu_pct: None,
-            container: None,
-            cmdline: None,
-        }
-    }
-
-    const GIB: u64 = 1024 * 1024 * 1024;
-
-    /// Script one tick's frame for [`Backoff`] from per-device (sample, processes) pairs —
-    /// the scripted-stream harness for the cadence tests, same spirit as the MockBackend's
-    /// scripted streams but with full control over every Option field.
-    fn frame_of(devs: Vec<(Option<DynamicSample>, Vec<ProcessSample>)>) -> Frame {
-        Frame {
-            ts_ms: 0,
-            devices: devs
-                .into_iter()
-                .enumerate()
-                .map(|(i, (sample, processes))| FrameDevice {
-                    id: DeviceId(format!("test:{i}")),
-                    name: format!("dev{i}"),
-                    mem_total_bytes: None,
-                    sample,
-                    // Backoff fixtures always script an OBSERVED list (possibly empty);
-                    // the unobservable case has its own test.
-                    processes: Some(processes),
-                })
-                .collect(),
-            events: Vec::new(),
-        }
-    }
-
-    /// The dev machine's Intel iGPU, as the audit describes it: util NEVER reported, no
-    /// mem-used, clock parked at the minimum tick after tick, a quiet compositor attached.
-    fn quiet_igpu() -> (Option<DynamicSample>, Vec<ProcessSample>) {
-        let mut s = sample(None);
-        s.sm_clock_mhz = Some(300);
-        (Some(s), vec![proc(Some(1.0))])
-    }
-
-    // normalize_pci_id's unit tests moved to gpuviewer-core::model with the function
-    // (design §5.4) — extended there with the wddm:/apple: refuse-to-dedupe cases.
-
-    // ---- stall-gap threshold (pure) ----
-
-    #[test]
-    fn stall_threshold_is_max_of_three_intervals_and_five_seconds() {
-        // Fast cadence: the 5s floor dominates (3×100ms = 300ms < 5s).
-        assert_eq!(
-            stall_threshold(Duration::from_millis(100)),
-            Duration::from_secs(5)
-        );
-        // Slow cadence: 3×interval dominates (3×3s = 9s > 5s).
-        assert_eq!(
-            stall_threshold(Duration::from_secs(3)),
-            Duration::from_secs(9)
-        );
-        // Exactly at the crossover (3×~1.667s ≈ 5s).
-        assert_eq!(
-            stall_threshold(Duration::from_secs(2)),
-            Duration::from_secs(6)
-        );
-    }
-
-    #[test]
-    fn is_stall_fires_only_strictly_past_the_threshold() {
-        let interval = Duration::from_secs(1); // threshold = 5s
-        assert!(
-            !is_stall(Duration::from_secs(5), interval),
-            "at threshold: not yet"
-        );
-        assert!(!is_stall(Duration::from_secs(4), interval));
-        assert!(
-            is_stall(Duration::from_millis(5_001), interval),
-            "just over: stall"
-        );
-        assert!(is_stall(Duration::from_secs(30), interval));
-    }
-
-    // ---- adaptive backoff (pure) ----
-
-    #[test]
-    fn effective_interval_holds_until_the_idle_streak_threshold() {
-        let interval = Duration::from_secs(1);
-        // Below the threshold: configured interval unchanged.
-        assert_eq!(effective_interval(interval, 0), interval);
-        assert_eq!(
-            effective_interval(interval, BACKOFF_AFTER_IDLE_TICKS - 1),
-            interval
-        );
-        // At/after the threshold: stretched to 5× (within the 10s cap).
-        assert_eq!(
-            effective_interval(interval, BACKOFF_AFTER_IDLE_TICKS),
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            effective_interval(interval, BACKOFF_AFTER_IDLE_TICKS + 1000),
-            Duration::from_secs(5)
-        );
-    }
-
-    #[test]
-    fn effective_interval_caps_at_ten_seconds() {
-        // 5×3s = 15s would exceed the cap, so it clamps to 10s.
-        assert_eq!(
-            effective_interval(Duration::from_secs(3), BACKOFF_AFTER_IDLE_TICKS),
-            Duration::from_secs(10)
-        );
-    }
-
-    #[test]
-    fn device_is_idle_requires_low_device_and_process_util() {
-        // Device below 5% and no busy process → idle.
-        assert!(device_is_idle(
-            None,
-            Some(&sample(Some(2.0))),
-            &[proc(Some(1.0))]
-        ));
-        // Device busy → not idle.
-        assert!(!device_is_idle(None, Some(&sample(Some(40.0))), &[]));
-        // Device idle but a process is computing → not idle (work is queued/running).
-        assert!(!device_is_idle(
-            None,
-            Some(&sample(Some(1.0))),
-            &[proc(Some(80.0))]
-        ));
-        // No sample at all (failed probe) → not idle: a fault is watched at full rate.
-        assert!(!device_is_idle(None, None, &[]));
-    }
-
-    /// The audit's cross-cutting defect (06-production-platform-deepdive.md): Intel reports
-    /// `util_pct: None` on every tick, and the old "None → not idle" rule made such a device
-    /// pin the loop at full cadence forever. A util-less device with no other activity
-    /// signal must be backoff-eligible — unknown is not "busy".
-    #[test]
-    fn util_less_device_with_no_activity_signal_is_backoff_eligible() {
-        // Bare sample (everything None, throttle unobservable too — the wddm shape):
-        // no signal at all.
-        let mut bare = sample(None);
-        bare.throttle = None;
-        assert!(device_is_idle(None, Some(&bare), &[]));
-        // An observing source reporting "no throttle" is equally signal-less.
-        assert!(device_is_idle(None, Some(&sample(None)), &[]));
-        // The ubiquitous iGPU shape: a quiet compositor attached is not activity…
-        assert!(device_is_idle(
-            Some(&sample(None)),
-            Some(&sample(None)),
-            &[proc(Some(1.0))]
-        ));
-        // …and a process whose own util is unknown is not proof of work either (the old
-        // process check already treated unknown process util as not-busy).
-        assert!(device_is_idle(None, Some(&sample(None)), &[proc(None)]));
-    }
-
-    /// Every fallback signal is a real observation; each one alone must hold full cadence
-    /// on a device that cannot report utilization.
-    #[test]
-    fn util_less_device_with_genuine_activity_is_not_idle() {
-        // fdinfo engine-busy on an attached process.
-        assert!(!device_is_idle(
-            None,
-            Some(&sample(None)),
-            &[proc(Some(80.0))]
-        ));
-
-        // VRAM moved at least the churn threshold since the last good sample…
-        let mut prev = sample(None);
-        prev.mem_used_bytes = Some(GIB);
-        let mut cur = sample(None);
-        cur.mem_used_bytes = Some(GIB + IDLE_MEM_DELTA_BYTES);
-        assert!(!device_is_idle(Some(&prev), Some(&cur), &[]));
-        // …but sub-threshold churn (compositor buffer recycling) is not activity.
-        cur.mem_used_bytes = Some(GIB + IDLE_MEM_DELTA_BYTES - 1);
-        assert!(device_is_idle(Some(&prev), Some(&cur), &[]));
-
-        // Clocks moved past wobble.
-        let mut prev = sample(None);
-        prev.sm_clock_mhz = Some(300);
-        let mut cur = sample(None);
-        cur.sm_clock_mhz = Some(900);
-        assert!(!device_is_idle(Some(&prev), Some(&cur), &[]));
-        // Single-bin wobble around a parked frequency is not activity.
-        cur.sm_clock_mhz = Some(300 + IDLE_CLOCK_JITTER_MHZ);
-        assert!(device_is_idle(Some(&prev), Some(&cur), &[]));
-        // Waking out of a parked/RC6 state (clock absent → present) is, even with no
-        // delta to compute.
-        prev.sm_clock_mhz = None;
-        cur.sm_clock_mhz = Some(300);
-        assert!(!device_is_idle(Some(&prev), Some(&cur), &[]));
-
-        // A busy video engine.
-        let mut enc = sample(None);
-        enc.encoder_pct = Some(60.0);
-        assert!(!device_is_idle(None, Some(&enc), &[]));
-
-        // An asserted throttle reason — the throttle-onset worry behind the old rule.
-        let mut thr = sample(None);
-        thr.throttle = Some(ThrottleReasons {
-            thermal: true,
-            ..Default::default()
-        });
-        assert!(!device_is_idle(None, Some(&thr), &[]));
-    }
-
-    // ---- backoff state machine (scripted streams) ----
-
-    /// Regression for the audit's backoff-vs-Intel defect: a device that can NEVER report
-    /// utilization but is otherwise quiet must not pin the loop at full cadence — after the
-    /// idle-streak threshold the cadence stretches exactly as for a measurably-idle GPU.
-    #[test]
-    fn always_none_util_device_does_not_pin_cadence() {
-        let interval = Duration::from_secs(1);
-        let mut cadence = Backoff::new(true, interval, 1);
-        for i in 1..BACKOFF_AFTER_IDLE_TICKS {
-            assert_eq!(
-                cadence.observe(&frame_of(vec![quiet_igpu()])),
-                interval,
-                "tick {i}: configured cadence until the streak threshold"
-            );
-        }
-        assert_eq!(
-            cadence.observe(&frame_of(vec![quiet_igpu()])),
-            Duration::from_secs(5),
-            "a quiet always-None-util device must reach the low-power cadence"
-        );
-    }
-
-    /// A device with real activity holds full cadence forever — both the measured form
-    /// (util reported high) and the util-less-but-provably-active form (clocks moving
-    /// under a load we cannot measure directly).
-    #[test]
-    fn active_device_holds_full_cadence() {
-        let interval = Duration::from_secs(1);
-
-        let mut cadence = Backoff::new(true, interval, 1);
-        for _ in 0..BACKOFF_AFTER_IDLE_TICKS * 2 {
-            let f = frame_of(vec![(Some(sample(Some(90.0))), vec![])]);
-            assert_eq!(
-                cadence.observe(&f),
-                interval,
-                "measured load: never stretch"
-            );
-        }
-
-        let mut cadence = Backoff::new(true, interval, 1);
-        let mut clock = 600u32;
-        for _ in 0..BACKOFF_AFTER_IDLE_TICKS * 2 {
-            clock = if clock == 600 { 1_100 } else { 600 };
-            let mut s = sample(None);
-            s.sm_clock_mhz = Some(clock);
-            assert_eq!(
-                cadence.observe(&frame_of(vec![(Some(s), vec![])])),
-                interval,
-                "util-less device with moving clocks: never stretch"
-            );
-        }
-    }
-
-    /// Backoff requires ALL devices idle: the util-less iGPU no longer pins the cadence,
-    /// but it must not unpin a machine whose other GPU is genuinely busy (the NVIDIA+Intel
-    /// hybrid from the audit, with the dGPU under load this time).
-    #[test]
-    fn busy_device_next_to_util_less_one_holds_full_cadence() {
-        let interval = Duration::from_secs(1);
-        let mut cadence = Backoff::new(true, interval, 2);
-        for _ in 0..BACKOFF_AFTER_IDLE_TICKS * 2 {
-            let f = frame_of(vec![(Some(sample(Some(95.0))), vec![]), quiet_igpu()]);
-            assert_eq!(cadence.observe(&f), interval);
-        }
-    }
-
-    /// Once stretched, a wake on the util-less device — visible only through a process
-    /// turning busy — snaps the cadence back within one tick.
-    #[test]
-    fn wake_on_util_less_device_snaps_cadence_back() {
-        let interval = Duration::from_secs(1);
-        let mut cadence = Backoff::new(true, interval, 1);
-        for _ in 0..BACKOFF_AFTER_IDLE_TICKS + 5 {
-            cadence.observe(&frame_of(vec![quiet_igpu()]));
-        }
-        assert_eq!(
-            cadence.observe(&frame_of(vec![quiet_igpu()])),
-            Duration::from_secs(5),
-            "precondition: well into low-power cadence"
-        );
-        let (s, _) = quiet_igpu();
-        let woke = frame_of(vec![(s, vec![proc(Some(40.0))])]);
-        assert_eq!(
-            cadence.observe(&woke),
-            interval,
-            "wake snaps back instantly"
-        );
-    }
-
-    /// `--no-backoff` means exactly that: the configured interval regardless of idleness.
-    #[test]
-    fn disabled_backoff_never_stretches() {
-        let interval = Duration::from_secs(1);
-        let mut cadence = Backoff::new(false, interval, 1);
-        for _ in 0..BACKOFF_AFTER_IDLE_TICKS * 2 {
-            assert_eq!(cadence.observe(&frame_of(vec![quiet_igpu()])), interval);
-        }
-    }
-
-    /// Paused ticks observe nothing, so they must reset the streak rather than let it
-    /// ride into a stretch that would apply on resume against stale state.
-    #[test]
-    fn paused_ticks_reset_the_streak() {
-        let interval = Duration::from_secs(1);
-        let mut cadence = Backoff::new(true, interval, 1);
-        for _ in 0..BACKOFF_AFTER_IDLE_TICKS - 1 {
-            cadence.observe(&frame_of(vec![quiet_igpu()]));
-        }
-        assert_eq!(cadence.skip(), interval);
-        // One more idle tick would have crossed the threshold pre-pause; post-pause the
-        // streak starts over.
-        assert_eq!(cadence.observe(&frame_of(vec![quiet_igpu()])), interval);
-    }
-
-    // ---- --on-event sink ----
-
-    /// The hook receives the event through the GPV_EVENT_* environment. We echo
-    /// GPV_EVENT_KIND to a tmpfile through this OS's real shell dispatch (`sh -c` /
-    /// `cmd /C`) for a synthetic event and read the file back, after waiting for the
-    /// (detached) child — proving the env wiring, not just spawn.
-    #[test]
-    fn event_sink_passes_event_through_environment() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let out = std::env::temp_dir().join(format!(
-            "gpuviewer-onevent-test-{}-{n}.txt",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&out);
-
-        // Per-OS hook command: each side must only ever run under its own dispatch (`cmd`
-        // expands %VAR%, `sh` expands via printenv). No space before cmd's `>` — cmd's
-        // echo would copy a trailing space into the file.
-        #[cfg(windows)]
-        let cmd = format!("echo %GPV_EVENT_KIND%> \"{}\"", out.display());
-        #[cfg(not(windows))]
-        let cmd = format!("printenv GPV_EVENT_KIND > \"{}\"", out.display());
-        let mut sink = EventSink::new(cmd);
-        sink.fire(&Event {
-            ts_ms: 42,
-            device: DeviceId("0000:01:00.0".into()),
-            kind: EventKind::ThrottleStart,
-            severity: Severity::Warning,
-            confidence: Confidence::Fact,
-            title: "t".into(),
-            evidence: "e".into(),
-        });
-
-        // Wait (bounded) for the detached child to write the file. The budget is ~10s of
-        // 10ms polls: Windows CI runners spawn cmd.exe slowly enough that a 2s budget is
-        // flake territory, and a real wiring regression must fail THIS assertion (with
-        // the diff below), never decay into a timeout that reads as infrastructure noise.
-        // The fast path is unchanged — the loop exits on the first poll that sees output.
-        let mut got = String::new();
-        for _ in 0..1000 {
-            if let Ok(s) = std::fs::read_to_string(&out) {
-                if !s.trim().is_empty() {
-                    got = s;
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = std::fs::remove_file(&out);
-        assert_eq!(
-            got.trim(),
-            "throttle_start",
-            "the hook must see the event kind as the wire token in GPV_EVENT_KIND"
-        );
-    }
-
-    // ---- panic firewall (tick_guarded) ----
-
-    /// A backend whose `refresh_dynamic` panics on scripted tick indices — the audit's
-    /// "tick-panic frozen-UI hole" made flesh: the code path least exercised by the
-    /// mock-based suite is a backend decoder edge case blowing up mid-tick.
-    struct PanickyBackend<F: Fn(u32) -> bool + Send> {
-        tick: u32,
-        panics: F,
-    }
-
-    impl<F: Fn(u32) -> bool + Send> GpuBackend for PanickyBackend<F> {
-        fn name(&self) -> &'static str {
-            "panicky"
-        }
-        fn devices(&mut self) -> Vec<DeviceId> {
-            vec![DeviceId("panic:0".into())]
-        }
-        fn static_info(&mut self, dev: &DeviceId) -> Result<StaticInfo, BackendError> {
-            Ok(StaticInfo {
-                id: dev.clone(),
-                vendor: Vendor::Unknown,
-                name: "Panicky GPU".into(),
-                backend: "panicky".into(),
-                mem_total_bytes: Some(8 << 30),
-                power_limit_mw: None,
-                max_sm_clock_mhz: None,
-                temp_slowdown_c: None,
-                driver_version: None,
-                process_hint: None,
-                source_caveat: None,
-                pcie_max_gen: None,
-                pcie_max_width: None,
-            })
-        }
-        fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {
-            let t = self.tick;
-            self.tick += 1;
-            if (self.panics)(t) {
-                panic!("decoder choked on tick {t}");
-            }
-            Ok(sample(Some(50.0)))
-        }
-        fn refresh_processes(
-            &mut self,
-            _dev: &DeviceId,
-        ) -> Result<Vec<ProcessSample>, BackendError> {
-            Ok(Vec::new())
-        }
-    }
-
-    /// An engine over a [`PanickyBackend`] with the given panic script, persisting to
-    /// `db` when given (otherwise live-only).
-    fn panicky_engine(
-        db: Option<PathBuf>,
-        panics: impl Fn(u32) -> bool + Send + 'static,
-    ) -> Engine {
-        Engine::with_backends(
-            vec![Box::new(PanickyBackend { tick: 0, panics })],
-            EngineConfig {
-                persist: db.is_some(),
-                db_path: db,
-                ..Default::default()
-            },
-        )
-    }
-
-    fn scratch_db() -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "gpuviewer-panic-test-{}-{n}.db",
-            std::process::id()
-        ))
-    }
-
-    fn cleanup_db(path: &PathBuf) {
-        let _ = std::fs::remove_file(path);
-        for ext in ["-wal", "-shm", ".lock"] {
-            let mut p = path.as_os_str().to_os_string();
-            p.push(ext);
-            let _ = std::fs::remove_file(p);
-        }
-    }
-
-    /// Design (b)'s documented behavior for ONE transient panic: the tick is dropped and
-    /// narrated as a `CollectorStall` FACT carrying the payload, and the very next clean
-    /// tick collects normally — one decoder edge case must not end the flight recording.
-    #[test]
-    fn transient_tick_panic_narrates_and_collection_resumes() {
-        let mut engine = panicky_engine(None, |t| t == 0);
-
-        let TickOutcome::Panicked {
-            event,
-            summary,
-            fatal,
-        } = engine.tick_guarded()
-        else {
-            panic!("the scripted first tick must panic");
-        };
-        assert!(!fatal, "one panic is weather, not death");
-        assert_eq!(event.kind, EventKind::CollectorStall);
-        assert_eq!(event.confidence, Confidence::Fact);
-        assert_eq!(event.severity, Severity::Warning);
-        assert!(
-            summary.contains("decoder choked on tick 0"),
-            "the panic payload must survive into the summary: {summary}"
-        );
-        assert!(
-            event.evidence.contains("decoder choked on tick 0"),
-            "the payload must reach the event evidence: {}",
-            event.evidence
-        );
-        assert!(
-            event.evidence.contains("RUST_BACKTRACE"),
-            "the evidence must carry the backtrace hint: {}",
-            event.evidence
-        );
-
-        let TickOutcome::Frame(frame) = engine.tick_guarded() else {
-            panic!("the next tick is clean and must produce a frame");
-        };
-        assert!(
-            frame.devices[0].sample.is_some(),
-            "collection resumed with real data"
-        );
-    }
-
-    /// The budget counts CONSECUTIVE panics: a clean tick resets it, so an intermittent
-    /// fault keeps collecting indefinitely; only [`MAX_CONSECUTIVE_PANICS`] in a row die.
-    #[test]
-    fn panic_budget_resets_on_a_clean_tick() {
-        // Script: panic, clean, panic, panic, panic — fatal only at the third CONSECUTIVE
-        // panic (tick 4); a total-panic counter would have died at tick 3.
-        let mut engine = panicky_engine(None, |t| t != 1);
-        let fatals: Vec<bool> = (0..5)
-            .map(|_| match engine.tick_guarded() {
-                TickOutcome::Frame(_) => false,
-                TickOutcome::Panicked { fatal, .. } => fatal,
-            })
-            .collect();
-        assert_eq!(
-            fatals,
-            vec![false, false, false, false, true],
-            "fatal exactly when {MAX_CONSECUTIVE_PANICS} panics run consecutively"
-        );
-    }
-
-    /// Spending the budget produces the Critical stop fact, still under the existing
-    /// `CollectorStall` kind — the NDJSON contract (spec/schema/suite) is untouched.
-    #[test]
-    fn deterministic_panic_turns_fatal_with_a_critical_fact() {
-        let mut engine = panicky_engine(None, |_| true);
-        for i in 1..MAX_CONSECUTIVE_PANICS {
-            match engine.tick_guarded() {
-                TickOutcome::Panicked { fatal, .. } => {
-                    assert!(!fatal, "panic {i} is within the budget")
-                }
-                TickOutcome::Frame(_) => panic!("scripted to panic"),
-            }
-        }
-        let TickOutcome::Panicked { event, fatal, .. } = engine.tick_guarded() else {
-            panic!("scripted to panic");
-        };
-        assert!(
-            fatal,
-            "the {MAX_CONSECUTIVE_PANICS}th consecutive panic is fatal"
-        );
-        assert_eq!(event.kind, EventKind::CollectorStall);
-        assert_eq!(event.severity, Severity::Critical);
-        assert_eq!(event.confidence, Confidence::Fact);
-        assert!(
-            event.title.contains("STOPPED"),
-            "the stop fact must say collection stopped: {}",
-            event.title
-        );
-    }
-
-    /// The panic facts reach the persistent event log while the recorder is reachable:
-    /// the hole survives into replay and `report`, not just the live session.
-    #[test]
-    fn panic_events_are_recorded_to_the_store() {
-        let path = scratch_db();
-        let mut engine = panicky_engine(Some(path.clone()), |_| true);
-        for _ in 0..MAX_CONSECUTIVE_PANICS {
-            assert!(matches!(
-                engine.tick_guarded(),
-                TickOutcome::Panicked { .. }
-            ));
-        }
-        drop(engine); // Drop flushes the recording tail.
-
-        let store = SqliteStore::open_readonly(&path).unwrap();
-        let events = store.events_between(0, now_ms() + 60_000).unwrap();
-        let stalls: Vec<_> = events
-            .iter()
-            .filter(|e| e.kind == EventKind::CollectorStall)
-            .collect();
-        assert_eq!(
-            stalls.len(),
-            MAX_CONSECUTIVE_PANICS as usize,
-            "every panicked tick must persist its narration"
-        );
-        assert!(
-            stalls.iter().any(|e| e.severity == Severity::Critical),
-            "the stop itself is a Critical fact in the recording"
-        );
-        cleanup_db(&path);
-    }
-
-    /// The end-to-end shape of the fix: through [`Collector::start`]'s real thread, a
-    /// deterministic backend panic must surface as `Shared::stopped` (the UI's stop
-    /// banner) plus `CollectorStall` narration in the story feed — and the process keeps
-    /// running rather than aborting (the old behavior froze the UI with zero signal).
-    #[test]
-    fn collector_thread_survives_panics_and_marks_shared_stopped() {
-        let engine = panicky_engine(None, |_| true);
-        let collector = Collector::start(engine, Duration::from_millis(5), false);
-
-        // Bounded wait for the thread to spend the panic budget and declare death.
-        let mut stopped = None;
-        for _ in 0..400 {
-            if let Some(stop) = collector.shared.lock().unwrap().stopped.clone() {
-                stopped = Some(stop);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let stop = stopped.expect("the collector must declare itself dead, never vanish silently");
-        assert!(
-            stop.reason.contains("decoder choked"),
-            "the stop reason carries the panic summary: {}",
-            stop.reason
-        );
-        assert!(stop.at_ms > 0);
-
-        let sh = collector.shared.lock().unwrap();
-        let stalls: Vec<_> = sh
-            .history
-            .events()
-            .iter()
-            .filter(|e| e.kind == EventKind::CollectorStall)
-            .collect();
-        assert_eq!(
-            stalls.len(),
-            MAX_CONSECUTIVE_PANICS as usize,
-            "every panicked tick narrates into the story feed"
-        );
-        assert_eq!(
-            stalls.last().unwrap().severity,
-            Severity::Critical,
-            "the final narration is the Critical stop fact"
-        );
-        assert!(
-            sh.latest[0].is_none(),
-            "no fabricated sample may appear for a device that never answered"
-        );
-        // tick_seq advanced per narration, so an open timeline re-queries and sees them.
-        assert!(sh.tick_seq >= MAX_CONSECUTIVE_PANICS as u64);
-    }
-
-    // ---- device lost / returned (scripted flaky backend) ----
-
-    /// A backend whose `refresh_dynamic` errors on scripted tick indices — the audit's
-    /// silently-disappearing device (driver reset, eGPU unplug, xe rebind) made flesh.
-    /// Sample timestamps advance 10s per tick so the persistence test lands each good
-    /// tick in its own 10s rollup bucket. The process probe mirrors the dynamic one (a
-    /// dead device cannot list processes either), with one process on good ticks so the
-    /// frozen-process-list assertion has something to freeze.
-    struct FlakyBackend<F: Fn(u32) -> bool + Send> {
-        tick: u32,
-        fails: F,
-    }
-
-    impl<F: Fn(u32) -> bool + Send> GpuBackend for FlakyBackend<F> {
-        fn name(&self) -> &'static str {
-            "flaky"
-        }
-        fn devices(&mut self) -> Vec<DeviceId> {
-            vec![DeviceId("flaky:0".into())]
-        }
-        fn static_info(&mut self, dev: &DeviceId) -> Result<StaticInfo, BackendError> {
-            Ok(StaticInfo {
-                id: dev.clone(),
-                vendor: Vendor::Unknown,
-                name: "Flaky GPU".into(),
-                backend: "flaky".into(),
-                mem_total_bytes: Some(8 << 30),
-                power_limit_mw: None,
-                max_sm_clock_mhz: None,
-                temp_slowdown_c: None,
-                driver_version: None,
-                process_hint: None,
-                source_caveat: None,
-                pcie_max_gen: None,
-                pcie_max_width: None,
-            })
-        }
-        fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {
-            let t = self.tick;
-            self.tick += 1;
-            if (self.fails)(t) {
-                Err(BackendError::Unavailable("probe timed out".into()))
-            } else {
-                let mut s = sample(Some(50.0));
-                s.ts_ms = 10_000 * (t as u64 + 1);
-                Ok(s)
-            }
-        }
-        fn refresh_processes(
-            &mut self,
-            _dev: &DeviceId,
-        ) -> Result<Vec<ProcessSample>, BackendError> {
-            // `tick` was already advanced by this tick's refresh_dynamic.
-            if self.tick > 0 && (self.fails)(self.tick - 1) {
-                Err(BackendError::Unavailable("probe timed out".into()))
-            } else {
-                Ok(vec![proc(Some(10.0))])
-            }
-        }
-    }
-
-    /// An engine over a [`FlakyBackend`] with the given failure script, persisting to
-    /// `db` when given (otherwise live-only).
-    fn flaky_engine(db: Option<PathBuf>, fails: impl Fn(u32) -> bool + Send + 'static) -> Engine {
-        Engine::with_backends(
-            vec![Box::new(FlakyBackend { tick: 0, fails })],
-            EngineConfig {
-                persist: db.is_some(),
-                db_path: db,
-                ..Default::default()
-            },
-        )
-    }
-
-    /// A never-failing persisting [`flaky_engine`] over `path`, retrying (bounded) while
-    /// the store's instance lock is transiently held. WHY: the lock is `flock`-based and
-    /// lives on the open file DESCRIPTION — when an unrelated test's `Command::spawn`
-    /// forks while a previous holder's lock fd is open, the child inherits the fd and
-    /// keeps the lock alive until exec closes it (CLOEXEC). The spawning thread is
-    /// vfork-blocked through that window, but OTHER test threads (this one) keep running
-    /// into it, so a test that re-acquires a lock its own process just dropped can lose
-    /// the race for a few microseconds. Transient by construction; a REAL lock leak
-    /// still fails the budget loudly. Tests opening a path's lock for the FIRST time
-    /// are not exposed (a never-held lock cannot have been inherited) and use
-    /// [`flaky_engine`] directly.
-    fn flaky_engine_persisting(path: &std::path::Path) -> Engine {
-        for _ in 0..500 {
-            let engine = flaky_engine(Some(path.to_path_buf()), |_| false);
-            if engine.db_path().is_some() {
-                return engine;
-            }
-            drop(engine);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!(
-            "instance lock on {} still held after 5s — a real lock leak, not the \
-             fork-inheritance window",
-            path.display()
-        );
-    }
-
-    /// The new kinds' wire tokens must match the spec/schema/suite spelling exactly.
-    /// The conformance suite cannot see them on a mock run (the mock never loses a
-    /// device), so the token spelling is pinned here instead.
-    #[test]
-    fn device_lifecycle_kinds_use_documented_wire_tokens() {
-        assert_eq!(env_token(EventKind::DeviceLost), "device_lost");
-        assert_eq!(env_token(EventKind::DeviceReturned), "device_returned");
-    }
-
-    /// The detection policy end to end: failures below the threshold are silent weather
-    /// (the frame's `sample: null` already shows the gap on the wire), the Nth
-    /// consecutive failure declares the loss as a Critical FACT with auditable evidence,
-    /// and a dead device stays listed — and stays lost without re-narrating.
-    #[test]
-    fn device_lost_fires_exactly_at_the_threshold_with_evidence() {
-        const N: u32 = DEVICE_LOST_AFTER_FAILED_PROBES;
-        // Two good ticks, then the device falls off the bus for good.
-        let mut engine = flaky_engine(None, |t| t >= 2);
-        let lost_tick = 2 + N - 1;
-        for t in 0..(lost_tick + 4) {
-            let TickOutcome::Frame(frame) = engine.tick_guarded() else {
-                panic!("flaky ticks never panic");
-            };
-            assert_eq!(frame.devices.len(), 1, "a lost device must stay listed");
-            assert_eq!(frame.devices[0].sample.is_some(), t < 2);
-            let lost: Vec<&Event> = frame
-                .events
-                .iter()
-                .filter(|e| e.kind == EventKind::DeviceLost)
-                .collect();
-            if t == lost_tick {
-                assert_eq!(lost.len(), 1, "the {N}th consecutive failure declares it");
-                let e = lost[0];
-                assert_eq!(e.severity, Severity::Critical);
-                assert_eq!(e.confidence, Confidence::Fact, "the silence is observed");
-                assert_eq!(e.device.0, "flaky:0");
-                assert!(
-                    e.title.contains("GPU0") && e.title.contains("device lost"),
-                    "title must name the device and the loss: {}",
-                    e.title
-                );
-                assert!(
-                    !e.title.contains("likely"),
-                    "a fact must not read hedged: {}",
-                    e.title
-                );
-                assert!(
-                    e.evidence.contains(&format!("{N} consecutive")),
-                    "evidence must carry the tick count: {}",
-                    e.evidence
-                );
-                // The last good sample was tick 1 → ts 20000 ms.
-                assert!(
-                    e.evidence.contains("20000 ms"),
-                    "evidence must carry the last-good timestamp: {}",
-                    e.evidence
-                );
-                assert!(
-                    e.evidence.contains("probe timed out"),
-                    "evidence must carry the driver's error string: {}",
-                    e.evidence
-                );
-                assert!(
-                    e.evidence.contains("cause not asserted"),
-                    "the cause must be explicitly unclaimed: {}",
-                    e.evidence
-                );
-            } else {
-                assert!(
-                    lost.is_empty(),
-                    "tick {t}: device_lost only at the threshold tick"
-                );
-            }
-            assert!(
-                frame
-                    .events
-                    .iter()
-                    .all(|e| e.kind != EventKind::DeviceReturned),
-                "the device never recovers in this script"
-            );
-        }
-    }
-
-    /// Below the threshold a failing streak is per-tick weather: the frame's
-    /// `sample: null` shows the gap, but neither lifecycle event may narrate (recovering
-    /// from an undeclared loss is no story either).
-    #[test]
-    fn transient_probe_failures_below_threshold_stay_silent() {
-        const N: u32 = DEVICE_LOST_AFTER_FAILED_PROBES;
-        // N-1 consecutive failures, then the device answers again.
-        let mut engine = flaky_engine(None, move |t| (2..2 + N - 1).contains(&t));
-        for _ in 0..12 {
-            let TickOutcome::Frame(frame) = engine.tick_guarded() else {
-                panic!("flaky ticks never panic");
-            };
-            assert!(
-                frame.events.iter().all(|e| {
-                    e.kind != EventKind::DeviceLost && e.kind != EventKind::DeviceReturned
-                }),
-                "a sub-threshold blip must not narrate device loss"
-            );
-        }
-    }
-
-    /// The recovery edge: a lost device answering again narrates `device_returned`
-    /// (Info, FACT) — and a second outage re-narrates `device_lost`, so a flapping
-    /// device tells each chapter exactly once.
-    #[test]
-    fn device_returned_closes_the_story_and_a_second_outage_reopens_it() {
-        const N: u32 = DEVICE_LOST_AFTER_FAILED_PROBES;
-        assert_eq!(
-            N, 5,
-            "the scripted outage windows below assume the threshold"
-        );
-        // Outage 1: ticks 2..=6 (lost at 6); good 7..=8 (returned at 7);
-        // outage 2: ticks 9..=13 (lost at 13); good from 14 (returned at 14).
-        let mut engine = flaky_engine(None, |t| matches!(t, 2..=6 | 9..=13));
-        let mut lost = Vec::new();
-        let mut returned = Vec::new();
-        for _ in 0..16 {
-            let TickOutcome::Frame(frame) = engine.tick_guarded() else {
-                panic!("flaky ticks never panic");
-            };
-            for e in frame.events {
-                match e.kind {
-                    EventKind::DeviceLost => lost.push(e),
-                    EventKind::DeviceReturned => returned.push(e),
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(lost.len(), 2, "each outage narrates its own loss");
-        assert_eq!(returned.len(), 2, "each recovery narrates its own return");
-        let r = &returned[0];
-        assert_eq!(
-            r.severity,
-            Severity::Info,
-            "recovery is good news, not an alarm"
-        );
-        assert_eq!(r.confidence, Confidence::Fact);
-        assert!(
-            r.title.contains("GPU0") && r.title.contains("returned"),
-            "return title must name the device: {}",
-            r.title
-        );
-        assert!(
-            r.title.contains("data are missing"),
-            "the return must size the hole it closes: {}",
-            r.title
-        );
-        assert!(
-            r.evidence.contains("never zero-filled"),
-            "the return must state the gap stays blank: {}",
-            r.evidence
-        );
-    }
-
-    /// The full pipeline through [`Collector::start`]'s real thread: a device that stops
-    /// answering surfaces as a per-device `Shared::lost` marker (the UI's stale
-    /// affordances) WITHOUT tripping `Shared::stopped` (collection itself is fine, other
-    /// devices would still be live), keeps its last process list frozen rather than
-    /// flashing empty, and the marker clears when the device answers again — with both
-    /// edges in the story feed.
-    #[test]
-    fn lost_device_marks_shared_and_recovery_clears_it() {
-        // Good ticks 0..=2 (so a last process list exists), a long outage (declared lost
-        // at tick 3 + threshold - 1), recovery from tick 100.
-        let engine = flaky_engine(None, |t| (3..100).contains(&t));
-        let collector = Collector::start(engine, Duration::from_millis(5), false);
-
-        // Bounded wait for the loss to be declared.
-        let mut lost_seen = false;
-        for _ in 0..1000 {
-            let sh = collector.shared.lock().unwrap();
-            if sh.lost[0].is_some() {
-                lost_seen = true;
-                assert!(sh.stopped.is_none(), "device loss is not a collector stop");
-                assert!(
-                    !sh.processes[0].is_empty(),
-                    "the last good process list stays frozen, never flashes empty"
-                );
-                assert!(sh.latest[0].is_some(), "the last good sample is kept");
-                break;
-            }
-            drop(sh);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(lost_seen, "the device loss must reach Shared");
-
-        // Bounded wait for the recovery to clear the marker.
-        let mut cleared = false;
-        for _ in 0..2000 {
-            let sh = collector.shared.lock().unwrap();
-            if sh.lost[0].is_none() {
-                cleared = true;
-                break;
-            }
-            drop(sh);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(cleared, "recovery must clear the per-device marker");
-
-        let sh = collector.shared.lock().unwrap();
-        let kinds: Vec<EventKind> = sh.history.events().iter().map(|e| e.kind).collect();
-        assert!(kinds.contains(&EventKind::DeviceLost));
-        assert!(kinds.contains(&EventKind::DeviceReturned));
-    }
-
-    /// The recording half: both lifecycle facts reach the persistent event log, and the
-    /// lost stretch leaves NO sample rollups — the gap stays blank (a hole), never
-    /// zero-filled (CLAUDE.md's "never write raw zeros for absence" rule applied to an
-    /// absent device).
-    #[test]
-    fn device_lifecycle_events_persist_and_the_gap_has_no_rollups() {
-        const N: u32 = DEVICE_LOST_AFTER_FAILED_PROBES;
-        let path = scratch_db();
-        // Good tick 0 (bucket 10000), outage ticks 1..=N (lost at tick N), good from
-        // tick N+1 (bucket 10000·(N+2)).
-        let mut engine = flaky_engine(Some(path.clone()), move |t| (1..=N).contains(&t));
-        for _ in 0..(N + 2) {
-            assert!(matches!(engine.tick_guarded(), TickOutcome::Frame(_)));
-        }
-        drop(engine); // Drop flushes the recording tail.
-
-        let store = SqliteStore::open_readonly(&path).unwrap();
-        let events = store.events_between(0, now_ms() + 60_000).unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.kind == EventKind::DeviceLost)
-                .count(),
-            1,
-            "the loss is recorded exactly once"
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.kind == EventKind::DeviceReturned)
-                .count(),
-            1,
-            "the return is recorded exactly once"
-        );
-        let buckets: Vec<u64> = store
-            .samples_between(&DeviceId("flaky:0".into()), 0, 1_000_000, Tier::TenSec)
-            .unwrap()
-            .iter()
-            .map(|r| r.bucket_ms)
-            .collect();
-        assert_eq!(
-            buckets,
-            vec![10_000, 10_000 * (N as u64 + 2)],
-            "only the good ticks produced rollups — the lost stretch is a blank gap"
-        );
-        cleanup_db(&path);
-    }
-
-    // ---- collector self-honesty: stall gap + slow probe (CollectorStall) ----
-
-    /// A backend whose `refresh_dynamic` genuinely takes longer than [`SLOW_PROBE`] on
-    /// scripted tick indices — the slow-probe note's trigger (NVML PCIe-throughput calls
-    /// and a sleeping GPU waking really do block like this). The probe duration is
-    /// measured with a real `Instant` inside `tick` (no clock seam exists there), so the
-    /// scripted slowness must be real elapsed time inside the probe; sleeping 50ms past
-    /// the threshold means scheduler jitter can only ADD time — the test can never flake
-    /// toward "not slow".
-    struct SluggishBackend<F: Fn(u32) -> bool + Send> {
-        tick: u32,
-        slow: F,
-    }
-
-    impl<F: Fn(u32) -> bool + Send> GpuBackend for SluggishBackend<F> {
-        fn name(&self) -> &'static str {
-            "sluggish"
-        }
-        fn devices(&mut self) -> Vec<DeviceId> {
-            vec![DeviceId("sluggish:0".into())]
-        }
-        fn static_info(&mut self, dev: &DeviceId) -> Result<StaticInfo, BackendError> {
-            Ok(StaticInfo {
-                id: dev.clone(),
-                vendor: Vendor::Unknown,
-                name: "Sluggish GPU".into(),
-                backend: "sluggish".into(),
-                mem_total_bytes: Some(8 << 30),
-                power_limit_mw: None,
-                max_sm_clock_mhz: None,
-                temp_slowdown_c: None,
-                driver_version: None,
-                process_hint: None,
-                source_caveat: None,
-                pcie_max_gen: None,
-                pcie_max_width: None,
-            })
-        }
-        fn refresh_dynamic(&mut self, _dev: &DeviceId) -> Result<DynamicSample, BackendError> {
-            let t = self.tick;
-            self.tick += 1;
-            if (self.slow)(t) {
-                std::thread::sleep(SLOW_PROBE + Duration::from_millis(50));
-            }
-            Ok(sample(Some(50.0)))
-        }
-        fn refresh_processes(
-            &mut self,
-            _dev: &DeviceId,
-        ) -> Result<Vec<ProcessSample>, BackendError> {
-            Ok(Vec::new())
-        }
-    }
-
-    /// An engine over a [`SluggishBackend`] with the given slowness script, live-only.
-    fn sluggish_engine(slow: impl Fn(u32) -> bool + Send + 'static) -> Engine {
-        Engine::with_backends(
-            vec![Box::new(SluggishBackend { tick: 0, slow })],
-            EngineConfig::default(),
-        )
-    }
-
-    /// The inter-tick stall gap — the collector narrating its OWN hole: a between-tick
-    /// gap past [`stall_threshold`] must surface as a `CollectorStall` WARNING fact on
-    /// the next successful tick, anchored to the first device, with the threshold in the
-    /// auditable evidence — and a normal next gap must NOT re-narrate (the stall is a
-    /// per-occurrence fact, not a latched state). Driven through the `set_last_tick_end`
-    /// seam: `tick` reads `Instant::now()` directly, and sleeping a real 5s+ gap would
-    /// be exactly the wall-clock flake the suite forbids.
-    #[test]
-    fn inter_tick_gap_past_threshold_narrates_a_collector_stall() {
-        let mut engine = flaky_engine(None, |_| false);
-
-        // First tick: no previous tick end exists, so no gap can be claimed.
-        let TickOutcome::Frame(first) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        assert!(
-            first
-                .events
-                .iter()
-                .all(|e| e.kind != EventKind::CollectorStall),
-            "no stall may be narrated before a gap was ever measurable"
-        );
-
-        // Inject a previous-tick end 6s in the past — past the 5s threshold at the
-        // default 1s interval (stall_threshold = max(3×1s, 5s)).
-        let past = Instant::now()
-            .checked_sub(Duration::from_secs(6))
-            .expect("system uptime exceeds 6s");
-        engine.set_last_tick_end(past);
-        let TickOutcome::Frame(stalled) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        let stalls: Vec<&Event> = stalled
-            .events
-            .iter()
-            .filter(|e| e.kind == EventKind::CollectorStall)
-            .collect();
-        assert_eq!(stalls.len(), 1, "the gap must be narrated exactly once");
-        let e = stalls[0];
-        assert_eq!(
-            e.severity,
-            Severity::Warning,
-            "a recording hole is a warning"
-        );
-        assert_eq!(
-            e.confidence,
-            Confidence::Fact,
-            "the gap was measured, not inferred"
-        );
-        assert_eq!(
-            e.device.0, "flaky:0",
-            "anchored to the first device like every collector-scoped fact"
-        );
-        assert!(
-            e.title.contains("collection stalled"),
-            "title must say collection stalled: {}",
-            e.title
-        );
-        assert!(
-            e.title.contains("last good frame at"),
-            "title must place the last good frame in time: {}",
-            e.title
-        );
-        assert!(
-            e.evidence.contains("inter-tick gap") && e.evidence.contains("stall threshold"),
-            "evidence must carry the measured gap and the threshold it crossed: {}",
-            e.evidence
-        );
-        assert!(
-            stalled.devices[0].sample.is_some(),
-            "the narrating tick itself collected normally — the hole is behind it"
-        );
-
-        // Recovery: the next tick's gap is normal and must stay silent.
-        let TickOutcome::Frame(after) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        assert!(
-            after
-                .events
-                .iter()
-                .all(|e| e.kind != EventKind::CollectorStall),
-            "a normal gap after a narrated stall must not re-narrate"
-        );
-    }
-
-    /// Regression: the adaptive backoff sleeps 5× the interval (capped at 10s). The stall
-    /// threshold used to be computed from the configured interval alone, so a deliberate
-    /// 5s low-power sleep at the default 1s interval (threshold max(3s, 5s) = 5s) plus a
-    /// few microseconds of bookkeeping narrated "collection stalled" on every backed-off
-    /// tick. Told the cadence, the engine judges the gap against it.
-    #[test]
-    fn a_backed_off_sleep_is_not_a_stall() {
-        let mut engine = flaky_engine(None, |_| false);
-        let _ = engine.tick_guarded();
-        engine.set_cadence(Duration::from_secs(5));
-        engine.set_last_tick_end(
-            Instant::now()
-                .checked_sub(Duration::from_millis(5_050))
-                .expect("uptime exceeds 6s"),
-        );
-        let TickOutcome::Frame(f) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        assert!(
-            f.events.iter().all(|e| e.kind != EventKind::CollectorStall),
-            "a gap that matches the backoff cadence is the schedule, not a stall: {:?}",
-            f.events.iter().map(|e| &e.title).collect::<Vec<_>>()
-        );
-
-        // A gap well past the STRETCHED cadence's threshold (3×5s = 15s) still narrates.
-        engine.set_last_tick_end(
-            Instant::now()
-                .checked_sub(Duration::from_secs(16))
-                .expect("uptime exceeds 16s"),
-        );
-        let TickOutcome::Frame(f) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        let stall = f
-            .events
-            .iter()
-            .find(|e| e.kind == EventKind::CollectorStall)
-            .expect("a real hole past the cadence threshold must still be narrated");
-        assert!(
-            !stall.title.contains("probe blocked"),
-            "an inter-tick gap cannot be a blocked probe (probes run inside a tick): {}",
-            stall.title
-        );
-        assert!(
-            stall.evidence.contains("cadence 5.0s"),
-            "{}",
-            stall.evidence
-        );
-    }
-
-    /// The suspend signal: the monotonic clock barely moved but the wall clock jumped an
-    /// hour. That is narrated as a hedged `host_suspended` (never a stall warning —
-    /// nothing was wrong with the collector), with both clocks in the evidence.
-    #[test]
-    fn wall_clock_jump_without_monotonic_advance_narrates_a_suspend() {
-        let mut engine = flaky_engine(None, |_| false);
-        let _ = engine.tick_guarded();
-        engine.set_last_tick_end(
-            Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .expect("uptime exceeds 1s"),
-        );
-        engine.set_last_tick_end_wall(now_ms() - 3_600_000);
-        let TickOutcome::Frame(f) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        let sus: Vec<&Event> = f
-            .events
-            .iter()
-            .filter(|e| e.kind == EventKind::HostSuspended)
-            .collect();
-        assert_eq!(sus.len(), 1, "exactly one suspend narration");
-        let e = sus[0];
-        assert_eq!(
-            e.confidence,
-            Confidence::Likely,
-            "a clock step looks the same"
-        );
-        assert_eq!(e.severity, Severity::Info, "sleeping is normal life");
-        assert!(
-            e.title.contains("likely"),
-            "inference titles hedge: {}",
-            e.title
-        );
-        assert!(
-            e.evidence.contains("wall clock") && e.evidence.contains("monotonic"),
-            "{}",
-            e.evidence
-        );
-        assert!(
-            f.events.iter().all(|e| e.kind != EventKind::CollectorStall),
-            "a suspend is not a collector stall"
-        );
-
-        // A small divergence (well under SUSPEND_MIN_MS) is scheduling noise: silent.
-        engine.set_last_tick_end(
-            Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .expect("uptime exceeds 1s"),
-        );
-        engine.set_last_tick_end_wall(now_ms() - 3_000);
-        let TickOutcome::Frame(f) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        assert!(f.events.iter().all(|e| e.kind != EventKind::HostSuspended));
-    }
-
-    /// A user pause is a deliberate hole: narrated once, at Info, as a pause.
-    #[test]
-    fn a_user_pause_is_narrated_as_a_pause_not_a_stall() {
-        let mut engine = flaky_engine(None, |_| false);
-        let _ = engine.tick_guarded();
-        engine.note_paused();
-        engine.set_last_tick_end(
-            Instant::now()
-                .checked_sub(Duration::from_secs(60))
-                .expect("uptime exceeds 60s"),
-        );
-        let TickOutcome::Frame(f) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        let holes: Vec<&Event> = f
-            .events
-            .iter()
-            .filter(|e| e.kind == EventKind::CollectorStall)
-            .collect();
-        assert_eq!(holes.len(), 1);
-        assert_eq!(holes[0].severity, Severity::Info);
-        assert!(holes[0].title.contains("paused"), "{}", holes[0].title);
-        let TickOutcome::Frame(f) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        assert!(
-            f.events.iter().all(|e| e.kind != EventKind::CollectorStall),
-            "the pause narrates once"
-        );
-    }
-
-    /// The slow-probe foreshadowing note: one probe past [`SLOW_PROBE`] narrates an INFO
-    /// `CollectorStall` fact against the slow device itself; a second slow probe inside
-    /// the cooldown stays silent (a persistently-slow driver must not flood the feed);
-    /// a fast probe afterwards narrates nothing — and every tick, slow or not, still
-    /// collects real data (slow is not lost).
-    #[test]
-    fn slow_probe_notes_once_per_cooldown_and_recovers_silently() {
-        // Ticks 0 and 1 are slow; tick 2 is fast.
-        let mut engine = sluggish_engine(|t| t <= 1);
-
-        let TickOutcome::Frame(first) = engine.tick_guarded() else {
-            panic!("sluggish ticks never panic");
-        };
-        let notes: Vec<&Event> = first
-            .events
-            .iter()
-            .filter(|e| e.kind == EventKind::CollectorStall)
-            .collect();
-        assert_eq!(notes.len(), 1, "a slow probe must be noted");
-        let e = notes[0];
-        assert_eq!(
-            e.severity,
-            Severity::Info,
-            "a slow probe is a foreshadowing note, not an alarm"
-        );
-        assert_eq!(
-            e.confidence,
-            Confidence::Fact,
-            "the probe duration was measured"
-        );
-        assert_eq!(
-            e.device.0, "sluggish:0",
-            "the note is anchored to the slow device itself"
-        );
-        assert!(
-            e.title.contains("probe took") && e.title.contains("driver slow to respond"),
-            "title must name the slowness and its shape: {}",
-            e.title
-        );
-        assert!(
-            e.title.contains("sluggish"),
-            "title must name which backend was slow: {}",
-            e.title
-        );
-        assert!(
-            e.evidence.contains("refresh_dynamic") && e.evidence.contains("threshold"),
-            "evidence must carry the probe and the threshold it crossed: {}",
-            e.evidence
-        );
-        assert!(
-            first.devices[0].sample.is_some(),
-            "the slow tick still collected — slow is not lost"
-        );
-
-        // A second slow probe within the cooldown: rate-capped, no second note.
-        let TickOutcome::Frame(second) = engine.tick_guarded() else {
-            panic!("sluggish ticks never panic");
-        };
-        assert!(
-            second
-                .events
-                .iter()
-                .all(|e| e.kind != EventKind::CollectorStall),
-            "a persistently-slow driver must not flood the story feed"
-        );
-        assert!(second.devices[0].sample.is_some());
-
-        // Recovery: a fast probe narrates nothing and collection is normal.
-        let TickOutcome::Frame(third) = engine.tick_guarded() else {
-            panic!("sluggish ticks never panic");
-        };
-        assert!(
-            third
-                .events
-                .iter()
-                .all(|e| e.kind != EventKind::CollectorStall),
-            "a recovered (fast) probe must stay silent"
-        );
-        assert!(third.devices[0].sample.is_some());
-    }
-
-    // ---- history reset (corrupt-db quarantine narration) ----
-
-    /// The recorder narrating its own amnesia: a corrupt history file is quarantined at
-    /// open and the store starts fresh — the collector must say so as a one-shot
-    /// `HistoryReset` WARNING fact riding the FIRST tick (before the session's start
-    /// mark), and the fresh store must work normally underneath it. Without the
-    /// narration, the vanished history would masquerade as the GPU having no past.
-    #[test]
-    fn corrupt_history_file_narrates_history_reset_on_the_first_tick() {
-        const GARBAGE: &[u8] = b"definitely not a sqlite database";
-        let path = scratch_db();
-        std::fs::write(&path, GARBAGE).unwrap();
-
-        let mut engine = flaky_engine(Some(path.clone()), |_| false);
-        let TickOutcome::Frame(first) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        let resets: Vec<usize> = first
-            .events
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.kind == EventKind::HistoryReset)
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(
-            resets.len(),
-            1,
-            "the quarantine must be narrated exactly once"
-        );
-        let e = &first.events[resets[0]];
-        assert_eq!(
-            e.severity,
-            Severity::Warning,
-            "lost history is a warning, not routine lifecycle"
-        );
-        assert_eq!(
-            e.confidence,
-            Confidence::Fact,
-            "the quarantine happened — observed, not inferred"
-        );
-        assert_eq!(
-            e.device.0, "flaky:0",
-            "anchored to the first device like every collector-scoped fact"
-        );
-        assert!(
-            e.title.contains("corrupt") && e.title.contains("started fresh"),
-            "title must state the loss and the recovery: {}",
-            e.title
-        );
-        assert!(
-            e.evidence.contains(".corrupt-"),
-            "evidence must point at the preserved quarantine file: {}",
-            e.evidence
-        );
-        assert!(
-            e.evidence.contains("fresh database"),
-            "evidence must state a fresh database was created: {}",
-            e.evidence
-        );
-        let start_pos = first
-            .events
-            .iter()
-            .position(|ev| ev.kind == EventKind::RecordingStarted)
-            .expect("the session's start mark rides the first frame too");
-        assert!(
-            resets[0] < start_pos,
-            "the reset narrates before this session's start mark — the amnesia \
-             predates the session"
-        );
-
-        // One-shot: the second tick must not repeat it.
-        let TickOutcome::Frame(second) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        assert!(
-            second
-                .events
-                .iter()
-                .all(|e| e.kind != EventKind::HistoryReset),
-            "the reset is narrated once, on the first tick only"
-        );
-        drop(engine); // Drop flushes the recording tail.
-
-        // Downstream coherence: the fresh database is real and working — the narration
-        // itself persisted into it (so replay and `report` see the reset), the start
-        // mark landed, and the devices registered.
-        let store = SqliteStore::open_readonly(&path).unwrap();
-        let events = store.events_between(0, now_ms() + 60_000).unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.kind == EventKind::HistoryReset)
-                .count(),
-            1,
-            "the reset fact survives into replay and report"
-        );
-        assert!(
-            events.iter().any(|e| e.kind == EventKind::RecordingStarted),
-            "the fresh store carries this session's start mark"
-        );
-        assert!(
-            !store.devices().unwrap().is_empty(),
-            "the fresh store registered the devices"
-        );
-        drop(store);
-
-        // The corrupt original was preserved (renamed aside, never deleted) — find it,
-        // verify the bytes survived, and clean it up with the db.
-        let dir = path.parent().unwrap();
-        let prefix = format!("{}.corrupt-", path.file_name().unwrap().to_string_lossy());
-        let quarantined: Vec<PathBuf> = std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|d| d.ok())
-            .map(|d| d.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&prefix))
-            })
-            .collect();
-        assert!(
-            !quarantined.is_empty(),
-            "the corrupt file must be preserved for manual recovery, not deleted"
-        );
-        assert_eq!(
-            std::fs::read(&quarantined[0]).unwrap(),
-            GARBAGE,
-            "preservation means the original bytes survive untouched"
-        );
-        for q in quarantined {
-            let _ = std::fs::remove_file(q);
-        }
-        cleanup_db(&path);
-    }
-
-    // ---- session boundaries (recording_started / recording_stopped) ----
-
-    /// The new kinds' wire tokens must match the spec/schema/suite spelling exactly —
-    /// pinned here like the device-lifecycle tokens, since the conformance suite covers
-    /// the mock run's shape, not every spelling source.
-    #[test]
-    fn session_boundary_kinds_use_documented_wire_tokens() {
-        assert_eq!(env_token(EventKind::RecordingStarted), "recording_started");
-        assert_eq!(env_token(EventKind::RecordingStopped), "recording_stopped");
-    }
-
-    /// The audit's recording-visibility hole, closed end to end: one Engine
-    /// create→tick→finish cycle lands exactly one start mark (with auditable evidence:
-    /// version, interval, backends, device count, db name) and exactly one stop mark
-    /// (duration + frames folded) — and `finish` stays idempotent across the Drop that
-    /// follows it. A second, clean session must then start WITHOUT indicting its
-    /// predecessor.
-    #[test]
-    fn session_start_and_stop_marks_land_in_the_store() {
-        let path = scratch_db();
-        let mut engine = flaky_engine(Some(path.clone()), |_| false);
-        for _ in 0..3 {
-            assert!(matches!(engine.tick_guarded(), TickOutcome::Frame(_)));
-        }
-        assert!(
-            engine.finish().is_some(),
-            "finish must return the stop mark it wrote"
-        );
-        drop(engine); // Drop calls finish again — the mark must not double.
-
-        let store = SqliteStore::open_readonly(&path).unwrap();
-        let events = store.events_between(0, now_ms() + 60_000).unwrap();
-        let starts: Vec<&Event> = events
-            .iter()
-            .filter(|e| e.kind == EventKind::RecordingStarted)
-            .collect();
-        let stops: Vec<&Event> = events
-            .iter()
-            .filter(|e| e.kind == EventKind::RecordingStopped)
-            .collect();
-        assert_eq!(
-            starts.len(),
-            1,
-            "exactly one start mark (the first tick's re-insert is deduped)"
-        );
-        assert_eq!(
-            stops.len(),
-            1,
-            "exactly one stop mark (finish is idempotent across Drop)"
-        );
-
-        let start = starts[0];
-        assert_eq!(start.severity, Severity::Info);
-        assert_eq!(start.confidence, Confidence::Fact);
-        assert_eq!(start.device.0, "flaky:0", "anchored like CollectorStall");
-        assert!(
-            start.title.contains("recording started"),
-            "title: {}",
-            start.title
-        );
-        assert!(
-            !start.title.contains("without a stop mark"),
-            "a fresh database has no predecessor to indict: {}",
-            start.title
-        );
-        assert!(
-            start.evidence.contains(env!("CARGO_PKG_VERSION")),
-            "evidence must carry the binary version: {}",
-            start.evidence
-        );
-        assert!(
-            start.evidence.contains("interval 1.0s"),
-            "evidence must carry the tick interval: {}",
-            start.evidence
-        );
-        assert!(
-            start.evidence.contains("flaky (1 device)"),
-            "evidence must carry backend names and device count: {}",
-            start.evidence
-        );
-        let db_name = path.file_name().unwrap().to_str().unwrap();
-        assert!(
-            start.evidence.contains(db_name),
-            "evidence must carry the db basename: {}",
-            start.evidence
-        );
-
-        let stop = stops[0];
-        assert_eq!(stop.severity, Severity::Info);
-        assert_eq!(stop.confidence, Confidence::Fact);
-        assert_eq!(stop.device.0, "flaky:0");
-        assert!(
-            stop.title.contains("recording stopped"),
-            "title: {}",
-            stop.title
-        );
-        assert!(
-            stop.evidence.contains("3 frames folded"),
-            "evidence must count the session's frames: {}",
-            stop.evidence
-        );
-        assert!(stop.ts_ms >= start.ts_ms, "the stop mark follows the start");
-        drop(store);
-
-        // A clean predecessor: the next session must start plainly. (The 2ms separator
-        // is not a race wait — it only guarantees the two start marks land on distinct
-        // millisecond timestamps, so the dedupe index cannot collapse them.)
-        std::thread::sleep(Duration::from_millis(2));
-        drop(flaky_engine_persisting(&path));
-        let store = SqliteStore::open_readonly(&path).unwrap();
-        let events = store.events_between(0, now_ms() + 60_000).unwrap();
-        let second_start = events
-            .iter()
-            .filter(|e| e.kind == EventKind::RecordingStarted)
-            .max_by_key(|e| e.ts_ms)
-            .unwrap();
-        assert!(
-            !second_start.title.contains("without a stop mark"),
-            "a cleanly-stopped predecessor must not be narrated as a crash: {}",
-            second_start.title
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.kind == EventKind::RecordingStopped)
-                .count(),
-            2,
-            "both sessions wrote their stop marks"
-        );
-        cleanup_db(&path);
-    }
-
-    /// The unclean-shutdown asymmetry: a session that died without its stop mark
-    /// (SIGKILL, OOM kill, power loss — simulated by inserting a dangling start mark)
-    /// is narrated by the NEXT session's start event, title and evidence both, because
-    /// the dead session by definition could not narrate itself.
-    #[test]
-    fn unclean_shutdown_is_narrated_by_the_next_start() {
-        let path = scratch_db();
-        {
-            // Simulate the kill: the previous session's start mark exists, its stop
-            // mark never landed. (The store handle drops here, releasing the lock.)
-            let (mut store, _) = SqliteStore::open(&path).unwrap();
-            store
-                .insert_events(&[Event {
-                    ts_ms: 1_000,
-                    device: DeviceId("flaky:0".into()),
-                    kind: EventKind::RecordingStarted,
-                    severity: Severity::Info,
-                    confidence: Confidence::Fact,
-                    title: "recording started — gpuviewer (previous session)".into(),
-                    evidence: "test fixture".into(),
-                }])
-                .unwrap();
-        }
-
-        drop(flaky_engine_persisting(&path));
-
-        let store = SqliteStore::open_readonly(&path).unwrap();
-        let events = store.events_between(0, now_ms() + 60_000).unwrap();
-        let new_start = events
-            .iter()
-            .filter(|e| e.kind == EventKind::RecordingStarted)
-            .max_by_key(|e| e.ts_ms)
-            .expect("the new session must write its own start mark");
-        assert!(new_start.ts_ms > 1_000, "must be the NEW session's mark");
-        assert_eq!(
-            new_start.confidence,
-            Confidence::Fact,
-            "the missing stop mark is observed, not inferred"
-        );
-        assert!(
-            new_start
-                .title
-                .contains("previous session ended without a stop mark"),
-            "the title must narrate the unclean predecessor: {}",
-            new_start.title
-        );
-        assert!(
-            new_start.title.contains("crash, kill, or power loss"),
-            "the title names the possible causes without asserting one: {}",
-            new_start.title
-        );
-        assert!(
-            new_start.evidence.contains("gap size is unknowable"),
-            "the evidence must state the gap cannot be sized: {}",
-            new_start.evidence
-        );
-        cleanup_db(&path);
-    }
-
-    /// Stream visibility: the start mark rides the FIRST tick's frame (that is how the
-    /// `--json` stream, `--on-event`, and the story feed see it) and never repeats; a
-    /// live-only session (no recorder) has no boundary marks at all — the marks describe
-    /// the recording, and there is none.
-    #[test]
-    fn start_mark_rides_the_first_frame_only() {
-        let path = scratch_db();
-        let mut engine = flaky_engine(Some(path.clone()), |_| false);
-        let TickOutcome::Frame(first) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        assert_eq!(
-            first
-                .events
-                .iter()
-                .filter(|e| e.kind == EventKind::RecordingStarted)
-                .count(),
-            1,
-            "the start mark must ride the first frame"
-        );
-        let TickOutcome::Frame(second) = engine.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        assert!(
-            second
-                .events
-                .iter()
-                .all(|e| e.kind != EventKind::RecordingStarted),
-            "the start mark must not repeat"
-        );
-        drop(engine);
-        cleanup_db(&path);
-
-        let mut live_only = flaky_engine(None, |_| false);
-        let TickOutcome::Frame(frame) = live_only.tick_guarded() else {
-            panic!("scripted to never fail");
-        };
-        assert!(
-            frame.events.iter().all(|e| {
-                e.kind != EventKind::RecordingStarted && e.kind != EventKind::RecordingStopped
-            }),
-            "a live-only session records nothing, so it must not claim a recording began"
-        );
-        assert!(
-            live_only.finish().is_none(),
-            "no recorder, no stop mark to write"
-        );
-    }
-
-    /// The TUI quit path: `Collector::shutdown` stops the thread cooperatively, which
-    /// drops the engine and writes the stop mark — a quit must read as a clean session
-    /// end, never as a crash, to the next session.
-    #[test]
-    fn collector_shutdown_writes_the_stop_mark() {
-        let path = scratch_db();
-        let engine = flaky_engine(Some(path.clone()), |_| false);
-        let mut collector = Collector::start(engine, Duration::from_millis(5), false);
-
-        // Bounded wait for at least one folded frame, so the session resembles a real one.
-        let mut ticked = false;
-        for _ in 0..1000 {
-            if collector.shared.lock().unwrap().tick_seq > 0 {
-                ticked = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(ticked, "the collector must tick before the shutdown");
-
-        collector.shutdown();
-
-        // The mark lands when the engine drops. `shutdown` waits boundedly; poll the
-        // store rather than assume the join won the race (a wedged thread writes the
-        // mark whenever it finally exits).
-        let mut found = false;
-        for _ in 0..1000 {
-            let store = SqliteStore::open_readonly(&path).unwrap();
-            let events = store.events_between(0, now_ms() + 60_000).unwrap();
-            if events.iter().any(|e| e.kind == EventKind::RecordingStopped) {
-                found = true;
-                break;
-            }
-            drop(store);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            found,
-            "a TUI-style quit must write the recording_stopped mark"
-        );
-        cleanup_db(&path);
-    }
-
-    // ---- engine-side data-source claim (the mock-fallback --db hole) ----
-
-    /// The narrow no-GPU→mock-fallback case: the engine opens the store knowing its
-    /// backends are mock, so a real-stamped --db is refused AT THE OPEN — zero writes,
-    /// including the device-identity upserts that used to leak before main.rs's
-    /// post-construction check could refuse.
-    #[test]
-    fn mock_fallback_engine_refuses_a_real_stamped_db_with_zero_writes() {
-        let path = scratch_db();
-        drop(SqliteStore::open_recording(&path, DataSource::Real).unwrap());
-
-        let engine = Engine::with_backends(
-            vec![Box::new(gpuviewer_core::mock::MockBackend::new())],
-            EngineConfig {
-                persist: true,
-                db_path: Some(path.clone()),
-                ..Default::default()
-            },
-        );
-        assert!(engine.mock_in_use(), "precondition: the fallback shape");
-        assert!(
-            engine.db_path().is_none(),
-            "the engine must not hold a recorder on a mismatched database"
-        );
-        drop(engine);
-
-        let store = SqliteStore::open_readonly(&path).unwrap();
-        assert_eq!(
-            store.data_source().unwrap(),
-            Some(DataSource::Real),
-            "the stamp survives untouched"
-        );
-        assert!(
-            store.devices().unwrap().is_empty(),
-            "ZERO writes — not even device-identity rows may leak"
-        );
-        assert!(
-            store
-                .events_between(0, now_ms() + 60_000)
-                .unwrap()
-                .is_empty(),
-            "no events either — including session marks"
-        );
-        cleanup_db(&path);
-    }
-
-    /// The engine stamps a fresh --db with what the backends ACTUALLY are, not what the
-    /// flags said: mock backends claim mock, real (non-mock) backends claim real.
-    #[test]
-    fn engine_stamps_a_fresh_db_with_the_backends_actual_source() {
-        let path = scratch_db();
-        let engine = Engine::with_backends(
-            vec![Box::new(gpuviewer_core::mock::MockBackend::new())],
-            EngineConfig {
-                persist: true,
-                db_path: Some(path.clone()),
-                ..Default::default()
-            },
-        );
-        assert!(engine.db_path().is_some());
-        drop(engine);
-        let store = SqliteStore::open_readonly(&path).unwrap();
-        assert_eq!(store.data_source().unwrap(), Some(DataSource::Mock));
-        drop(store);
-        cleanup_db(&path);
-
-        let path = scratch_db();
-        drop(flaky_engine(Some(path.clone()), |_| false));
-        let store = SqliteStore::open_readonly(&path).unwrap();
-        assert_eq!(
-            store.data_source().unwrap(),
-            Some(DataSource::Real),
-            "a non-mock backend set claims real"
-        );
-        drop(store);
-        cleanup_db(&path);
-    }
-
-    #[test]
-    fn event_sink_rate_caps_spawns_per_minute() {
-        let mut sink = EventSink::new("true".into());
-        let ev = Event {
-            ts_ms: 1,
-            device: DeviceId("d".into()),
-            kind: EventKind::ProcessExited,
-            severity: Severity::Info,
-            confidence: Confidence::Fact,
-            title: "t".into(),
-            evidence: "e".into(),
-        };
-        // Fire well past the cap; the window must never exceed SINK_MAX_PER_MIN. Each hook
-        // is waited out before the next fire so the separate live-children cap never
-        // engages here — this test is about the per-minute spawn cap alone.
-        for _ in 0..(SINK_MAX_PER_MIN + 25) {
-            sink.fire(&ev);
-            sink.wait_all();
-        }
-        assert_eq!(
-            sink.window.len(),
-            SINK_MAX_PER_MIN,
-            "spawns within the minute must be capped"
-        );
-        assert!(
-            sink.warned,
-            "exceeding the cap must set the one-time warning"
-        );
-    }
-
-    /// A hook that never exits must not accumulate: the live-children cap holds new
-    /// spawns at [`SINK_MAX_LIVE`] and warns, instead of growing one zombie per event.
-    #[cfg(unix)]
-    #[test]
-    fn event_sink_caps_live_hooks_that_never_exit() {
-        let mut sink = EventSink::new("sleep 30".into());
-        let ev = Event {
-            ts_ms: 1,
-            device: DeviceId("d".into()),
-            kind: EventKind::ProcessExited,
-            severity: Severity::Info,
-            confidence: Confidence::Fact,
-            title: "t".into(),
-            evidence: "e".into(),
-        };
-        for _ in 0..(SINK_MAX_LIVE + 10) {
-            sink.fire(&ev);
-        }
-        assert_eq!(sink.live(), SINK_MAX_LIVE, "survivors are capped");
-        assert!(sink.warned, "hitting the live cap warns");
-        sink.kill_all();
-    }
-
-    /// Xid attribution, wording, and repeat folding — exercised through the injection
-    /// seam (the kernel log itself is a hardware/privilege matter for the checklist).
-    #[test]
-    fn xid_records_become_attributed_facts_with_repeats_folded() {
-        use gpuviewer_core::kmsg::parse_xid;
-        let mut engine = flaky_engine(None, |_| false);
-        // flaky_engine's device id is not a PCI address; re-point it at one.
-        engine.devices[0].1 = DeviceId("0000:01:00.0".into());
-        let x79 = parse_xid(
-            "NVRM: Xid (PCI:0000:01:00): 79, pid=4521, name=python, GPU has fallen off the bus.",
-        )
-        .unwrap();
-        let other = parse_xid("NVRM: Xid (PCI:0000:02:00): 13, Graphics Exception").unwrap();
-
-        let ev = engine.inject_xid(vec![x79.clone(), other], 1_000);
-        assert_eq!(ev.len(), 1, "an Xid for an unmonitored device is dropped");
-        let e = &ev[0];
-        assert_eq!(e.kind, EventKind::XidError);
-        assert_eq!(e.confidence, Confidence::Fact);
-        assert_eq!(e.severity, Severity::Critical, "Xid 79 is fatal");
-        assert_eq!(
-            e.title,
-            "GPU0 driver reported Xid 79: GPU has fallen off the bus (python pid 4521)"
-        );
-        assert!(
-            e.evidence.contains("NVRM: Xid (PCI:0000:01:00): 79"),
-            "{}",
-            e.evidence
-        );
-
-        // Two repeats inside the minute fold silently...
-        assert!(engine
-            .inject_xid(vec![x79.clone(), x79.clone()], 2_000)
-            .is_empty());
-        // ...and are counted into the next narration once the window passes.
-        let ev = engine.inject_xid(vec![x79], 70_000);
-        assert_eq!(ev.len(), 1);
-        assert!(
-            ev[0].evidence.contains("2 earlier repeats"),
-            "{}",
-            ev[0].evidence
-        );
-    }
-}
+mod tests;
+
+/// Break-it scale harness: 16 simulated GPUs × 5,000 processes each, with 1% of the
+/// processes churning every tick, driven through the real `Engine` (event derivation +
+/// SQLite recording) and the process ledger the TUI's collector thread folds. The clock is
+/// synthetic (1 s per tick, ticks taken back-to-back) so the ledger's 10-minute windows
+/// reach steady state in seconds of wall time.
+#[cfg(test)]
+pub(crate) mod scale;

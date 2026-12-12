@@ -1,0 +1,55 @@
+gpuviewer for macOS (Apple Silicon) — what is in this archive, and the first launch
+
+WHAT YOU GET
+
+  gpuviewer       the command line + terminal UI (live view, rewind, report, export, view)
+  gpuviewer-gui   the window app — same recording, same events, in a desktop window
+  gpuviewer-tray  the menu-bar recorder: keeps recording after you close everything else
+
+All three use the same history database
+(~/Library/Application Support/gpuviewer/history.db). It has exactly one recorder at a
+time: whichever starts first records, and the others say so instead of recording twice.
+
+Put them somewhere on your PATH, for example:
+
+    mkdir -p ~/.local/bin
+    cp gpuviewer gpuviewer-gui gpuviewer-tray ~/.local/bin/
+
+then run `gpuviewer-gui` (the window), `gpuviewer` (the terminal UI), or
+`gpuviewer-tray &` (the menu-bar recorder; "Start at login" lives in its menu).
+These are plain binaries, not a .app bundle: double-clicking one in Finder opens it via
+Terminal. A signed .app is not shipped yet.
+
+FIRST LAUNCH: THESE BINARIES ARE NOT CODE-SIGNED
+
+They are not code-signed or notarized. If you downloaded the archive with a browser,
+macOS attached the com.apple.quarantine attribute (Safari/Chrome set it; Archive
+Utility propagates it into the extracted files) and Gatekeeper blocks the first launch
+of each binary. Since macOS Sequoia 15.1 the ctrl-click "Open anyway" bypass is gone.
+Pick one:
+
+1. Install with Homebrew or curl instead — neither sets the quarantine attribute:
+
+       brew install singhpratech/tap/gpuviewer
+
+       curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh
+
+   or fetch the archive itself with curl/wget:
+
+       curl -LO <release asset URL>
+
+2. Clear the quarantine attribute from all three binaries at once (run inside the
+   extracted folder):
+
+       xattr -dr com.apple.quarantine .
+
+3. Approve each one: System Settings -> Privacy & Security -> "Open Anyway" after its
+   first blocked launch (once per binary — three times for the whole set).
+
+WHAT macOS LETS gpuviewer SEE
+
+Device-level readings only. macOS does not expose per-process GPU usage to
+applications, so the process list is empty by OS design, not by a gpuviewer bug. The
+"memory" figure is Metal's recommended working-set budget for unified memory, not VRAM.
+
+Building from source always works: see docs/packaging/installing.md in the repository.

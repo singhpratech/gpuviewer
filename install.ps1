@@ -1,12 +1,14 @@
-# gpuviewer one-line installer — Windows (x86_64).
+# gpuviewer one-line installer — Windows (x86_64 and ARM64).
 #
 #   irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex
 #
 # What it does, in order: resolve the latest GitHub release (or -Version /
 # $env:GPUVIEWER_VERSION) -> download the zip AND its SHA256SUMS file -> verify the
-# checksum -> extract gpuviewer.exe into %LOCALAPPDATA%\Programs\gpuviewer -> add that
-# directory to the USER Path (idempotent; never touches the machine Path). No admin
-# rights required, nothing else is changed.
+# checksum -> extract gpuviewer.exe (plus gpuviewer-gui.exe and gpuviewer-tray.exe from
+# 0.3 on) into %LOCALAPPDATA%\Programs\gpuviewer -> add that directory to the USER Path
+# (idempotent; never touches the machine Path) -> create a per-user Start-menu shortcut
+# "gpuviewer" for the window app (skip with -NoShortcut). No admin rights required,
+# nothing else is changed.
 #
 # SmartScreen note: the exe is not code-signed. Running it from a terminal does not
 # trip SmartScreen the way double-clicking does; if Windows still flags it, choose
@@ -19,28 +21,42 @@ param(
     # Install this tag (e.g. v0.1.0) instead of the latest release.
     [string]$Version = $env:GPUVIEWER_VERSION,
     # Install directory (default: %LOCALAPPDATA%\Programs\gpuviewer).
-    [string]$BinDir = $env:GPUVIEWER_BIN_DIR
+    [string]$BinDir = $env:GPUVIEWER_BIN_DIR,
+    # Do not create the Start-menu shortcut for gpuviewer-gui.exe.
+    [switch]$NoShortcut,
+    # Fetch the zip and SHA256SUMS from this URL instead of the GitHub release (a mirror,
+    # or http://127.0.0.1:<port> - how release.yml runs this script against the assets it
+    # just built). Needs -Version; the checksum is still verified.
+    [string]$BaseUrl = $env:GPUVIEWER_BASE_URL
 )
 
 $ErrorActionPreference = 'Stop'
 $Repo   = 'singhpratech/gpuviewer'
-$Target = 'x86_64-pc-windows-msvc'
+$Target = $null  # set from the machine's architecture below
 
 # Windows PowerShell 5.1 defaults to TLS 1.0 on older boxes; GitHub requires 1.2+.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-# PROCESSOR_ARCHITECTURE reflects the *host process* arch: a 32-bit PowerShell on 64-bit
-# Windows reports 'x86'. PROCESSOR_ARCHITEW6432 is set only in that WOW64 case and carries
-# the true machine arch, so prefer it when present — otherwise an x64 box is wrongly rejected.
-$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-if ($arch -ne 'AMD64') {
-    # x64 emulation on ARM64 Windows may work, but GPU monitoring against an ARM64
-    # driver stack is unvalidated — be honest rather than silently install.
-    throw "no prebuilt Windows $arch binary (x86_64 only) - build from source: cargo install --locked --git https://github.com/$Repo gpuviewer-tui"
+# The MACHINE's architecture, not this PowerShell process's: an x64 PowerShell running
+# under emulation on an ARM64 PC reports PROCESSOR_ARCHITECTURE=AMD64, and a 32-bit one on
+# x64 reports 'x86' (with the true arch in PROCESSOR_ARCHITEW6432). OSArchitecture (.NET
+# 4.7.1+, present on supported Windows) answers for the OS; the variables are the fallback.
+$arch = $null
+try { $arch = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture } catch { }
+if (-not $arch) {
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+}
+switch -Regex ($arch) {
+    '^(X64|AMD64)$' { $Target = 'x86_64-pc-windows-msvc' }
+    '^(Arm64|ARM64)$' { $Target = 'aarch64-pc-windows-msvc' }
+    default { throw "no prebuilt Windows $arch binary (x86_64 and ARM64 only) - build from source: cargo install --locked --git https://github.com/$Repo gpuviewer-tui" }
 }
 
 # --- resolve version -----------------------------------------------------------------
 $buildHint = "Build from source instead: cargo install --locked --git https://github.com/$Repo gpuviewer-tui"
+if ($BaseUrl -and -not $Version) {
+    throw "-BaseUrl / GPUVIEWER_BASE_URL needs -Version (there is no 'latest' to ask a mirror for)"
+}
 if (-not $Version) {
     try {
         $Version = (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest").tag_name
@@ -68,7 +84,7 @@ Write-Host "installing gpuviewer $Version ($Target)"
 # --- download + verify ----------------------------------------------------------------
 $asset = "gpuviewer-$plain-$Target.zip"
 $sums  = "SHA256SUMS-$Target"
-$base  = "https://github.com/$Repo/releases/download/$Version"
+$base  = if ($BaseUrl) { $BaseUrl.TrimEnd('/') } else { "https://github.com/$Repo/releases/download/$Version" }
 $work  = Join-Path ([IO.Path]::GetTempPath()) "gpuviewer-install-$PID"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
@@ -103,10 +119,36 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
     Expand-Archive -Path (Join-Path $work $asset) -DestinationPath $work -Force
-    $exe = Join-Path $work 'gpuviewer.exe'
-    if (-not (Test-Path $exe)) { throw "archive did not contain the expected binary (gpuviewer.exe)" }
-    Copy-Item $exe (Join-Path $BinDir 'gpuviewer.exe') -Force
-    Write-Host "installed: $(Join-Path $BinDir 'gpuviewer.exe')"
+    if (-not (Test-Path (Join-Path $work 'gpuviewer.exe'))) {
+        throw "archive did not contain the expected binary (gpuviewer.exe)"
+    }
+    # gpuviewer.exe is mandatory; the window app and the tray ship from 0.3 on, so a
+    # pinned older -Version simply has fewer files. Keep them together: the tray runs
+    # gpuviewer.exe from its own folder.
+    $installed = @()
+    foreach ($name in 'gpuviewer.exe', 'gpuviewer-gui.exe', 'gpuviewer-tray.exe', 'README-windows.txt', 'THIRD-PARTY-NOTICES.txt', 'OFL.txt') {
+        $from = Join-Path $work $name
+        if (Test-Path $from) {
+            Copy-Item $from (Join-Path $BinDir $name) -Force
+            $installed += $name
+            Write-Host "installed: $(Join-Path $BinDir $name)"
+        }
+    }
+
+    # --- Start-menu shortcut (per-user, idempotent) -------------------------------------
+    # %APPDATA%\Microsoft\Windows\Start Menu\Programs is the current user's Start-menu
+    # folder: no admin, and Start-menu search finds "gpuviewer" from then on.
+    $gui = Join-Path $BinDir 'gpuviewer-gui.exe'
+    if (-not $NoShortcut -and ($installed -contains 'gpuviewer-gui.exe') -and $env:APPDATA) {
+        $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+        New-Item -ItemType Directory -Force -Path $programs | Out-Null
+        $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $programs 'gpuviewer.lnk'))
+        $lnk.TargetPath = $gui
+        $lnk.WorkingDirectory = $BinDir
+        $lnk.Description = 'gpuviewer - the GPU task manager that remembers'
+        $lnk.Save()
+        Write-Host "Start menu: added 'gpuviewer' (the window app)"
+    }
 
     # --- user PATH (idempotent, user scope only) ---------------------------------------
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -121,6 +163,10 @@ try {
     Write-Host ''
     Write-Host 'run: gpuviewer            (live TUI - already recording)'
     Write-Host '     gpuviewer demo       (8h simulated incident, opens at the throttle onset)'
+    if ($installed -contains 'gpuviewer-gui.exe') {
+        Write-Host '     gpuviewer-gui        (the desktop window app - also in the Start menu)'
+        Write-Host '     gpuviewer-tray       (background recorder in the notification area)'
+    }
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }

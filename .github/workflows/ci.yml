@@ -27,7 +27,18 @@ jobs:
           # do not let the image change underneath a brand-new leg mid-rollout.
           - os: macos-15
             lint: false
+          # ARM64: Linux (DGX Spark/Grace-class boxes) and Windows on ARM laptops ship
+          # their own release builds, so they run the whole suite natively too. The floor
+          # step keys on RUNNER_OS, so each ARM leg is held to its OS's floors.
+          - os: ubuntu-24.04-arm
+            lint: false
+          - os: windows-11-arm
+            lint: false
     runs-on: ${{ matrix.os }}
+    env:
+      # gpuviewer-gui's iced_test snapshots render headlessly: pin the CPU renderer so
+      # GPU-less runners never depend on a software wgpu adapter being present.
+      ICED_TEST_BACKEND: tiny-skia
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -45,11 +56,183 @@ jobs:
 
       # clippy runs on EVERY leg: -D warnings on ubuntu alone would never compile the
       # cfg(windows)/cfg(macos) code paths at all.
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
       # All tests run against the mock backend — no GPU needed (the GPU-less runners
       # exercise the absence-is-normal paths for free).
-      - run: cargo test
+      # GUI goldens compare every screen on EVERY leg (crates/gui/src/goldens.rs): exact
+      # per-OS hashes where committed (linux-x86_64), else the platform-independent
+      # fingerprints recorded on Linux, within a tolerance that a different rasterizer
+      # (wgpu vs tiny-skia, measured) passes and a moved panel or wrong theme fails. The
+      # child asserts checked == total; nothing is listed as pending.
+      - run: cargo test --workspace
+
+      # Records this leg's EXACT GUI golden hashes (tiny-skia, the same TZ=UTC child) and
+      # prints them, so the stricter per-OS check can be committed from the log:
+      # `crates/gui/tests/goldens/<screen>-<os>-<arch>-tiny-skia.sha256` = the hex shown.
+      # (Until then this leg compares by fingerprint — see the test step above.)
+      - if: runner.os != 'Linux'
+        name: Record exact GUI golden hashes (fingerprint-only platforms)
+        shell: bash
+        run: |
+          set -euo pipefail
+          UPDATE_GOLDENS=1 cargo test -p gpuviewer-gui --bin gpuviewer-gui -- --exact goldens::gui_goldens_match
+          for f in crates/gui/tests/goldens/*-tiny-skia.sha256; do
+            case "$f" in *-linux-*) continue ;; esac
+            echo "$(basename "$f") $(cat "$f")"
+          done
+
+      # The scale harness (16 GPUs × 5,000 processes, recording on): every collection tick
+      # must fit the 1 s interval and RSS must stay flat past the 10-minute windows. Its
+      # bound is wall-clock, so it only means something optimized — it is ignored in debug
+      # builds and runs here in release. Linux only: RSS is read from /proc.
+      - if: runner.os == 'Linux'
+        name: Scale harness (release)
+        run: cargo test --release -p gpuviewer-tui --bin gpuviewer scale_ -- --nocapture
+      # The consumer side of the same scale: the tray folds and forwards a 16 × 5,000
+      # frame (a ~42 MB line), and the GUI decodes and folds 120 of them, each within
+      # the 1 s interval (crates/gui/src/scale.rs; ignored in debug for the same reason).
+      - if: runner.os == 'Linux'
+        name: Scale harness, tray + GUI consumers (release)
+        run: |
+          cargo test --release -p gpuviewer-tray -- --nocapture documented_scale
+          cargo test --release -p gpuviewer-gui --bin gpuviewer-gui scale_ -- --nocapture
+
+      # Ground truth on the macOS leg: run the REAL Apple backend (Tier A Metal, Tier B
+      # IOKit, Tier C IOReport) as its own step with --nocapture, so the log shows what it
+      # actually read on the runner — the readings this leg's `cargo test` above only
+      # asserted on. Must enumerate exactly one test: a renamed/cfg-dropped test fails here.
+      - if: runner.os == 'macOS'
+        name: Apple backend real readings (ground truth)
+        shell: bash
+        run: |
+          set -euo pipefail
+          n="$(cargo test -p gpuviewer-core --lib apple_backend_real -- --list | grep -c ': test$' || true)"
+          if [ "$n" -ne 1 ]; then
+            echo "::error::expected exactly 1 apple_backend_real test, found $n"
+            exit 1
+          fi
+          cargo test -p gpuviewer-core --lib apple_backend_real -- --nocapture
+
+      # Lying-green guard for EVERY test target on EVERY leg: an accidental cfg gate, a
+      # dropped `mod tests;` or a test file that stops compiling on one OS can shrink a
+      # suite toward zero and still exit green. Each row is `floor <linux> <windows>
+      # <macos> <cargo test args>`; `-` = the target has no tests on that OS by design
+      # (Linux-only files). The tray and GUI are non-default members, built, linted and
+      # tested here by the --workspace steps; the GUI's iced build needs no apt packages
+      # (winit/wayland/x11/xkbcommon are dlopen'd).
+      #
+      # Floors = REAL `cargo test <target> -- --list` counts, never derived.
+      # Windows/macOS columns = the `<target> enumerates N tests` lines this very step
+      # printed on windows-latest and macos-15 in CI run 48841296700
+      # (https://github.com/singhpratech/gpuviewer/actions/runs/48841296700, HEAD f5864db,
+      # 2026-12-11), copied verbatim — every one of them met or beat the floor it replaced
+      # (no column went down). Linux = local `--list` at the latest lane merge. Tests
+      # ADDED since that run raise the Linux column only (a real lower bound elsewhere)
+      # until the next run's log is copied in the same way. Why the OSes differ: core's Linux backends
+      # (amd/intel/kmsg/proc_meta) and their tests are Linux-only, wddm's Windows-only,
+      # apple's macOS-only; the tray's supervisor, socket-endpoint and non-UTF-8 autostart
+      # tests and the GUI's fake-child/socket live-source tests are unix-only, the
+      # registry round trip Windows-only; packaging's script tests and most signal/pty
+      # launch tests are unix (some Linux-only); the TUI bin's pidfd signalling, sysfs
+      # capture, XDG paths, Wayland/X11 probe and /proc CPU tests are Linux-only; the
+      # no-display and no_network tests are Linux-only. `--list` includes ignored tests
+      # (the GUI screenshot dump, db_growth, real_enospc). RAISE a floor when tests land;
+      # never lower one without a recorded reason in this comment.
+      - name: Test-count floors (every target, every OS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          floor() {
+            local linux="$1" windows="$2" macos="$3" want n
+            shift 3
+            case "$RUNNER_OS" in
+              Linux) want="$linux" ;;
+              Windows) want="$windows" ;;
+              macOS) want="$macos" ;;
+              *) echo "::error::unknown RUNNER_OS $RUNNER_OS"; exit 1 ;;
+            esac
+            if [ "$want" = "-" ]; then
+              echo "$* — not a $RUNNER_OS target (skipped by design)"
+              return 0
+            fi
+            n="$(cargo test "$@" -- --list | grep -c ': test$' || true)"
+            echo "$* enumerates $n tests (floor on $RUNNER_OS: $want)"
+            if [ "$n" -lt "$want" ]; then
+              echo "::error::$* enumerates $n tests on $RUNNER_OS, below the floor of $want — a cfg gate or a missing file is silently dropping tests"
+              exit 1
+            fi
+          }
+          #     linux win  mac
+          floor 335   225  196  -p gpuviewer-core --lib
+          floor   7     7    7  -p gpuviewer-core --test registry_dedupe
+          floor  66    62   65  -p gpuviewer-history --lib
+          floor   4     4    4  -p gpuviewer-history --test hostile_gpvr
+          floor   1     1    1  -p gpuviewer-history --test db_growth
+          floor   1     1    1  -p gpuviewer-history --test real_enospc
+          floor  24    23   23  -p gpuviewer-tui --lib
+          floor 310   279  280  -p gpuviewer-tui --bin gpuviewer
+          floor   7     7    7  -p gpuviewer-tui --test ndjson_contract
+          floor  30    24   26  -p gpuviewer-tui --test launch_artifacts
+          floor  50    34   44  -p gpuviewer-tui --test packaging
+          floor   3     2    3  -p gpuviewer-tui --test hostile_inputs
+          floor   3     -    -  -p gpuviewer-tui --test no_network
+          floor   4     3    3  -p gpuviewer-tui --test code_quality
+          floor  47    41   47  -p gpuviewer-ipc
+          floor  65    49   65  -p gpuviewer-tray
+          floor 230   207  219  -p gpuviewer-gui --bin gpuviewer-gui
+          floor   4     -    -  -p gpuviewer-gui --test no_display
+          floor   2     2    2  -p gpuviewer-gui --test closed_stdout
+
+      # The Homebrew tap's bump script (staged in packaging/homebrew-tap until the owner
+      # copies it into singhpratech/homebrew-tap): its unit tests run here too, so the
+      # bump path is exercised on every pull request and push to main of this repository, not only in the tap.
+      - if: runner.os == 'Linux'
+        name: Homebrew tap bump-script tests
+        working-directory: packaging/homebrew-tap
+        run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      # A REAL full disk (not a mocked error): the recorder writes into a 4 MiB tmpfs
+      # until the kernel returns ENOSPC, must narrate Degraded → Recovered without a
+      # panic, and leave a file that passes quick_check (crates/history/tests/real_enospc.rs).
+      - if: runner.os == 'Linux'
+        name: Full-disk recording (real ENOSPC on tmpfs)
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/gpv-full
+          sudo mount -t tmpfs -o size=4m tmpfs /mnt/gpv-full
+          sudo chown "$(id -u):$(id -g)" /mnt/gpv-full
+          GPV_ENOSPC_DIR=/mnt/gpv-full cargo test -p gpuviewer-history --test real_enospc -- --ignored
+
+      # The same real full disk on macOS (a 16 MiB HFS+ RAM disk) and Windows (a 16 MiB
+      # fixed NTFS VHD via diskpart): SQLITE_FULL must degrade → recover on every OS.
+      - if: runner.os == 'macOS'
+        name: Full-disk recording (real ENOSPC on a RAM disk)
+        run: |
+          set -euo pipefail
+          dev="$(hdiutil attach -nomount ram://32768 | awk '{print $1}')"
+          diskutil erasevolume HFS+ gpvfull "$dev"
+          GPV_ENOSPC_DIR=/Volumes/gpvfull cargo test -p gpuviewer-history --test real_enospc -- --ignored
+          hdiutil detach "$dev" || true
+      - if: runner.os == 'Windows'
+        name: Full-disk recording (real ENOSPC on a VHD)
+        shell: pwsh
+        run: |
+          $vhd = Join-Path $env:RUNNER_TEMP 'gpvfull.vhdx'
+          $script = Join-Path $env:RUNNER_TEMP 'gpvfull.diskpart'
+          @(
+            "create vdisk file=`"$vhd`" maximum=16 type=fixed",
+            "select vdisk file=`"$vhd`"",
+            "attach vdisk",
+            "create partition primary",
+            "format fs=ntfs quick label=gpvfull",
+            "assign letter=R"
+          ) | Set-Content -Encoding ascii $script
+          diskpart /s $script
+          if ($LASTEXITCODE -ne 0) { throw "diskpart failed ($LASTEXITCODE)" }
+          $env:GPV_ENOSPC_DIR = 'R:\'
+          cargo test -p gpuviewer-history --test real_enospc -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Lying-green guard (research 07 §P1-13): the fixture-driven suites only prove
       # anything if cargo actually enumerates their tests — an accidental cfg gate or a
@@ -70,7 +253,218 @@ jobs:
               exit 1
             fi
           }
-          # Floors = enumerated counts on 2026-11-08 (AMD/Intel Phase 2 fixture trees).
-          check_floor amd_fixtures 34
-          check_floor intel_fixtures 43
-          check_floor nvml_stub_loader 2
+          # Floors = enumerated counts on 2026-12-08 (+1 each: the two-device per-pid cache test;
+          # +1 each again: the garbage-sysfs / energy-leap break-it tests). intel 61 in
+          # grading cycle 2: the real i915 capture (intel-i915-rpl-p-captured-kernel7.0).
+          # Cycle-2 merge (2026-12-10): amd 50 (+ redacted process names, crit/shutdown
+          # thresholds), intel 63 (+ redacted process names, iGPU system-RAM memory).
+          # Cycle-3 (metrics honesty): amd 53 (+ energy accumulator, pci.ids name), intel 70
+          # (+ frequency table, requested clock, limiter names, energy cause, pci.ids), stub 8
+          # (+ the per-process memory-bandwidth share read from the utilization sample); intel
+          # 71 with the ship lane's system-pci.ids naming test. Checklist cycle 1: stub 10
+          # (+ the faulted and partly-faulted NVML builds).
+          check_floor amd_fixtures 53
+          check_floor intel_fixtures 71
+          check_floor nvml_stub_loader 10
+          check_floor registry_dedupe 7
+
+  # The MSRV is a promise (rust-version = 1.95 in the workspace manifest, forced by
+  # libsqlite3-sys's cfg_select!). The matrix above builds on stable only, so without this
+  # job a newer-than-MSRV API would ship unnoticed. `check` (not test): the promise is
+  # "it builds", and the lockfile must resolve as committed.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo check --workspace --all-targets --locked
+
+  # Coverage-guided fuzzing gates every pull request and push to main, not only the
+  # nightly run: every cargo-fuzz target (fuzz/fuzz_targets, 22) from the generated seed
+  # corpora plus the committed crash regressions (fuzz/regressions/<target>/) — 4 s each,
+  # and the three deep targets (gpvr, gpvr_rows, proc_meta) 8× that (32 s), each of which
+  # must ALSO report new coverage or the run fails. 19 × 4 s + 3 × 32 s ≈ 2.9 min of
+  # libFuzzer: enough to catch a parser that now panics on its own seeds or on the first
+  # mutations. The long run (20 s/target, deep 160 s) stays in deep-checks.yml.
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            .
+            fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo build --locked -p gpuviewer-tui
+      - run: fuzz/seed-corpora.sh target/debug/gpuviewer
+      - run: cargo +nightly fuzz build -O
+        working-directory: fuzz
+      - run: fuzz/run-all.sh 4
+
+  # Miri on every pull request and push to main over the pure parsers (the same selection deep-checks ran nightly,
+  # plus redaction, the PCIe cadence rule, terminal sanitizing, the NDJSON decoder, the
+  # tray's status folding and the GUI settings file (both in gpuviewer-ipc), config.toml,
+  # the time specs and the doctor's OS-version readers (the gpuviewer_tui library)).
+  # FFI-backed tests cannot run under Miri — see docs/architecture.md "Deep checks".
+  # The gpuviewer-gui test binary itself cannot start under Miri (tiny-xlib, in iced's
+  # winit graph, runs a `ctor` at load that dlopen()s libX11 — "can't call foreign
+  # function `dlopen`", checked 2026-12-10), which is why its parsers moved to libraries:
+  # the wire decoder is `gpuviewer_core::wire`, the settings file `gpuviewer_ipc::gui_settings`.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      MIRIFLAGS: -Zmiri-disable-isolation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+      - run: cargo +nightly miri setup
+      - name: Miri — core parsers, redaction, options, text
+        run: >
+          cargo +nightly miri test -p gpuviewer-core --lib --no-default-features --features wddm --
+          proc_meta::tests host::tests kmsg::tests amd::tests intel::tests apple::tests wddm::
+          absence:: model:: redact::tests::real_world redact::tests::setproctitle
+          redact::tests::argv0 options:: text::tests::escapes wire::
+      - name: Miri — ipc handshake, tray NDJSON folding, GUI settings
+        run: "cargo +nightly miri test -p gpuviewer-ipc --lib -- hello status:: gui_settings::"
+      - name: Miri — TUI config.toml, time specs, doctor OS-version readers
+        run: "cargo +nightly miri test -p gpuviewer-tui --lib -- config::tests timespec:: doctor_parse::"
+
+  # ThreadSanitizer over the two concurrent pieces: the history writer thread
+  # (BackgroundRecorder: bounded queue, shedding, sync/drop grace) and the tray's
+  # broadcast hub (per-subscriber writer threads). std is rebuilt instrumented
+  # (-Zbuild-std) and the bundled SQLite compiled with -fsanitize=thread, so its own
+  # mutexes are visible to TSan instead of reading as races across the FFI boundary.
+  tsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -Zsanitizer=thread
+      RUSTDOCFLAGS: -Zsanitizer=thread
+      CFLAGS: -fsanitize=thread
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1:suppressions=${{ github.workspace }}/tools/tsan-suppressions.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+          components: rust-src
+      - name: TSan — history writer thread
+        run: >
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu
+          -p gpuviewer-history --lib -- writer::
+      - name: TSan — tray broadcast hub
+        run: >
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu
+          -p gpuviewer-tray --bin gpuviewer-tray -- broadcast::
+
+  # "No network calls", dependency half: deny.toml bans every HTTP/TLS/socket/telemetry
+  # crate from the graph (the runtime half is crates/tui/tests/no_network.rs and
+  # tools/assert-no-inet.sh in launch-smoke). Plus advisories: a known-vulnerable or
+  # YANKED crate in Cargo.lock fails here (deny.toml [advisories]) — grading cycle 3 found
+  # a yanked pin-project-lite and libsqlite3-sys/serde_json RUSTSEC entries in the lock
+  # with nothing in CI to say so. Licenses are not what this job promises.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo install --locked cargo-deny@0.19.6
+      - run: cargo deny --all-features check bans advisories
+
+  # Every crate must package for crates.io as committed: a missing `include`d file, a path
+  # dependency without a version, or a README the manifest cannot find fails here instead
+  # of at publish time. Verification is ON: each packaged crate is unpacked and BUILT on
+  # its own, in dependency order, with the workspace's not-yet-published crates
+  # (core/history/ipc) served from cargo's temporary local registry — so a file the build
+  # needs but the package dropped fails here too (verified locally 2026-12-09; the job
+  # used to run --no-verify while this comment claimed verification).
+  #
+  # On Windows too: the README's `cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray`
+  # builds exactly these unpacked crates, which carry no docs/ — gpuviewer-tui's build
+  # script once panicked there (rc.exe could not find docs/assets/icon/gpuviewer.ico),
+  # so the "any platform" cargo channel was broken on Windows from 0.1 to 0.3 with
+  # nothing in CI building a packaged crate on Windows.
+  #
+  # And on macOS (grading cycle 4, row 10.1): `cargo install` there compiles the
+  # objc2/Metal/IOKit backend and the tray-icon + tao tray from the tarballs, code no
+  # other OS's package build ever touches.
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15, ubuntu-24.04-arm, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo package --workspace --locked
+
+  # Launch smoke: the real desktop binaries on each OS's real window system. iced_test
+  # never opens a window and the unit tests never register a tray icon; this proves both
+  # start, stay up, and exit 0 through --smoke-exit-after (a clean quit: the tray stops
+  # its recorder child, stop mark included) — and never by exit code alone: the GUI's
+  # closing line must say "smoke OK: window opened: yes" (iced's window-open event plus a
+  # live frame; without them it exits 1), the tray's log must say "tray icon created"
+  # (under --smoke-exit-after a failed icon exits 1), and the recording must carry its
+  # stop mark. Then the DEFAULT path, no --no-tray: the window starts the tray, must
+  # switch to its stream ("live via tray"), and the tray must still be running after the
+  # window closed. Linux: Xvfb + xdotool/xwininfo prove the window is MAPPED and a
+  # private D-Bus session the StatusNotifierItem name (tools/smoke-launch.sh), and the
+  # About box + shortcut list, open over live ticks on ICED_BACKEND=tiny-skia, are
+  # dumped from the real window (xwd) and must not be drawn over in black (7.2/7.4).
+  # Windows/macOS: the runner's own desktop session.
+  #
+  # RELEASE builds (grading cycle 3): the shipped Windows GUI and tray are
+  # `windows_subsystem = "windows"` only when not(debug_assertions), and they spawn their
+  # children with CREATE_NO_WINDOW — a debug build is a console-subsystem exe that never
+  # exercises either. The default path's window-started tray is given
+  # --smoke-tray-exit-after, so on Windows too (no signal to ask with) it outlives the
+  # window and then quits through the menu's clean Quit, and its stop mark is counted.
+  launch-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15, ubuntu-24.04-arm, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
+      - if: runner.os == 'Linux'
+        name: GUI window mapped + tray on D-Bus (Xvfb, dbus-run-session)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xdotool x11-utils x11-apps dbus libxkbcommon-x11-0 strace
+          tools/smoke-launch.sh target/release
+      - if: runner.os == 'Linux'
+        name: No network, traced (strace -f over collector, doctor, interactive TUI, GUI + child, tray + child)
+        run: tools/trace-no-inet.sh target/release
+      - if: runner.os != 'Linux'
+        name: GUI and tray prove a window, an icon and a stop mark on the native desktop
+        shell: bash
+        run: tools/smoke-launch-native.sh target/release

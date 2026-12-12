@@ -129,6 +129,32 @@ impl XidWatcher {
     }
 }
 
+/// The GPUs the loaded NVIDIA kernel driver lists (`<root>/proc/driver/nvidia/gpus/<bdf>`),
+/// sorted — whether or not NVML can open them. This is what "a real NVIDIA device is
+/// here" means for the Xid line: a board in a driver fault (handle error 999) is exactly
+/// the one whose Xid errors matter, and it is in no frame. Empty when the driver is not
+/// loaded or the directory is unreadable.
+pub fn nvidia_driver_gpus_in(root: &std::path::Path) -> Vec<String> {
+    let mut gpus: Vec<String> = std::fs::read_dir(root.join("proc/driver/nvidia/gpus"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    gpus.sort();
+    gpus
+}
+
+/// [`nvidia_driver_gpus_in`] on this host: Linux only (the `/proc` listing is the Linux
+/// driver's); empty elsewhere.
+pub fn nvidia_driver_gpus() -> Vec<String> {
+    if cfg!(target_os = "linux") {
+        nvidia_driver_gpus_in(std::path::Path::new("/"))
+    } else {
+        Vec::new()
+    }
+}
+
 /// Probe whether Xid watching is possible on this host, for `gpuviewer doctor`:
 /// `Ok(())` when the kernel log is readable, else the reason.
 pub fn xid_watch_status() -> Result<(), String> {
@@ -203,6 +229,25 @@ mod tests {
         }
     }
 
+    /// The driver's own GPU list, read whether or not NVML can open a board — the key
+    /// for "a real NVIDIA device is here" (a faulted board is in no frame).
+    #[test]
+    #[cfg_attr(miri, ignore)] // filesystem
+    fn the_driver_gpu_list_is_read_from_proc_and_empty_without_the_driver() {
+        let root = std::env::temp_dir().join(format!("gpv-nvidia-gpus-{}", std::process::id()));
+        let gpus = root.join("proc/driver/nvidia/gpus");
+        // Colon-free names: the test runs on Windows too, and the function never parses.
+        for bdf in ["0000_02_00.0", "0000_01_00.0"] {
+            std::fs::create_dir_all(gpus.join(bdf)).unwrap();
+        }
+        assert_eq!(
+            nvidia_driver_gpus_in(&root),
+            vec!["0000_01_00.0".to_string(), "0000_02_00.0".to_string()]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(nvidia_driver_gpus_in(&root).is_empty(), "no driver: none");
+    }
+
     #[test]
     fn xid_address_matches_the_device_regardless_of_domain_width_and_case() {
         assert!(xid_matches_device("0000:01:00", "00000000:01:00.0"));
@@ -212,5 +257,32 @@ mod tests {
             !xid_matches_device("0000:01:00", "mock:0000:01:00.0"),
             "synthetic ids never match"
         );
+    }
+}
+
+/// Break-it: randomized kernel-log records. Never panic; a parsed record always has a
+/// non-empty PCI address and carries no part of a continuation line.
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+    use crate::fuzz::Rng;
+
+    #[test]
+    fn xid_parser_never_panics_on_garbage_or_mutations() {
+        let mut rng = Rng::new(0x71D);
+        let real = "4,1234,5678901,-;NVRM: Xid (PCI:0000:01:00): 79, pid=4521, name=python, \
+                    GPU has fallen off the bus.\n SUBSYSTEM=pci\n DEVICE=+pci:0000:01:00.0";
+        for _ in 0..30_000 {
+            let line = if rng.chance(3) {
+                rng.text(80)
+            } else {
+                rng.mutate(real)
+            };
+            if let Some(x) = parse_xid(&line) {
+                assert!(!x.pci.is_empty(), "{line:?}");
+                assert!(!x.raw.contains('\n'), "{line:?}");
+            }
+            let _ = xid_matches_device(&rng.text(12), &rng.text(16));
+        }
     }
 }

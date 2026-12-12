@@ -18,9 +18,9 @@ nvidia = ["dep:nvml-wrapper"]
 # Effective on windows targets only (the `windows` dependency below is target-gated);
 # enabling it elsewhere just turns on the wddm module's pure, any-OS-tested half.
 wddm = ["dep:windows"]
-# macOS Apple Silicon backend (design §4/§8). dlopen2 + core-foundation are pre-staged
-# for the §4.6-gated Tier C (private libIOReport via dlopen2 Option<fn>); Tier A needs
-# only the objc2 family. They may be deferred to the unfreeze without breaking anything.
+# macOS Apple Silicon backend (design §4/§8). Tier A = the objc2 family (Metal);
+# core-foundation = CF plumbing for Tier B (IOKit PerformanceStatistics) and Tier C;
+# dlopen2 (default `derive` feature) = Tier C, private libIOReport via Option<fn> fields.
 apple = [
     "dep:core-foundation",
     "dep:dlopen2",
@@ -31,6 +31,8 @@ apple = [
 
 [dependencies]
 serde.workspace = true
+# wire.rs: the NDJSON v1 decoder the desktop GUI (and the cargo-fuzz ndjson_frame target) use.
+serde_json.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 # legacy-functions: nvidia.rs's Windows pre-R510 fallback calls the _v2 process-list
@@ -38,9 +40,10 @@ serde.workspace = true
 # binds extra lazily-loaded symbols).
 nvml-wrapper = { version = "0.12", optional = true, features = ["legacy-functions"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# kmsg.rs: O_NONBLOCK/EPIPE for the /dev/kmsg Xid reader. The libc crate is bindings to the
-# OS C library (already in the tree via crossterm), not a vendor SDK.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# kmsg.rs: O_NONBLOCK/EPIPE for the /dev/kmsg Xid reader; proc_signal.rs: pidfd_open /
+# pidfd_send_signal (Linux), proc_pidinfo + kill (macOS). The libc crate is bindings to
+# the OS C library (already in the tree via crossterm), not a vendor SDK.
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -54,6 +57,8 @@ windows = { version = "0.62.2", optional = true, features = [
     # §3.5 process-name resolution (OpenProcess / QueryFullProcessImageNameW); needed by
     # the wddm backend's process rows — absent from the design §8 feature list by omission.
     "Win32_System_Threading",
+    # proc_signal.rs: the owner check compares the target's token-user SID with ours.
+    "Win32_Security",
 ] }
 # Win32_Graphics_DXCore deliberately NOT enabled for v1.5 (prerelease telemetry states).
 
@@ -73,3 +78,9 @@ dlopen2 = { version = "0.8", optional = true }
 objc2 = { version = "0.6", optional = true }
 objc2-metal = { version = "0.3", optional = true }
 objc2-foundation = { version = "0.3", optional = true }
+
+# `cfg(fuzzing)` is set by cargo-fuzz (fuzz/, outside the workspace): it exposes the
+# private parsers' entry points (`amd::fuzzing`, `intel::fuzzing`) and the any-OS apple
+# parse layer to the fuzz targets. Never set in a shipped build.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

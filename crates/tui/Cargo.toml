@@ -10,7 +10,17 @@ documentation = "https://docs.rs/gpuviewer-tui"
 keywords = ["gpu", "nvidia", "monitoring", "tui", "observability"]
 categories = ["command-line-utilities", "hardware-support", "visualization"]
 repository.workspace = true
-description = "gpuviewer — the GPU flight recorder (terminal UI + --json streaming)"
+description = "gpuviewer — the GPU task manager that remembers: terminal UI with history, replay and narrated events for NVIDIA, AMD, Intel and Apple GPUs"
+# Repository-wide checks, not this crate's: they read the workflows, docs, tools and every
+# other crate (`../../`), so they cannot run from the crates.io tarball. Pinned with the
+# per-crate `cargo package --list` allowlist in tests/packaging.rs.
+exclude = ["tests/packaging.rs", "tests/packaging/", "tests/code_quality.rs"]
+
+# The library half holds the pure parsers (config.toml, setup lists, time specs, the
+# doctor's OS-version readers) so the cargo-fuzz targets call them directly.
+[lib]
+name = "gpuviewer_tui"
+path = "src/lib.rs"
 
 [[bin]]
 name = "gpuviewer"
@@ -19,6 +29,7 @@ path = "src/main.rs"
 [dependencies]
 gpuviewer-core.workspace = true
 gpuviewer-history.workspace = true
+gpuviewer-ipc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -29,12 +40,30 @@ chrono.workspace = true
 # transitively via crossterm on unix; pure Rust + libc, no C shim.
 signal-hook = "0.3"
 
+# app.rs: poll(2) the terminal fd for POLLHUP before handing it to crossterm — crossterm
+# 0.29 spins forever at 100% CPU on a hung-up tty (its read loop never breaks on EOF), so a
+# closed terminal window left the TUI running unkillable-by-SIGHUP. Bindings only, no C.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# Hostile-file regression tests rewrite cells of a recording directly (the same bundled
+# SQLite the history crate already links — no new C build).
+rusqlite.workspace = true
+
 # build.rs gates on env CARGO_CFG_TARGET_OS == "windows" (build scripts run on the HOST —
 # design §8) and embeds docs/assets/icon/gpuviewer.ico via rc.exe on windows-latest.
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1.31"
 
 # --- Linux packaging metadata (cross-platform design §6/§7) -----------------------
+# ONE package carries the whole product: gpuviewer (this crate), gpuviewer-tray
+# (crates/tray) and gpuviewer-gui (crates/gui), plus a launcher entry for each
+# (docs/packaging/*.desktop — the GUI is the menu default). cargo-deb/-generate-rpm only
+# COPY these files, so all three must be built first:
+#   cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
+# A missing binary fails the package build — deliberately: there is no "skip" here.
+#
 # Both cargo-deb's and cargo-generate-rpm's dependency scanners read DT_NEEDED only:
 # the dlopen'd libnvidia-ml.so.1 is invisible to them, so neither package declares an
 # NVIDIA driver dependency. That is CORRECT — do not add one manually (degrading to
@@ -49,10 +78,23 @@ maintainer = "singhpratech <42719720+singhpratech@users.noreply.github.com>"
 copyright = "2026 singhpratech"
 section = "utils"
 priority = "optional"
-extended-description = "Cross-vendor GPU monitor with persistent history and narrated events."
+extended-description = """\
+The GPU task manager that remembers what happened and tells you why: \
+a cross-vendor GPU monitor with persistent history and narrated events. \
+Ships the terminal UI and CLI (gpuviewer), the desktop window app (gpuviewer-gui) \
+and the background recorder for the system tray (gpuviewer-tray)."""
+# The window app dlopens its display stack (winit/wgpu read the sonames at runtime — taken
+# from the binary's own strings), so the DT_NEEDED scan cannot see it: RECOMMEND it, never
+# depend — a headless box installs gpuviewer for the TUI and the recorder alone, and the
+# GUI says "no display" there instead of failing. (Still no NVIDIA package — see above.)
+recommends = "libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libx11-xcb1, libxcursor1, libxi6, libegl1, libvulkan1"
 assets = [
     { source = "target/release/gpuviewer", dest = "usr/bin/", mode = "755" },
+    { source = "target/release/gpuviewer-tray", dest = "usr/bin/", mode = "755" },
+    { source = "target/release/gpuviewer-gui", dest = "usr/bin/", mode = "755" },
     { source = "../../docs/packaging/gpuviewer.desktop", dest = "usr/share/applications/", mode = "644" },
+    { source = "../../docs/packaging/gpuviewer-tui.desktop", dest = "usr/share/applications/", mode = "644" },
+    { source = "../../docs/packaging/gpuviewer-tray.desktop", dest = "usr/share/applications/", mode = "644" },
     { source = "../../docs/assets/icon/gpuviewer.svg", dest = "usr/share/icons/hicolor/scalable/apps/", mode = "644" },
     { source = "../../docs/assets/icon/png/16x16/gpuviewer.png", dest = "usr/share/icons/hicolor/16x16/apps/", mode = "644" },
     { source = "../../docs/assets/icon/png/32x32/gpuviewer.png", dest = "usr/share/icons/hicolor/32x32/apps/", mode = "644" },
@@ -61,6 +103,8 @@ assets = [
     { source = "../../docs/assets/icon/png/128x128/gpuviewer.png", dest = "usr/share/icons/hicolor/128x128/apps/", mode = "644" },
     { source = "../../docs/assets/icon/png/256x256/gpuviewer.png", dest = "usr/share/icons/hicolor/256x256/apps/", mode = "644" },
     { source = "../../docs/assets/icon/png/512x512/gpuviewer.png", dest = "usr/share/icons/hicolor/512x512/apps/", mode = "644" },
+    { source = "target/release/THIRD-PARTY-NOTICES.txt", dest = "usr/share/doc/gpuviewer/", mode = "644" },
+    { source = "../gui/fonts/OFL.txt", dest = "usr/share/doc/gpuviewer/", mode = "644" },
 ]
 
 # cargo-generate-rpm must run FROM THE WORKSPACE ROOT (`cargo generate-rpm -p
@@ -69,9 +113,20 @@ assets = [
 # `name` override makes the package gpuviewer-<ver>-1.x86_64.rpm, not gpuviewer-tui-*.
 [package.metadata.generate-rpm]
 name = "gpuviewer"
+# The crate's `description` is its crates.io line (the TUI alone); the rpm carries all
+# three binaries, so its summary says so. (cargo-deb 3.7.0 has no summary override — the
+# deb's extended-description above carries the same sentence.)
+summary = "gpuviewer — the GPU task manager that remembers (terminal UI, desktop app, tray recorder)"
+# Same dlopen'd display stack as the deb's `recommends` (weak deps: a headless box skips them).
+recommends = { "libxkbcommon" = "*", "libxkbcommon-x11" = "*", "libwayland-client" = "*", "libwayland-egl" = "*", "libX11-xcb" = "*", "libXcursor" = "*", "libXi" = "*", "libglvnd-egl" = "*", "vulkan-loader" = "*" }
+description = "The GPU task manager that remembers what happened and tells you why: a cross-vendor GPU monitor with persistent history and narrated events. Ships the terminal UI and CLI (gpuviewer), the desktop window app (gpuviewer-gui) and the background recorder for the system tray (gpuviewer-tray)."
 assets = [
     { source = "target/release/gpuviewer", dest = "/usr/bin/gpuviewer", mode = "755" },
+    { source = "target/release/gpuviewer-tray", dest = "/usr/bin/gpuviewer-tray", mode = "755" },
+    { source = "target/release/gpuviewer-gui", dest = "/usr/bin/gpuviewer-gui", mode = "755" },
     { source = "docs/packaging/gpuviewer.desktop", dest = "/usr/share/applications/gpuviewer.desktop", mode = "644" },
+    { source = "docs/packaging/gpuviewer-tui.desktop", dest = "/usr/share/applications/gpuviewer-tui.desktop", mode = "644" },
+    { source = "docs/packaging/gpuviewer-tray.desktop", dest = "/usr/share/applications/gpuviewer-tray.desktop", mode = "644" },
     { source = "docs/assets/icon/gpuviewer.svg", dest = "/usr/share/icons/hicolor/scalable/apps/gpuviewer.svg", mode = "644" },
     { source = "docs/assets/icon/png/16x16/gpuviewer.png", dest = "/usr/share/icons/hicolor/16x16/apps/gpuviewer.png", mode = "644" },
     { source = "docs/assets/icon/png/32x32/gpuviewer.png", dest = "/usr/share/icons/hicolor/32x32/apps/gpuviewer.png", mode = "644" },
@@ -80,4 +135,6 @@ assets = [
     { source = "docs/assets/icon/png/128x128/gpuviewer.png", dest = "/usr/share/icons/hicolor/128x128/apps/gpuviewer.png", mode = "644" },
     { source = "docs/assets/icon/png/256x256/gpuviewer.png", dest = "/usr/share/icons/hicolor/256x256/apps/gpuviewer.png", mode = "644" },
     { source = "docs/assets/icon/png/512x512/gpuviewer.png", dest = "/usr/share/icons/hicolor/512x512/apps/gpuviewer.png", mode = "644" },
+    { source = "target/release/THIRD-PARTY-NOTICES.txt", dest = "/usr/share/doc/gpuviewer/THIRD-PARTY-NOTICES.txt", mode = "644", doc = true },
+    { source = "crates/gui/fonts/OFL.txt", dest = "/usr/share/doc/gpuviewer/OFL.txt", mode = "644", doc = true },
 ]

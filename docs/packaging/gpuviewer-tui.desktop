@@ -1,0 +1,13 @@
+# gpuviewer terminal-UI launcher entry. See gpuviewer.desktop for the install layout.
+# Terminal=true: gpuviewer is a TUI, so launchers spawn it inside the user's terminal
+# emulator.
+[Desktop Entry]
+Type=Application
+Name=gpuviewer (terminal)
+GenericName=GPU Monitor
+Comment=GPU task manager that remembers, in the terminal: history, narrated events, per-process telemetry
+Exec=gpuviewer
+Icon=gpuviewer
+Terminal=true
+Categories=System;Monitor;ConsoleOnly;
+Keywords=GPU;NVIDIA;AMD;Intel;VRAM;monitor;nvtop;nvidia-smi;

@@ -1,0 +1,25 @@
+# style-digest: 71f2b6a291a8ddf4
+  0  Intel UHD Graphics 770
+┌ util % — peak per col, 1 col ≈ 7s · 10s buckets — TIMELINE ──────────────────┐
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│             recorded, but no util reading — why was not recorded             │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│··············································································│
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ vram / ? — peak per col, 1 col ≈ 7s · 10s buckets — TIMELINE ────────────────┐
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│             recorded, but no vram reading — why was not recorded             │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│··············································································│
+└──────────────────────────────────────────────────────────────────────────────┘
+
+ cursor 12:09:50 · util — not recorded · vram — not recorded
+ TIMELINE 6h (10m recorded)  viewing golden.gpvr (read-only)  ? help

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Render the README screenshots (docs/assets/replay.svg, timeline.svg) from the real TUI.
+"""Render the README screenshots (docs/assets/{replay,timeline,process,overview}.svg) from the real TUI.
 
 Stdlib only. Two steps, both reproducible:
 
   1. Dump the real `ui::render` output for the seeded 8h demo recording, cell by cell
-     (symbol, fg, bg, modifiers), with the on-demand test in crates/tui/src/app.rs:
+     (symbol, fg, bg, modifiers), with the on-demand test in crates/tui/src/app/tests.rs:
 
        GPV_SHOTS_DIR=/tmp/shots \\
          cargo test -p gpuviewer-tui --bin gpuviewer -- --ignored screenshot_dump
@@ -69,6 +69,10 @@ TITLES = {
     "replay": "gpuviewer demo — scroll-back replay at the throttle onset",
     "timeline": "gpuviewer demo — timeline (t) at 1h: an hour per screen, every stall and "
     "throttle on the event lane; unrecorded time stays blank",
+    "process": "gpuviewer demo — process detail (Space) in replay: the recorded run, peaks, "
+    "and device energy while it ran",
+    "overview": "gpuviewer --mock — multi-GPU overview (o): one card per GPU, the why badge, "
+    "host CPU and RAM",
 }
 
 

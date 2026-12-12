@@ -45,195 +45,253 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 
 use nvml_wrapper::bitmasks::device::ThrottleReasons as NvmlThrottle;
-#[cfg(target_os = "windows")]
-use nvml_wrapper::enum_wrappers::device::DriverModel;
-use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor, TemperatureThreshold};
-use nvml_wrapper::enums::device::UsedGpuMemory;
-#[cfg(any(target_os = "windows", test))]
+use nvml_wrapper::enum_wrappers::device::{
+    Clock, PerformanceState, TemperatureSensor, TemperatureThreshold,
+};
+use nvml_wrapper::enums::device::{SampleValue, UsedGpuMemory};
 use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::Nvml;
 
+use crate::absence::cause;
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
-    now_ms, DeviceId, DynamicSample, ProcessKind, ProcessSample, StaticInfo, ThrottleReasons,
-    Vendor,
+    now_ms, ClocksEventTime, DeviceId, DeviceLimits, DynamicSample, EngineUtil, MigInstance,
+    MigState, NvLinkState, ProcessKind, ProcessSample, StaticInfo, ThrottleReasons, Vendor,
 };
+
+mod extras;
 
 /// Map any per-metric NVML error to `None` — absence is a normal outcome.
 fn opt<T, E>(r: Result<T, E>) -> Option<T> {
     r.ok()
 }
 
-/// WSL kernels self-identify via the release string (e.g.
-/// `5.15.167.4-microsoft-standard-WSL2`; WSL1-era kernels used capital-M `Microsoft`).
-#[cfg(any(target_os = "linux", test))]
-fn is_wsl(osrelease: &str) -> bool {
-    osrelease.to_ascii_lowercase().contains("microsoft")
-}
-
-/// `StaticInfo::process_hint` for environments where the process list is known-absent.
-/// WSL2 passes the GPU through but exposes no per-process info at the driver level —
-/// say so up front instead of rendering a silently-empty table. A failed read just means
-/// "nothing to explain"; this must never fail init.
-#[cfg(target_os = "linux")]
-fn wsl_process_hint() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    if std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|rel| is_wsl(&rel)) {
-        return Some(
-            "per-process GPU info is unavailable under WSL2 (driver-level limitation) — \
-             device metrics are unaffected"
-                .into(),
-        );
-    }
-    None
-}
-
-/// Pure mirror of the per-OS library-loading decision in [`NvidiaBackend::init`] (kept in
-/// sync by the unit tests, which run on every OS):
-/// - Linux: try the versioned soname first — driver-only installs ship only
-///   `libnvidia-ml.so.1` (the unversioned `.so` symlink comes with the CUDA toolkit).
-/// - Windows: no explicit path — modern drivers (≥461.55) put `nvml.dll` in System32,
-///   already on the default loader search path; an explicit relative path would just be
-///   one doomed `LoadLibrary` before the same default lookup. The legacy NVSMI directory
-///   is deliberately not probed (the documented floor is R510+, §2.2).
-#[cfg(test)]
-fn explicit_lib_path_for(target_os: &str) -> Option<&'static str> {
-    match target_os {
-        "linux" => Some("libnvidia-ml.so.1"),
-        _ => None,
-    }
-}
-
-/// Windows driver model reduced to the cases that change our messaging. Mirrors NVML's
-/// `nvmlDriverModel_t`: WDDM (display GPUs — the GeForce default), WDM a.k.a. TCC
-/// (non-display compute; Quadro/Tesla-only and deprecated), plus a future-proofing bucket
-/// for values nvml-wrapper 0.12 cannot decode (MCDM = 2, Microsoft's compute-only driver
-/// model, is missing from its enum and surfaces as `NvmlError::UnexpectedVariant`).
-#[cfg(any(target_os = "windows", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DriverModelClass {
-    Wddm,
-    Tcc,
-    /// The driver reported a model this build does not recognize (e.g. future MCDM).
-    /// Treated like TCC-class (non-display) for messaging, per §2.6 — never a crash.
-    UnknownVariant,
-}
-
-/// Classify a *failed* `driver_model()` query. Pure so the policy unit-tests on any OS:
-/// - `UnexpectedVariant` is NVML successfully reporting a driver model newer than this
-///   build's enum (MCDM) — keep the device, flag the unknown model.
-/// - Any other error → assume WDDM: it is the default for every display-attached GPU on
-///   Windows, and the WDDM hint is the one that matters. Under a TCC board this default
-///   is merely redundant next to a populated per-process column; a missing hint under
-///   WDDM would leave an empty column unexplained — the worse honesty failure.
-#[cfg(any(target_os = "windows", test))]
-fn classify_driver_model_err(e: &NvmlError) -> DriverModelClass {
+/// The observed cause worth recording for a failed per-metric NVML call (absence.rs).
+/// NOT_SUPPORTED records nothing: the structural reason already says it, worded per
+/// metric ("NVML reports no fan on this board"). A missing entry point is an older
+/// driver; anything else (GPU lost, unknown, no permission) is a failed query — said as
+/// such, never dressed up as "not supported".
+fn error_cause(e: &NvmlError) -> Option<&'static str> {
     match e {
-        NvmlError::UnexpectedVariant(_) => DriverModelClass::UnknownVariant,
-        _ => DriverModelClass::Wddm,
-    }
-}
-
-/// Whether the §2.4 PDH fill of per-process columns is actually available for a device.
-/// The hint and caveat builders take this so they only ever name a source that the code
-/// in this build genuinely delivers — naming an undelivered source is a lie with a
-/// citation attached.
-#[cfg(any(target_os = "windows", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// A Windows build WITHOUT the wddm feature only ever constructs NoPdh; the other
-// variants still appear in the (exhaustive, honest) match arms — not dead design.
-#[cfg_attr(all(target_os = "windows", not(feature = "wddm")), allow(dead_code))]
-enum PdhAttribution {
-    /// The shared PDH snapshot is live and this device's LUID↔PCI match (§2.5)
-    /// succeeded: per-process VRAM/util rows are filled from Windows GPU performance
-    /// counters every tick.
-    Available,
-    /// PDH has GPU counters but no enumerated adapter's PCI address matched this
-    /// device — the honest terminal state of §2.5: device metrics keep flowing,
-    /// per-process columns stay None, and the hint says exactly that.
-    NoLuidMatch,
-    /// No `GPU Engine` PDH object in this session (no WDDM 2.0 GPU/driver — GPU-less
-    /// VMs, ancient drivers), or this build carries no PDH plumbing at all (built
-    /// without the `wddm` feature): nothing exists to attribute from.
-    NoPdh,
-}
-
-/// `StaticInfo::process_hint` for a Windows device, from its driver model (§2.7) and the
-/// real availability of PDH attribution. Pure so it unit-tests on any OS.
-#[cfg(any(target_os = "windows", test))]
-fn windows_process_hint(model: DriverModelClass, pdh: PdhAttribution) -> Option<String> {
-    match model {
-        // Under WDDM the Windows kernel owns per-process VRAM accounting; NVML's
-        // usedGpuMemory is architecturally always Unavailable. What we say depends on
-        // whether the PDH fill is actually delivering those columns on this device.
-        DriverModelClass::Wddm => Some(match pdh {
-            PdhAttribution::Available => {
-                "per-process VRAM/utilization come from Windows (WDDM) GPU performance \
-                 counters, not the NVIDIA driver — NVML cannot see them under WDDM"
-                    .into()
-            }
-            PdhAttribution::NoLuidMatch => {
-                "could not attribute per-process GPU data (LUID\u{2194}PCI match failed) \
-                 — per-process VRAM/utilization unavailable; device metrics unaffected"
-                    .into()
-            }
-            PdhAttribution::NoPdh => "per-process GPU stats unavailable: no WDDM 2.0 GPU/driver \
-                 (Windows exposes them via GPU performance counters)"
-                .into(),
-        }),
-        // TCC (non-display): NVML's own per-process accounting works — nothing to explain.
-        DriverModelClass::Tcc => None,
-        DriverModelClass::UnknownVariant => Some(
-            "driver reports an unknown compute driver model (newer than this build) — \
-             per-process GPU data is shown as NVML reports it and may be incomplete"
-                .into(),
-        ),
-    }
-}
-
-/// `StaticInfo::source_caveat` for a Windows device (§2.3/§5.4): names where the
-/// memory-used number really comes from, per the device's actual PDH attribution state.
-/// Pure so it unit-tests on any OS.
-#[cfg(any(target_os = "windows", test))]
-fn windows_source_caveat(pdh: PdhAttribution) -> Option<String> {
-    Some(match pdh {
-        PdhAttribution::Available => {
-            "memory used is Windows' VidMm dedicated usage (PDH), falling back to the \
-             NVIDIA driver's view of WDDM-virtualized memory when PDH has no sample"
-                .into()
+        NvmlError::NotSupported => None,
+        NvmlError::FailedToLoadSymbol(_) | NvmlError::FunctionNotFound => {
+            Some(cause::DRIVER_TOO_OLD)
         }
-        // No PDH source on this device: every used-memory number is the driver's view
-        // of a virtualized space, which can diverge from the OS (VidMm) number.
-        PdhAttribution::NoLuidMatch | PdhAttribution::NoPdh => {
-            "memory used is the NVIDIA driver's view of WDDM-virtualized memory and can \
-             diverge from the OS (VidMm) number"
-                .into()
-        }
-    })
-}
-
-/// Reduce a `driver_model()` result to our class. `Ok` handles WDDM/TCC; decode failures
-/// and query errors go through [`classify_driver_model_err`] (the pure, tested half).
-#[cfg(target_os = "windows")]
-fn device_driver_model(d: &nvml_wrapper::Device<'_>) -> DriverModelClass {
-    match d.driver_model() {
-        Ok(state) => match state.current {
-            DriverModel::WDDM => DriverModelClass::Wddm,
-            // NVML calls TCC "WDM" for historical reasons.
-            DriverModel::WDM => DriverModelClass::Tcc,
-        },
-        Err(e) => classify_driver_model_err(&e),
+        _ => Some(cause::QUERY_FAILED),
     }
 }
 
-/// Pre-R510 drivers (before early 2022) lack the `_v3` process-list symbols nvml-wrapper
-/// 0.12 binds; that surfaces as `FailedToLoadSymbol`, and ONLY that error warrants the
-/// one-shot `_v2` retry (§2.2). Anything else (`NOT_SUPPORTED`, GPU lost, ...) already
-/// means "no list this tick" and must not trigger a second call.
-#[cfg(any(target_os = "windows", test))]
-fn should_retry_v2(e: &NvmlError) -> bool {
-    matches!(e, NvmlError::FailedToLoadSymbol(_))
+/// Per-tick collector of observed absence causes: `got` is `opt` that also remembers
+/// WHY a reading failed, applied to the sample once it is built.
+#[derive(Default)]
+struct Causes(Vec<(&'static str, &'static str)>);
+
+impl Causes {
+    fn got<T>(&mut self, field: &'static str, r: Result<T, NvmlError>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if let Some(c) = error_cause(&e) {
+                    self.0.push((field, c));
+                }
+                None
+            }
+        }
+    }
+
+    fn note(&mut self, field: &'static str, code: &'static str) {
+        self.0.push((field, code));
+    }
+
+    fn apply(self, s: &mut DynamicSample) {
+        for (f, c) in self.0 {
+            s.note_absent(f, c);
+        }
+    }
 }
+
+/// NVML field ids of the cumulative clocks-event (throttle) duration counters, in ns —
+/// nvidia-smi's "Clocks Event Reasons Counters". SW power cap and sync boost are aliases
+/// of the perf-policy fields (`NVML_FI_DEV_PERF_POLICY_POWER` = 74, `_SYNC_BOOST` = 76;
+/// on the dev RTX 4090 Laptop field 74 read 1139762560 while nvidia-smi printed
+/// "SW Power Capping: 1139762 us" — ns confirmed); the thermal/brake ones are
+/// `NVML_FI_DEV_CLOCKS_EVENT_REASON_*` 251–253. Order matches [`ClocksEventTime`].
+const CLOCKS_EVENT_FIELDS: [u32; 5] = [74, 76, 251, 252, 253];
+
+/// Turn two readings of the cumulative clocks-event counters (ns) `dt_ms` apart into
+/// the share of the interval each held the clocks, %. A counter that went backwards
+/// (driver reload) or is unread at either end is `None`; rounding past 100 clamps.
+fn clocks_event_shares(
+    prev: &[Option<u64>; 5],
+    cur: &[Option<u64>; 5],
+    dt_ms: u64,
+) -> Option<ClocksEventTime> {
+    if dt_ms == 0 {
+        return None;
+    }
+    let share = |k: usize| -> Option<f32> {
+        let d = cur[k]?.checked_sub(prev[k]?)?;
+        Some(((d as f64 / (dt_ms as f64 * 1e6)) * 100.0).clamp(0.0, 100.0) as f32)
+    };
+    let t = ClocksEventTime {
+        sw_power_cap_pct: share(0),
+        sync_boost_pct: share(1),
+        sw_thermal_pct: share(2),
+        hw_thermal_pct: share(3),
+        hw_power_brake_pct: share(4),
+    };
+    (!t.is_empty()).then_some(t)
+}
+
+/// A threshold as NVML reports it, °C — 0 (an unset slot on some boards) or anything
+/// outside a physical range is no reading.
+fn threshold_c(t: u32) -> Option<f32> {
+    (t > 0 && t < 150).then_some(t as f32)
+}
+
+/// NVML's compute mode in words.
+fn compute_mode_name(m: nvml_wrapper::enum_wrappers::device::ComputeMode) -> &'static str {
+    use nvml_wrapper::enum_wrappers::device::ComputeMode::*;
+    match m {
+        Default => "default",
+        ExclusiveThread => "exclusive thread",
+        Prohibited => "prohibited",
+        ExclusiveProcess => "exclusive process",
+    }
+}
+
+/// The once-read limits and thresholds ([`DeviceLimits`]). NOT_SUPPORTED leaves a field
+/// `None` for the structural reason; any other failure records its observed cause.
+fn device_limits(d: &nvml_wrapper::Device) -> DeviceLimits {
+    let mut l = DeviceLimits::default();
+    let got = |l: &mut DeviceLimits, field: &str, r: Result<u32, NvmlError>| match r {
+        Ok(v) => Some(v),
+        Err(e) => {
+            if let Some(c) = error_cause(&e) {
+                l.note_absent(field, c);
+            }
+            None
+        }
+    };
+    l.power_limit_default_mw = got(
+        &mut l,
+        "power_limit_default_mw",
+        d.power_management_limit_default(),
+    );
+    match d.power_management_limit_constraints() {
+        Ok(c) => {
+            l.power_limit_min_mw = Some(c.min_limit);
+            l.power_limit_max_mw = Some(c.max_limit);
+        }
+        Err(e) => {
+            if let Some(c) = error_cause(&e) {
+                l.note_absent("power_limit_min_mw", c);
+            }
+        }
+    }
+    // The "GPU Target Temperature" nvidia-smi prints is GPS_CURR (87 °C on the dev
+    // RTX 4090 Laptop, where ACOUSTIC_CURR answers NOT_SUPPORTED); the acoustic target
+    // is the fallback on boards that set one.
+    l.temp_target_c = got(
+        &mut l,
+        "temp_target_c",
+        d.temperature_threshold(TemperatureThreshold::GpsCurr)
+            .or_else(|_| d.temperature_threshold(TemperatureThreshold::AcousticCurr)),
+    )
+    .and_then(threshold_c);
+    l.temp_max_op_c = got(
+        &mut l,
+        "temp_max_op_c",
+        d.temperature_threshold(TemperatureThreshold::GpuMax),
+    )
+    .and_then(threshold_c);
+    l.temp_mem_max_op_c = got(
+        &mut l,
+        "temp_mem_max_op_c",
+        d.temperature_threshold(TemperatureThreshold::MemoryMax),
+    )
+    .and_then(threshold_c);
+    l.temp_shutdown_c = got(
+        &mut l,
+        "temp_shutdown_c",
+        d.temperature_threshold(TemperatureThreshold::Shutdown),
+    )
+    .and_then(threshold_c);
+    l.max_mem_clock_mhz = got(&mut l, "max_mem_clock_mhz", d.max_clock_info(Clock::Memory));
+    l.max_video_clock_mhz = got(
+        &mut l,
+        "max_video_clock_mhz",
+        d.max_clock_info(Clock::Video),
+    );
+    // Persistence mode is a Linux driver feature (nvml-wrapper exposes the query on
+    // Linux only); elsewhere it stays `None` with the structural reason.
+    #[cfg(target_os = "linux")]
+    match d.is_in_persistent_mode() {
+        Ok(v) => l.persistence_mode = Some(v),
+        Err(e) => {
+            if let Some(c) = error_cause(&e) {
+                l.note_absent("persistence_mode", c);
+            }
+        }
+    }
+    match d.compute_mode() {
+        Ok(m) => l.compute_mode = Some(compute_mode_name(m).to_string()),
+        Err(e) => {
+            if let Some(c) = error_cause(&e) {
+                l.note_absent("compute_mode", c);
+            }
+        }
+    }
+    l
+}
+
+/// NVLink links NVML can describe (NVML_NVLINK_MAX_LINKS in nvml.h, 18 since Hopper).
+const NVLINK_MAX_LINKS: u32 = 18;
+
+/// MIG mode as NVML encodes it (`NVML_DEVICE_MIG_ENABLE`).
+const MIG_ENABLE: u32 = 1;
+
+/// Fold `nvmlDeviceGetMigMode`'s (current, pending) into the model: the pending mode is
+/// only reported when it differs from the current one (a mode change waiting on a reset).
+fn mig_state(current: u32, pending: u32, instances: Option<Vec<MigInstance>>) -> MigState {
+    let enabled = current == MIG_ENABLE;
+    let pending_enabled = pending == MIG_ENABLE;
+    MigState {
+        enabled,
+        pending_enabled: (pending_enabled != enabled).then_some(pending_enabled),
+        instances: if enabled { instances } else { None },
+    }
+}
+
+/// The links of one GPU, probed in index order until the first link NVML refuses (a
+/// board without NVLink refuses link 0 with NOT_SUPPORTED → `None`, one cheap call per
+/// tick). `probe(link)` is `is_active` for that link.
+fn nvlink_states(mut probe: impl FnMut(u32) -> Option<bool>) -> Option<Vec<NvLinkState>> {
+    let mut out = Vec::new();
+    for link in 0..NVLINK_MAX_LINKS {
+        match probe(link) {
+            Some(active) => out.push(NvLinkState { link, active }),
+            None => break,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A reading that acts on ECC-detected errors (row remapping, page retirement), asked on
+/// a board whose ECC counter does not answer: never shown — a count there is not backed
+/// by error detection (the RTX 4090 Laptop answers remapped rows with SUCCESS and zeros)
+/// — but the absence records what NVML did: [`cause::NO_ECC`] when it answered, its own
+/// error cause (NOT_SUPPORTED, missing symbol, …) when it did not.
+fn gated_without_ecc<T>(causes: &mut Causes, field: &'static str, r: Result<T, NvmlError>) {
+    if causes.got(field, r).is_some() {
+        causes.note(field, cause::NO_ECC);
+    }
+}
+
+mod hints;
+use hints::*;
+mod open;
+use open::nvml_init_error;
 
 /// Per-process VRAM honesty, shared by Linux and Windows and *load-bearing* on Windows:
 /// under WDDM, NVML reports `Unavailable` for every process (the Windows kernel memory
@@ -253,6 +311,8 @@ pub struct NvidiaBackend {
     nvml: Nvml,
     /// (nvml index, stable id) established at init.
     devs: Vec<(u32, DeviceId)>,
+    /// Boards NVML counted but would not open at init, one note each (see `open.rs`).
+    unserved: Vec<String>,
     /// Per-device adapter LUID from the §2.5 LUID↔PCI match, parallel to `devs` —
     /// the key that filters the shared PDH snapshot for this device. `None` = the match
     /// failed: an **honest terminal state** (§2.5) — the device keeps its NVML metrics,
@@ -271,8 +331,15 @@ pub struct NvidiaBackend {
     /// Turns the kernel's cumulative per-PID CPU counter into a per-tick rate. Linux-only:
     /// the CPU%/container columns come from `/proc`, which Windows does not have — both stay
     /// `None` there. Shared with the other Linux backends via `crate::proc_meta`.
+    /// Together with the owning user + OS-recorded start time per PID, these per-PID
+    /// caches are pruned per refresh PASS across all devices
+    /// ([`crate::proc_meta::PidCaches`]) — never per device, which wiped a multi-GPU
+    /// host's other devices' pids every tick.
     #[cfg(target_os = "linux")]
-    cpu: crate::proc_meta::CpuTracker,
+    pids: crate::proc_meta::PidCaches,
+    /// Per device (NVML index): the previous clocks-event counter reading (ts ms,
+    /// counters ns), for the per-interval shares.
+    clocks_prev: HashMap<u32, (u64, [Option<u64>; 5])>,
 }
 
 impl NvidiaBackend {
@@ -284,24 +351,46 @@ impl NvidiaBackend {
             .lib_path(OsStr::new("libnvidia-ml.so.1"))
             .init()
             .or_else(|_| Nvml::init())
-            .map_err(|e| BackendError::Unavailable(format!("NVML unavailable: {e}")))?;
+            .map_err(nvml_init_error)?;
 
         // Windows: nvml.dll lives in System32 (drivers ≥461.55), on the default
         // LoadLibraryExW search path — the plain default load is the whole story (§2.1).
         // Failure (no NVIDIA driver, pre-2020 NVSMI-only layout, DRIVER_NOT_LOADED) is a
         // normal outcome: Unavailable, backend skipped, the wddm backend covers the GPU.
         #[cfg(target_os = "windows")]
-        let nvml = Nvml::init()
-            .map_err(|e| BackendError::Unavailable(format!("NVML unavailable: {e}")))?;
+        let nvml = Nvml::init().map_err(nvml_init_error)?;
 
+        Self::from_nvml(nvml)
+    }
+
+    /// Load NVML from an explicit library path, with no default-loader fallback. For the
+    /// stub-library tests (`tests/nvml_stub_loader.rs`), which drive the real
+    /// `refresh_dynamic` against a partial NVML; production uses [`Self::init`].
+    #[cfg(target_os = "linux")]
+    pub fn init_from_lib_path(lib: &OsStr) -> Result<Self, BackendError> {
+        let nvml = Nvml::builder()
+            .lib_path(lib)
+            .init()
+            .map_err(nvml_init_error)?;
+        Self::from_nvml(nvml)
+    }
+
+    fn from_nvml(nvml: Nvml) -> Result<Self, BackendError> {
         let count = nvml
             .device_count()
             .map_err(|e| BackendError::Unavailable(format!("NVML device count: {e}")))?;
 
         let mut devs = Vec::new();
+        // A counted board that will not open is kept as an observation (`nvidia/open.rs`):
+        // skipping it silently hid a faulted GPU behind "no devices".
+        let mut failed: Vec<open::HandleFailure> = Vec::new();
         for i in 0..count {
-            let Ok(dev) = nvml.device_by_index(i) else {
-                continue;
+            let dev = match nvml.device_by_index(i) {
+                Ok(dev) => dev,
+                Err(e) => {
+                    failed.push((i, open::handle_error(&e)));
+                    continue;
+                }
             };
             // The PCI-address id is what cross-backend dedupe keys on; on Windows it is
             // also the value the wddm backend's LUID→BDF map joins against (§2.5).
@@ -312,10 +401,9 @@ impl NvidiaBackend {
             devs.push((i, id));
         }
         if devs.is_empty() {
-            return Err(BackendError::Unavailable(
-                "NVML loaded but no devices".into(),
-            ));
+            return Err(open::none_opened(count, &failed));
         }
+        let unserved = open::unserved_notes(count, &failed);
 
         // §2.5: build the session's LUID↔PCI map once at init (LUIDs are session-scoped
         // but stable within one) by matching each NVML device's normalized PCI BDF
@@ -347,6 +435,7 @@ impl NvidiaBackend {
         Ok(Self {
             nvml,
             devs,
+            unserved,
             #[cfg(all(target_os = "windows", feature = "wddm"))]
             luids,
             #[cfg(target_os = "linux")]
@@ -354,7 +443,8 @@ impl NvidiaBackend {
             #[cfg(target_os = "linux")]
             process_hint: wsl_process_hint(),
             #[cfg(target_os = "linux")]
-            cpu: crate::proc_meta::CpuTracker::new(),
+            pids: crate::proc_meta::PidCaches::new(),
+            clocks_prev: HashMap::new(),
         })
     }
 
@@ -377,25 +467,80 @@ impl NvidiaBackend {
 
     fn process_name(&self, pid: u32) -> String {
         if let Ok(name) = self.nvml.sys_process_name(pid, 128) {
-            // NVML returns the full path; keep the basename for readability (both
-            // separators: Linux `/`, Windows `\`).
-            if let Some(base) = name.rsplit(['/', '\\']).next() {
-                if !base.is_empty() {
-                    return base.to_string();
-                }
+            // Linux: argv[0], which setproctitle/`exec -a` can make a WHOLE command line,
+            // cut at 127 bytes (then /proc's full argv[0] wins) — `nvml_process_name`.
+            #[cfg(target_os = "linux")]
+            let name = {
+                let cut = name.len() >= crate::redact::NVML_NAME_CUT_BYTES;
+                let full = cut.then(|| std::fs::read(format!("/proc/{pid}/cmdline")).ok());
+                crate::redact::nvml_process_name(&name, full.flatten().as_deref())
+            };
+            // Windows: an image path (spaces are legal in it) — its basename, `image_name`.
+            #[cfg(not(target_os = "linux"))]
+            let name = crate::redact::image_name(&name);
+            if !name.is_empty() {
+                return name;
             }
-            return name;
         }
         // Fallback: /proc/<pid>/comm on Linux.
         #[cfg(target_os = "linux")]
         if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-            let comm = comm.trim();
+            let comm = crate::proc_meta::redact_process_name(&comm);
             if !comm.is_empty() {
-                return comm.to_string();
+                return comm;
             }
         }
         format!("pid {pid}")
     }
+}
+
+/// P-state as its index (P0 = 0 … P15 = 15). NVML's `Unknown` is no reading → `None`,
+/// never a guessed state.
+fn pstate_index(p: PerformanceState) -> Option<u8> {
+    use PerformanceState::*;
+    Some(match p {
+        Zero => 0,
+        One => 1,
+        Two => 2,
+        Three => 3,
+        Four => 4,
+        Five => 5,
+        Six => 6,
+        Seven => 7,
+        Eight => 8,
+        Nine => 9,
+        Ten => 10,
+        Eleven => 11,
+        Twelve => 12,
+        Thirteen => 13,
+        Fourteen => 14,
+        Fifteen => 15,
+        Unknown => return None,
+    })
+}
+
+/// Memory (VRAM/HBM) temperature via the field-value API (`NVML_FI_DEV_MEMORY_TEMP`) —
+/// the only route NVML 12.x offers; most GeForce boards answer NOT_SUPPORTED → `None`.
+/// One non-blocking driver query, same cost class as the plain temperature read.
+fn memory_temp_c(d: &nvml_wrapper::Device) -> Option<f32> {
+    use nvml_wrapper::structs::device::FieldId;
+    use nvml_wrapper::sys_exports::field_id::NVML_FI_DEV_MEMORY_TEMP;
+    let samples = opt(d.field_values_for(&[FieldId(NVML_FI_DEV_MEMORY_TEMP)]))?;
+    let first = samples.into_iter().next()?;
+    field_temp_c(&opt(first)?.value.ok()?)
+}
+
+/// A field-value sample as °C. The value's C type varies by field and driver, so every
+/// variant is accepted; a reading outside any physical GPU range (0 is NVML's "no
+/// sensor" filler on some boards; a sign-flipped or garbage value) is no reading.
+fn field_temp_c(v: &SampleValue) -> Option<f32> {
+    let c = match *v {
+        SampleValue::F64(x) => x,
+        SampleValue::U32(x) => x as f64,
+        SampleValue::U64(x) => x as f64,
+        SampleValue::I64(x) => x as f64,
+    };
+    (c.is_finite() && c > 0.0 && c < 150.0).then_some(c as f32)
 }
 
 /// Map NVML's clocks-event/throttle reason bitmask to our category struct. Pure (takes the
@@ -457,6 +602,10 @@ impl GpuBackend for NvidiaBackend {
         self.devs.iter().map(|(_, id)| id.clone()).collect()
     }
 
+    fn unserved(&self) -> Vec<String> {
+        self.unserved.clone()
+    }
+
     fn static_info(&mut self, dev: &DeviceId) -> Result<StaticInfo, BackendError> {
         let i = self.index_of(dev)?;
         let d = self
@@ -509,6 +658,7 @@ impl GpuBackend for NvidiaBackend {
             source_caveat,
             pcie_max_gen: opt(d.max_pcie_link_gen()),
             pcie_max_width: opt(d.max_pcie_link_width()),
+            limits: device_limits(&d),
         })
     }
 
@@ -519,11 +669,49 @@ impl GpuBackend for NvidiaBackend {
             .device_by_index(i)
             .map_err(|e| BackendError::Unavailable(e.to_string()))?;
 
+        let mut causes = Causes::default();
+        // MIG state first: it explains a NOT_SUPPORTED utilization below. Device-level
+        // only — the mode and each MIG device's memory (NVML has no per-instance
+        // utilization; that needs DCGM). GeForce boards answer NOT_SUPPORTED → None.
+        let mig = opt(d.mig_mode()).map(|m| {
+            let instances = (m.current == MIG_ENABLE)
+                .then(|| {
+                    let max = opt(d.mig_device_count())?;
+                    let list: Vec<MigInstance> = (0..max)
+                        .filter_map(|i| {
+                            // Unpopulated slots answer NOT_FOUND/INVALID_ARG — skipped.
+                            let m = d.mig_device_by_index(i).ok()?;
+                            let mem = opt(m.memory_info());
+                            Some(MigInstance {
+                                index: i,
+                                name: opt(m.name()),
+                                mem_used_bytes: mem.as_ref().map(|x| x.used),
+                                mem_total_bytes: mem.map(|x| x.total),
+                            })
+                        })
+                        .collect();
+                    Some(list)
+                })
+                .flatten();
+            mig_state(m.current, m.pending, instances)
+        });
         // Device-level duty-cycle utilization. MIG-enabled GPUs legitimately return
-        // NOT_SUPPORTED here → None (Linux-only concern: MIG does not exist on Windows).
-        let util = opt(d.utilization_rates());
-        // Pre-R510: FailedToLoadSymbol → None, same floor as static_info.
-        let nvml_mem_used = opt(d.memory_info()).map(|m| m.used);
+        // NOT_SUPPORTED here → None (Linux-only concern: MIG does not exist on Windows),
+        // and the cause says MIG rather than "this board".
+        let util = match d.utilization_rates() {
+            Ok(u) => Some(u),
+            Err(NvmlError::NotSupported) if mig.as_ref().is_some_and(|m| m.enabled) => {
+                for f in ["util_pct", "mem_bw_util_pct"] {
+                    causes.note(f, cause::MIG_ENABLED);
+                }
+                None
+            }
+            Err(e) => causes.got("util_pct", Err(e)),
+        };
+        // Pre-R510: FailedToLoadSymbol → None, same floor as static_info. The same
+        // _v2 struct carries the driver's reserved carve-out (neither used nor free).
+        let nvml_mem = causes.got("mem_reserved_bytes", d.memory_info());
+        let nvml_mem_used = nvml_mem.as_ref().map(|m| m.used);
         // §2.3: under WDDM, NVML's `used` is the driver's view of a *virtualized* space
         // (VidMm can page VRAM to system RAM) and can diverge from the OS's number. The
         // PDH adapter-level Dedicated Usage (the VidMm truth — KB4490156) is the primary
@@ -545,35 +733,262 @@ impl GpuBackend for NvidiaBackend {
         // NEVER the all-false default: that would assert "not throttling" as a fact this
         // tick did not observe (§5.4 — the fabricated negative the model change exists
         // to make unrepresentable).
-        let throttle = opt(d.current_throttle_reasons()).map(map_throttle);
+        let throttle_bits = causes.got("throttle", d.current_throttle_reasons());
+        let throttle = throttle_bits.map(map_throttle);
+        // The same bits in the driver's own terms: "applications clocks setting" is a
+        // readable, specific cause the `other` bucket would otherwise hide.
+        let throttle_detail = throttle_bits.map(extras::throttle_names);
+        let bar1 = causes.got("bar1_used_bytes", d.bar1_memory_info());
+        // NOT_SUPPORTED on non-ECC parts and when ECC is disabled → None, never 0.
+        let ecc_uncorrected = causes.got(
+            "ecc_uncorrected",
+            d.total_ecc_errors(
+                nvml_wrapper::enum_wrappers::device::MemoryError::Uncorrected,
+                nvml_wrapper::enum_wrappers::device::EccCounter::Volatile,
+            ),
+        );
+        // Page retirement and row remapping act on ECC-detected errors. Without a
+        // readable ECC counter their counts are not observations: a GeForce RTX 4090
+        // Laptop (no ECC) answered nvmlDeviceGetRemappedRows with SUCCESS and all zeros,
+        // which would read as "checked, nothing remapped". Gated → None.
+        let ecc_present = ecc_uncorrected.is_some();
+        // Page retirement (pre-Ampere datacenter): both causes must answer, or the sum
+        // would understate.
+        let retired_pages = if ecc_present {
+            use nvml_wrapper::enum_wrappers::device::RetirementCause::*;
+            let sbe = causes.got("retired_pages", d.retired_pages(MultipleSingleBitEccErrors));
+            let dbe = sbe
+                .as_ref()
+                .and_then(|_| causes.got("retired_pages", d.retired_pages(DoubleBitEccError)));
+            sbe.zip(dbe).map(|(a, b)| (a.len() + b.len()) as u64)
+        } else {
+            // Still asked, so the absence names what was OBSERVED: NVML answering without
+            // an ECC counter (`no_ecc`) is a different fact from NOT_SUPPORTED.
+            use nvml_wrapper::enum_wrappers::device::RetirementCause::MultipleSingleBitEccErrors;
+            gated_without_ecc(
+                &mut causes,
+                "retired_pages",
+                d.retired_pages(MultipleSingleBitEccErrors),
+            );
+            None
+        };
+        // PCIe throughput is OPT-IN: each direction's read blocks ~20 ms inside the
+        // driver (a byte counter over a 20 ms window) — see `crate::options`.
+        let (pcie_tx_kb_s, pcie_rx_kb_s) = if crate::options::pcie_throughput_enabled() {
+            use nvml_wrapper::enum_wrappers::device::PcieUtilCounter;
+            (
+                causes.got("pcie_tx_kb_s", d.pcie_throughput(PcieUtilCounter::Send)),
+                causes.got("pcie_rx_kb_s", d.pcie_throughput(PcieUtilCounter::Receive)),
+            )
+        } else {
+            causes.note("pcie_tx_kb_s", cause::OPT_IN);
+            causes.note("pcie_rx_kb_s", cause::OPT_IN);
+            (None, None)
+        };
+        let nvlink = nvlink_states(|l| d.link_wrapper_for(l).is_active().ok());
+        // The per-engine readings NVML has beyond the separate encoder/decoder figures:
+        // the JPEG and optical-flow engines. Neither answering leaves `engines` None
+        // with the cause the driver actually returned (NOT_SUPPORTED named as such).
+        let mut engine_err: Option<NvmlError> = None;
+        let engine_list: Vec<EngineUtil> = [extras::Engine::Jpeg, extras::Engine::Ofa]
+            .into_iter()
+            .filter_map(|e| match extras::engine_util_pct(&self.nvml, &d, e) {
+                Ok(pct) => pct.map(|pct| EngineUtil {
+                    name: e.name().into(),
+                    pct,
+                }),
+                Err(err) => {
+                    // A NOT_SUPPORTED from either engine is the one worth naming.
+                    if !matches!(engine_err, Some(NvmlError::NotSupported)) {
+                        engine_err = Some(err);
+                    }
+                    None
+                }
+            })
+            .collect();
+        let engines = if engine_list.is_empty() {
+            match &engine_err {
+                Some(NvmlError::NotSupported) => causes.note("engines", cause::NOT_SUPPORTED),
+                Some(e) => {
+                    if let Some(c) = error_cause(e) {
+                        causes.note("engines", c);
+                    }
+                }
+                None => {}
+            }
+            None
+        } else {
+            Some(engine_list)
+        };
+        let temp_margin_c = causes
+            .got(
+                "temp_margin_c",
+                extras::margin_temperature_c(&self.nvml, &d),
+            )
+            .flatten();
+        let pcie_replay_count = causes
+            .got("pcie_replay_count", d.pcie_replay_counter())
+            .map(u64::from);
+        // Frame-buffer capture: 0 sessions is an observed "none", and then the averages
+        // are "nothing to average" — `None`, never a 0-fps reading.
+        let fbc = causes.got("fbc_sessions", d.fbc_stats());
+        let fbc_running = fbc.as_ref().filter(|f| f.sessions_count > 0);
 
-        Ok(DynamicSample {
+        // NVML's own fan count: 0 is an OBSERVED "no fan" (laptops, passive datacenter
+        // boards) and saves two calls a tick; an error (older driver, no symbol) leaves
+        // the per-fan reads to answer for themselves.
+        let fanless = matches!(d.num_fans(), Ok(0));
+        // Encoder sessions: 0 is an observed "none running", and then NVML's 0 fps / 0 µs
+        // averages are "nothing to average" — `None`, never a 0-fps reading.
+        let enc = causes.got("encoder_sessions", d.encoder_stats());
+        let enc_running = enc.as_ref().filter(|e| e.session_count > 0);
+        // Clocks-event duration counters: one field-value call for all five.
+        let ts_now = now_ms();
+        let counters: Option<[Option<u64>; 5]> = d
+            .field_values_for(&CLOCKS_EVENT_FIELDS.map(nvml_wrapper::structs::device::FieldId))
+            .ok()
+            .map(|v| {
+                let mut out = [None; 5];
+                for (k, r) in v.into_iter().enumerate().take(5) {
+                    out[k] = r.ok().and_then(|x| match x.value.ok()? {
+                        SampleValue::U64(n) => Some(n),
+                        SampleValue::U32(n) => Some(u64::from(n)),
+                        SampleValue::I64(n) => u64::try_from(n).ok(),
+                        SampleValue::F64(_) => None,
+                    });
+                }
+                out
+            })
+            .filter(|c| c.iter().any(Option::is_some));
+        let clocks_event = match (counters, self.clocks_prev.get(&i)) {
+            (Some(cur), Some((t0, prev))) => {
+                clocks_event_shares(prev, &cur, ts_now.saturating_sub(*t0))
+            }
+            (Some(_), None) => {
+                causes.note("clocks_event", cause::FIRST_SAMPLE);
+                None
+            }
+            (None, _) => None,
+        };
+        match counters {
+            Some(c) => {
+                self.clocks_prev.insert(i, (ts_now, c));
+            }
+            None => {
+                self.clocks_prev.remove(&i);
+            }
+        }
+        let mut sample = DynamicSample {
             ts_ms: now_ms(),
             util_pct: util.as_ref().map(|u| u.gpu as f32),
             // NVML utilization is a whole-device duty-cycle, not an engine headline.
             util_engine: None,
             mem_used_bytes,
-            power_mw: opt(d.power_usage()),
-            temp_c: opt(d.temperature(TemperatureSensor::Gpu)).map(|t| t as f32),
-            fan_pct: opt(d.fan_speed(0)).map(|f| f as f32),
-            sm_clock_mhz: opt(d.clock_info(Clock::SM)),
-            mem_clock_mhz: opt(d.clock_info(Clock::Memory)),
-            encoder_pct: opt(d.encoder_utilization()).map(|e| e.utilization as f32),
-            decoder_pct: opt(d.decoder_utilization()).map(|e| e.utilization as f32),
+            power_mw: causes.got("power_mw", d.power_usage()),
+            temp_c: causes
+                .got("temp_c", d.temperature(TemperatureSensor::Gpu))
+                .map(|t| t as f32),
+            fan_pct: if fanless {
+                causes.note("fan_pct", cause::NO_FAN);
+                None
+            } else {
+                causes.got("fan_pct", d.fan_speed(0)).map(|f| f as f32)
+            },
+            sm_clock_mhz: causes.got("sm_clock_mhz", d.clock_info(Clock::SM)),
+            mem_clock_mhz: causes.got("mem_clock_mhz", d.clock_info(Clock::Memory)),
+            encoder_pct: causes
+                .got("encoder_pct", d.encoder_utilization())
+                .map(|e| e.utilization as f32),
+            decoder_pct: causes
+                .got("decoder_pct", d.decoder_utilization())
+                .map(|e| e.utilization as f32),
             throttle,
-            // Cheap reads (no PCIe-throughput sampling — that is the ~20ms blocking call).
-            power_limit_mw: opt(d.enforced_power_limit()),
-            pcie_gen: opt(d.current_pcie_link_gen()),
-            pcie_width: opt(d.current_pcie_link_width()),
-            // NOT_SUPPORTED on non-ECC parts and when ECC is disabled → None, never 0.
-            ecc_uncorrected: opt(d.total_ecc_errors(
-                nvml_wrapper::enum_wrappers::device::MemoryError::Uncorrected,
-                nvml_wrapper::enum_wrappers::device::EccCounter::Volatile,
-            )),
-        })
+            // Cheap reads (PCIe-throughput sampling — the ~20ms blocking call — is opt-in
+            // and read above).
+            power_limit_mw: causes.got("power_limit_mw", d.enforced_power_limit()),
+            pcie_gen: causes.got("pcie_gen", d.current_pcie_link_gen()),
+            pcie_width: causes.got("pcie_width", d.current_pcie_link_width()),
+            ecc_uncorrected,
+            // The memory-controller duty-cycle rides the same utilization call as util.
+            mem_bw_util_pct: util.as_ref().map(|u| u.memory as f32),
+            // Volta+; NOT_SUPPORTED elsewhere (and on some laptop parts) → None.
+            energy_mj: opt(d.total_energy_consumption()),
+            pstate: opt(d.performance_state()).and_then(pstate_index),
+            // Tach-equipped discrete boards only; laptops/passive parts → NOT_SUPPORTED.
+            fan_rpm: if fanless {
+                causes.note("fan_rpm", cause::NO_FAN);
+                None
+            } else {
+                opt(d.fan_speed_rpm(0))
+            },
+            // NVML 12.x has no public hotspot/junction sensor (TemperatureSensor has only
+            // Gpu) — honest absence rather than a reverse-engineered register.
+            temp_junction_c: None,
+            temp_mem_c: memory_temp_c(&d),
+            // No voltage query in NVML's public API.
+            voltage_mv: None,
+            // JPEG / OFA (see above) — never a complete split: graphics/compute is the
+            // one device duty-cycle in `util_pct`.
+            engines,
+            // Same volatile counter family as ecc_uncorrected: None on non-ECC parts.
+            ecc_corrected: causes.got(
+                "ecc_corrected",
+                d.total_ecc_errors(
+                    nvml_wrapper::enum_wrappers::device::MemoryError::Corrected,
+                    nvml_wrapper::enum_wrappers::device::EccCounter::Volatile,
+                ),
+            ),
+            retired_pages,
+            retired_pages_pending: ecc_present
+                .then(|| causes.got("retired_pages_pending", d.are_pages_pending_retired()))
+                .flatten(),
+            remapped_rows: if ecc_present {
+                causes.got("remapped_rows", extras::remapped_rows(&self.nvml, &d))
+            } else {
+                gated_without_ecc(
+                    &mut causes,
+                    "remapped_rows",
+                    extras::remapped_rows(&self.nvml, &d),
+                );
+                None
+            },
+            bar1_used_bytes: bar1.as_ref().map(|b| b.used),
+            bar1_total_bytes: bar1.map(|b| b.total),
+            // AMD-only (GTT) / Intel-only (RC6) / AMD-only combined media figure.
+            gtt_used_bytes: None,
+            gtt_total_bytes: None,
+            graphics_clock_mhz: causes.got("graphics_clock_mhz", d.clock_info(Clock::Graphics)),
+            video_clock_mhz: causes.got("video_clock_mhz", d.clock_info(Clock::Video)),
+            pcie_tx_kb_s,
+            pcie_rx_kb_s,
+            media_pct: None,
+            rc6_pct: None,
+            mig,
+            nvlink,
+            encoder_sessions: enc.as_ref().map(|e| e.session_count),
+            encoder_fps: enc_running.map(|e| e.average_fps),
+            encoder_latency_us: enc_running.map(|e| e.average_latency),
+            clocks_event,
+            throttle_detail,
+            mem_reserved_bytes: nvml_mem.as_ref().map(|m| m.reserved),
+            temp_margin_c,
+            pcie_replay_count,
+            fbc_sessions: fbc.as_ref().map(|f| f.sessions_count),
+            fbc_fps: fbc_running.map(|f| f.average_fps),
+            fbc_latency_us: fbc_running.map(|f| f.average_latency),
+            // An Intel reading (the GT's requested frequency).
+            requested_clock_mhz: None,
+            absence: None,
+        };
+        causes.apply(&mut sample);
+        Ok(sample)
     }
 
     fn refresh_processes(&mut self, dev: &DeviceId) -> Result<Vec<ProcessSample>, BackendError> {
+        // A new refresh pass begins when a device repeats: prune the per-pid caches to
+        // the pids the WHOLE finished pass listed (all devices), never per device.
+        #[cfg(target_os = "linux")]
+        self.pids.begin_device(dev);
         let i = self.index_of(dev)?;
         let d = self
             .nvml
@@ -636,6 +1051,15 @@ impl GpuBackend for NvidiaBackend {
                         cpu_pct: None,
                         container: None,
                         cmdline: None,
+                        user: None,
+                        start_ms: None,
+                        ppid: None,
+                        host_mem_bytes: None,
+                        enc_pct: None,
+                        dec_pct: None,
+                        mem_bw_util_pct: None,
+                        gpu_sysmem_bytes: None,
+                        absence: None,
                     });
             }
         }
@@ -650,30 +1074,50 @@ impl GpuBackend for NvidiaBackend {
         #[cfg(target_os = "linux")]
         {
             let since = self.last_util_ts.get(&i).copied().unwrap_or(0);
-            if let Ok(samples) = d.process_utilization_stats(since) {
-                let mut newest = since;
-                for s in samples {
-                    newest = newest.max(s.timestamp);
-                    if let Some(p) = by_pid.get_mut(&s.pid) {
-                        p.util_pct = Some(s.sm_util as f32);
+            // Why a process's util/enc/dec stay "—": no sample for it since the watermark
+            // (it ran no GPU work — NVML's NOT_FOUND for "nothing ran" included), or the
+            // call itself failed.
+            let missing = match d.process_utilization_stats(since) {
+                Ok(samples) => {
+                    let mut newest = since;
+                    for s in samples {
+                        newest = newest.max(s.timestamp);
+                        if let Some(p) = by_pid.get_mut(&s.pid) {
+                            p.util_pct = Some(s.sm_util as f32);
+                            // The same sample carries the video engines: nvtop's ENC/DEC.
+                            p.enc_pct = Some(s.enc_util as f32);
+                            p.dec_pct = Some(s.dec_util as f32);
+                            // …and the memory controller's share (nvitop's %GMBW).
+                            p.mem_bw_util_pct = Some(s.mem_util as f32);
+                        }
                     }
+                    self.last_util_ts.insert(i, newest);
+                    cause::NO_UTIL_SAMPLE
                 }
-                self.last_util_ts.insert(i, newest);
+                Err(NvmlError::NotFound) => cause::NO_UTIL_SAMPLE,
+                Err(NvmlError::NotSupported) => cause::NOT_SUPPORTED,
+                Err(e) => error_cause(&e).unwrap_or(cause::QUERY_FAILED),
+            };
+            for p in by_pid.values_mut().filter(|p| p.util_pct.is_none()) {
+                for f in ["util_pct", "enc_pct", "dec_pct", "mem_bw_util_pct"] {
+                    p.note_absent(f, missing);
+                }
             }
         }
 
         // CPU% and container identity come from /proc on Linux (Windows has neither — both
-        // stay None there). The CpuTracker holds per-PID state, so prune it to the PIDs we
-        // still see to keep it from growing across a long session. container_of is stateless.
+        // stay None there). The per-PID caches are pruned once per refresh pass across all
+        // devices (see `begin_device` above). container_of is stateless.
         #[cfg(target_os = "linux")]
         {
-            let live: Vec<u32> = by_pid.keys().copied().collect();
             for (pid, p) in by_pid.iter_mut() {
-                p.cpu_pct = self.cpu.sample(*pid);
+                p.cpu_pct = self.pids.cpu_pct(*pid);
                 p.container = crate::proc_meta::container_of(*pid);
                 p.cmdline = crate::proc_meta::cmdline_of(*pid);
+                (p.user, p.start_ms) = self.pids.identity(*pid);
+                (p.ppid, p.host_mem_bytes) = crate::proc_meta::host_of(*pid);
+                crate::proc_meta::note_proc_absences(p);
             }
-            self.cpu.prune(&live);
         }
 
         // §2.4: fill the WDDM-hidden columns from the shared PDH snapshot, joined by
@@ -724,10 +1168,27 @@ impl GpuBackend for NvidiaBackend {
                             // Windows has no /proc; reading another process's PEB is
                             // out of scope (§3.5).
                             cmdline: None,
+                            user: None,
+                            start_ms: None,
+                            ppid: None,
+                            host_mem_bytes: None,
+                            enc_pct: None,
+                            dec_pct: None,
+                            mem_bw_util_pct: None,
+                            gpu_sysmem_bytes: None,
+                            absence: None,
                         },
                     );
                 }
             }
+        }
+
+        // Windows has no /proc: the start time comes from the process handle
+        // (`proc_signal::start_ms`, the unit its recycled-pid guard compares against),
+        // so ending a process from the GUI/TUI can refuse a pid reused since the row.
+        #[cfg(target_os = "windows")]
+        for (pid, p) in by_pid.iter_mut() {
+            p.start_ms = crate::proc_signal::start_ms(*pid);
         }
 
         Ok(by_pid.into_values().collect())
@@ -735,231 +1196,4 @@ impl GpuBackend for NvidiaBackend {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        classify_driver_model_err, explicit_lib_path_for, is_wsl, map_throttle, should_retry_v2,
-        used_gpu_memory_bytes, windows_process_hint, windows_source_caveat, DriverModelClass,
-        NvmlError, NvmlThrottle, PdhAttribution, UsedGpuMemory,
-    };
-
-    #[test]
-    fn is_wsl_matches_real_kernel_release_strings() {
-        // Current WSL2 naming and the WSL1-era capital-M variant must both match.
-        assert!(is_wsl("5.15.167.4-microsoft-standard-WSL2"));
-        assert!(is_wsl("4.4.0-19041-Microsoft"));
-        // Regular distro kernels must not.
-        assert!(!is_wsl("6.17.0-35-generic"));
-        assert!(!is_wsl(""));
-    }
-
-    #[test]
-    fn throttle_sw_power_cap_maps_to_power_cap() {
-        // The dominant cause on power-limited consumer parts (e.g. a 4090 Laptop) that rivals
-        // skip — it must read as power_cap and nothing else.
-        let r = map_throttle(NvmlThrottle::SW_POWER_CAP);
-        assert!(r.power_cap);
-        assert!(!r.thermal && !r.hw_slowdown && !r.sync_boost && !r.other);
-    }
-
-    #[test]
-    fn throttle_both_thermal_tiers_map_to_thermal() {
-        // SW thermal (over operating temp) and HW thermal (the 2x brake) both → thermal.
-        assert!(map_throttle(NvmlThrottle::SW_THERMAL_SLOWDOWN).thermal);
-        assert!(map_throttle(NvmlThrottle::HW_THERMAL_SLOWDOWN).thermal);
-        let both =
-            map_throttle(NvmlThrottle::SW_THERMAL_SLOWDOWN | NvmlThrottle::HW_THERMAL_SLOWDOWN);
-        assert!(both.thermal && !both.power_cap && !both.hw_slowdown);
-    }
-
-    #[test]
-    fn throttle_hw_slowdown_and_power_brake_map_to_hw_slowdown() {
-        assert!(map_throttle(NvmlThrottle::HW_SLOWDOWN).hw_slowdown);
-        assert!(map_throttle(NvmlThrottle::HW_POWER_BRAKE_SLOWDOWN).hw_slowdown);
-        let both = map_throttle(NvmlThrottle::HW_SLOWDOWN | NvmlThrottle::HW_POWER_BRAKE_SLOWDOWN);
-        assert!(both.hw_slowdown && !both.thermal && !both.power_cap);
-    }
-
-    #[test]
-    fn throttle_sync_boost_maps_to_sync_boost() {
-        let r = map_throttle(NvmlThrottle::SYNC_BOOST);
-        assert!(r.sync_boost);
-        assert!(!r.thermal && !r.power_cap && !r.hw_slowdown && !r.other);
-    }
-
-    #[test]
-    fn throttle_clock_config_bits_map_to_other() {
-        // Applications-clocks and display-clock settings are real limiters but are user/display
-        // configuration, not a slowdown event — they belong in `other`, never thermal/power.
-        let app = map_throttle(NvmlThrottle::APPLICATIONS_CLOCKS_SETTING);
-        assert!(app.other);
-        assert!(!app.thermal && !app.power_cap && !app.hw_slowdown && !app.sync_boost);
-        let disp = map_throttle(NvmlThrottle::DISPLAY_CLOCK_SETTING);
-        assert!(disp.other);
-        assert!(!disp.thermal && !disp.power_cap && !disp.hw_slowdown && !disp.sync_boost);
-    }
-
-    #[test]
-    fn throttle_unknown_future_bit_maps_to_other() {
-        // A bit NVML adds in a future driver that this build does not recognize must not be
-        // silently dropped — tolerant decoding lands it in `other`. Pick a high bit not used
-        // by any current reason.
-        let future = NvmlThrottle::from_bits_retain(1 << 40);
-        let r = map_throttle(future);
-        assert!(
-            r.other,
-            "unrecognized bit must surface as other, not vanish"
-        );
-        assert!(!r.thermal && !r.power_cap && !r.hw_slowdown && !r.sync_boost);
-    }
-
-    #[test]
-    fn throttle_idle_and_none_set_nothing() {
-        // Idle is not throttling, and NONE is the explicit "clocks unrestricted" sentinel.
-        assert!(!map_throttle(NvmlThrottle::GPU_IDLE).any());
-        assert!(!map_throttle(NvmlThrottle::NONE).any());
-        assert!(!map_throttle(NvmlThrottle::empty()).any());
-        // GPU_IDLE alongside a real reason must not mask that reason.
-        let mixed = map_throttle(NvmlThrottle::GPU_IDLE | NvmlThrottle::SW_POWER_CAP);
-        assert!(mixed.power_cap);
-    }
-
-    #[test]
-    fn throttle_combined_reasons_set_all_relevant() {
-        // A power-capped card that is also thermally limited: both, plus other is clean.
-        let r = map_throttle(NvmlThrottle::SW_POWER_CAP | NvmlThrottle::HW_THERMAL_SLOWDOWN);
-        assert!(r.power_cap && r.thermal);
-        assert!(!r.hw_slowdown && !r.sync_boost && !r.other);
-    }
-
-    // ---- Windows-path logic (pure functions — these tests run on every OS) ----
-
-    #[test]
-    fn lib_path_linux_tries_versioned_soname_first() {
-        // Driver-only installs ship only the versioned soname; the unversioned .so symlink
-        // comes with the CUDA toolkit. This pins the documented loading contract.
-        assert_eq!(explicit_lib_path_for("linux"), Some("libnvidia-ml.so.1"));
-    }
-
-    #[test]
-    fn lib_path_windows_relies_on_system32_default_search() {
-        // nvml.dll sits in System32 on R510+ drivers — already on the default loader
-        // search path. No explicit path, and no probe of the legacy NVSMI directory.
-        assert_eq!(explicit_lib_path_for("windows"), None);
-    }
-
-    #[test]
-    fn v2_process_list_retry_only_on_missing_v3_symbol() {
-        // FailedToLoadSymbol is the pre-R510 "driver too old for _v3" signature — the only
-        // error that earns the one-shot _v2 retry.
-        assert!(should_retry_v2(&NvmlError::FailedToLoadSymbol(
-            "nvmlDeviceGetComputeRunningProcesses_v3".into()
-        )));
-        // Everything else already means "no list this tick" — a retry would just repeat
-        // the same failure (or worse, double-poll a dying device).
-        assert!(!should_retry_v2(&NvmlError::NotSupported));
-        assert!(!should_retry_v2(&NvmlError::DriverNotLoaded));
-        assert!(!should_retry_v2(&NvmlError::GpuLost));
-        assert!(!should_retry_v2(&NvmlError::Unknown));
-        assert!(!should_retry_v2(&NvmlError::UnexpectedVariant(2)));
-    }
-
-    #[test]
-    fn wddm_per_process_memory_unavailable_is_none_never_zero() {
-        // Under WDDM, NVML's usedGpuMemory is ALWAYS Unavailable (the Windows kernel owns
-        // that accounting). The honest mapping is None — a fabricated 0 would render as
-        // "this process uses no VRAM", exactly the lie the trust thesis forbids.
-        assert_eq!(used_gpu_memory_bytes(&UsedGpuMemory::Unavailable), None);
-        // A real reported value (Linux, TCC) passes through untouched.
-        assert_eq!(
-            used_gpu_memory_bytes(&UsedGpuMemory::Used(123_456_789)),
-            Some(123_456_789)
-        );
-    }
-
-    #[test]
-    fn driver_model_hint_wddm_names_only_a_source_that_delivers() {
-        // With the PDH fill live, the hint may (and must) name Windows GPU performance
-        // counters as the per-process source — that claim is now backed by the §2.4 join.
-        let hint = windows_process_hint(DriverModelClass::Wddm, PdhAttribution::Available)
-            .expect("WDDM must come with an explanation");
-        assert!(
-            hint.contains("WDDM") && hint.contains("NVML"),
-            "hint must name the driver model and why NVML is not the source: {hint}"
-        );
-        // A failed LUID↔PCI match is an honest terminal state (§2.5): the hint must say
-        // the data is UNAVAILABLE — never name a source nothing delivers.
-        let hint = windows_process_hint(DriverModelClass::Wddm, PdhAttribution::NoLuidMatch)
-            .expect("a failed match must be explained");
-        assert!(
-            hint.contains("unavailable") && hint.contains("match failed"),
-            "failed match must read as unavailable, not as a working source: {hint}"
-        );
-        // No PDH at all (no WDDM 2.0 GPU/driver): same rule.
-        let hint = windows_process_hint(DriverModelClass::Wddm, PdhAttribution::NoPdh)
-            .expect("missing PDH must be explained");
-        assert!(hint.contains("unavailable"), "{hint}");
-    }
-
-    #[test]
-    fn driver_model_hint_tcc_has_nothing_to_explain() {
-        // TCC (non-display): NVML's per-process accounting works — a hint here would
-        // wrongly disclaim data that is actually present.
-        assert_eq!(
-            windows_process_hint(DriverModelClass::Tcc, PdhAttribution::Available),
-            None
-        );
-        assert_eq!(
-            windows_process_hint(DriverModelClass::Tcc, PdhAttribution::NoPdh),
-            None
-        );
-    }
-
-    #[test]
-    fn driver_model_hint_unknown_model_is_flagged_not_fatal() {
-        // Future MCDM (= 2, missing from nvml-wrapper 0.12's enum) must surface as an
-        // honest "unknown model" hint — never a crash, never silence.
-        let hint =
-            windows_process_hint(DriverModelClass::UnknownVariant, PdhAttribution::Available)
-                .expect("an unknown driver model must be flagged");
-        assert!(
-            hint.contains("unknown"),
-            "hint must say the model is unknown: {hint}"
-        );
-    }
-
-    #[test]
-    fn windows_source_caveat_names_the_real_memory_source() {
-        // PDH attributable: VidMm dedicated usage is primary, driver view the fallback.
-        let c = windows_source_caveat(PdhAttribution::Available).unwrap();
-        assert!(c.contains("VidMm") && c.contains("PDH"), "{c}");
-        // No PDH for this device: the number IS the driver's virtualized view — the
-        // caveat must say so instead of borrowing the VidMm label (§2.3 "driver view").
-        for pdh in [PdhAttribution::NoLuidMatch, PdhAttribution::NoPdh] {
-            let c = windows_source_caveat(pdh).unwrap();
-            assert!(
-                c.contains("driver's view") && !c.contains("PDH"),
-                "fallback caveat must label the driver view, not PDH: {c}"
-            );
-        }
-    }
-
-    #[test]
-    fn driver_model_classification_handles_mcdm_and_query_failure() {
-        // UnexpectedVariant is NVML reporting a model newer than this build (MCDM = 2):
-        // keep the device, flag the unknown model (§2.6).
-        assert_eq!(
-            classify_driver_model_err(&NvmlError::UnexpectedVariant(2)),
-            DriverModelClass::UnknownVariant
-        );
-        // Any other query failure defaults to WDDM — the Windows default driver model,
-        // and the case where a missing hint would leave an empty column unexplained.
-        assert_eq!(
-            classify_driver_model_err(&NvmlError::NotSupported),
-            DriverModelClass::Wddm
-        );
-        assert_eq!(
-            classify_driver_model_err(&NvmlError::Unknown),
-            DriverModelClass::Wddm
-        );
-    }
-}
+mod tests;

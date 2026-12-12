@@ -1,0 +1,81 @@
+#!/bin/sh
+# gpuviewer AppImage entry point (copied into the AppDir by tools/make-appimage.sh).
+#
+#   gpuviewer.AppImage                 the GUI (gpuviewer-gui) — what a launcher click does
+#   gpuviewer.AppImage --tui [ARGS]    the terminal UI / CLI (gpuviewer)
+#   gpuviewer.AppImage --tray [ARGS]   the background recorder (gpuviewer-tray)
+#   gpuviewer.AppImage --gui [ARGS]    the GUI, explicitly
+#   gpuviewer.AppImage ARGS...         any other arguments go to the CLI, so
+#                                      `report --since 12h`, `--json`, `demo`, `--version`
+#                                      behave exactly like the installed `gpuviewer`
+#
+# With no arguments and no graphical display (DISPLAY and WAYLAND_DISPLAY both unset —
+# an SSH session, a VT, a container) it starts the terminal UI instead of failing to
+# open a window. Same if this AppImage was built without the GUI (local builds only;
+# release builds refuse to omit it).
+#
+# readlink -f resolves the mounted AppImage path so the binaries are found whether the
+# AppImage runs via FUSE or via --appimage-extract-and-run. The tray's autostart entry
+# names $APPIMAGE (the file that survives a reboot) followed by --tray.
+HERE=$(dirname "$(readlink -f "$0")")
+BIN="$HERE/usr/bin"
+
+# The AppImage runtime unmounts the image (or deletes the extracted copy) as soon as
+# AppRun exits. The GUI starts gpuviewer-tray DETACHED so recording outlives the window,
+# and the tray's "Open gpuviewer" starts the GUI — so the GUI and tray paths must not
+# `exec`: they run, then hold the mount while any process still runs a binary from it
+# (the tray, its gpuviewer child, a GUI the tray opened). Pulling the image out from
+# under them would crash the recorder. The other paths spawn nothing detached.
+mount_in_use() {
+  for exe in /proc/[0-9]*/exe; do
+    target=$(readlink "$exe" 2>/dev/null) || continue
+    case "$target" in
+      "$HERE"/*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+run_and_hold() {
+  "$@"
+  rc=$?
+  while mount_in_use; do
+    sleep 5
+  done
+  exit "$rc"
+}
+
+case "${1:-}" in
+  --tui)
+    shift
+    exec "$BIN/gpuviewer" "$@"
+    ;;
+  --tray)
+    shift
+    run_and_hold "$BIN/gpuviewer-tray" "$@"
+    ;;
+  --gui)
+    shift
+    if [ ! -x "$BIN/gpuviewer-gui" ]; then
+      echo "gpuviewer: this AppImage was built without the GUI; use --tui" >&2
+      exit 1
+    fi
+    run_and_hold "$BIN/gpuviewer-gui" "$@"
+    ;;
+esac
+
+if [ "$#" -gt 0 ]; then
+  exec "$BIN/gpuviewer" "$@"
+fi
+
+if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  echo "gpuviewer: no graphical display (DISPLAY and WAYLAND_DISPLAY are unset) — starting the terminal UI" >&2
+  exec "$BIN/gpuviewer"
+fi
+
+if [ ! -x "$BIN/gpuviewer-gui" ]; then
+  echo "gpuviewer: this AppImage was built without the GUI — starting the terminal UI" >&2
+  exec "$BIN/gpuviewer"
+fi
+
+run_and_hold "$BIN/gpuviewer-gui"

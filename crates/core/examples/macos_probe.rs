@@ -14,14 +14,16 @@
 //! and CoreFoundation externs, no `gpuviewer_core::apple` import, no crate deps):
 //! - it must compile on every CI leg (`clippy --all-targets -D warnings`) even before the
 //!   `apple` feature/module wiring lands — a probe that can't build can't probe;
-//! - probing the private dylib is the point, so the probe must not depend on the gated
-//!   Tier C plumbing it exists to de-risk (design §4.6 keeps that plumbing unbuilt);
+//! - probing the private dylib is the point, so the probe must not depend on the Tier C
+//!   plumbing it exists to de-risk (if that plumbing breaks, the probe must still run);
 //! - CoreFoundation is a public OS framework — direct externs are fine under the
 //!   no-vendor-SDK rule (its target is vendor SDKs with soname churn, not the OS).
 //!
 //! Symbol inventory mirrors macmon's `sources.rs` (MIT) — the prior art proving this
 //! stack sudoless on current macOS. Every symbol is looked up individually and reported
 //! as present/absent: a missing symbol is a *finding*, never a crash.
+
+#![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -65,21 +67,29 @@ mod macos {
 
     /// CFStringRef → String; NULL or conversion failure → empty string (the fixture
     /// format treats empty fields as legitimate — e.g. unit-less channels).
+    ///
+    /// # Safety
+    /// `s` is NULL or a live CFString.
     unsafe fn cfstring_to_string(s: *const c_void) -> String {
         if s.is_null() {
             return String::new();
         }
         let mut buf = [0 as c_char; 512];
-        if CFStringGetCString(
-            s,
-            buf.as_mut_ptr(),
-            buf.len() as isize,
-            K_CF_STRING_ENCODING_UTF8,
-        ) == 0
-        {
+        // SAFETY: `s` is a live CFString (caller contract); `buf` has `buf.len()` bytes
+        // of capacity and the call is told exactly that.
+        let ok = unsafe {
+            CFStringGetCString(
+                s,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
             return String::new();
         }
-        std::ffi::CStr::from_ptr(buf.as_ptr())
+        // SAFETY: on success CFStringGetCString NUL-terminated within `buf`.
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
             .to_string_lossy()
             .into_owned()
     }

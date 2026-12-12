@@ -39,6 +39,21 @@ use gpuviewer_core::{
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
+mod lock;
+pub use lock::*;
+
+mod retention;
+pub use retention::*;
+
+mod rows;
+pub use rows::*;
+
+mod migrate;
+
+mod open;
+
+mod scrub;
+
 /// Schema version stamped into `PRAGMA user_version` and `meta.schema_version`. Bump when
 /// the table shape changes so a future migration step can branch on it.
 /// v2: the event-dedupe UNIQUE index (`idx_events_dedupe`), added by
@@ -51,7 +66,11 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 ///
 /// v3: `throttle_observed_n` on both rollup tables (`SqliteStore::migrate_throttle_observed`).
 /// v4: `processes_10s.cmdline` (`SqliteStore::migrate_process_cmdline`).
-pub const SCHEMA_VERSION: u32 = 4;
+/// v5: the vendor health/memory maxima on both rollup tables ([`V5_SAMPLE_COLS`],
+/// `SqliteStore::migrate_vendor_maxima`) — ECC counters, retired pages, remapped rows,
+/// BAR1 and GTT use, so a replay or `report` can say after the fact what only `--json`
+/// carried in 0.3.0.
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Retention windows. Public because the UI tells the user how far back history reaches
 /// ("10s detail for 48h, 1m for 30 days").
@@ -162,6 +181,29 @@ pub struct SampleRollup {
     /// since those rows genuinely never recorded the distinction. `throttle_n > 0` on such
     /// a row remains a fact and still renders as throttling.
     pub throttle_observed_n: u32,
+    /// Schema v5: per-bucket maxima of the vendor health and memory readings. All `None`
+    /// for a bucket recorded before v5, or on a source that does not report them.
+    pub extra: SampleExtras,
+}
+
+/// The v5 rollup columns: the MAXIMUM each reading took in the bucket (`None` = never
+/// observed in it). The ECC/retired/remapped values are cumulative counters, so the max
+/// is the bucket's last word and a rise between buckets is a fact; BAR1/GTT are the
+/// bucket's peak use, the figure an allocation failure would have hit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SampleExtras {
+    /// Volatile uncorrected ECC errors (NVIDIA; AMD RAS `ue`).
+    pub ecc_uncorr_max: Option<u64>,
+    /// Volatile corrected ECC errors (NVIDIA; AMD RAS `ce`).
+    pub ecc_corr_max: Option<u64>,
+    /// Retired framebuffer pages (NVIDIA, pre-Ampere page retirement).
+    pub retired_pages_max: Option<u64>,
+    /// Remapped rows, correctable + uncorrectable (NVIDIA Ampere+).
+    pub remapped_rows_max: Option<u64>,
+    /// BAR1 aperture in use, bytes (NVIDIA).
+    pub bar1_used_max: Option<u64>,
+    /// GTT (system memory mapped for the GPU) in use, bytes (AMD).
+    pub gtt_used_max: Option<u64>,
 }
 
 /// A downsampled per-process bucket. Keyed by (device, bucket, pid); a process spanning
@@ -209,7 +251,50 @@ pub struct ExportCounts {
 const SAMPLE_COLS: &str = "device_id, bucket_ms, n, util_min, util_avg, util_max, mem_avg, \
      mem_max, power_avg_mw, power_max_mw, temp_avg_c, temp_max_c, fan_max_pct, sm_clock_min, \
      sm_clock_avg, sm_clock_max, throttle_n, throttle_thermal_n, throttle_power_n, \
-     throttle_hw_n, throttle_observed_n";
+     throttle_hw_n, throttle_observed_n, ecc_uncorr_max, ecc_corr_max, retired_pages_max, \
+     remapped_rows_max, bar1_used_max, gtt_used_max";
+/// The columns schema v5 added to both rollup tables (by ADD COLUMN only — never in
+/// `SCHEMA_SQL`'s original shape), in [`SAMPLE_COLS`] order. One migration adds all of
+/// them, so a table has either every one or none.
+const V5_SAMPLE_COLS: [&str; 6] = [
+    "ecc_uncorr_max",
+    "ecc_corr_max",
+    "retired_pages_max",
+    "remapped_rows_max",
+    "bar1_used_max",
+    "gtt_used_max",
+];
+
+/// Whether `schema.table` has `column` (a read-only open of an older file never migrates).
+fn has_column(conn: &Connection, schema: &str, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM pragma_table_info(?1, ?2) WHERE name = ?3",
+        params![table, schema, column],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// [`SAMPLE_COLS`] as a SELECT list over `schema.table`, with every column the table
+/// predates replaced by its "not recorded" value: NULL for the v5 maxima, 0 for the v3
+/// `throttle_observed_n` (which is exactly how the schema spells "unknown"). A pre-v5
+/// recording or `.gpvr` opened read-only must still replay and export — selecting a
+/// missing column would fail the whole query.
+fn sample_select_cols(conn: &Connection, schema: &str, table: &str) -> String {
+    let mut cols = SAMPLE_COLS.to_string();
+    if !has_column(conn, schema, table, "throttle_observed_n") {
+        cols = cols.replace("throttle_hw_n, throttle_observed_n", "throttle_hw_n, 0");
+    }
+    if !has_column(conn, schema, table, V5_SAMPLE_COLS[0]) {
+        for c in V5_SAMPLE_COLS {
+            cols = cols.replace(&format!(", {c}"), ", NULL");
+        }
+    }
+    cols
+}
 /// `cmdline` is last because it is the migration-added column; every INSERT names its
 /// columns, so physical column order never matters.
 const PROC_COLS: &str =
@@ -244,6 +329,94 @@ const EVENT_COLS: &str = "ts_ms, device_id, kind, severity, confidence, title, e
 /// export cannot drift — but a hand-written VALUES clause reintroduces exactly that drift
 /// one level down, and it fails at RUNTIME ("20 values for 21 columns") rather than at
 /// compile time. Generating it means adding a column is a one-line change again.
+/// The `ON CONFLICT … DO UPDATE` clause that MERGES a sample rollup into an existing row
+/// for the same `(device_id, bucket_ms)` instead of replacing it.
+///
+/// WHY: two writes of one bucket always carry DISJOINT samples — the Recorder resets its
+/// accumulators after every write — so the second write is more of the same bucket, never
+/// a re-statement of it. `INSERT OR REPLACE` threw the first write away: every restart
+/// inside a bucket (a `--json --once` cron loop, a crash-and-restart, `systemctl restart`)
+/// replaced the earlier session's samples of that 10s/1m bucket with the later session's
+/// partial, so the minute's row claimed to summarise the minute while holding a fraction
+/// of what was recorded. Merge rules: `n` and the throttle tallies add; mins/maxes fold;
+/// averages are `n`-weighted (exact when the metric was present in every sample on both
+/// sides — the per-metric presence count is not stored, so a metric present on only part
+/// of one side is weighted by its row's `n`, a bounded skew that beats dropping a side);
+/// a side whose metric is NULL (never observed) contributes nothing to it. Every SET
+/// expression reads the PRE-update row, as SQLite evaluates UPDATE.
+fn sample_merge_clause() -> String {
+    // SQLite's scalar min()/max() return NULL if ANY argument is NULL; fall back to
+    // whichever side observed the metric.
+    let fold =
+        |f: &str, c: &str| format!("{c} = coalesce({f}({c}, excluded.{c}), {c}, excluded.{c})");
+    let wavg = |c: &str, int: bool| {
+        let mean = format!("({c} * n + excluded.{c} * excluded.n) * 1.0 / (n + excluded.n)");
+        let mean = if int {
+            format!("CAST(round({mean}) AS INTEGER)")
+        } else {
+            mean
+        };
+        format!(
+            "{c} = CASE WHEN excluded.{c} IS NULL THEN {c} WHEN {c} IS NULL THEN excluded.{c} \
+             ELSE {mean} END"
+        )
+    };
+    let sum = |c: &str| format!("{c} = {c} + excluded.{c}");
+    let sets = [
+        sum("n"),
+        fold("min", "util_min"),
+        wavg("util_avg", false),
+        fold("max", "util_max"),
+        wavg("mem_avg", true),
+        fold("max", "mem_max"),
+        wavg("power_avg_mw", true),
+        fold("max", "power_max_mw"),
+        wavg("temp_avg_c", false),
+        fold("max", "temp_max_c"),
+        fold("max", "fan_max_pct"),
+        fold("min", "sm_clock_min"),
+        wavg("sm_clock_avg", true),
+        fold("max", "sm_clock_max"),
+        sum("throttle_n"),
+        sum("throttle_thermal_n"),
+        sum("throttle_power_n"),
+        sum("throttle_hw_n"),
+        sum("throttle_observed_n"),
+        fold("max", "ecc_uncorr_max"),
+        fold("max", "ecc_corr_max"),
+        fold("max", "retired_pages_max"),
+        fold("max", "remapped_rows_max"),
+        fold("max", "bar1_used_max"),
+        fold("max", "gtt_used_max"),
+    ];
+    format!(
+        "ON CONFLICT(device_id, bucket_ms) DO UPDATE SET {}",
+        sets.join(", ")
+    )
+}
+
+/// Outcome of the open-time integrity probe.
+enum Integrity {
+    Ok,
+    /// quick_check reported damage, or failed with a corruption-class error.
+    Corrupt,
+    /// The check could not run for a reason that says nothing about the contents.
+    Unverifiable(StoreError),
+}
+
+/// True only for SQLite's two "the bytes are not a sound database" codes — the errors
+/// that justify renaming a file aside. Permission, read-only, disk-full, I/O and busy
+/// errors are conditions of the ENVIRONMENT, not the file, and never qualify.
+fn is_corruption(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Sqlite(err) if matches!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        )
+    )
+}
+
 fn placeholders(cols: &str) -> String {
     let n = cols.split(',').count();
     (1..=n)
@@ -299,6 +472,16 @@ pub enum StoreError {
     /// double-recording hole the lock exists to close.
     LockIo {
         lock_path: PathBuf,
+        error: std::io::Error,
+    },
+    /// A filesystem step outside SQLite failed: creating the database's directory, or
+    /// moving a corrupt file aside. Kept apart from [`StoreError::NoDataDir`] — that one
+    /// blames the environment ("set $HOME"), a confidently wrong diagnosis for an
+    /// uncreatable `--db /nonexistent/dir/x.db` with every variable set.
+    Io {
+        /// What was being done, e.g. "create the directory".
+        what: &'static str,
+        path: PathBuf,
         error: std::io::Error,
     },
 }
@@ -361,6 +544,9 @@ impl std::fmt::Display for StoreError {
                 "cannot acquire the instance lock {}: {error}",
                 lock_path.display()
             ),
+            StoreError::Io { what, path, error } => {
+                write!(f, "cannot {what} {}: {error}", path.display())
+            }
         }
     }
 }
@@ -388,449 +574,14 @@ pub struct SqliteStore {
     instance_lock: Option<File>,
 }
 
+/// A millisecond window bound as SQLite's signed integer. `as i64` wrapped anything past
+/// `i64::MAX` negative, so an open-ended window (`u64::MAX`) matched nothing at all;
+/// clamping keeps "until the end of time" meaning exactly that.
+fn sql_ms(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
 impl SqliteStore {
-    /// Open (creating if absent) the history database at `path`.
-    ///
-    /// Corruption-tolerant: an existing file is `PRAGMA quick_check`-ed first; if that fails,
-    /// or if opening/initializing it errors, the file is renamed aside to
-    /// `<path>.corrupt-<unix_seconds>` (never deleted — a user may want to recover it) and a
-    /// fresh database is created. The returned `bool` is `was_reset`: `true` iff such a
-    /// recovery happened, so the caller can emit a `HistoryReset` event and stop the gap
-    /// masquerading as device behavior.
-    pub fn open(path: impl AsRef<Path>) -> Result<(Self, bool), StoreError> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|_| StoreError::NoDataDir)?;
-            }
-        }
-
-        // Instance lock FIRST, before any look at the database itself (the audit's
-        // duplicate-narration blocker: one writer per file, ever). The ordering is
-        // load-bearing twice over: a lock refusal must return here, where it can never
-        // reach the corruption machinery below — a database that is merely BUSY (another
-        // instance recording) must not be quarantined as corrupt — and winning the lock
-        // before `try_open_init` means two racing opens can never both initialize/write.
-        let lock = Self::acquire_instance_lock(&path)?;
-
-        // Forward-schema guard SECOND, still before any read-write connection exists: a
-        // database stamped with a `user_version` from a NEWER gpuviewer must be refused
-        // with the file byte-for-byte untouched. Like `Locked`, the refusal must return
-        // here, where it can never reach the corruption machinery below — a future-schema
-        // file is healthy, just newer; quarantining (or "migrating") it would BE the
-        // history loss the guard exists to prevent.
-        Self::check_schema_not_newer(&path)?;
-
-        let existed = path.exists();
-        let (mut store, was_reset) = match Self::try_open_init(&path) {
-            Ok(store) if !existed => (store, false),
-            Ok(store) if store.quick_check_ok() => (store, false),
-            // The second guard layer (inside `try_open_init`, for files the read-only
-            // probe above could not read) passes its refusal through verbatim — never
-            // quarantine a healthy, merely-newer database as corrupt.
-            Err(e @ StoreError::SchemaTooNew { .. }) => return Err(e),
-            // Open succeeded but the integrity check failed, or open/init itself failed:
-            // either way the existing file is unusable. Rename it aside and start fresh.
-            failed => {
-                // Bind and drop the failed store BEFORE the rename: a `_` arm would keep
-                // the scrutinee — an open SQLite connection — alive through the arm.
-                // POSIX rename tolerates that, but SQLite's win32 VFS opens the file
-                // without FILE_SHARE_DELETE, so on Windows the rename would hit a sharing
-                // violation and corrupt-db RECOVERY would become a hard startup FAILURE.
-                drop(failed);
-                Self::quarantine(&path)?;
-                (Self::try_open_init(&path)?, true)
-            }
-        };
-        store.instance_lock = Some(lock);
-        Ok((store, was_reset))
-    }
-
-    /// Open `path` for RECORDING as `source`, enforcing the data-source stamp: a fresh (or
-    /// pre-marker) database is stamped with this session's source; one stamped with the
-    /// OTHER source is refused ([`StoreError::DataSourceMismatch`]) before any row is
-    /// written. Read paths ([`Self::open_readonly`]) never consult the stamp — replaying
-    /// or reporting on mock history is fine (the UI labels it "(mock data)"), only
-    /// co-mingling WRITES is forbidden.
-    pub fn open_recording(
-        path: impl AsRef<Path>,
-        source: DataSource,
-    ) -> Result<(Self, bool), StoreError> {
-        let (store, was_reset) = Self::open(path)?;
-        store.claim_data_source(source)?;
-        Ok((store, was_reset))
-    }
-
-    /// Resolve the default history path and open it for recording. `mock=true` selects a
-    /// SEPARATE file (`history-mock.db`) so simulated runs can NEVER contaminate the real
-    /// recording — the demo and CI must not pollute a user's flight history. The same flag
-    /// doubles as the data-source stamp: the default files are only ever opened with the
-    /// mode their name encodes, so routing through [`Self::open_recording`] also
-    /// retro-stamps pre-marker default databases correctly.
-    pub fn open_default(mock: bool) -> Result<(Self, bool), StoreError> {
-        let dir = default_data_dir()?;
-        let (file, source) = if mock {
-            ("history-mock.db", DataSource::Mock)
-        } else {
-            ("history.db", DataSource::Real)
-        };
-        Self::open_recording(dir.join(file), source)
-    }
-
-    /// A second, read-only connection to an existing database. WAL mode lets this reader run
-    /// concurrently with the writer connection — the TUI replay view uses it while the
-    /// collector keeps appending. Does not create or modify the file, and deliberately does
-    /// NOT take the instance lock: only concurrent WRITERS double-record; `report`, `view`,
-    /// and replay must keep working alongside a live recording instance.
-    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let path = path.as_ref().to_path_buf();
-        let conn = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
-        Ok(Self {
-            conn,
-            path,
-            instance_lock: None,
-        })
-    }
-
-    /// The file's `PRAGMA user_version` (its schema version; 0 for a pre-versioning file).
-    /// Read-only safe — `gpuviewer doctor` reports it without migrating anything.
-    pub fn schema_version(&self) -> Result<u32, StoreError> {
-        let v: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        Ok(v.max(0) as u32)
-    }
-
-    /// The on-disk path of this store's database.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The database's data-source stamp, if it has one. `None` for a pre-marker file (or an
-    /// unrecognized token). Works on read-only connections — a viewer may want to label
-    /// what a file holds without ever claiming it.
-    pub fn data_source(&self) -> Result<Option<DataSource>, StoreError> {
-        let v: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'data_source'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(v.as_deref().and_then(DataSource::parse))
-    }
-
-    // ---- open helpers ----
-
-    fn try_open_init(path: &Path) -> Result<Self, StoreError> {
-        let conn = Connection::open(path)?;
-        // Second forward-schema layer (the read-only probe in `open` is the first):
-        // every route to a read-write connection re-checks BEFORE the pragmas and
-        // `init_schema` run, because `init_schema` would re-stamp `user_version` DOWN
-        // and run migrations against a shape this build has never seen. A no-op on the
-        // fresh files `copy_window` and post-quarantine reopens create (version 0).
-        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        Self::refuse_if_newer(path, user_version)?;
-        let store = Self {
-            conn,
-            path: path.to_path_buf(),
-            // No lock here: `open` slots the session lock in after the integrity check;
-            // export destinations (`copy_window`) are fresh single-use files that need none.
-            instance_lock: None,
-        };
-        store.init_pragmas()?;
-        store.init_schema()?;
-        Ok(store)
-    }
-
-    /// Acquire the exclusive per-database instance lock: a kernel advisory lock
-    /// (`File::try_lock`, std-only, stable since Rust 1.89 — flock semantics on Linux) on
-    /// the `<db>.lock` sidecar.
-    ///
-    /// WHY a kernel lock and not a pidfile: the lock dies with the process — a crash
-    /// (panic, SIGKILL, OOM, power loss) releases it automatically, so a previous run can
-    /// never wedge future ones. The sidecar file left on disk is inert; its existence means
-    /// nothing (only the currently-held lock does), which is exactly the staleness bug
-    /// pidfiles have and this design cannot.
-    ///
-    /// WHY a sidecar and not the database file itself: SQLite owns the db file's locking
-    /// protocol (WAL readers and the writer coordinate through it); piling a foreign
-    /// exclusive lock onto the same file could starve the concurrent read-only opens the
-    /// product depends on.
-    fn acquire_instance_lock(db_path: &Path) -> Result<File, StoreError> {
-        let lock_path = lock_path_for(db_path);
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            // Explicitly no truncate: the file carries no data (the kernel lock state is
-            // the whole mechanism), and truncating a sidecar another instance holds locked
-            // would be pointless churn.
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|error| StoreError::LockIo {
-                lock_path: lock_path.clone(),
-                error,
-            })?;
-        match file.try_lock() {
-            // Hold the handle: the lock lives exactly as long as this `File` (the store
-            // keeps it for the session; drop or process death releases it).
-            Ok(()) => Ok(file),
-            Err(TryLockError::WouldBlock) => Err(StoreError::Locked {
-                path: db_path.to_path_buf(),
-            }),
-            Err(TryLockError::Error(error)) => Err(StoreError::LockIo { lock_path, error }),
-        }
-    }
-
-    /// Forward-schema guard, first layer: probe `PRAGMA user_version` over a READ-ONLY
-    /// connection so a refusal provably leaves the file byte-identical — no WAL
-    /// checkpoint, no `-wal`/`-shm` creation, no pragma writes, and `init_schema` (the
-    /// down-stamp + migrations) never runs.
-    ///
-    /// Best-effort on an unreadable file: if the probe cannot open or read the pragma,
-    /// the verdict is left to the normal open path — `try_open_init` re-checks the
-    /// version on its read-write connection, and `quick_check` decides corruption. The
-    /// guard only ever REFUSES; it never rescues a file from the corruption machinery.
-    fn check_schema_not_newer(path: &Path) -> Result<(), StoreError> {
-        if !path.exists() {
-            return Ok(());
-        }
-        let Ok(probe) = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) else {
-            return Ok(());
-        };
-        match probe.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)) {
-            Ok(v) => Self::refuse_if_newer(path, v),
-            Err(_) => Ok(()),
-        }
-    }
-
-    /// Shared verdict for both forward-schema layers: a `user_version` beyond
-    /// [`SCHEMA_VERSION`] is refused; anything else (including a pre-versioning 0)
-    /// proceeds to the normal migrate-forward path.
-    fn refuse_if_newer(path: &Path, user_version: i64) -> Result<(), StoreError> {
-        if user_version > SCHEMA_VERSION as i64 {
-            return Err(StoreError::SchemaTooNew {
-                path: path.to_path_buf(),
-                // `user_version` is a signed 32-bit header field, so a value above
-                // SCHEMA_VERSION is in (SCHEMA_VERSION+1)..=i32::MAX — the cast is
-                // lossless everywhere this branch is reachable.
-                db_version: user_version as u32,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        Ok(())
-    }
-
-    fn init_pragmas(&self) -> Result<(), StoreError> {
-        // WAL for concurrent reader; NORMAL is the WAL-recommended durability/speed balance
-        // (a crash can lose the last transaction, never corrupt the file). busy_timeout so a
-        // writer waiting on the reader's checkpoint blocks briefly instead of erroring.
-        self.conn.pragma_update(None, "journal_mode", "WAL")?;
-        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
-        self.conn.pragma_update(None, "busy_timeout", 5000)?;
-        Ok(())
-    }
-
-    fn quick_check_ok(&self) -> bool {
-        // quick_check is the cheap integrity probe (skips the full index cross-check); a
-        // healthy database returns the single row "ok".
-        self.conn
-            .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
-            .map(|s| s == "ok")
-            .unwrap_or(false)
-    }
-
-    /// Move a corrupt/unreadable file aside, preserving it for manual recovery. Best-effort
-    /// on the sidecar WAL/SHM files (they are regenerated on the fresh open).
-    fn quarantine(path: &Path) -> Result<(), StoreError> {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let mut corrupt = path.as_os_str().to_os_string();
-        corrupt.push(format!(".corrupt-{secs}"));
-        std::fs::rename(path, &corrupt).map_err(|_| StoreError::NoDataDir)?;
-        for ext in ["-wal", "-shm"] {
-            let mut side = path.as_os_str().to_os_string();
-            side.push(ext);
-            let _ = std::fs::remove_file(side);
-        }
-        Ok(())
-    }
-
-    fn init_schema(&self) -> Result<(), StoreError> {
-        self.conn.execute_batch(SCHEMA_SQL)?;
-        // Migrations run after the base tables exist and before the version stamps, so a
-        // database is only ever stamped with a shape it actually has.
-        self.migrate_event_dedupe()?;
-        self.migrate_throttle_observed()?;
-        self.migrate_process_cmdline()?;
-        self.conn
-            .pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        let now = now_ms_wall();
-        // `schema_version` is REPLACED (it must describe the shape the file has NOW, which
-        // the migration above may just have changed); `created_ms` stays `INSERT OR
-        // IGNORE` so it remains pinned to first creation across reopens.
-        self.conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
-            params![SCHEMA_VERSION.to_string()],
-        )?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('created_ms', ?1)",
-            params![now.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Schema v1 → v2: collapse any duplicate narrations already in the event log, then
-    /// add the UNIQUE index that makes new ones impossible.
-    ///
-    /// Defense in depth behind the instance lock (the audit's duplicate-narration
-    /// blocker): the lock stops two NEW binaries from co-recording, but a database that
-    /// was already double-recorded by pre-lock binaries — or that a pre-lock binary keeps
-    /// writing to alongside a new one — must still converge to one row per narration.
-    /// "GPU0 began throttling" twice at the same second kills the trust thesis.
-    ///
-    /// Gated on the index's existence rather than `user_version`: idempotent, self-healing
-    /// if a version stamp ever exists without the index, and a cheap no-op probe on every
-    /// later open (no scan of `events`).
-    ///
-    /// The DELETE and CREATE INDEX share one transaction deliberately: a process dying
-    /// between them would otherwise leave rows deleted WITHOUT the constraint gained —
-    /// data loss with nothing to show for it. All-or-nothing means a crashed migration
-    /// simply reruns whole on the next open.
-    fn migrate_event_dedupe(&self) -> Result<(), StoreError> {
-        let have_index: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_dedupe'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if have_index.is_some() {
-            return Ok(());
-        }
-        // Keep MIN(id) per (ts, device, kind, title) group: ids are append-ordered, so the
-        // survivor is the original narration and the deleted rows are its echoes. Severity/
-        // confidence/evidence are not in the key — a duplicated narration differing only
-        // there is still the same line on screen twice, which is exactly the bug.
-        self.conn.execute_batch(
-            "BEGIN;
-             DELETE FROM events WHERE id NOT IN (
-                 SELECT MIN(id) FROM events GROUP BY ts_ms, device_id, kind, title
-             );
-             CREATE UNIQUE INDEX idx_events_dedupe ON events (ts_ms, device_id, kind, title);
-             COMMIT;",
-        )?;
-        Ok(())
-    }
-
-    /// Schema v2 -> v3: add `throttle_observed_n` to both rollup tables.
-    ///
-    /// Before v3 a bucket could not say whether the throttle bitmask was readable, so
-    /// `throttle_n == 0` meant both "not throttling" and "could not see" — and replay
-    /// rendered the second as the first. The column separates them.
-    ///
-    /// Gated on the column's presence rather than `user_version`, matching
-    /// [`Self::migrate_event_dedupe`]: idempotent, self-healing if a stamp ever exists
-    /// without the column, and a cheap PRAGMA on every later open.
-    ///
-    /// ADD COLUMN is used deliberately instead of a table rebuild: it cannot fail on
-    /// existing data (unlike a CREATE UNIQUE), it is O(1) in SQLite regardless of row
-    /// count, and it preserves every existing row. `DEFAULT 0` leaves historical rows
-    /// reading as "observability unknown", which is the honest answer for buckets folded
-    /// by a binary that never tracked it — NOT "never throttled".
-    fn migrate_throttle_observed(&self) -> Result<(), StoreError> {
-        for table in ["samples_10s", "samples_1m"] {
-            let have: Option<i64> = self
-                .conn
-                .query_row(
-                    &format!(
-                        "SELECT 1 FROM pragma_table_info('{table}') \
-                         WHERE name = 'throttle_observed_n'"
-                    ),
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if have.is_none() {
-                self.conn.execute_batch(&format!(
-                    "ALTER TABLE {table} \
-                     ADD COLUMN throttle_observed_n INTEGER NOT NULL DEFAULT 0"
-                ))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Schema v3 -> v4: add the nullable `processes_10s.cmdline` column. Same shape and
-    /// rationale as [`Self::migrate_throttle_observed`]: gated on the column's presence,
-    /// ADD COLUMN (cannot fail on existing data, O(1), keeps every row), and historical
-    /// rows read NULL — "not captured", which is the truth for them.
-    fn migrate_process_cmdline(&self) -> Result<(), StoreError> {
-        let have: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('processes_10s') WHERE name = 'cmdline'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if have.is_none() {
-            self.conn
-                .execute_batch("ALTER TABLE processes_10s ADD COLUMN cmdline TEXT")?;
-        }
-        Ok(())
-    }
-
-    /// Verify (or establish) the `meta.data_source` stamp for a recording session.
-    ///
-    /// An absent stamp is claimed with the session's own source. One rule covers two cases:
-    /// - A fresh database: trivially correct — this session is its first writer.
-    /// - A pre-marker database (created before the stamp existed): we cannot know what it
-    ///   holds. The default-path files are unambiguous by construction (`history.db` only
-    ///   ever recorded real sessions; `history-mock.db`/`history-demo.db` only mock ones)
-    ///   and are always opened with the matching mode, so the self-stamp is exact there.
-    ///   An arbitrary `--db` file is unknowable — refusing it outright would brick every
-    ///   database existing users already have, so the conservative rule is: behave exactly
-    ///   as before this change for the adopting open, then enforce from the stamp onward.
-    fn claim_data_source(&self, source: DataSource) -> Result<(), StoreError> {
-        let existing: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'data_source'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match existing {
-            None => {
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO meta(key, value) VALUES ('data_source', ?1)",
-                    params![source.as_str()],
-                )?;
-                Ok(())
-            }
-            Some(s) if s == source.as_str() => Ok(()),
-            Some(s) => Err(StoreError::DataSourceMismatch {
-                path: self.path.clone(),
-                db_source: s,
-                session_source: source,
-            }),
-        }
-    }
-
-    // ---- writes (each batch is one transaction) ----
-
     /// Upsert a device's static identity. Re-registration refreshes name/vendor/mem.
     pub fn register_device(
         &self,
@@ -853,8 +604,10 @@ impl SqliteStore {
     }
 
     /// Batch-insert sample rollups into the given tier (one transaction). Re-inserting a
-    /// bucket replaces it — a forced partial-bucket flush followed by the real flush of the
-    /// same completed bucket must not duplicate the row.
+    /// bucket MERGES into the existing row (never duplicates it, never discards it): the
+    /// two writes hold disjoint samples of the same bucket — a forced partial flush then
+    /// the rest of the bucket, or two sessions sharing a bucket across a restart. See
+    /// [`sample_merge_clause`].
     pub fn insert_sample_rollups(
         &mut self,
         tier: Tier,
@@ -864,10 +617,11 @@ impl SqliteStore {
             return Ok(());
         }
         let sql = format!(
-            "INSERT OR REPLACE INTO {} ({SAMPLE_COLS}) \
-             VALUES ({})",
+            "INSERT INTO {} ({SAMPLE_COLS}) \
+             VALUES ({}) {}",
             tier.samples_table(),
-            placeholders(SAMPLE_COLS)
+            placeholders(SAMPLE_COLS),
+            sample_merge_clause()
         );
         let tx = self.conn.transaction()?;
         {
@@ -895,6 +649,12 @@ impl SqliteStore {
                     r.throttle_power_n as i64,
                     r.throttle_hw_n as i64,
                     r.throttle_observed_n as i64,
+                    r.extra.ecc_uncorr_max.map(sql_u64),
+                    r.extra.ecc_corr_max.map(sql_u64),
+                    r.extra.retired_pages_max.map(sql_u64),
+                    r.extra.remapped_rows_max.map(sql_u64),
+                    r.extra.bar1_used_max.map(sql_u64),
+                    r.extra.gtt_used_max.map(sql_u64),
                 ])?;
             }
         }
@@ -978,19 +738,18 @@ impl SqliteStore {
         to_ms: u64,
         tier: Tier,
     ) -> Result<Vec<SampleRollup>, StoreError> {
+        let table = tier.samples_table();
         let sql = format!(
-            "SELECT {SAMPLE_COLS} FROM {} WHERE device_id = ?1 AND bucket_ms >= ?2 \
+            "SELECT {} FROM {table} WHERE device_id = ?1 AND bucket_ms >= ?2 \
              AND bucket_ms <= ?3 ORDER BY bucket_ms ASC",
-            tier.samples_table()
+            sample_select_cols(&self.conn, "main", table)
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(
-                params![device.0, from_ms as i64, to_ms as i64],
-                sample_rollup_from_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let rows = stmt.query_map(
+            params![device.0, sql_ms(from_ms), sql_ms(to_ms)],
+            sample_rollup_from_row,
+        )?;
+        collect_valid(rows)
     }
 
     /// Events in `[from_ms, to_ms]`, oldest first. The stored kind/severity/confidence
@@ -1002,20 +761,35 @@ impl SqliteStore {
             "SELECT {EVENT_COLS} FROM events \
              WHERE ts_ms >= ?1 AND ts_ms <= ?2 ORDER BY ts_ms ASC, id ASC"
         ))?;
-        let rows = stmt.query_map(params![from_ms as i64, to_ms as i64], |row| {
+        let rows = stmt.query_map(params![sql_ms(from_ms), sql_ms(to_ms)], |row| {
+            use crate::decode::{text, ts_ms};
             Ok((
-                row.get::<_, i64>(0)? as u64,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
+                ts_ms(row, 0),
+                text(row, 1),
+                text(row, 2),
+                text(row, 3),
+                text(row, 4),
+                text(row, 5),
+                text(row, 6),
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (ts_ms, device, kind, severity, confidence, title, evidence) = row?;
+            // A row whose key or text columns are unusable (wrong storage class in a
+            // hostile `.gpvr`) is skipped, like an unknown enum string below.
+            let (
+                Some(ts_ms),
+                Some(device),
+                Some(kind),
+                Some(severity),
+                Some(confidence),
+                Some(title),
+                evidence,
+            ) = row?
+            else {
+                continue;
+            };
+            let evidence = evidence.unwrap_or_default();
             let (Some(kind), Some(severity), Some(confidence)) = (
                 kind_from_str(&kind),
                 severity_from_str(&severity),
@@ -1053,7 +827,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT MAX(bucket_ms) FROM processes_10s WHERE device_id = ?1 \
                  AND bucket_ms <= ?2 AND bucket_ms >= ?3",
-                params![device.0, bucket as i64, floor as i64],
+                params![device.0, sql_ms(bucket), sql_ms(floor)],
                 |r| r.get(0),
             )
             .ok()
@@ -1066,10 +840,52 @@ impl SqliteStore {
             "SELECT {cols} FROM processes_10s \
              WHERE device_id = ?1 AND bucket_ms = ?2 ORDER BY pid ASC"
         ))?;
-        let rows = stmt
-            .query_map(params![device.0, chosen], process_rollup_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let rows = stmt.query_map(params![device.0, chosen], process_rollup_from_row)?;
+        collect_valid(rows)
+    }
+
+    /// Every 10s rollup of ONE pid on one device in `[from_ms, to_ms]`, oldest first — the
+    /// recorded lifetime the replay process-detail popup reads (sparklines, first/last
+    /// recorded bucket). A recycled pid shows up as a separate run of buckets; splitting
+    /// runs is the caller's job. Read-only; no schema change.
+    pub fn process_buckets(
+        &self,
+        device: &DeviceId,
+        pid: u32,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<ProcessRollup>, StoreError> {
+        let cols = proc_select_cols(&self.conn, "main", true);
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {cols} FROM processes_10s WHERE device_id = ?1 AND pid = ?2 \
+             AND bucket_ms >= ?3 AND bucket_ms <= ?4 ORDER BY bucket_ms ASC"
+        ))?;
+        let rows = stmt.query_map(
+            params![device.0, pid as i64, sql_ms(from_ms), sql_ms(to_ms)],
+            process_rollup_from_row,
+        )?;
+        collect_valid(rows)
+    }
+
+    /// How many OTHER pids shared at least one 10s bucket with `pid` on `device` within
+    /// `[from_ms, to_ms]` — the "(shared with N other processes)" qualifier on a replayed
+    /// "device energy while it ran".
+    pub fn coresident_pids(
+        &self,
+        device: &DeviceId,
+        pid: u32,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<usize, StoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT o.pid) FROM processes_10s s JOIN processes_10s o \
+             ON o.device_id = s.device_id AND o.bucket_ms = s.bucket_ms \
+             WHERE s.device_id = ?1 AND s.pid = ?2 AND o.pid != ?2 \
+             AND s.bucket_ms >= ?3 AND s.bucket_ms <= ?4",
+            params![device.0, pid as i64, sql_ms(from_ms), sql_ms(to_ms)],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
     }
 
     /// All registered devices, ordered by id for stable UI.
@@ -1077,40 +893,130 @@ impl SqliteStore {
         let mut stmt = self.conn.prepare(
             "SELECT device_id, name, vendor, mem_total_bytes FROM devices ORDER BY device_id ASC",
         )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(DeviceRow {
-                    device_id: DeviceId(row.get(0)?),
-                    name: row.get(1)?,
-                    vendor: vendor_from_str(&row.get::<_, String>(2)?),
-                    mem_total_bytes: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let rows = stmt.query_map([], |row| {
+            use crate::decode::{bounded_u64, text, MAX_MEM_BYTES};
+            Ok(text(row, 0).map(|id| DeviceRow {
+                device_id: DeviceId(id),
+                name: text(row, 1).unwrap_or_default(),
+                vendor: vendor_from_str(&text(row, 2).unwrap_or_default()),
+                mem_total_bytes: bounded_u64(row, 3, MAX_MEM_BYTES),
+            }))
+        })?;
+        collect_valid(rows)
     }
 
     /// Newest event timestamp in the log, optionally restricted to one kind — the seek
     /// anchor for `gpuviewer demo` (the most recent throttle onset) and for the file
     /// viewer (a recording opens at its last event). `None` when no such event exists.
     pub fn latest_event_ms(&self, kind: Option<EventKind>) -> Result<Option<u64>, StoreError> {
+        let ok = format!(
+            "typeof(ts_ms) = 'integer' AND ts_ms >= 0 AND ts_ms <= {}",
+            crate::decode::MAX_TS_MS
+        );
         let v: Option<i64> = match kind {
             Some(k) => self.conn.query_row(
-                "SELECT MAX(ts_ms) FROM events WHERE kind = ?1",
+                &format!("SELECT MAX(ts_ms) FROM events WHERE kind = ?1 AND {ok}"),
                 params![kind_to_str(k)],
-                |r| r.get(0),
+                |r| Ok(crate::decode::int(r, 0)),
             )?,
-            None => self
-                .conn
-                .query_row("SELECT MAX(ts_ms) FROM events", [], |r| r.get(0))?,
+            None => self.conn.query_row(
+                &format!("SELECT MAX(ts_ms) FROM events WHERE {ok}"),
+                [],
+                |r| Ok(crate::decode::int(r, 0)),
+            )?,
         };
-        Ok(v.map(|v| v as u64))
+        Ok(crate::decode::ts_from_i64(v))
     }
 
     /// Oldest bucket across both sample tiers, or `None` if no samples are stored. Defines the
     /// left edge of the replay timeline.
     pub fn earliest_bucket_ms(&self) -> Result<Option<u64>, StoreError> {
         self.bucket_extreme("MIN")
+    }
+
+    /// Start of recorded coverage at the finest resolution the store still holds: the
+    /// oldest 10s bucket when it falls inside the oldest 1m bucket's minute (the usual
+    /// case — every frame is folded into both tiers), else the oldest 1m bucket (the 10s
+    /// rows of that era were pruned; the minute is all that is known). Unlike
+    /// [`Self::earliest_bucket_ms`] — the MIN across tiers, which is always a minute
+    /// floor — this never counts the up-to-50 s before the first frame as recorded.
+    pub fn earliest_recorded_ms(&self) -> Result<Option<u64>, StoreError> {
+        let ten = self.tier_min("samples_10s")?;
+        let one = self.tier_min("samples_1m")?;
+        Ok(match (ten, one) {
+            (Some(t), Some(m)) if t >= m.saturating_add(60_000) => Some(m),
+            (Some(t), Some(m)) => Some(t.max(m)),
+            (t, m) => t.or(m),
+        })
+    }
+
+    fn tier_min(&self, table: &str) -> Result<Option<u64>, StoreError> {
+        let sql = format!(
+            "SELECT MIN(bucket_ms) FROM {table} WHERE typeof(bucket_ms) = 'integer' \
+             AND bucket_ms >= 0 AND bucket_ms <= {}",
+            crate::decode::MAX_TS_MS
+        );
+        let v: Option<i64> = self
+            .conn
+            .query_row(&sql, [], |r| Ok(crate::decode::int(r, 0)))?;
+        Ok(crate::decode::ts_from_i64(v))
+    }
+
+    /// How much of `[from_ms, to_ms)` is actually recorded: the distinct 10s buckets any
+    /// device has there × 10 s, plus — for the stretch before the window's first 10s
+    /// bucket, whose 10s rows were pruned — the distinct 1m buckets × 60 s. The `bool`
+    /// is `true` when that minute-granular part counted anything: a minute holding one
+    /// frame counts whole, so the total is then an upper bound ("≤"), never exact. Gaps
+    /// between sessions count as nothing — the span `to − from` is what the caller
+    /// compares this against. A bucket straddling `from_ms` counts (its key is floored
+    /// to the tier); the total is capped at the span.
+    pub fn recorded_ms_between(&self, from_ms: u64, to_ms: u64) -> Result<(u64, bool), StoreError> {
+        if to_ms <= from_ms {
+            return Ok((0, false));
+        }
+        let floor = |ms: u64, w: u64| sql_ms(ms - ms % w);
+        let lo10 = floor(from_ms, Tier::TenSec.width_ms());
+        let lo1m = floor(from_ms, Tier::OneMin.width_ms());
+        let hi = sql_ms(to_ms);
+        let valid = "typeof(bucket_ms) = 'integer' AND bucket_ms >= ?1 AND bucket_ms < ?2";
+        let (n10, first10): (i64, Option<i64>) = self.conn.query_row(
+            &format!(
+                "SELECT COUNT(DISTINCT bucket_ms), MIN(bucket_ms) FROM samples_10s WHERE {valid}"
+            ),
+            rusqlite::params![lo10, hi],
+            |r| {
+                Ok((
+                    crate::decode::int(r, 0).unwrap_or(0),
+                    crate::decode::int(r, 1),
+                ))
+            },
+        )?;
+        // Minutes wholly before the first 10s bucket (or the whole window when there is
+        // none): only there is the 1m tier the sole record.
+        let minute_end = match first10 {
+            Some(f) => f - f.rem_euclid(60_000),
+            None => hi,
+        };
+        let n1m: i64 = if minute_end > lo1m {
+            self.conn.query_row(
+                &format!("SELECT COUNT(DISTINCT bucket_ms) FROM samples_1m WHERE {valid}"),
+                rusqlite::params![lo1m, minute_end],
+                |r| Ok(crate::decode::int(r, 0).unwrap_or(0)),
+            )?
+        } else {
+            0
+        };
+        let (n10, n1m) = (n10.max(0) as u64, n1m.max(0) as u64);
+        // A 10s bucket straddling `from_ms` counts only its part inside the window.
+        let straddle = match first10 {
+            Some(f) if f == lo10 && n1m == 0 => from_ms % Tier::TenSec.width_ms(),
+            _ => 0,
+        };
+        let total = n10
+            .saturating_mul(Tier::TenSec.width_ms())
+            .saturating_add(n1m.saturating_mul(Tier::OneMin.width_ms()))
+            .saturating_sub(straddle);
+        Ok((total.min(to_ms - from_ms), n1m > 0))
     }
 
     /// Newest bucket across both sample tiers, or `None` if empty.
@@ -1120,12 +1026,21 @@ impl SqliteStore {
 
     fn bucket_extreme(&self, agg: &str) -> Result<Option<u64>, StoreError> {
         // Combine the per-tier extreme; MIN-of-MINs / MAX-of-MAXs is correct for both aggs.
+        // Only integer buckets inside the plausible clock range count: a hostile `.gpvr`
+        // with one negative or far-future (or TEXT) `bucket_ms` must not stretch the
+        // replay window into a span whose start lies after its end.
         let sql = format!(
-            "SELECT {agg}(b) FROM (SELECT {agg}(bucket_ms) AS b FROM samples_10s \
-             UNION ALL SELECT {agg}(bucket_ms) AS b FROM samples_1m)"
+            "SELECT {agg}(b) FROM (SELECT {agg}(bucket_ms) AS b FROM samples_10s {ok} \
+             UNION ALL SELECT {agg}(bucket_ms) AS b FROM samples_1m {ok})",
+            ok = format_args!(
+                "WHERE typeof(bucket_ms) = 'integer' AND bucket_ms >= 0 AND bucket_ms <= {}",
+                crate::decode::MAX_TS_MS
+            ),
         );
-        let v: Option<i64> = self.conn.query_row(&sql, [], |r| r.get(0))?;
-        Ok(v.map(|v| v as u64))
+        let v: Option<i64> = self
+            .conn
+            .query_row(&sql, [], |r| Ok(crate::decode::int(r, 0)))?;
+        Ok(crate::decode::ts_from_i64(v))
     }
 
     /// Drop history past its retention window: 10s samples and per-process rows older than
@@ -1133,9 +1048,16 @@ impl SqliteStore {
     /// passed in (not read from the clock) so the caller can prune relative to the newest
     /// sample it has seen — and so tests are deterministic.
     pub fn prune(&mut self, now_ms: u64) -> Result<(), StoreError> {
-        let cut_10s = now_ms.saturating_sub(RETAIN_10S_MS) as i64;
-        let cut_1m = now_ms.saturating_sub(RETAIN_1M_MS) as i64;
-        let cut_events = now_ms.saturating_sub(RETAIN_EVENTS_MS) as i64;
+        self.prune_scaled(now_ms, 1)
+    }
+
+    /// [`Self::prune`] with every retention window divided by `divisor` (the
+    /// [`RETENTION_DIVISOR_ENV`] soak knob; 0 counts as 1).
+    pub fn prune_scaled(&mut self, now_ms: u64, divisor: u64) -> Result<(), StoreError> {
+        let d = divisor.max(1);
+        let cut_10s = sql_ms(now_ms.saturating_sub(RETAIN_10S_MS / d));
+        let cut_1m = sql_ms(now_ms.saturating_sub(RETAIN_1M_MS / d));
+        let cut_events = sql_ms(now_ms.saturating_sub(RETAIN_EVENTS_MS / d));
         let tx = self.conn.transaction()?;
         tx.execute(
             "DELETE FROM samples_10s WHERE bucket_ms < ?1",
@@ -1207,7 +1129,7 @@ impl SqliteStore {
             "ATTACH DATABASE ?1 AS src",
             params![format!("file:{}?mode=ro", uri_path(&self.path))],
         )?;
-        let (from, to) = (from_ms as i64, to_ms as i64);
+        let (from, to) = (sql_ms(from_ms), sql_ms(to_ms));
         let proc_cols = proc_select_cols(&dest.conn, "src", keep_cmdline);
         let tx = dest.conn.transaction()?;
         // Source meta wins over the fresh file's own stamps: created_ms etc. describe the
@@ -1235,16 +1157,20 @@ impl SqliteStore {
         // and scrambled four throttle counters in every export — `throttle_observed_n`
         // landed in `throttle_hw_n`, so a replayed file read "hw slowdown" or "throttle
         // n/a" where the recording said "observed, quiet".
+        // A source older than this build lacks the migration-added columns: copy them as
+        // "not recorded" (sample_select_cols) rather than failing the export.
+        let src_10s = sample_select_cols(&tx, "src", "samples_10s");
+        let src_1m = sample_select_cols(&tx, "src", "samples_1m");
         let samples_10s = tx.execute(
             &format!(
-                "INSERT INTO samples_10s ({SAMPLE_COLS}) SELECT {SAMPLE_COLS} FROM src.samples_10s \
+                "INSERT INTO samples_10s ({SAMPLE_COLS}) SELECT {src_10s} FROM src.samples_10s \
                  WHERE bucket_ms >= ?1 AND bucket_ms <= ?2"
             ),
             params![from, to],
         )?;
         let samples_1m = tx.execute(
             &format!(
-                "INSERT INTO samples_1m ({SAMPLE_COLS}) SELECT {SAMPLE_COLS} FROM src.samples_1m \
+                "INSERT INTO samples_1m ({SAMPLE_COLS}) SELECT {src_1m} FROM src.samples_1m \
                  WHERE bucket_ms >= ?1 AND bucket_ms <= ?2"
             ),
             params![from, to],
@@ -1269,6 +1195,9 @@ impl SqliteStore {
             ),
             params![from, to],
         )?;
+        // Names and narrations are re-redacted on the way out (`scrub.rs`), with or
+        // without `--keep-cmdline`: an older recording predates today's capture rules.
+        scrub::scrub_exported_text(&tx)?;
         tx.commit()?;
         Ok(ExportCounts {
             devices: devices as u64,
@@ -1281,177 +1210,6 @@ impl SqliteStore {
 }
 
 // ---- row decoders ----
-
-fn sample_rollup_from_row(row: &rusqlite::Row) -> rusqlite::Result<SampleRollup> {
-    Ok(SampleRollup {
-        device_id: DeviceId(row.get(0)?),
-        bucket_ms: row.get::<_, i64>(1)? as u64,
-        n: row.get::<_, i64>(2)? as u32,
-        util_min: row.get(3)?,
-        util_avg: row.get(4)?,
-        util_max: row.get(5)?,
-        mem_avg: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-        mem_max: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
-        power_avg_mw: row.get::<_, Option<i64>>(8)?.map(|v| v as u32),
-        power_max_mw: row.get::<_, Option<i64>>(9)?.map(|v| v as u32),
-        temp_avg_c: row.get(10)?,
-        temp_max_c: row.get(11)?,
-        fan_max_pct: row.get(12)?,
-        sm_clock_min: row.get::<_, Option<i64>>(13)?.map(|v| v as u32),
-        sm_clock_avg: row.get::<_, Option<i64>>(14)?.map(|v| v as u32),
-        sm_clock_max: row.get::<_, Option<i64>>(15)?.map(|v| v as u32),
-        throttle_n: row.get::<_, i64>(16)? as u32,
-        throttle_thermal_n: row.get::<_, i64>(17)? as u32,
-        throttle_power_n: row.get::<_, i64>(18)? as u32,
-        throttle_hw_n: row.get::<_, i64>(19)? as u32,
-        throttle_observed_n: row.get::<_, i64>(20)? as u32,
-    })
-}
-
-fn process_rollup_from_row(row: &rusqlite::Row) -> rusqlite::Result<ProcessRollup> {
-    Ok(ProcessRollup {
-        device_id: DeviceId(row.get(0)?),
-        bucket_ms: row.get::<_, i64>(1)? as u64,
-        pid: row.get::<_, i64>(2)? as u32,
-        name: row.get(3)?,
-        kind: kind_from_proc_str(&row.get::<_, String>(4)?),
-        mem_max: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-        util_avg: row.get(6)?,
-        cpu_avg: row.get(7)?,
-        container: row.get(8)?,
-        cmdline: row.get(9)?,
-    })
-}
-
-// ---- enum <-> string helpers ----
-//
-// Events round-trip through serde (the NDJSON contract is the source of truth for those
-// spellings, so the stored strings match the wire format). Vendor/ProcessKind use the same
-// serde spellings for consistency.
-
-fn serde_str<T: serde::Serialize>(v: &T) -> String {
-    // These enums serialize to a bare JSON string (`"lowercase"`); strip the quotes so the
-    // column holds the plain token. Infallible for these `#[serde(rename_all)]` C-like enums.
-    serde_json::to_string(v)
-        .ok()
-        .map(|s| s.trim_matches('"').to_string())
-        .unwrap_or_default()
-}
-
-fn serde_parse<T: for<'de> serde::Deserialize<'de>>(s: &str) -> Option<T> {
-    serde_json::from_str(&format!("\"{s}\"")).ok()
-}
-
-fn kind_to_str(k: EventKind) -> String {
-    serde_str(&k)
-}
-fn kind_from_str(s: &str) -> Option<EventKind> {
-    serde_parse(s)
-}
-fn severity_to_str(s: Severity) -> String {
-    serde_str(&s)
-}
-fn severity_from_str(s: &str) -> Option<Severity> {
-    serde_parse(s)
-}
-fn confidence_to_str(c: Confidence) -> String {
-    serde_str(&c)
-}
-fn confidence_from_str(s: &str) -> Option<Confidence> {
-    serde_parse(s)
-}
-fn vendor_str(v: Vendor) -> String {
-    serde_str(&v)
-}
-fn vendor_from_str(s: &str) -> Vendor {
-    serde_parse(s).unwrap_or(Vendor::Unknown)
-}
-fn kind_str(k: ProcessKind) -> String {
-    serde_str(&k)
-}
-fn kind_from_proc_str(s: &str) -> ProcessKind {
-    serde_parse(s).unwrap_or(ProcessKind::Unknown)
-}
-
-/// Count active throttle reasons across an aggregate — exposed for the `Recorder` so the
-/// per-reason bucket counters live in one place.
-pub fn throttle_flags(t: &ThrottleReasons) -> (bool, bool, bool, bool) {
-    (t.any(), t.thermal, t.power_cap, t.hw_slowdown)
-}
-
-/// The instance-lock sidecar path: `<db>.lock` next to the database, following the
-/// `-wal`/`-shm` sidecar convention so it is obviously associated with its file.
-fn lock_path_for(db_path: &Path) -> PathBuf {
-    let mut p = db_path.as_os_str().to_os_string();
-    p.push(".lock");
-    PathBuf::from(p)
-}
-
-/// Percent-encode a filesystem path for a `file:` SQLite URI: `%`, `?`, and `#` would
-/// otherwise read as URI syntax. SQLite percent-decodes the path, so this is lossless.
-fn uri_path(p: &Path) -> String {
-    p.to_string_lossy()
-        .replace('%', "%25")
-        .replace('?', "%3F")
-        .replace('#', "%23")
-}
-
-fn now_ms_wall() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// Default per-OS data dir, creating nothing here (the caller's `open` makes the dir):
-/// Linux `$XDG_DATA_HOME/gpuviewer` (else `~/.local/share/gpuviewer`), Windows
-/// `%LOCALAPPDATA%\gpuviewer`, macOS `~/Library/Application Support/gpuviewer`.
-///
-/// Resolved from ENVIRONMENT VARIABLES on every OS — deliberately not the Windows Known
-/// Folder API: child processes must be able to redirect it via env, which the hermetic
-/// test pattern (and `--db`-less CI runs) depends on. The trade-off (ignoring
-/// registry-redirected/roaming AppData) is acceptable for a CLI tool and is the reason
-/// the `dirs`/`directories` crates were rejected (SHGetKnownFolderPath cannot be
-/// redirected per-process; their path shapes also differ from ours on Windows AND macOS).
-/// Empty values count as unset throughout: an empty override would silently root the
-/// history under the current directory.
-pub fn default_data_dir() -> Result<PathBuf, StoreError> {
-    #[cfg(target_os = "windows")]
-    {
-        // %LOCALAPPDATA% is set for every interactive logon (and on GitHub runners) but
-        // can be absent under service accounts — hence the %USERPROFILE% fallback.
-        if let Some(v) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(v).join("gpuviewer"));
-        }
-        if let Some(v) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(v)
-                .join("AppData")
-                .join("Local")
-                .join("gpuviewer"));
-        }
-        Err(StoreError::NoDataDir)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // XDG is deliberately NOT consulted on macOS: native tools put per-user data in
-        // Application Support, and a half-XDG layout would scatter the history.
-        if let Some(v) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(v).join("Library/Application Support/gpuviewer"));
-        }
-        Err(StoreError::NoDataDir)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        // BYTE-IDENTICAL to the shipped v1 chain — existing users' history.db must not move.
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(xdg).join("gpuviewer"));
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(home).join(".local/share/gpuviewer"));
-        }
-        Err(StoreError::NoDataDir)
-    }
-}
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -1543,292 +1301,4 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events (ts_ms);
 // duplicates first, in the same transaction) is the only place that creates it.
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    /// A unique, non-existent scratch db path (same convention as the store tests in
-    /// lib.rs: pid + counter under the temp dir); removed — with WAL/SHM/lock/corrupt
-    /// siblings — by Drop so a failing test still tidies up.
-    struct Scratch {
-        path: PathBuf,
-    }
-
-    impl Scratch {
-        fn new() -> Self {
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let name = format!("gpuviewer-store-test-{}-{}.db", std::process::id(), n);
-            Scratch {
-                path: std::env::temp_dir().join(name),
-            }
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-            for ext in ["-wal", "-shm", ".lock"] {
-                let mut p = self.path.as_os_str().to_os_string();
-                p.push(ext);
-                let _ = std::fs::remove_file(p);
-            }
-            if let (Some(dir), Some(stem)) = (
-                self.path.parent(),
-                self.path.file_name().and_then(|s| s.to_str()),
-            ) {
-                if let Ok(rd) = std::fs::read_dir(dir) {
-                    for e in rd.flatten() {
-                        if let Some(n) = e.file_name().to_str() {
-                            if n.starts_with(&format!("{stem}.corrupt-")) {
-                                let _ = std::fs::remove_file(e.path());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Stamp the database with a `user_version` exactly as a newer gpuviewer would leave
-    /// it, via a raw connection (no store code paths). Closing the connection checkpoints
-    /// the WAL, so the stamp lands in the main file before any snapshot is taken.
-    fn bump_user_version(path: &Path, v: u32) {
-        let conn = Connection::open(path).unwrap();
-        conn.pragma_update(None, "user_version", v).unwrap();
-    }
-
-    /// Read `user_version` without store code, read-only.
-    fn raw_user_version(path: &Path) -> i64 {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .unwrap();
-        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap()
-    }
-
-    /// Forward-schema honesty (audit G9/P1-14): a database whose `user_version` is
-    /// A v2 database (no `throttle_observed_n`) must migrate in place on open, keep every
-    /// existing row, and read those rows back as observability-UNKNOWN — not as an
-    /// observed all-clear, which is exactly the claim the column exists to stop a reader
-    /// making.
-    ///
-    /// The v2 file is produced by building a real database and DROPPING the column, so
-    /// everything else about it is genuinely this build's schema and the test isolates
-    /// the migration instead of also testing a hand-copied CREATE TABLE.
-    #[test]
-    fn v2_database_migrates_and_old_rows_read_as_unknown() {
-        let scratch = Scratch::new();
-        let dev = DeviceId("gpu0".into());
-
-        {
-            let (mut store, _) =
-                SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
-            store
-                .insert_sample_rollups(
-                    Tier::TenSec,
-                    &[SampleRollup {
-                        device_id: dev.clone(),
-                        bucket_ms: 10_000,
-                        n: 5,
-                        util_min: Some(42.0),
-                        util_avg: Some(42.0),
-                        util_max: Some(42.0),
-                        mem_avg: None,
-                        mem_max: None,
-                        power_avg_mw: None,
-                        power_max_mw: None,
-                        temp_avg_c: None,
-                        temp_max_c: None,
-                        fan_max_pct: None,
-                        sm_clock_min: None,
-                        sm_clock_avg: None,
-                        sm_clock_max: None,
-                        throttle_n: 0,
-                        // Written as OBSERVED; the DROP below is what makes it a v2 row,
-                        // so the assertion proves the migration's default, not this value.
-                        throttle_observed_n: 5,
-                        throttle_thermal_n: 0,
-                        throttle_power_n: 0,
-                        throttle_hw_n: 0,
-                    }],
-                )
-                .unwrap();
-        }
-        {
-            let conn = rusqlite::Connection::open(&scratch.path).unwrap();
-            for table in ["samples_10s", "samples_1m"] {
-                conn.execute_batch(&format!(
-                    "ALTER TABLE {table} DROP COLUMN throttle_observed_n"
-                ))
-                .unwrap();
-            }
-            conn.pragma_update(None, "user_version", 2u32).unwrap();
-        }
-
-        let (store, was_reset) =
-            SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
-        assert!(
-            !was_reset,
-            "a v2 file is old, not corrupt — it must not be quarantined"
-        );
-        let rows = store
-            .samples_between(&dev, 0, 1_000_000, Tier::TenSec)
-            .unwrap();
-        assert_eq!(
-            rows.len(),
-            1,
-            "the pre-existing row must survive the migration"
-        );
-        assert_eq!(
-            rows[0].throttle_observed_n, 0,
-            "a v2 row never recorded observability, so it reads as unknown — NOT as an \
-             observed all-clear"
-        );
-
-        // Idempotent: reopening neither re-runs the ALTER nor loses anything.
-        drop(store);
-        let (store, _) = SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
-        assert_eq!(
-            store
-                .samples_between(&dev, 0, 1_000_000, Tier::TenSec)
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    /// GREATER than this build's `SCHEMA_VERSION` — written by a newer gpuviewer — is
-    /// refused on every write open with the upgrade message, and the refusal is a
-    /// provable no-op on the file: byte-identical afterwards (marker row and the bumped
-    /// version included), no migration, no downgrade re-stamp, no quarantine sibling.
-    #[test]
-    fn future_schema_db_is_refused_with_file_untouched() {
-        let scratch = Scratch::new();
-        let future_version = SCHEMA_VERSION + 7;
-
-        // A real recording with a marker row, closed cleanly, then stamped as a newer
-        // gpuviewer would leave it.
-        {
-            let (store, was_reset) =
-                SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
-            assert!(!was_reset);
-            store
-                .register_device(
-                    &DeviceId("gpu-marker".into()),
-                    "Marker GPU",
-                    Vendor::Nvidia,
-                    Some(8 << 30),
-                )
-                .unwrap();
-        }
-        bump_user_version(&scratch.path, future_version);
-        let before = std::fs::read(&scratch.path).unwrap();
-
-        // Both write opens refuse with SchemaTooNew, naming the file and both versions
-        // and telling the user the database came from a newer gpuviewer.
-        let err = SqliteStore::open(&scratch.path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                StoreError::SchemaTooNew { db_version, supported, .. }
-                    if db_version == future_version && supported == SCHEMA_VERSION
-            ),
-            "a future-schema db must refuse with SchemaTooNew, got: {err}"
-        );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("newer gpuviewer"),
-            "the refusal must say the db came from a newer version: {msg}"
-        );
-        assert!(
-            msg.contains(scratch.path.to_str().unwrap()),
-            "the refusal must name the file: {msg}"
-        );
-        assert!(
-            msg.contains(&format!("v{future_version}"))
-                && msg.contains(&format!("v{SCHEMA_VERSION}")),
-            "the refusal must name both versions: {msg}"
-        );
-        let err = SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap_err();
-        assert!(
-            matches!(err, StoreError::SchemaTooNew { .. }),
-            "the recording open must be refused identically, got: {err}"
-        );
-
-        // The refusals were no-ops on the file: byte-identical, still stamped with the
-        // future version, marker still present.
-        let after = std::fs::read(&scratch.path).unwrap();
-        assert!(
-            before == after,
-            "a refused open must leave the database byte-identical"
-        );
-        assert_eq!(raw_user_version(&scratch.path), future_version as i64);
-
-        // And no *.corrupt-* sibling: a merely-newer database must never reach the
-        // corruption machinery and be quarantined.
-        let dir = scratch.path.parent().unwrap();
-        let stem = scratch.path.file_name().unwrap().to_str().unwrap();
-        let quarantined = std::fs::read_dir(dir).unwrap().flatten().any(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with(&format!("{stem}.corrupt-")))
-        });
-        assert!(
-            !quarantined,
-            "a future-schema database must never be quarantined as corrupt"
-        );
-    }
-
-    /// Refuse-to-WRITE is the contract: the same future-schema file still opens
-    /// read-only, so `report`/`view`/replay of newer history keep working — a reader
-    /// never migrates, prunes, or stamps, so it cannot corrupt anything.
-    #[test]
-    fn future_schema_db_still_opens_readonly() {
-        let scratch = Scratch::new();
-        {
-            let (store, _) = SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
-            store
-                .register_device(&DeviceId("gpu0".into()), "Kept GPU", Vendor::Amd, None)
-                .unwrap();
-        }
-        bump_user_version(&scratch.path, SCHEMA_VERSION + 1);
-
-        let reader = SqliteStore::open_readonly(&scratch.path).unwrap();
-        let devs = reader.devices().unwrap();
-        assert_eq!(devs.len(), 1, "newer history must still be viewable");
-        assert_eq!(devs[0].name, "Kept GPU");
-        assert_eq!(reader.data_source().unwrap(), Some(DataSource::Real));
-    }
-
-    /// The guard refuses strictly NEWER versions only: a file at exactly
-    /// `SCHEMA_VERSION` reopens for writing without friction — the boundary must not
-    /// be off by one, or every healthy reopen would brick.
-    #[test]
-    fn current_schema_version_reopens_for_writing() {
-        let scratch = Scratch::new();
-        {
-            let (store, _) = SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
-            store
-                .register_device(
-                    &DeviceId("gpu0".into()),
-                    "Same-Version GPU",
-                    Vendor::Intel,
-                    None,
-                )
-                .unwrap();
-        }
-        assert_eq!(raw_user_version(&scratch.path), SCHEMA_VERSION as i64);
-
-        let (store, was_reset) =
-            SqliteStore::open_recording(&scratch.path, DataSource::Real).unwrap();
-        assert!(
-            !was_reset,
-            "a same-version reopen must not look like a reset"
-        );
-        assert_eq!(store.devices().unwrap().len(), 1);
-    }
-}
+mod tests;

@@ -1,0 +1,47 @@
+# Tell the Homebrew tap (singhpratech/homebrew-tap) that a release was PUBLISHED.
+#
+# This is only HALF of an automatic bump. The listener — a `repository_dispatch` trigger
+# (`types: [gpuviewer-release]`) on the tap's bump.yml — is STAGED in
+# packaging/homebrew-tap/ and is not live until the owner copies it into the tap (its
+# README says how). Until both that and the secret below exist, nothing here moves the
+# formula: it moves when someone dispatches the tap's bump.yml by hand (the release
+# checklist's Homebrew step: `gh workflow run bump.yml -R singhpratech/homebrew-tap`) or
+# when its daily schedule fires — a backstop GitHub may delay or skip, which had never
+# fired as of 2026-12-10 (the tap's only bump run was a manual dispatch on 2026-12-09).
+#
+# Needs a repository secret HOMEBREW_TAP_DISPATCH_TOKEN: a fine-grained token scoped to
+# singhpratech/homebrew-tap only, with "Contents: read and write" (what the
+# repository_dispatch API requires). Without the secret this job WARNS and succeeds. The
+# tap trusts nothing in the payload — bump.yml re-reads the latest release from the API
+# and takes every hash from the release's own SHA256SUMS files.
+name: Notify the Homebrew tap
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: repository_dispatch gpuviewer-release
+        env:
+          TOKEN: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_DISPATCH_TOKEN is not set, so the tap was not told — run its bump by hand: gh workflow run bump.yml -R singhpratech/homebrew-tap (its daily schedule is only a backstop GitHub may delay or skip)"
+            exit 0
+          fi
+          payload="$(python3 -I -c 'import json, os; print(json.dumps({"event_type": "gpuviewer-release", "client_payload": {"tag": os.environ["TAG"]}}))')"
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/singhpratech/homebrew-tap/dispatches \
+            -d "$payload"
+          echo "dispatched gpuviewer-release $TAG to singhpratech/homebrew-tap"
+          echo "::notice::the formula moves only if the tap's bump.yml listens for repository_dispatch gpuviewer-release (staged in packaging/homebrew-tap) — confirm a bump run in the tap's Actions, else: gh workflow run bump.yml -R singhpratech/homebrew-tap"

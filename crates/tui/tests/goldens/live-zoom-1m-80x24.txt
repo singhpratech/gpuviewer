@@ -1,0 +1,25 @@
+# style-digest: 74fe8a2c45ddf634
+  0  GeForce RTX… THERMAL THROTTLE  │  1  Radeon RX 7…  │  2  Intel Arc A…
+┌ util 97% ────────── v:util·vram 1/4 · +/-:1m ┐┌ ▸ processes · mem↓ · +9 cols ┐
+│100│        ⡖⠚⠛⠉⠉⠙⠒⠒⠚⠉⠙⠒⠒⠒⠋⠉⠙⠋⠙⠒⠒⠒⠒⠒⠋⠉⠓⠒⠒⠚⠉⠓⠚⠉││pid     name         mem      │
+│   │        ⡇                                 ││4521    python trai… 21.9 GiB │
+│50 │        ⡇                                 ││1203    Xorg         420 MiB  │
+│0  │⢀⣀⣀⣀⣀⣀⣀⣠⠇                                 ││                              │
+│thr ██····························████████████││                              │
+└ duty-cycle, not saturation ──────────────────┘│                              │
+┌ vram 22.6 GiB / 24.0 GiB ────────────────────┐│                              │
+│24G│⠐⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒││                              │
+│   │                                          ││                              │
+│   │                                          ││                              │
+│0  │                                          ││                              │
+└──────────────────────────────────────────────┘│                              │
+┌ power ───────┐┌ temp ────────┐┌ fan · clock ─┐│                              │
+│█329W / 450W  ││██86°C ⚠ THR █││76% · 1789MHz ││                              │
+└──────────────┘└──────────────┘└──────────────┘└──────────────────────────────┘
+┌ story — what changed and why ────────────────────────────────────────────────┐
+│12:09:43 ⚠ GPU0 began throttling (thermal) — clocks 2434→1772 MHz             │
+│12:09:25 ⚠ likely GPU0 VRAM 93% and climbing ~276 MiB/min — likely full in…   │
+│12:09:11 · likely GPU0 sat idle 12s while python (pid 4521) stayed attached…  │
+│12:09:02 · GPU0 stopped throttling after 47s                                  │
+└───────────────────────────────────────────────────────────────── ↓ +29 older ┘
+ gpuviewer (mock data)  ? help · q quit · p pause · r replay · t timeline

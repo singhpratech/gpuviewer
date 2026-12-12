@@ -1,0 +1,59 @@
+[package]
+name = "gpuviewer-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://github.com/singhpratech/gpuviewer/blob/main/crates/gui/README.md"
+description = "gpuviewer desktop app — the GPU task manager that remembers: live dashboard, timeline, replay and per-process records"
+keywords = ["gpu", "nvidia", "amd", "monitoring", "gui"]
+categories = ["gui", "hardware-support", "visualization"]
+
+[[bin]]
+name = "gpuviewer-gui"
+path = "src/main.rs"
+
+[dependencies]
+gpuviewer-core.workspace = true
+gpuviewer-history.workspace = true
+gpuviewer-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+iced = { version = "=0.14.0", features = ["canvas", "fira-sans"] }
+# The adapter probe in renderer.rs (software-only -> iced's tiny-skia renderer): the SAME
+# wgpu iced_wgpu 0.14.0 links, exact-pinned with no features of its own (no new code).
+wgpu = { version = "=27.0.1", default-features = false }
+
+# The tray's live-stream endpoint (livesource.rs): verifying that the socket/pipe is
+# this user's before trusting what it streams. OS system libraries, not vendor SDKs.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+# build.rs embeds docs/assets/icon/gpuviewer.ico into the .exe (Windows targets only;
+# gated on env CARGO_CFG_TARGET_OS like crates/tui/build.rs).
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1.31"
+
+[dev-dependencies]
+iced_test = "=0.14.0"
+rusqlite.workspace = true
+# Decode a rendered snapshot for pixel assertions (already in the lock via iced_test).
+png = "0.18"
+# checklist2_tests.rs replays iced's CPU renderer's partial-redraw path (the damage diff
+# its window compositor runs) frame by frame — iced_test only ever draws whole frames.
+# The SAME versions iced 0.14.0 links (already in the lock), no new code.
+iced_tiny_skia = { version = "=0.14.1", default-features = false }
+tiny-skia = { version = "=0.11.4", default-features = false, features = ["std"] }

@@ -7,19 +7,45 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Result;
-use gpuviewer_core::{now_ms, Event};
+use gpuviewer_core::{now_ms, DeviceId, Event, EventKind};
 use gpuviewer_history::{ProcessRollup, SampleRollup, SqliteStore, Tier};
-use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use ratatui::layout::Rect;
 use ratatui::{TerminalOptions, Viewport};
 
 use crate::collector::Collector;
+use crate::proc_view::{
+    contiguous_run, live_detail, replay_detail, ProcDetail, ProcPopup, ProcRow, ProcRows, ProcView,
+};
+use crate::setup::{SetupState, ViewLayout};
+
+mod replay;
+
+mod run;
+
+mod term;
+use term::*;
+
+mod procs;
+
+mod timeline;
+pub use timeline::*;
+
+/// How far either side of the replay cursor the process popup looks for the selected
+/// pid's recorded run — the 10s process tier's whole retention.
+const PROC_RUN_SEARCH_MS: u64 = gpuviewer_history::RETAIN_10S_MS;
 
 /// Viewport assumed when the terminal reports a 0×0 size (bare ptys: `script`, some CI).
 const FALLBACK_SIZE: (u16, u16) = (80, 24);
 
 /// Half-width of the replay window queried around the cursor: ±5 min of 10s rollups.
 const REPLAY_HALF_WINDOW_MS: u64 = 300_000;
+/// Replay and the timeline show the first-run note while the recording is younger than
+/// this ([`App::young_history_note`]).
+pub const YOUNG_HISTORY_MS: u64 = 10 * 60_000;
 /// Left/Right scrub step in replay.
 const SCRUB_STEP_MS: u64 = 10_000;
 /// PgUp/PgDn scrub step in replay.
@@ -27,59 +53,19 @@ const SCRUB_PAGE_MS: u64 = 300_000;
 /// PgUp/PgDn jump for the timeline cursor, in rendered columns.
 const TIMELINE_PAGE_COLS: u64 = 10;
 
-const HOUR_MS: u64 = 60 * 60 * 1000;
-
-/// One rung of the timeline zoom ladder: the window it spans and the rollup tier that
-/// feeds it. The 1h rung reads the 10s tier; everything wider reads the 1m tier (a 3h
-/// window already holds more 10s buckets than any terminal has columns).
-pub struct TimelineZoom {
-    pub label: &'static str,
-    pub span_ms: u64,
-    pub tier: Tier,
+/// The startup footer notice for the launch warnings (a backend that failed, a GPU it
+/// could not open): stderr is behind the alternate screen, and a faulted GPU missing
+/// from the tabs with no word read as "this machine has one GPU". Until the first key.
+pub fn launch_notice(warnings: &[String]) -> Option<String> {
+    // The observation only (before the " — " guidance): one footer line is short, and
+    // `gpuviewer doctor` / stderr carry the whole sentence.
+    let parts: Vec<&str> = warnings
+        .iter()
+        .map(|w| w.strip_prefix("gpuviewer: ").unwrap_or(w))
+        .map(|w| w.split(" — ").next().unwrap_or(w))
+        .collect();
+    (!parts.is_empty()).then(|| format!("⚠ {} · details: gpuviewer doctor", parts.join(" · ")))
 }
-
-/// '-' walks down this ladder (wider window), '+' climbs back up (narrower).
-pub const TIMELINE_ZOOMS: [TimelineZoom; 7] = [
-    TimelineZoom {
-        label: "1h",
-        span_ms: HOUR_MS,
-        tier: Tier::TenSec,
-    },
-    TimelineZoom {
-        label: "3h",
-        span_ms: 3 * HOUR_MS,
-        tier: Tier::OneMin,
-    },
-    TimelineZoom {
-        label: "6h",
-        span_ms: 6 * HOUR_MS,
-        tier: Tier::OneMin,
-    },
-    TimelineZoom {
-        label: "12h",
-        span_ms: 12 * HOUR_MS,
-        tier: Tier::OneMin,
-    },
-    TimelineZoom {
-        label: "24h",
-        span_ms: 24 * HOUR_MS,
-        tier: Tier::OneMin,
-    },
-    TimelineZoom {
-        label: "48h",
-        span_ms: 48 * HOUR_MS,
-        tier: Tier::OneMin,
-    },
-    TimelineZoom {
-        label: "7d",
-        span_ms: 7 * 24 * HOUR_MS,
-        tier: Tier::OneMin,
-    },
-];
-
-/// The rung the timeline opens at: 6h — wide enough to frame "the run stalled hours
-/// ago", narrow enough that one column is still a couple of minutes.
-pub const TIMELINE_DEFAULT_ZOOM: usize = 2;
 
 /// Which timeline the dashboard shows: the live tick stream, a recorded window scrolled
 /// back to [`App::cursor_ms`], or the zoomed-out timeline overview above both.
@@ -105,62 +91,60 @@ pub enum ReplayBlock {
     Unreadable,
 }
 
-/// How the live/replay charts paint the square wave: a braille step outline (the
-/// shipped default) or the filled half-block silhouette. Both walk the same
-/// hold-then-step points with the same gap-breaking — strictly a paint choice, cycled
-/// with 's'. The timeline overview ignores it: its strips are always solid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChartStyle {
-    Braille,
-    Solid,
+// The three preference enums `config.toml` names (chart style, chart panel set, story
+// filter) live in the library beside the config parser (`gpuviewer_tui::prefs`).
+pub use gpuviewer_tui::prefs::{ChartPanel, ChartStyle, StoryFilter};
+
+/// One rung of the live chart window ladder (`-` wider, `+` narrower).
+pub struct ChartZoom {
+    pub label: &'static str,
+    pub span_ms: u64,
 }
 
-impl ChartStyle {
-    /// The other style — 's' cycles between the two.
-    pub fn toggled(self) -> Self {
-        match self {
-            ChartStyle::Braille => ChartStyle::Solid,
-            ChartStyle::Solid => ChartStyle::Braille,
-        }
-    }
-}
+/// The live chart windows. The RAM ring holds 1800 samples (30 min at the default 1s
+/// cadence, less at a faster `--interval`), so the widest rung reads its older part from
+/// the 10s rollups when a store is available ([`LiveBackfill`]) and otherwise clamps to
+/// what the ring actually holds, saying so in the title.
+pub const CHART_ZOOMS: [ChartZoom; 4] = [
+    ChartZoom {
+        label: "1m",
+        span_ms: 60_000,
+    },
+    ChartZoom {
+        label: "5m",
+        span_ms: 300_000,
+    },
+    ChartZoom {
+        label: "15m",
+        span_ms: 900_000,
+    },
+    ChartZoom {
+        label: "1h",
+        span_ms: HOUR_MS,
+    },
+];
 
-/// Which events the story feed shows; `f` cycles it in live and replay. Filtering is
-/// presentation only — every event is still recorded, streamed, and on the timeline lane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StoryFilter {
-    All,
-    /// Warning and Critical only — the "what went wrong overnight" view.
-    Warnings,
-    /// Observed facts only: the inferences ("likely …") are hidden.
-    Facts,
-}
+/// The live window the charts open at: 5m, the shipped window.
+pub const CHART_DEFAULT_ZOOM: usize = 1;
 
-impl StoryFilter {
-    pub fn next(self) -> Self {
-        match self {
-            StoryFilter::All => StoryFilter::Warnings,
-            StoryFilter::Warnings => StoryFilter::Facts,
-            StoryFilter::Facts => StoryFilter::All,
-        }
-    }
+/// The live backfill re-queries the rollups at most this often: the 10s tier gains at
+/// most one bucket per device in that time, and rendering must stay off SQLite.
+const BACKFILL_REFRESH_MS: u64 = 10_000;
 
-    pub fn admits(self, e: &Event) -> bool {
-        match self {
-            StoryFilter::All => true,
-            StoryFilter::Warnings => e.severity != gpuviewer_core::Severity::Info,
-            StoryFilter::Facts => e.confidence == gpuviewer_core::Confidence::Fact,
-        }
-    }
+/// A ring whose oldest sample is within this of the window start covers the window —
+/// one backed-off cadence (10s cap) plus margin, the same tolerance as the chart's gap
+/// bridge, so a ring that starts a tick late does not trigger a query.
+const BACKFILL_RING_SLACK_MS: u64 = 15_000;
 
-    /// Shown in the story pane's title while a filter is active.
-    pub fn label(self) -> Option<&'static str> {
-        match self {
-            StoryFilter::All => None,
-            StoryFilter::Warnings => Some("warnings+"),
-            StoryFilter::Facts => Some("facts only"),
-        }
-    }
+/// 10s rollups for the live window's span, cached so rendering never touches SQLite.
+/// Only rows OLDER than a device's RAM ring are drawn (the ring is the finer source for
+/// everything it still holds); the rest of the cache is ignored at render time.
+pub struct LiveBackfill {
+    /// 10s rollups per device across the window as queried (`now - span ..= now`),
+    /// oldest first; indexed like `Shared::infos`.
+    pub samples: Vec<Vec<SampleRollup>>,
+    /// The [`CHART_ZOOMS`] rung this was queried for.
+    zoom: usize,
 }
 
 /// One queried replay window, cached between seeks so rendering never touches SQLite.
@@ -175,25 +159,9 @@ pub struct ReplayWindow {
     pub processes: Vec<Vec<ProcessRollup>>,
     /// Events in the window, oldest first (the store's order).
     pub events: Vec<Event>,
-}
-
-/// One queried timeline-overview window, cached like [`ReplayWindow`] so rendering never
-/// touches SQLite. Holds the raw rollup rows: bucket→column aggregation happens at render
-/// time because it depends on the terminal width.
-pub struct TimelineWindow {
-    pub from_ms: u64,
-    pub to_ms: u64,
-    /// The rollup tier the window was queried at (10s for the 1h zoom, else 1m).
-    pub tier: Tier,
-    /// True when `from_ms` was pulled in to the start of recorded history — the requested
-    /// zoom is wider than the recording, and the UI must show the actual span.
-    pub clamped: bool,
-    /// Rollups per device across `[from_ms, to_ms]`, oldest first; indexed like
-    /// `Shared::infos`.
-    pub samples: Vec<Vec<SampleRollup>>,
-    /// Events in the window, oldest first — all devices, like the story feed (event
-    /// titles name their GPU).
-    pub events: Vec<Event>,
+    /// The oldest recorded bucket when the window was queried (`None` = nothing
+    /// recorded yet) — what the young-history note states.
+    pub recorded_since: Option<u64>,
 }
 
 /// What a key press asks the event loop to do. Returned instead of acted on inline so the
@@ -205,14 +173,64 @@ pub enum KeyOutcome {
     Continue,
 }
 
+/// Which list the arrow keys and Enter act on in live and replay — Tab cycles it. The
+/// process list is the default (↑↓ move the process selection, like nvtop/htop and the
+/// GUI); `w`/`s` always move the story and `j`/`k` always the processes, whatever has
+/// focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    #[default]
+    Procs,
+    Story,
+    /// The `i` info panel, while open: ↑↓ scroll it (it lists every reading and every
+    /// "—" with its reason — longer than most terminals are tall).
+    Info,
+}
+
+impl Focus {
+    /// Tab (`back` = ⇧Tab): processes → story → info panel (when open) → processes.
+    pub fn cycled(self, info_open: bool, back: bool) -> Self {
+        let ring: &[Focus] = if info_open {
+            &[Focus::Procs, Focus::Story, Focus::Info]
+        } else {
+            &[Focus::Procs, Focus::Story]
+        };
+        let i = ring.iter().position(|&f| f == self).unwrap_or(0);
+        let n = ring.len();
+        ring[if back { (i + n - 1) % n } else { (i + 1) % n }]
+    }
+}
+
+/// The process `K` armed: what will be signalled if the next key confirms — the
+/// selected row, or every `m`-marked process — each with the identity its row showed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignalConfirm {
+    pub targets: Vec<crate::proc_view::Mark>,
+    /// The targets are the `m` marks (the prompt counts them).
+    pub marked: bool,
+    /// Opened by `!` (send a signal…), NOT `K`: it offers only the other signals
+    /// (HUP/USR1/USR2/STOP/CONT — checkpoint, pause, resume) and only their keys act.
+    /// `K`'s confirm (`false`) offers only the signals that END a process.
+    pub more: bool,
+}
+
 pub struct App {
     pub selected: usize,
     pub mode: Mode,
+    /// The pane ↑↓/Enter act on (live and replay); Tab cycles it.
+    pub focus: Focus,
     /// Replay cursor in unix millis; meaningful only in `Mode::Replay`.
     pub cursor_ms: u64,
     /// The selected story-feed row, shared by both modes: in Live it indexes the
     /// newest-first feed, in Replay the window's chronological event list.
     pub story_selected: Option<usize>,
+    /// Live only: the IDENTITY of the selected story event (the store's dedupe key —
+    /// ts, device, kind, title). The live feed is newest-first, so every arriving event
+    /// shifts each row down one index; a bare index then silently re-pointed the
+    /// highlight (and Enter's replay seek) at a different, newer event.
+    /// [`Self::live_story_follow`] re-resolves the index from this every pass, and clears
+    /// the selection when its event has left the feed — exactly the replay window's rule.
+    story_anchor: Option<StoryKey>,
     /// Set after a replay/timeline key was pressed with no usable history store — the
     /// footer explains why nothing happened instead of silently swallowing the key.
     /// Carries the CAUSE, because the two causes need different sentences: blaming
@@ -221,6 +239,11 @@ pub struct App {
     pub replay_hint: Option<ReplayBlock>,
     /// How the live/replay charts are painted; 'c' cycles it.
     pub chart_style: ChartStyle,
+    /// Which chart set the charts area shows; 'v' cycles it (live and replay).
+    pub chart_panel: ChartPanel,
+    /// Current rung on [`CHART_ZOOMS`] — the LIVE chart window; '+' / '-' step it.
+    /// Replay keeps its fixed ±5 min window around the cursor.
+    pub chart_zoom: usize,
     /// Which events the story feed lists; 'f' cycles it. In Live, `story_selected`
     /// indexes the FILTERED newest-first feed; in Replay it stays an index into the
     /// window's full event list (selection just skips hidden rows).
@@ -232,6 +255,19 @@ pub struct App {
     /// Columns the timeline strips spanned at the last draw — written by the event loop
     /// before each draw so the cursor keys step exactly one rendered column.
     pub timeline_cols: usize,
+    /// The process pane's interactive state: sort, filter, stable selection, the exited
+    /// section and all-GPUs toggles, and the detail popup ([`Self::handle_proc_key`]).
+    pub procs: ProcView,
+    /// The 'o' multi-GPU overview is open. Live-only: read it through
+    /// [`Self::overview_active`], and leaving live closes it.
+    pub overview: bool,
+    /// The 'i' device info panel is open (live and replay).
+    pub info_open: bool,
+    /// Replay/timeline may show the first-run note ([`Self::young_history_note`]);
+    /// off in the file viewer — a recording is what it is.
+    pub(crate) history_hint: bool,
+    /// Pins the renderer's clock (goldens; read via [`App::now`]); `None` = wall clock.
+    pub(crate) fixed_now: Option<u64>,
     /// The recording file this session is pinned to (`gpuviewer view`); `Some` means there
     /// is no live source behind the UI, so the app never leaves replay.
     view_file: Option<String>,
@@ -245,11 +281,59 @@ pub struct App {
     /// overview's right edge keeps tracking "now" instead of silently freezing at the
     /// instant 't' was pressed.
     timeline_built_seq: u64,
+    /// Cached rollups backing the live chart window where it reaches past the RAM ring.
+    live_backfill: Option<LiveBackfill>,
+    /// When the backfill was last (re)queried or attempted — rate limit, see
+    /// [`BACKFILL_REFRESH_MS`].
+    backfill_tried_ms: Option<u64>,
     /// Second, read-only store connection (WAL lets it read while the collector's writer
     /// keeps appending). Opened lazily on the first replay entry; stays `None` when
     /// persistence is off or the store cannot be opened.
     store: Option<SqliteStore>,
+    /// The `?` help overlay is open: it consumes every key first (highest overlay
+    /// precedence) and Esc closes it instead of quitting.
+    pub help_open: bool,
+    /// `e`: the event detail popup over the selected story row (a copy of the event, so
+    /// ring eviction or a replay re-query never changes what the open popup shows).
+    pub event_popup: Option<Event>,
+    /// `K`: the confirm step before signalling the selected live process.
+    pub signal_confirm: Option<SignalConfirm>,
+    /// A one-shot footer notice (the signal's outcome); cleared by the next key.
+    pub notice: Option<String>,
+    /// Lines scrolled off the top of the help overlay.
+    pub help_scroll: u16,
+    /// First line of the info panel shown (↑↓ while it has focus; the wheel over it).
+    pub info_scroll: u16,
+    /// The largest useful `info_scroll`, as the renderer last measured it — the keys
+    /// clamp against it so over-scrolling never makes ↑ feel stuck.
+    pub info_max_scroll: std::cell::Cell<u16>,
+    /// Paint colors (`false` under `NO_COLOR` / `--color never`: the renderer moves the
+    /// meaning of color onto bold/reverse/dim instead).
+    pub color: bool,
+    /// Capture the mouse (`--no-mouse` / config `mouse = false` turn it off, for
+    /// terminals where capture breaks text selection).
+    pub mouse: bool,
+    /// The frame area of the last draw — the mouse hit-test maps clicks against it.
+    pub last_area: Rect,
+    /// Process columns and chart panels as the setup screen (F2/C) left them.
+    pub layout: ViewLayout,
+    /// The open setup screen (modal; highest precedence after help).
+    pub setup: Option<SetupState>,
+    /// Where the setup screen saves (`config.toml`); `None` = unsaved, session only
+    /// (tests, or no config directory resolvable from the environment).
+    pub config_path: Option<std::path::PathBuf>,
     collector: Collector,
+}
+
+/// An event's identity — the event log's dedupe key (ts, device, kind, title).
+type StoryKey = (u64, DeviceId, EventKind, String);
+
+fn story_key(e: &Event) -> StoryKey {
+    (e.ts_ms, e.device.clone(), e.kind, e.title.clone())
+}
+
+fn is_story_key(e: &Event, k: &StoryKey) -> bool {
+    e.ts_ms == k.0 && e.device == k.1 && e.kind == k.2 && e.title == k.3
 }
 
 /// Ctrl-C in raw mode: quit, in every mode — including the file viewer and timeline,
@@ -263,19 +347,43 @@ impl App {
         Self {
             selected: 0,
             mode: Mode::Live,
+            focus: Focus::Procs,
             cursor_ms: 0,
             story_selected: None,
+            story_anchor: None,
             replay_hint: None,
             chart_style: ChartStyle::Braille,
+            chart_panel: ChartPanel::UtilVram,
+            chart_zoom: CHART_DEFAULT_ZOOM,
             story_filter: StoryFilter::All,
             timeline_cursor_ms: 0,
             timeline_zoom: TIMELINE_DEFAULT_ZOOM,
             timeline_cols: (FALLBACK_SIZE.0 - 2) as usize,
+            procs: ProcView::default(),
+            overview: false,
+            info_open: false,
+            history_hint: true,
+            fixed_now: None,
             view_file: None,
             replay: None,
             timeline: None,
             timeline_built_seq: 0,
+            live_backfill: None,
+            backfill_tried_ms: None,
             store: None,
+            help_open: false,
+            event_popup: None,
+            signal_confirm: None,
+            notice: None,
+            help_scroll: 0,
+            info_scroll: 0,
+            info_max_scroll: std::cell::Cell::new(0),
+            color: true,
+            mouse: true,
+            last_area: Rect::new(0, 0, FALLBACK_SIZE.0, FALLBACK_SIZE.1),
+            layout: ViewLayout::default(),
+            setup: None,
+            config_path: None,
             collector,
         }
     }
@@ -289,6 +397,7 @@ impl App {
         let anchor = store.latest_event_ms(None).ok().flatten();
         app.store = Some(store);
         app.view_file = Some(file);
+        app.history_hint = false;
         app.enter_replay(anchor);
         app
     }
@@ -300,6 +409,20 @@ impl App {
 
     pub fn paused(&self) -> bool {
         self.collector.paused.load(Ordering::Relaxed)
+    }
+
+    /// The collector's shared state, for the torture tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn collector_shared(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<crate::collector::Shared>> {
+        std::sync::Arc::clone(&self.collector.shared)
+    }
+
+    /// The collector's pause flag, for the torture tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn collector_paused(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.collector.paused)
     }
 
     /// The cached replay window when in replay mode. Rendering reads through here so a
@@ -320,76 +443,22 @@ impl App {
         }
     }
 
-    pub fn run(mut self) -> Result<()> {
-        // A bare pty (e.g. `script` captures) reports a 0×0 size; the fullscreen viewport
-        // would autoresize to an empty buffer and draw nothing. Pin a fixed 80×24 viewport
-        // instead — `Viewport::Fixed` is never autoresized, and a pty that can't report a
-        // size won't deliver meaningful resize events either. Real terminals report a
-        // nonzero size and keep the normal resize-tracking fullscreen path.
-        let zero_sized = ratatui::crossterm::terminal::size()
-            .map(|(w, h)| w == 0 || h == 0)
-            .unwrap_or(false);
-        let mut terminal = if zero_sized {
-            let (w, h) = FALLBACK_SIZE;
-            ratatui::init_with_options(TerminalOptions {
-                viewport: Viewport::Fixed(Rect::new(0, 0, w, h)),
-            })
-        } else {
-            ratatui::init()
-        };
-        let res = self.event_loop(&mut terminal);
-        ratatui::restore();
-        // A detached collector thread would be killed mid-recording when main returns —
-        // losing the partial rollup tail AND the session's `recording_stopped` mark, so
-        // every TUI quit would read as a crash to the next session. Stop it cooperatively
-        // (bounded — see `Collector::shutdown`) after the terminal is restored, so the
-        // screen is back even if the wait runs its full grace.
-        self.collector.shutdown();
-        res
+    /// Whether the full-screen multi-GPU overview should render: only in live mode — it
+    /// shows the present, so it never stands in for a replay or timeline view.
+    pub fn overview_active(&self) -> bool {
+        self.mode == Mode::Live && self.overview
     }
 
-    fn event_loop(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
-        loop {
-            // Re-query the timeline overview if the collector ticked since it was built
-            // — a stale window presented as "ending now" would be a quiet lie.
-            self.timeline_tick();
-            let width = {
-                let shared = self.collector.shared.lock().unwrap();
-                let n = shared.infos.len();
-                if n > 0 && self.selected >= n {
-                    self.selected = n - 1;
-                }
-                terminal
-                    .draw(|f| crate::ui::render(f, self, &shared))?
-                    .area
-                    .width
-            };
-            // The timeline cursor steps by one rendered column, so the key handler needs
-            // the width the strips were actually drawn at.
-            self.timeline_cols = crate::ui::timeline_strip_cols(width);
-
-            // SIGTERM/SIGHUP (a dropped SSH session, `kill`): leave through the same door
-            // as `q`, so `run` restores the terminal and the collector writes its stop
-            // mark and flushes the recording tail.
-            if crate::signals::requested() {
-                return Ok(());
-            }
-            if event::poll(Duration::from_millis(250))? {
-                if let TermEvent::Key(key) = event::read()? {
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
-                    // Raw mode turns Ctrl-C into a key event instead of SIGINT. Without
-                    // this arm it fell through to the bare 'c' binding and toggled the
-                    // chart style — the universal "quit" key did something else entirely.
-                    if is_ctrl_c(key.code, key.modifiers) {
-                        return Ok(());
-                    }
-                    if self.handle_key(key.code) == KeyOutcome::Quit {
-                        return Ok(());
-                    }
-                }
-            }
+    /// The cached rollup backfill for the live chart window, in live mode and only when
+    /// it was queried for the CURRENT zoom — a narrower rung's cache would leave the
+    /// window's older part looking unrecorded while claiming a store backs it.
+    pub fn live_backfill(&self) -> Option<&LiveBackfill> {
+        match self.mode {
+            Mode::Live => self
+                .live_backfill
+                .as_ref()
+                .filter(|b| b.zoom == self.chart_zoom),
+            Mode::Replay | Mode::Timeline => None,
         }
     }
 
@@ -404,29 +473,369 @@ impl App {
     /// arrows, shifted `A`/`D` mirror PgUp/PgDn (a bigger step of the same motion), and
     /// `g`/`G` mirror Home/End. Chart style lives on `c` — `s` is wasd-down.
     pub fn handle_key(&mut self, code: KeyCode) -> KeyOutcome {
-        match self.mode {
+        // Events may have arrived since the last draw: re-pin the live selection to its
+        // event before any key reads or moves it.
+        self.live_story_follow();
+        // Overlays first, highest precedence first (help > process detail > filter
+        // input > mode handlers): an open overlay consumes the key, and Esc closes it
+        // rather than quitting or leaving the mode underneath.
+        if self.help_open {
+            return self.handle_key_help(code);
+        }
+        // '?' opens help from anywhere — except inside the filter input, which takes it
+        // as a literal character (a filter for "?" must be typeable).
+        let typing_filter = self.procs.filter_editing && self.procs.popup.is_none();
+        if code == KeyCode::Char('?') && !(typing_filter && self.mode != Mode::Timeline) {
+            self.help_open = true;
+            self.help_scroll = 0;
+            return KeyOutcome::Continue;
+        }
+        self.notice = None;
+        // The setup screen is modal: it takes every key until it closes.
+        if self.setup.is_some() {
+            return self.handle_key_setup(code);
+        }
+        // The signal confirm step consumes the very next key. `K`'s confirm answers only
+        // to the signals that END a process (`i` SIGINT — unix only, Windows has nothing
+        // gentler than TerminateProcess — `y` SIGTERM, `K` SIGKILL); `!`'s "send a
+        // signal" prompt only to the other signals' keys. Anything else cancels.
+        if let Some(c) = self.signal_confirm.take() {
+            use gpuviewer_core::proc_signal::{more_signals, Sig};
+            let sig = match code {
+                KeyCode::Char(ch) if c.more => {
+                    more_signals().iter().copied().find(|s| s.key() == ch)
+                }
+                KeyCode::Char(ch) => Sig::from_key(ch, false),
+                _ => None,
+            };
+            self.notice = Some(match sig {
+                Some(sig) => self.deliver_signal(&c.targets, sig),
+                None => "cancelled — nothing sent".into(),
+            });
+            return KeyOutcome::Continue;
+        }
+        // The event detail popup is modal like the process one.
+        if self.event_popup.is_some() {
+            return self.handle_key_event_popup(code);
+        }
+        // Process-pane overlays (detail popup, filter input) consume keys before any
+        // mode handler, so Esc closes them instead of quitting.
+        if let Some(out) = self.handle_proc_key(code) {
+            return out;
+        }
+        let out = match self.mode {
             Mode::Live => self.handle_key_live(code),
             Mode::Replay => self.handle_key_replay(code),
             Mode::Timeline => self.handle_key_timeline(code),
+        };
+        // The overview is live-only: leaving live closes it rather than parking it.
+        if self.mode != Mode::Live {
+            self.overview = false;
+        }
+        out
+    }
+
+    /// Keys while the multi-GPU overview is open: row selection (the row IS the selected
+    /// GPU), Enter/o/Esc back to the dashboard. Esc closes, never quits. Anything else
+    /// (digits, p, r, t…) falls through to the live handler (`None`).
+    fn handle_key_overview(&mut self, code: KeyCode) -> Option<KeyOutcome> {
+        let n = self.collector.shared.lock().unwrap().infos.len().max(1);
+        match code {
+            KeyCode::Char('q') => return Some(KeyOutcome::Quit),
+            KeyCode::Char('o') | KeyCode::Esc | KeyCode::Enter => self.overview = false,
+            KeyCode::Up | KeyCode::Char('w' | 'k') => {
+                self.selected = self.selected.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('s' | 'j') => {
+                self.selected = (self.selected + 1).min(n - 1)
+            }
+            _ => return None,
+        }
+        Some(KeyOutcome::Continue)
+    }
+
+    /// '0'-'9': jump to the GPU with that index — the number its tab chip shows (and the
+    /// "GPU<N>" in event titles). Out-of-range digits are ignored.
+    fn jump_to_gpu(&mut self, c: char) {
+        let n = self.collector.shared.lock().unwrap().infos.len();
+        if let Some(d) = c.to_digit(10).map(|d| d as usize).filter(|d| *d < n) {
+            self.selected = d;
         }
     }
 
-    fn handle_key_live(&mut self, code: KeyCode) -> KeyOutcome {
-        let n = self.collector.shared.lock().unwrap().infos.len().max(1);
+    /// F2 / `C`: open the setup screen on the first row.
+    fn open_setup(&mut self) {
+        self.setup = Some(SetupState {
+            cursor: 0,
+            opened_with: self.layout.clone(),
+        });
+    }
+
+    /// Keys while the setup screen is open. Changes apply at once; closing saves them
+    /// to `config.toml` when anything changed.
+    fn handle_key_setup(&mut self, code: KeyCode) -> KeyOutcome {
+        let Some(mut st) = self.setup.take() else {
+            return KeyOutcome::Continue;
+        };
+        let rows = self.layout.row_count();
         match code {
+            KeyCode::Esc | KeyCode::F(2) | KeyCode::Char('C' | 'q') => {
+                if self.layout != st.opened_with {
+                    self.notice = Some(self.save_layout());
+                }
+                return KeyOutcome::Continue;
+            }
+            KeyCode::Up | KeyCode::Char('k' | 'w') => st.cursor = st.cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j' | 's') => {
+                st.cursor = (st.cursor + 1).min(rows.saturating_sub(1))
+            }
+            KeyCode::Home | KeyCode::Char('g') => st.cursor = 0,
+            KeyCode::End | KeyCode::Char('G') => st.cursor = rows.saturating_sub(1),
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                if let Some(why) = self.layout.toggle(st.cursor) {
+                    self.notice = Some(why.into());
+                }
+            }
+            KeyCode::Char('[' | '<' | '-') => st.cursor = self.layout.move_row(st.cursor, true),
+            KeyCode::Char(']' | '>' | '+') => st.cursor = self.layout.move_row(st.cursor, false),
+            _ => {}
+        }
+        self.chart_panel = self.layout.valid_panel(self.chart_panel);
+        self.setup = Some(st);
+        KeyOutcome::Continue
+    }
+
+    /// Write `process_columns` / `chart_panels` into `config.toml`, editing only those
+    /// two lines. Returns the notice: where it went, or why it stays session-only.
+    fn save_layout(&self) -> String {
+        use gpuviewer_ipc::config::{render_value, update_file};
+        let Some(path) = &self.config_path else {
+            return "layout applied for this session — not saved (no config directory \
+                    could be resolved)"
+                .into();
+        };
+        let cols = render_value(&self.layout.columns_value());
+        let panels = render_value(&self.layout.panels_value());
+        match update_file(path, |d| {
+            d.set("process_columns", &cols);
+            d.set("chart_panels", &panels);
+        }) {
+            Ok(()) => format!("layout saved to {}", path.display()),
+            Err(e) => format!("layout applied for this session — not saved: {e}"),
+        }
+    }
+
+    /// '[' / ']' (every mode), and ←→ in live: the previous / next GPU, wrapping.
+    fn step_gpu(&mut self, delta: isize) {
+        let n = self.collector.shared.lock().unwrap().infos.len().max(1);
+        self.selected = (self.selected + n).saturating_add_signed(delta) % n;
+    }
+
+    /// `i`: open the info panel focused (↑↓ scroll it at once), or close it and hand
+    /// the keys back to the processes.
+    pub(crate) fn toggle_info(&mut self) {
+        self.info_open = !self.info_open;
+        self.info_scroll = 0;
+        if self.info_open {
+            self.focus = Focus::Info;
+        } else if self.focus == Focus::Info {
+            self.focus = Focus::Procs;
+        }
+    }
+
+    /// ↑↓ in live and replay: move the selection of the FOCUSED pane (Tab cycles focus).
+    fn move_focused(&mut self, delta: i64) {
+        match self.focus {
+            Focus::Procs => self.move_proc_selection(delta as isize),
+            Focus::Story => self.move_story_selection(delta),
+            Focus::Info => self.scroll_info(delta),
+        }
+    }
+
+    /// Scroll the info panel by `delta` lines, clamped to what the last render had.
+    pub(crate) fn scroll_info(&mut self, delta: i64) {
+        let max = self.info_max_scroll.get();
+        self.info_scroll = self
+            .info_scroll
+            .saturating_add_signed(delta.clamp(-1000, 1000) as i16)
+            .min(max);
+    }
+
+    /// Keys while the event popup is open: Enter jumps (live → replay at the event,
+    /// replay → seek to it), Esc/`e`/`q` close it, everything else is swallowed.
+    fn handle_key_event_popup(&mut self, code: KeyCode) -> KeyOutcome {
+        match code {
+            KeyCode::Esc | KeyCode::Char('e' | 'q') => self.event_popup = None,
+            KeyCode::Enter => {
+                if let Some(ts) = self.event_popup.take().map(|e| e.ts_ms) {
+                    match self.mode {
+                        Mode::Replay => self.seek(ts),
+                        _ => self.enter_replay(Some(ts)),
+                    }
+                }
+            }
+            _ => {}
+        }
+        KeyOutcome::Continue
+    }
+
+    /// `e`: open the detail popup on the selected story event — selecting the newest
+    /// visible one first when nothing is selected. No event, no popup.
+    fn open_event_popup(&mut self) {
+        // The event popup is about the story feed: the arrows follow it there.
+        self.focus = Focus::Story;
+        if self.story_selected.is_none() {
+            self.move_story_selection(1);
+        }
+        let Some(i) = self.story_selected else { return };
+        self.event_popup = match self.mode {
+            Mode::Live => {
+                let filter = self.story_filter;
+                let sh = self.collector.shared.lock().unwrap();
+                sh.history
+                    .events()
+                    .iter()
+                    .rev()
+                    .filter(|e| filter.admits(e))
+                    .nth(i)
+                    .cloned()
+            }
+            Mode::Replay => self.replay.as_ref().and_then(|w| w.events.get(i).cloned()),
+            Mode::Timeline => None,
+        };
+    }
+
+    /// Keys while the help overlay is open: close on `?`/Esc/`q` (q closes the overlay
+    /// like a pager's help, it does not quit underneath it — Ctrl-C still quits), scroll
+    /// on the arrows and their aliases; everything else is swallowed.
+    fn handle_key_help(&mut self, code: KeyCode) -> KeyOutcome {
+        let max = crate::ui::help::line_count() as u16;
+        match code {
+            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.help_open = false;
+                self.help_scroll = 0;
+            }
+            KeyCode::Up | KeyCode::Char('w' | 'k') => {
+                self.help_scroll = self.help_scroll.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('s' | 'j') => {
+                self.help_scroll = (self.help_scroll + 1).min(max)
+            }
+            KeyCode::PageUp | KeyCode::Char('A') => {
+                self.help_scroll = self.help_scroll.saturating_sub(10)
+            }
+            KeyCode::PageDown | KeyCode::Char('D') => {
+                self.help_scroll = (self.help_scroll + 10).min(max)
+            }
+            KeyCode::Home | KeyCode::Char('g') => self.help_scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => self.help_scroll = max,
+            _ => {}
+        }
+        KeyOutcome::Continue
+    }
+
+    /// Mouse dispatch, mapped through the same layout the renderer drew
+    /// ([`crate::ui::hit_test`] against [`Self::last_area`]): a click on a tab selects
+    /// that GPU, the wheel over the story feed moves its selection, the wheel over the
+    /// process pane goes to [`Self::process_scroll`], and a click on the timeline strips
+    /// moves the timeline cursor. With the help overlay open the wheel scrolls it and
+    /// clicks do nothing underneath it.
+    pub fn handle_mouse(&mut self, m: MouseEvent) {
+        let delta: i64 = match m.kind {
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::Down(MouseButton::Left) => 0,
+            _ => return,
+        };
+        if self.help_open {
+            if delta != 0 {
+                let max = crate::ui::help::line_count() as u16;
+                self.help_scroll = self
+                    .help_scroll
+                    .saturating_add_signed(delta as i16)
+                    .min(max);
+            }
+            return;
+        }
+        // The process detail popup is modal too: nothing underneath reacts to the mouse.
+        if (self.procs.popup.is_some() && self.mode != Mode::Timeline)
+            || self.event_popup.is_some()
+            || self.setup.is_some()
+        {
+            return;
+        }
+        let hit = {
+            let sh = self.collector.shared.lock().unwrap();
+            crate::ui::hit_test(self, &sh, self.last_area, m.column, m.row)
+        };
+        use crate::ui::Hit;
+        match (hit, delta) {
+            (Hit::Tab(i), 0) => self.selected = i,
+            (Hit::TimelineAt(ts), 0) => self.timeline_cursor_ms = ts,
+            (Hit::TimelineAt(_), d) => self.timeline_step(d),
+            // The wheel or a click on a pane also FOCUSES it, so the arrows then act
+            // on the list the pointer just used.
+            (Hit::Story(_), d) if d != 0 => {
+                self.focus = Focus::Story;
+                self.move_story_selection(d)
+            }
+            (Hit::Procs(_), d) if d != 0 => {
+                self.focus = Focus::Procs;
+                self.process_scroll(d)
+            }
+            (Hit::Info, d) => {
+                self.focus = Focus::Info;
+                self.scroll_info(d)
+            }
+            // A click selects the row under the pointer — the same state the keys drive.
+            (Hit::Story(Some(i)), 0) => {
+                self.focus = Focus::Story;
+                self.story_selected = Some(i);
+                self.story_anchor = None;
+                self.live_story_follow();
+            }
+            (Hit::Procs(Some(i)), 0) => {
+                self.focus = Focus::Procs;
+                let rows = self.proc_rows();
+                self.procs.selected = rows.get(i).map(|r| r.key);
+            }
+            _ => {}
+        }
+    }
+
+    /// Mouse wheel over the process pane (`delta` rows; negative = up): the same stable,
+    /// identity-keyed selection j/k drive, so the wheel and the keys never disagree.
+    pub fn process_scroll(&mut self, delta: i64) {
+        if self.mode == Mode::Timeline {
+            return;
+        }
+        self.move_proc_selection(delta as isize);
+    }
+
+    fn handle_key_live(&mut self, code: KeyCode) -> KeyOutcome {
+        if self.overview {
+            if let Some(out) = self.handle_key_overview(code) {
+                return out;
+            }
+        }
+        match code {
+            // An open info panel is closed by Esc first — Esc never quits past a panel.
+            KeyCode::Esc if self.info_open => self.toggle_info(),
             KeyCode::Char('q') | KeyCode::Esc => return KeyOutcome::Quit,
-            KeyCode::Tab | KeyCode::Right | KeyCode::Char('d') => {
-                self.selected = (self.selected + 1) % n
-            }
-            KeyCode::Left | KeyCode::BackTab | KeyCode::Char('a') => {
-                self.selected = (self.selected + n - 1) % n
-            }
+            KeyCode::Right | KeyCode::Char('d' | ']') => self.step_gpu(1),
+            KeyCode::Left | KeyCode::Char('a' | '[') => self.step_gpu(-1),
+            KeyCode::Tab => self.focus = self.focus.cycled(self.info_open, false),
+            KeyCode::BackTab => self.focus = self.focus.cycled(self.info_open, true),
             KeyCode::Char('p') => {
                 let p = &self.collector.paused;
                 p.store(!p.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-            KeyCode::Up | KeyCode::Char('w') => self.move_story_selection(-1),
-            KeyCode::Down | KeyCode::Char('s') => self.move_story_selection(1),
+            KeyCode::Up => self.move_focused(-1),
+            KeyCode::Down => self.move_focused(1),
+            KeyCode::Char('w') => self.move_story_selection(-1),
+            KeyCode::Char('s') => self.move_story_selection(1),
+            // Enter acts on the focused pane: the process detail, or replay at the event.
+            KeyCode::Enter if self.focus == Focus::Procs => self.open_proc_popup(),
             KeyCode::Enter => {
                 // Enter on a selected event scrolls back to it. The feed displays
                 // newest-first, so the visual index maps back from the end of the log.
@@ -446,19 +855,93 @@ impl App {
                 }
             }
             KeyCode::Char('r') => self.enter_replay(None),
+            KeyCode::Char('e') => self.open_event_popup(),
             KeyCode::Char('t') => self.enter_timeline(),
             KeyCode::Char('c') => self.chart_style = self.chart_style.toggled(),
             KeyCode::Char('f') => self.cycle_story_filter(),
+            KeyCode::Char('o') => self.overview = true,
+            KeyCode::Char('i') => self.toggle_info(),
+            KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
+            KeyCode::Char('v') => self.chart_panel = self.layout.next_panel(self.chart_panel),
+            KeyCode::F(2) | KeyCode::Char('C') => self.open_setup(),
+            // '=' is unshifted '+' on common layouts; accept both (as the timeline does).
+            KeyCode::Char('+' | '=') => self.chart_rezoom(-1),
+            KeyCode::Char('-') => self.chart_rezoom(1),
             _ => {}
         }
         KeyOutcome::Continue
     }
 
+    /// Step the live chart window by `delta` rungs ('-' wider, '+' narrower), clamped at
+    /// both ends, and re-query the rollup backfill at once for the new span.
+    fn chart_rezoom(&mut self, delta: isize) {
+        self.chart_zoom = self
+            .chart_zoom
+            .saturating_add_signed(delta)
+            .min(CHART_ZOOMS.len() - 1);
+        self.chart_backfill_tick(true);
+    }
+
+    /// (Re)query the 10s rollups behind the live chart window when the window reaches
+    /// past some device's RAM ring — older than its oldest sample, or the ring is empty.
+    /// Rate-limited to [`BACKFILL_REFRESH_MS`] unless `force` (a zoom change). With no
+    /// usable store (`--no-persist`, unreadable db) the cache is cleared and the charts
+    /// clamp to what the ring holds — silently here: the footer's replay hint is for
+    /// keys the user pressed, not for a background read.
+    fn chart_backfill_tick(&mut self, force: bool) {
+        if self.mode != Mode::Live || self.view_file.is_some() {
+            return;
+        }
+        let now = self.now();
+        let span = CHART_ZOOMS[self.chart_zoom].span_ms;
+        let from_ms = now.saturating_sub(span);
+        let (ids, need) = {
+            let sh = self.collector.shared.lock().unwrap();
+            let need = sh.infos.iter().any(|i| {
+                match sh.history.device(&i.id).and_then(|h| h.iter().next()) {
+                    Some(oldest) => oldest.ts_ms > from_ms + BACKFILL_RING_SLACK_MS,
+                    None => true,
+                }
+            });
+            let ids: Vec<_> = sh.infos.iter().map(|i| i.id.clone()).collect();
+            (ids, need)
+        };
+        if !need {
+            return;
+        }
+        if !force
+            && self
+                .backfill_tried_ms
+                .is_some_and(|t| now.saturating_sub(t) < BACKFILL_REFRESH_MS)
+        {
+            return;
+        }
+        self.backfill_tried_ms = Some(now);
+        if self.open_store().is_err() {
+            self.live_backfill = None;
+            return;
+        }
+        let Some(store) = &self.store else { return };
+        let samples = ids
+            .iter()
+            .map(|id| {
+                store
+                    .samples_between(id, from_ms, now, Tier::TenSec)
+                    .unwrap_or_default()
+            })
+            .collect();
+        self.live_backfill = Some(LiveBackfill {
+            samples,
+            zoom: self.chart_zoom,
+        });
+    }
+
     fn handle_key_replay(&mut self, code: KeyCode) -> KeyOutcome {
-        let n = self.collector.shared.lock().unwrap().infos.len().max(1);
         match code {
             // q always quits; Esc must NOT — in replay it returns to the live view.
             KeyCode::Char('q') => return KeyOutcome::Quit,
+            // An open info panel is closed by Esc first, exactly as in live.
+            KeyCode::Esc if self.info_open => self.toggle_info(),
             KeyCode::Esc | KeyCode::Char('r') => {
                 // Inert in the file viewer: there is no live view behind a recording to
                 // return to, and swapping in an empty "live" pane would be a lie.
@@ -481,10 +964,15 @@ impl App {
                     self.seek(latest);
                 }
             }
-            KeyCode::Tab => self.selected = (self.selected + 1) % n,
-            KeyCode::BackTab => self.selected = (self.selected + n - 1) % n,
-            KeyCode::Up | KeyCode::Char('w') => self.move_story_selection(-1),
-            KeyCode::Down | KeyCode::Char('s') => self.move_story_selection(1),
+            KeyCode::Char(']') => self.step_gpu(1),
+            KeyCode::Char('[') => self.step_gpu(-1),
+            KeyCode::Tab => self.focus = self.focus.cycled(self.info_open, false),
+            KeyCode::BackTab => self.focus = self.focus.cycled(self.info_open, true),
+            KeyCode::Up => self.move_focused(-1),
+            KeyCode::Down => self.move_focused(1),
+            KeyCode::Char('w') => self.move_story_selection(-1),
+            KeyCode::Char('s') => self.move_story_selection(1),
+            KeyCode::Enter if self.focus == Focus::Procs => self.open_proc_popup(),
             KeyCode::Enter => {
                 // Re-anchor the cursor to the selected event, then keep the selection
                 // pointing at that same event inside the re-centered window.
@@ -501,8 +989,13 @@ impl App {
                 }
             }
             KeyCode::Char('t') => self.enter_timeline(),
+            KeyCode::Char('e') => self.open_event_popup(),
             KeyCode::Char('c') => self.chart_style = self.chart_style.toggled(),
             KeyCode::Char('f') => self.cycle_story_filter(),
+            KeyCode::Char('i') => self.toggle_info(),
+            KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
+            KeyCode::Char('v') => self.chart_panel = self.layout.next_panel(self.chart_panel),
+            KeyCode::F(2) | KeyCode::Char('C') => self.open_setup(),
             _ => {}
         }
         KeyOutcome::Continue
@@ -511,7 +1004,6 @@ impl App {
     /// Timeline keys: the zoom ladder on '+'/'-', a column cursor on the arrows, Enter to
     /// drill down into replay at the cursor — overview → drill → replay → live.
     fn handle_key_timeline(&mut self, code: KeyCode) -> KeyOutcome {
-        let n = self.collector.shared.lock().unwrap().infos.len().max(1);
         match code {
             // q always quits; Esc/'t' climb back down the altitude ladder — to the pinned
             // replay in the file viewer (there is no live view behind a recording), to
@@ -543,1403 +1035,16 @@ impl App {
                     self.timeline_cursor_ms = w.to_ms;
                 }
             }
-            KeyCode::Tab => self.selected = (self.selected + 1) % n,
-            KeyCode::BackTab => self.selected = (self.selected + n - 1) % n,
+            // No panes to focus here: Tab keeps meaning "next GPU", beside '[' / ']'.
+            KeyCode::Tab | KeyCode::Char(']') => self.step_gpu(1),
+            KeyCode::BackTab | KeyCode::Char('[') => self.step_gpu(-1),
             KeyCode::Enter => self.enter_replay(Some(self.timeline_cursor_ms)),
+            KeyCode::Char(c) if c.is_ascii_digit() => self.jump_to_gpu(c),
             _ => {}
         }
         KeyOutcome::Continue
     }
-
-    /// Enter replay at `cursor` (an event's ts), or at the newest recorded bucket when
-    /// `None` ('r'). Public because `gpuviewer demo` opens the session already scrolled
-    /// back to the last throttle onset — the user's first sight is the answer to "why did
-    /// it slow down", not a live gauge. With no store available (persistence disabled, or
-    /// the database unreadable) this sets the footer hint and stays live — a replay view
-    /// with no recording behind it would be an empty lie.
-    pub fn enter_replay(&mut self, cursor: Option<u64>) {
-        if !self.ensure_store() {
-            return;
-        }
-        // An empty store still enters replay (anchored at "now"): blank charts plus a
-        // cursor time read more honestly than a key that silently does nothing.
-        let anchor = cursor
-            .or_else(|| self.recorded_range().map(|(_, latest)| latest))
-            .unwrap_or_else(now_ms);
-        self.mode = Mode::Replay;
-        self.replay_hint = None;
-        self.story_selected = None;
-        self.seek(anchor);
-        // When entering on an event, keep the selection anchored to it in the new window.
-        if let Some(ts) = cursor {
-            self.story_selected = self
-                .replay
-                .as_ref()
-                .and_then(|w| w.events.iter().position(|e| e.ts_ms == ts));
-        }
-    }
-
-    /// Enter the timeline overview ('t') from live or replay. Coming from replay the
-    /// cursor carries over, so the overview frames where you already were; from live it
-    /// starts at the window's newest edge. Needs the same store replay does — without one
-    /// the footer hint explains the dead key.
-    pub fn enter_timeline(&mut self) {
-        if !self.ensure_store() {
-            return;
-        }
-        let anchor = (self.mode == Mode::Replay).then_some(self.cursor_ms);
-        self.mode = Mode::Timeline;
-        self.replay_hint = None;
-        self.story_selected = None;
-        self.timeline_refresh(anchor);
-    }
-
-    /// Open the lazy read-only store connection on first use. `false` (with the footer
-    /// hint set) when persistence is off or the database is unreadable — the two are
-    /// recorded separately so the footer can name the real cause.
-    fn ensure_store(&mut self) -> bool {
-        if self.store.is_some() {
-            return true;
-        }
-        let db_path = self.collector.shared.lock().unwrap().db_path.clone();
-        let Some(path) = db_path else {
-            // No path at all: recording is genuinely off.
-            self.replay_hint = Some(ReplayBlock::NoPersistence);
-            return false;
-        };
-        match SqliteStore::open_readonly(path) {
-            Ok(s) => {
-                self.store = Some(s);
-                true
-            }
-            // A path exists but will not open — corrupt, mid-quarantine, or unreadable.
-            // Recording may be perfectly enabled, so the footer must not blame a flag.
-            Err(_) => {
-                self.replay_hint = Some(ReplayBlock::Unreadable);
-                false
-            }
-        }
-    }
-
-    /// (Re)query the timeline window at the current zoom. The window ends at "now" in a
-    /// live session but at the end of recorded coverage in the file viewer
-    /// ([`Self::recorded_end`]) — a recording has no "now", and hours of empty future
-    /// would squeeze the data into the left margin. The start clamps to the oldest
-    /// recorded bucket so a recording younger than the zoom shows its actual span
-    /// (flagged via `clamped`), then aligns down to the tier width so the inclusive
-    /// bucket query and the column mapping agree on the window's first bucket. `cursor`
-    /// keeps an existing cursor where the new window still contains it; `None` lands on
-    /// the newest edge.
-    fn timeline_refresh(&mut self, cursor: Option<u64>) {
-        let zoom = &TIMELINE_ZOOMS[self.timeline_zoom];
-        let to_ms = match (self.view_file.is_some(), self.recorded_end()) {
-            (true, Some(end)) => end,
-            _ => now_ms(),
-        };
-        let mut from_ms = to_ms.saturating_sub(zoom.span_ms);
-        let mut clamped = false;
-        if let Some((earliest, _)) = self.recorded_range() {
-            if earliest > from_ms {
-                from_ms = earliest;
-                clamped = true;
-            }
-        }
-        from_ms -= from_ms % zoom.tier.width_ms();
-
-        let (ids, seq) = {
-            let sh = self.collector.shared.lock().unwrap();
-            let ids: Vec<_> = sh.infos.iter().map(|i| i.id.clone()).collect();
-            (ids, sh.tick_seq)
-        };
-        let Some(store) = &self.store else { return };
-        let samples = ids
-            .iter()
-            .map(|id| {
-                store
-                    .samples_between(id, from_ms, to_ms, zoom.tier)
-                    .unwrap_or_default()
-            })
-            .collect();
-        let events = store.events_between(from_ms, to_ms).unwrap_or_default();
-        self.timeline_cursor_ms = cursor.unwrap_or(to_ms).clamp(from_ms, to_ms);
-        self.timeline_built_seq = seq;
-        self.timeline = Some(TimelineWindow {
-            from_ms,
-            to_ms,
-            tier: zoom.tier,
-            clamped,
-            samples,
-            events,
-        });
-    }
-
-    /// Re-query the cached timeline window when the collector has folded a new frame
-    /// since it was built, so the live overview's right edge keeps tracking "now" and
-    /// rollups recorded after entry keep arriving on screen. Called once per event-loop
-    /// pass — a u64 compare unless a tick actually landed, so rendering stays off
-    /// SQLite. The file viewer never refreshes: a recording does not grow. A cursor
-    /// sitting on the newest edge rides it; anywhere else it keeps its wall-clock
-    /// position (clamped, like every refresh).
-    fn timeline_tick(&mut self) {
-        if self.mode != Mode::Timeline || self.view_file.is_some() {
-            return;
-        }
-        let seq = self.collector.shared.lock().unwrap().tick_seq;
-        if seq == self.timeline_built_seq {
-            return;
-        }
-        let cursor = self
-            .timeline
-            .as_ref()
-            .filter(|w| self.timeline_cursor_ms < w.to_ms)
-            .map(|_| self.timeline_cursor_ms);
-        self.timeline_refresh(cursor);
-    }
-
-    /// Step the zoom ladder by `delta` rungs ('+' narrower, '-' wider) and re-query; the
-    /// cursor keeps its wall-clock position wherever the new window still contains it.
-    fn timeline_rezoom(&mut self, delta: isize) {
-        self.timeline_zoom = self
-            .timeline_zoom
-            .saturating_add_signed(delta)
-            .min(TIMELINE_ZOOMS.len() - 1);
-        self.timeline_refresh(Some(self.timeline_cursor_ms));
-    }
-
-    /// Move the timeline cursor by `cols` rendered columns (the event loop records the
-    /// strip width before each draw), clamped to the window.
-    fn timeline_step(&mut self, cols: i64) {
-        let Some(w) = &self.timeline else { return };
-        let span = w.to_ms.saturating_sub(w.from_ms).max(1);
-        let col_ms = (span / self.timeline_cols.max(1) as u64).max(1);
-        let delta = col_ms.saturating_mul(cols.unsigned_abs());
-        let target = if cols < 0 {
-            self.timeline_cursor_ms.saturating_sub(delta)
-        } else {
-            self.timeline_cursor_ms.saturating_add(delta)
-        };
-        self.timeline_cursor_ms = target.clamp(w.from_ms, w.to_ms);
-    }
-
-    /// Move the cursor and re-query the cached window (cursor ± 5 min). The queries are
-    /// cheap indexed range reads, so a re-query per keypress is fine; a failed query leaves
-    /// the affected slice empty rather than crashing the UI.
-    fn seek(&mut self, cursor_ms: u64) {
-        self.cursor_ms = cursor_ms;
-        let from_ms = cursor_ms.saturating_sub(REPLAY_HALF_WINDOW_MS);
-        let to_ms = cursor_ms.saturating_add(REPLAY_HALF_WINDOW_MS);
-        let ids: Vec<_> = {
-            let sh = self.collector.shared.lock().unwrap();
-            sh.infos.iter().map(|i| i.id.clone()).collect()
-        };
-        let Some(store) = &self.store else { return };
-        let samples = ids
-            .iter()
-            .map(|id| {
-                store
-                    .samples_between(id, from_ms, to_ms, Tier::TenSec)
-                    .unwrap_or_default()
-            })
-            .collect();
-        let processes = ids
-            .iter()
-            .map(|id| store.processes_at(id, cursor_ms).unwrap_or_default())
-            .collect();
-        let events = store.events_between(from_ms, to_ms).unwrap_or_default();
-        self.replay = Some(ReplayWindow {
-            from_ms,
-            to_ms,
-            samples,
-            processes,
-            events,
-        });
-    }
-
-    /// Scrub by `delta_ms`, clamped to the recorded range so the cursor cannot wander into
-    /// the void past either end of the recording. (Seeking to an event's exact ts is NOT
-    /// clamped — events can sit just past the last flushed bucket.)
-    fn scrub(&mut self, delta_ms: i64) {
-        let target = if delta_ms < 0 {
-            self.cursor_ms.saturating_sub(delta_ms.unsigned_abs())
-        } else {
-            self.cursor_ms.saturating_add(delta_ms as u64)
-        };
-        let clamped = match self.recorded_range() {
-            Some((earliest, latest)) => target.clamp(earliest, latest),
-            None => target,
-        };
-        self.seek(clamped);
-    }
-
-    /// `(earliest, latest)` recorded bucket across both tiers, when the store holds any.
-    fn recorded_range(&self) -> Option<(u64, u64)> {
-        let store = self.store.as_ref()?;
-        let earliest = store.earliest_bucket_ms().ok().flatten()?;
-        let latest = store.latest_bucket_ms().ok().flatten()?;
-        Some((earliest, latest))
-    }
-
-    /// End of recorded coverage: the newest bucket's key PLUS its width.
-    /// `latest_bucket_ms` is a bucket START, and a window ending exactly on it would
-    /// clip the recording's final bucket to a zero-width slice that renders as a blank
-    /// column — recorded data shown as a recording gap, the exact lie the strips
-    /// promise never to tell. The recorder folds every frame into both tiers, so the
-    /// newest key across tiers is always a 10s key and +10s is the coverage end.
-    /// Events are inserted the moment they happen while their bucket may never be
-    /// flushed (the recording can end first), so the newest event can sit past the
-    /// last bucket and extends the end too.
-    fn recorded_end(&self) -> Option<u64> {
-        let store = self.store.as_ref()?;
-        let bucket_end = store
-            .latest_bucket_ms()
-            .ok()
-            .flatten()
-            .map(|key| key + Tier::TenSec.width_ms());
-        let event_ts = store.latest_event_ms(None).ok().flatten();
-        match (bucket_end, event_ts) {
-            (Some(b), Some(e)) => Some(b.max(e)),
-            (b, e) => b.or(e),
-        }
-    }
-
-    /// Move the story selection by `delta` within the active feed (live ring or replay
-    /// window). A first press selects the top row; the index clamps at both ends.
-    fn cycle_story_filter(&mut self) {
-        self.story_filter = self.story_filter.next();
-        // The old index points into a different list now.
-        self.story_selected = None;
-    }
-
-    /// Indices into the replay window's events that the current filter shows.
-    pub fn replay_visible(&self) -> Vec<usize> {
-        self.replay
-            .as_ref()
-            .map(|w| {
-                w.events
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| self.story_filter.admits(e))
-                    .map(|(i, _)| i)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    fn move_story_selection(&mut self, delta: i64) {
-        match self.mode {
-            Mode::Live => {
-                let filter = self.story_filter;
-                let count = self
-                    .collector
-                    .shared
-                    .lock()
-                    .unwrap()
-                    .history
-                    .events()
-                    .iter()
-                    .filter(|e| filter.admits(e))
-                    .count();
-                if count == 0 {
-                    self.story_selected = None;
-                    return;
-                }
-                self.story_selected = Some(match self.story_selected {
-                    None => 0,
-                    Some(i) => i.saturating_add_signed(delta as isize).min(count - 1),
-                });
-            }
-            Mode::Replay => {
-                // Step through the VISIBLE rows; the stored index stays a real index into
-                // the window's events so Enter and the renderer need no remapping.
-                let visible = self.replay_visible();
-                if visible.is_empty() {
-                    self.story_selected = None;
-                    return;
-                }
-                let pos = match self
-                    .story_selected
-                    .and_then(|s| visible.iter().position(|&v| v == s))
-                {
-                    None => 0,
-                    Some(p) => p
-                        .saturating_add_signed(delta as isize)
-                        .min(visible.len() - 1),
-                };
-                self.story_selected = Some(visible[pos]);
-            }
-            // The timeline has no story pane; its event lane is cursor-driven.
-            Mode::Timeline => self.story_selected = None,
-        }
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn ctrl_c_quits_but_bare_c_still_toggles_the_chart() {
-        use ratatui::crossterm::event::KeyModifiers;
-        assert!(super::is_ctrl_c(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(super::is_ctrl_c(
-            KeyCode::Char('C'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT
-        ));
-        assert!(!super::is_ctrl_c(KeyCode::Char('c'), KeyModifiers::NONE));
-        assert!(!super::is_ctrl_c(KeyCode::Char('x'), KeyModifiers::CONTROL));
-    }
-
-    use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
-
-    use gpuviewer_core::{
-        Confidence, DeviceId, DynamicSample, Event, EventKind, ProcessKind, ProcessSample,
-        Severity, ThrottleReasons, Vendor,
-    };
-    use gpuviewer_history::{Recorder, SqliteStore, Tier};
-    use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::KeyCode;
-    use ratatui::Terminal;
-
-    use super::{App, ChartStyle, KeyOutcome, Mode, ReplayBlock, TIMELINE_ZOOMS};
-    use crate::collector::test_collector;
-
-    /// Base timestamp of the seeded recording: aligned to BOTH the 10s and 1m buckets so
-    /// earliest/latest are exact, and fixed so the tests are deterministic.
-    const BASE: u64 = 1_000_000_080_000;
-
-    fn scratch_path() -> PathBuf {
-        use std::sync::atomic::AtomicU64;
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "gpuviewer-replay-test-{}-{n}.db",
-            std::process::id()
-        ))
-    }
-
-    fn cleanup(path: &PathBuf) {
-        let _ = std::fs::remove_file(path);
-        for ext in ["-wal", "-shm"] {
-            let mut p = path.as_os_str().to_os_string();
-            p.push(ext);
-            let _ = std::fs::remove_file(p);
-        }
-    }
-
-    fn full_sample(ts_ms: u64, util: f32) -> DynamicSample {
-        DynamicSample {
-            ts_ms,
-            util_pct: Some(util),
-            util_engine: None,
-            mem_used_bytes: Some(2 << 30),
-            power_mw: Some(150_000),
-            temp_c: Some(65.0),
-            fan_pct: Some(45.0),
-            sm_clock_mhz: Some(1600),
-            mem_clock_mhz: Some(8000),
-            encoder_pct: None,
-            decoder_pct: None,
-            throttle: Some(ThrottleReasons::default()),
-            power_limit_mw: None,
-            pcie_gen: None,
-            pcie_width: None,
-            ecc_uncorrected: None,
-        }
-    }
-
-    /// A process that exists ONLY in the seeded history — the live mock never produces a
-    /// "ghost-train", so seeing it on screen proves replay reads the store, not the live
-    /// process list.
-    fn ghost_proc() -> ProcessSample {
-        ProcessSample {
-            pid: 4242,
-            name: "ghost-train".into(),
-            kind: ProcessKind::Compute,
-            mem_bytes: Some(2 << 30),
-            util_pct: Some(35.0),
-            cpu_pct: Some(150.0),
-            container: Some("docker:3f2a9c1b".into()),
-            cmdline: None,
-        }
-    }
-
-    fn throttle_event(ts_ms: u64, dev: &DeviceId) -> Event {
-        Event {
-            ts_ms,
-            device: dev.clone(),
-            kind: EventKind::ThrottleStart,
-            severity: Severity::Warning,
-            confidence: Confidence::Fact,
-            title: "GPU0 began throttling (thermal)".into(),
-            evidence: "throttle bits: [thermal]; 84C".into(),
-        }
-    }
-
-    fn likely_event(ts_ms: u64, dev: &DeviceId) -> Event {
-        Event {
-            ts_ms,
-            device: dev.clone(),
-            kind: EventKind::IdleGap,
-            severity: Severity::Info,
-            confidence: Confidence::Likely,
-            title: "GPU0 sat idle 14s — likely a dataloader stall".into(),
-            evidence: "util 92% -> mean 2% over 14s".into(),
-        }
-    }
-
-    /// Seed a recording for `dev`: three 10s buckets (BASE util_avg 50, BASE+10s util 20,
-    /// BASE+20s util 80), the ghost-train process in every bucket, and two events at
-    /// BASE+5s (fact) and BASE+15s (inference).
-    fn seed_store(path: &PathBuf, dev: &DeviceId) {
-        let (store, _) = SqliteStore::open(path).unwrap();
-        let mut rec = Recorder::new(store);
-        rec.store_mut()
-            .register_device(dev, "Seeded GPU", Vendor::Unknown, Some(24 << 30))
-            .unwrap();
-        rec.observe(dev, &full_sample(BASE + 1_000, 40.0), &[ghost_proc()]);
-        rec.observe(dev, &full_sample(BASE + 3_000, 60.0), &[ghost_proc()]);
-        rec.observe(dev, &full_sample(BASE + 11_000, 20.0), &[ghost_proc()]);
-        rec.observe(dev, &full_sample(BASE + 21_000, 80.0), &[ghost_proc()]);
-        rec.record_events(&[
-            throttle_event(BASE + 5_000, dev),
-            likely_event(BASE + 15_000, dev),
-        ]);
-        rec.flush();
-    }
-
-    /// An app over a seeded store: returns it plus the scratch path for cleanup.
-    fn seeded_app() -> (App, PathBuf) {
-        let path = scratch_path();
-        let collector = test_collector(Some(path.clone()));
-        let dev = collector.shared.lock().unwrap().infos[0].id.clone();
-        seed_store(&path, &dev);
-        (App::new(collector), path)
-    }
-
-    /// An app pinned to the recording at `path` (`gpuviewer view incident.gpvr`),
-    /// with `dev` as its one device. Split from [`seeded_viewer`] so tests can seed a
-    /// custom store first.
-    fn viewer_over(path: &PathBuf, dev: &DeviceId) -> App {
-        let store = SqliteStore::open_readonly(path).unwrap();
-        let infos = vec![gpuviewer_core::StaticInfo {
-            id: dev.clone(),
-            vendor: Vendor::Unknown,
-            name: "Seeded GPU".into(),
-            backend: "file".into(),
-            mem_total_bytes: Some(24 << 30),
-            power_limit_mw: None,
-            max_sm_clock_mhz: None,
-            temp_slowdown_c: None,
-            driver_version: None,
-            process_hint: None,
-            source_caveat: None,
-            pcie_max_gen: None,
-            pcie_max_width: None,
-        }];
-        let collector = crate::collector::Collector::stationary(infos, Some(path.clone()));
-        App::viewer(collector, store, "incident.gpvr".into())
-    }
-
-    /// A viewer over the standard [`seed_store`] recording, plus the scratch path for
-    /// cleanup and the device the file records.
-    fn seeded_viewer() -> (App, PathBuf, DeviceId) {
-        let path = scratch_path();
-        let dev = DeviceId("0000:09:00.0".into());
-        seed_store(&path, &dev);
-        (viewer_over(&path, &dev), path, dev)
-    }
-
-    fn draw(app: &App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
-        {
-            let sh = app.collector.shared.lock().unwrap();
-            terminal.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
-        }
-        terminal.backend().to_string()
-    }
-
-    /// 'r' enters replay anchored at the newest recorded bucket, and everything on screen
-    /// comes from the store: chart title shows the cursor bucket's util_avg, the process
-    /// table shows a process that exists only in history (with cpu column and container
-    /// after the name), and the story feed lists the window's events.
-    #[test]
-    fn replay_enters_at_latest_and_renders_from_store() {
-        let (mut app, path) = seeded_app();
-
-        assert_eq!(app.handle_key(KeyCode::Char('r')), KeyOutcome::Continue);
-        assert_eq!(app.mode, Mode::Replay);
-        assert_eq!(
-            app.cursor_ms,
-            BASE + 20_000,
-            "r anchors at the newest recorded bucket"
-        );
-
-        let screen = draw(&app);
-        assert!(screen.contains("REPLAY"), "must say REPLAY:\n{screen}");
-        assert!(
-            screen.contains("util 80% REPLAY"),
-            "chart must show the cursor bucket's util_avg from the store:\n{screen}"
-        );
-        assert!(
-            screen.contains("ghost-train"),
-            "process present only in history must render:\n{screen}"
-        );
-        assert!(
-            screen.contains("[docker:3f2a9c1b]"),
-            "container shown after the process name:\n{screen}"
-        );
-        assert!(
-            screen.contains("150%"),
-            "cpu column from cpu_avg:\n{screen}"
-        );
-        assert!(
-            screen.contains("began throttling"),
-            "window events must reach the story feed:\n{screen}"
-        );
-        cleanup(&path);
-    }
-
-    /// Left/Right scrub ±10s and PgUp/PgDn ±5min, all clamped to the recorded range;
-    /// Home jumps to the earliest bucket; Tab still switches devices.
-    #[test]
-    fn replay_scrub_clamps_to_recorded_range() {
-        let (mut app, path) = seeded_app();
-        app.handle_key(KeyCode::Char('r'));
-        assert_eq!(app.cursor_ms, BASE + 20_000);
-
-        app.handle_key(KeyCode::Left);
-        assert_eq!(app.cursor_ms, BASE + 10_000, "left scrubs back 10s");
-        app.handle_key(KeyCode::Right);
-        app.handle_key(KeyCode::Right);
-        assert_eq!(
-            app.cursor_ms,
-            BASE + 20_000,
-            "right scrub clamps at the newest bucket"
-        );
-        app.handle_key(KeyCode::PageUp);
-        assert_eq!(app.cursor_ms, BASE, "PgUp clamps at the earliest bucket");
-        app.handle_key(KeyCode::PageDown);
-        assert_eq!(app.cursor_ms, BASE + 20_000, "PgDn clamps at the newest");
-        app.handle_key(KeyCode::Home);
-        assert_eq!(app.cursor_ms, BASE, "Home jumps to the earliest bucket");
-
-        app.handle_key(KeyCode::Tab);
-        assert_eq!(app.selected, 1, "tab still switches devices in replay");
-        cleanup(&path);
-    }
-
-    /// Up/Down select events within the replay window and Enter re-anchors the cursor to
-    /// the selected event's ts (the selection follows the event into the new window).
-    #[test]
-    fn replay_enter_anchors_cursor_to_selected_event() {
-        let (mut app, path) = seeded_app();
-        app.handle_key(KeyCode::Char('r'));
-
-        app.handle_key(KeyCode::Down); // first press selects the oldest window event
-        assert_eq!(app.story_selected, Some(0));
-        app.handle_key(KeyCode::Enter);
-        assert_eq!(
-            app.cursor_ms,
-            BASE + 5_000,
-            "Enter re-anchors the cursor to the event ts"
-        );
-        assert_eq!(
-            app.story_selected,
-            Some(0),
-            "selection follows the event into the re-centered window"
-        );
-
-        app.handle_key(KeyCode::Down);
-        app.handle_key(KeyCode::Enter);
-        assert_eq!(app.cursor_ms, BASE + 15_000);
-        cleanup(&path);
-    }
-
-    /// From live: Up selects the newest story row and Enter enters replay anchored at
-    /// that event's ts.
-    #[test]
-    fn live_enter_on_selected_event_enters_replay() {
-        let (mut app, path) = seeded_app();
-        {
-            let mut sh = app.collector.shared.lock().unwrap();
-            let dev = sh.infos[0].id.clone();
-            sh.history.push_events([throttle_event(BASE + 5_000, &dev)]);
-        }
-        app.handle_key(KeyCode::Up);
-        assert_eq!(
-            app.story_selected,
-            Some(0),
-            "first press selects the top row"
-        );
-        app.handle_key(KeyCode::Enter);
-        assert_eq!(app.mode, Mode::Replay);
-        assert_eq!(
-            app.cursor_ms,
-            BASE + 5_000,
-            "cursor anchors at the selected event's ts"
-        );
-        cleanup(&path);
-    }
-
-    /// Live filter: with "facts only", the newest row is the fact even though a newer
-    /// inference exists, and Enter jumps to THAT fact — selection indexes the filtered feed.
-    #[test]
-    fn live_story_filter_hides_inferences_and_enter_follows_the_filtered_row() {
-        let (mut app, path) = seeded_app();
-        {
-            let mut sh = app.collector.shared.lock().unwrap();
-            let dev = sh.infos[0].id.clone();
-            sh.history.push_events([
-                throttle_event(BASE + 5_000, &dev),
-                likely_event(BASE + 15_000, &dev),
-            ]);
-        }
-        app.handle_key(KeyCode::Char('f')); // warnings+
-        assert_eq!(app.story_filter, super::StoryFilter::Warnings);
-        app.handle_key(KeyCode::Char('f')); // facts only
-        assert_eq!(app.story_filter, super::StoryFilter::Facts);
-        app.handle_key(KeyCode::Up);
-        app.handle_key(KeyCode::Down); // only one visible row: stays on it
-        assert_eq!(app.story_selected, Some(0));
-        app.handle_key(KeyCode::Enter);
-        assert_eq!(app.mode, Mode::Replay);
-        assert_eq!(
-            app.cursor_ms,
-            BASE + 5_000,
-            "the fact, not the newer inference"
-        );
-        app.handle_key(KeyCode::Char('f')); // back to all
-        assert_eq!(app.story_filter, super::StoryFilter::All);
-        assert_eq!(
-            app.story_selected, None,
-            "a filter change drops the stale index"
-        );
-        cleanup(&path);
-    }
-
-    /// Replay filter: selection steps over hidden rows, and the stored index is still
-    /// the real window index (Enter seeks to the right event).
-    #[test]
-    fn replay_story_filter_skips_hidden_rows() {
-        let (mut app, path) = seeded_app();
-        app.enter_replay(Some(BASE + 10_000));
-        app.handle_key(KeyCode::Char('f'));
-        app.handle_key(KeyCode::Char('f')); // facts only: the BASE+15s inference is hidden
-        app.handle_key(KeyCode::Down);
-        app.handle_key(KeyCode::Down);
-        let w = app.replay_window().expect("replay window");
-        let sel = app.story_selected.expect("a row is selected");
-        assert_eq!(
-            w.events[sel].ts_ms,
-            BASE + 5_000,
-            "only the fact is selectable"
-        );
-        cleanup(&path);
-    }
-
-    /// q quits from BOTH modes; Esc quits only from live — in replay it returns to live
-    /// (and 'r' toggles back out too).
-    #[test]
-    fn quit_and_escape_semantics_per_mode() {
-        let (mut app, path) = seeded_app();
-
-        assert_eq!(app.handle_key(KeyCode::Char('q')), KeyOutcome::Quit);
-        assert_eq!(
-            app.handle_key(KeyCode::Esc),
-            KeyOutcome::Quit,
-            "Esc quits live"
-        );
-
-        app.handle_key(KeyCode::Char('r'));
-        assert_eq!(app.mode, Mode::Replay);
-        assert_eq!(
-            app.handle_key(KeyCode::Esc),
-            KeyOutcome::Continue,
-            "Esc must NOT quit while in replay"
-        );
-        assert_eq!(app.mode, Mode::Live, "Esc returns to live");
-
-        app.handle_key(KeyCode::Char('r'));
-        assert_eq!(app.mode, Mode::Replay);
-        assert_eq!(
-            app.handle_key(KeyCode::Char('q')),
-            KeyOutcome::Quit,
-            "q still quits from replay"
-        );
-        assert_eq!(app.handle_key(KeyCode::Char('r')), KeyOutcome::Continue);
-        assert_eq!(app.mode, Mode::Live, "'r' in replay returns to live");
-
-        // Esc back in live quits again, and the footer no longer says REPLAY.
-        assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Quit);
-        let screen = draw(&app);
-        assert!(
-            !screen.contains("REPLAY"),
-            "live view must not be labeled REPLAY:\n{screen}"
-        );
-        cleanup(&path);
-    }
-
-    /// `gpuviewer view`: the app opens pinned to the file — replay from the first frame,
-    /// anchored at the newest event — and Esc/'r' must NOT drop to Live (there is no live
-    /// behind a recording); 'q' still quits; the footer names the file as read-only.
-    #[test]
-    fn viewer_pins_replay_and_never_drops_to_live() {
-        let (mut app, path, _dev) = seeded_viewer();
-
-        assert_eq!(app.mode, Mode::Replay, "the viewer starts in replay");
-        assert_eq!(
-            app.cursor_ms,
-            BASE + 15_000,
-            "cursor anchors at the file's newest event"
-        );
-
-        assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Continue);
-        assert_eq!(
-            app.mode,
-            Mode::Replay,
-            "Esc must not drop to Live — there is no live behind the file"
-        );
-        assert_eq!(app.handle_key(KeyCode::Char('r')), KeyOutcome::Continue);
-        assert_eq!(app.mode, Mode::Replay, "'r' is inert in the viewer too");
-
-        let screen = draw(&app);
-        assert!(
-            screen.contains("viewing incident.gpvr (read-only)"),
-            "footer must name the file and promise read-only:\n{screen}"
-        );
-        assert!(
-            screen.contains("REPLAY"),
-            "viewer is labeled REPLAY:\n{screen}"
-        );
-        assert!(
-            screen.contains("ghost-train"),
-            "the file's recorded processes must render:\n{screen}"
-        );
-
-        assert_eq!(
-            app.handle_key(KeyCode::Char('q')),
-            KeyOutcome::Quit,
-            "q quits the viewer"
-        );
-        cleanup(&path);
-    }
-
-    /// Replay keys with no store (persistence disabled) stay live and surface the footer
-    /// hint instead of doing nothing silently.
-    #[test]
-    fn replay_without_store_shows_footer_hint() {
-        let mut app = App::new(test_collector(None));
-        app.handle_key(KeyCode::Char('r'));
-        assert_eq!(app.mode, Mode::Live, "no store: replay must not engage");
-        assert_eq!(app.replay_hint, Some(ReplayBlock::NoPersistence));
-        let screen = draw(&app);
-        assert!(
-            screen.contains("replay needs persistence"),
-            "footer must explain the dead key:\n{screen}"
-        );
-    }
-
-    /// 't' opens the timeline overview at the 6h rung with the window ending at "now"
-    /// and the cursor on the newest edge; '+'/'-' walk the zoom ladder and clamp at both
-    /// ends; the cursor steps by rendered column, jumps by page, and pins to the window
-    /// edges; Enter drills down into replay anchored exactly at the cursor; 't' from
-    /// replay climbs back up with the cursor carried over; Esc drops to live.
-    #[test]
-    fn timeline_zooms_steps_and_drills_into_replay() {
-        let (mut app, path) = seeded_app();
-
-        app.handle_key(KeyCode::Char('t'));
-        assert_eq!(app.mode, Mode::Timeline);
-        let w = app.timeline_window().expect("entering builds a window");
-        let (from, to) = (w.from_ms, w.to_ms);
-        let span = TIMELINE_ZOOMS[2].span_ms;
-        assert!(
-            to - from >= span && to - from < span + 60_000,
-            "default window spans the 6h rung (start aligned down to the 1m tier)"
-        );
-        assert_eq!(w.tier, Tier::OneMin, "6h reads the 1m tier");
-        assert_eq!(
-            app.timeline_cursor_ms, to,
-            "cursor starts at the newest edge"
-        );
-
-        // Zoom ladder: '+' narrows and clamps at 1h, '-' widens and clamps at 7d.
-        app.handle_key(KeyCode::Char('+'));
-        app.handle_key(KeyCode::Char('+'));
-        assert_eq!(app.timeline_zoom, 0);
-        assert_eq!(
-            app.timeline_window().unwrap().tier,
-            Tier::TenSec,
-            "the 1h rung reads the 10s tier"
-        );
-        app.handle_key(KeyCode::Char('+'));
-        assert_eq!(app.timeline_zoom, 0, "'+' clamps at the narrowest rung");
-        for _ in 0..10 {
-            app.handle_key(KeyCode::Char('-'));
-        }
-        assert_eq!(
-            app.timeline_zoom,
-            TIMELINE_ZOOMS.len() - 1,
-            "'-' clamps at 7d"
-        );
-
-        // Cursor: Home/End pin to the edges, arrows step one rendered column, PgDn
-        // jumps ten, and steps clamp at the window edges.
-        app.timeline_cols = 100;
-        app.handle_key(KeyCode::Home);
-        let w = app.timeline_window().unwrap();
-        let (from, to) = (w.from_ms, w.to_ms);
-        let col_ms = ((to - from).max(1) / 100).max(1);
-        assert_eq!(
-            app.timeline_cursor_ms, from,
-            "Home pins to the window start"
-        );
-        app.handle_key(KeyCode::Left);
-        assert_eq!(app.timeline_cursor_ms, from, "Left clamps at the start");
-        app.handle_key(KeyCode::Right);
-        assert_eq!(
-            app.timeline_cursor_ms,
-            from + col_ms,
-            "Right steps exactly one rendered column"
-        );
-        app.handle_key(KeyCode::PageDown);
-        assert_eq!(app.timeline_cursor_ms, from + 11 * col_ms, "PgDn jumps ten");
-        app.handle_key(KeyCode::End);
-        assert_eq!(app.timeline_cursor_ms, to, "End pins to the window end");
-        app.handle_key(KeyCode::PageUp);
-        assert_eq!(app.timeline_cursor_ms, to - 10 * col_ms);
-
-        // Enter drills down; 't' climbs back up with the cursor carried over.
-        let cursor = app.timeline_cursor_ms;
-        app.handle_key(KeyCode::Enter);
-        assert_eq!(app.mode, Mode::Replay);
-        assert_eq!(
-            app.cursor_ms, cursor,
-            "Enter drills into replay at the timeline cursor"
-        );
-        app.handle_key(KeyCode::Char('t'));
-        assert_eq!(app.mode, Mode::Timeline);
-        assert_eq!(
-            app.timeline_cursor_ms, cursor,
-            "re-entering from replay keeps the cursor"
-        );
-        assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Continue);
-        assert_eq!(app.mode, Mode::Live, "Esc drops from the overview to live");
-
-        // Tab still switches devices in the overview.
-        app.handle_key(KeyCode::Char('t'));
-        app.handle_key(KeyCode::Tab);
-        assert_eq!(app.selected, 1);
-        assert_eq!(
-            app.handle_key(KeyCode::Char('q')),
-            KeyOutcome::Quit,
-            "q quits from the timeline too"
-        );
-        cleanup(&path);
-    }
-
-    /// A db path that exists but will not open is NOT the same as persistence being off.
-    /// The old footer asserted "--no-persist is set" for both, telling the user a flag was
-    /// set that they never passed — the exact confidently-wrong narration the honesty
-    /// contract rules out. Each cause gets its own sentence.
-    #[test]
-    fn unreadable_db_blames_the_db_not_the_flag() {
-        // A path that is not there — the file was deleted or quarantined out from under a
-        // running session. A read-only open refuses to create it, so this is the real
-        // Err branch. (Junk CONTENT would not do: SQLite parses lazily and opens fine.)
-        let path = scratch_path();
-        cleanup(&path);
-
-        let mut app = App::new(test_collector(Some(path.clone())));
-        app.handle_key(KeyCode::Char('r'));
-
-        assert_eq!(
-            app.mode,
-            Mode::Live,
-            "unreadable store: replay must not engage"
-        );
-        assert_eq!(app.replay_hint, Some(ReplayBlock::Unreadable));
-
-        let screen = draw(&app);
-        assert!(
-            screen.contains("history db unreadable"),
-            "footer must name the real cause:\n{screen}"
-        );
-        assert!(
-            !screen.contains("--no-persist"),
-            "footer must not assert a flag the user never passed:\n{screen}"
-        );
-        cleanup(&path);
-    }
-
-    /// 't' with no store behaves like 'r': stays live and surfaces the footer hint.
-    #[test]
-    fn timeline_without_store_shows_footer_hint() {
-        let mut app = App::new(test_collector(None));
-        app.handle_key(KeyCode::Char('t'));
-        assert_eq!(
-            app.mode,
-            Mode::Live,
-            "no store: the overview must not engage"
-        );
-        assert_eq!(app.replay_hint, Some(ReplayBlock::NoPersistence));
-    }
-
-    /// In the file viewer the timeline window ends at the END of the file's newest
-    /// bucket — its key plus the 10s width, never the key itself, which would clip the
-    /// final recorded bucket to a zero-width slice rendered as a gap (a recording has
-    /// no "now" either way). The start clamps to the recorded span, the replay cursor
-    /// carries over, the screen labels itself TIMELINE with solid strips and lane
-    /// markers, and Esc returns to the pinned replay — never to a live view that does
-    /// not exist.
-    #[test]
-    fn viewer_timeline_clamps_to_file_span_and_returns_to_replay() {
-        let (mut app, path, _dev) = seeded_viewer();
-
-        app.handle_key(KeyCode::Char('t'));
-        assert_eq!(app.mode, Mode::Timeline);
-        let w = app.timeline_window().expect("viewer builds a window");
-        assert_eq!(
-            w.to_ms,
-            BASE + 30_000,
-            "the viewer window ends at the END of the file's newest bucket (key + 10s)"
-        );
-        assert_eq!(
-            w.from_ms, BASE,
-            "the start clamps to the file's oldest bucket"
-        );
-        assert!(w.clamped, "a 20s file inside a 6h zoom is clamped");
-        assert_eq!(
-            app.timeline_cursor_ms,
-            BASE + 15_000,
-            "the replay cursor (the file's newest event) carries over"
-        );
-
-        let screen = draw(&app);
-        assert!(
-            screen.contains("TIMELINE") && screen.contains("peak per col"),
-            "the overview labels itself and its aggregation:\n{screen}"
-        );
-        assert!(
-            screen.contains('█'),
-            "strips paint solid filled columns:\n{screen}"
-        );
-        assert!(
-            screen.contains('⚠'),
-            "the lane marks the throttle fact with its severity icon:\n{screen}"
-        );
-        assert!(
-            screen.contains('?'),
-            "the lane marks the inference as '?' — not a fact icon:\n{screen}"
-        );
-        assert!(
-            screen.contains("viewing incident.gpvr (read-only)"),
-            "the viewer keeps naming the file:\n{screen}"
-        );
-        assert!(
-            screen.contains("(30s recorded)"),
-            "a clamped window must state the actual recorded span — three full 10s \
-             buckets, not one bucket short:\n{screen}"
-        );
-
-        assert_eq!(app.handle_key(KeyCode::Esc), KeyOutcome::Continue);
-        assert_eq!(
-            app.mode,
-            Mode::Replay,
-            "the viewer's overview exits to the pinned replay, not to live"
-        );
-        cleanup(&path);
-    }
-
-    /// Window-end defect guard at the 1h/TenSec rung, where the newest 10s bucket's KEY
-    /// always equals the old (buggy) window end: the window must extend to the bucket's
-    /// END, so the file's final recorded bucket paints and the End-cursor readout shows
-    /// its values — never "util — · vram —" over recorded data.
-    #[test]
-    fn viewer_timeline_tensec_rung_covers_the_final_bucket() {
-        let (mut app, path, _dev) = seeded_viewer();
-
-        app.handle_key(KeyCode::Char('t'));
-        app.handle_key(KeyCode::Char('+'));
-        app.handle_key(KeyCode::Char('+'));
-        let w = app.timeline_window().expect("viewer builds a window");
-        assert_eq!(w.tier, Tier::TenSec, "the 1h rung reads the 10s tier");
-        assert_eq!(
-            w.to_ms,
-            BASE + 30_000,
-            "the window ends at the newest 10s bucket's END — ending on its key clips \
-             the final bucket to a zero-width slice that renders as a gap"
-        );
-
-        app.handle_key(KeyCode::End);
-        assert_eq!(app.timeline_cursor_ms, BASE + 30_000);
-        let screen = draw(&app);
-        assert!(
-            screen.contains("util 80%"),
-            "the End cursor sits over the final recorded bucket, not a phantom gap:\n{screen}"
-        );
-        assert!(
-            screen.contains("vram 2.0 GiB"),
-            "vram at the End cursor comes from the final bucket too:\n{screen}"
-        );
-        cleanup(&path);
-    }
-
-    /// The OneMin-rung variant of the window-end defect: when a recording's final frame
-    /// lands in the first 10s slot of a minute (the newest 10s key equals the 1m key —
-    /// about one in six recordings), a window ending on the bucket KEY clips the entire
-    /// final minute to nothing. The recorded minute must render.
-    #[test]
-    fn viewer_timeline_keeps_final_minute_when_file_ends_at_minute_start() {
-        let path = scratch_path();
-        let dev = DeviceId("0000:09:00.0".into());
-        {
-            let (store, _) = SqliteStore::open(&path).unwrap();
-            let mut rec = Recorder::new(store);
-            rec.store_mut()
-                .register_device(&dev, "Seeded GPU", Vendor::Unknown, Some(24 << 30))
-                .unwrap();
-            rec.observe(&dev, &full_sample(BASE + 1_000, 40.0), &[]);
-            // The final frame sits just past a minute boundary: 10s key == 1m key.
-            rec.observe(&dev, &full_sample(BASE + 61_000, 70.0), &[]);
-            rec.flush();
-        }
-        let mut app = viewer_over(&path, &dev);
-
-        app.handle_key(KeyCode::Char('t'));
-        let w = app.timeline_window().expect("viewer builds a window");
-        assert_eq!(
-            w.tier,
-            Tier::OneMin,
-            "the default 6h rung reads the 1m tier"
-        );
-        assert_eq!(
-            w.to_ms,
-            BASE + 70_000,
-            "the window ends at the newest 10s bucket's END (BASE+60s key + 10s)"
-        );
-
-        app.handle_key(KeyCode::End);
-        let screen = draw(&app);
-        assert!(
-            screen.contains("util 70%"),
-            "the file's final minute must render under the End cursor, not vanish:\n{screen}"
-        );
-        assert!(
-            screen.contains("(1m10s recorded)"),
-            "the clamped span states the full recorded coverage:\n{screen}"
-        );
-        cleanup(&path);
-    }
-
-    /// Events land in the store the moment they happen, while their bucket may never be
-    /// flushed (the recording can end first) — an event past the last flushed bucket
-    /// must stretch the viewer's window so it still appears in the event lane.
-    #[test]
-    fn viewer_timeline_stretches_to_an_event_past_the_last_bucket() {
-        let (mut app, path, dev) = seeded_viewer();
-        {
-            let (mut store, _) = SqliteStore::open(&path).unwrap();
-            store
-                .insert_events(&[throttle_event(BASE + 45_000, &dev)])
-                .unwrap();
-        }
-
-        app.handle_key(KeyCode::Char('t'));
-        let w = app.timeline_window().expect("viewer builds a window");
-        assert_eq!(
-            w.to_ms,
-            BASE + 45_000,
-            "the window end stretches to the newest event past the last bucket"
-        );
-        assert!(
-            w.events.iter().any(|e| e.ts_ms == BASE + 45_000),
-            "the late event must be inside the window, not silently dropped"
-        );
-        cleanup(&path);
-    }
-
-    /// Tick-invalidation defect guard: a live overview must not freeze at the instant
-    /// 't' was pressed. Between ticks the cache holds (no SQLite on the render path);
-    /// once the collector folds a new frame the window is re-queried with its right
-    /// edge back at "now" — an edge-pinned cursor rides the edge, a scrolled-back
-    /// cursor keeps its wall-clock position.
-    #[test]
-    fn timeline_refreshes_on_collector_tick() {
-        let (mut app, path) = seeded_app();
-        app.handle_key(KeyCode::Char('t'));
-        assert_eq!(app.mode, Mode::Timeline);
-
-        // No tick since the window was built: the cache holds (sentinel survives).
-        app.timeline.as_mut().unwrap().to_ms = 12_345;
-        app.timeline_tick();
-        assert_eq!(
-            app.timeline.as_ref().unwrap().to_ms,
-            12_345,
-            "no tick → no re-query"
-        );
-
-        // A tick landed: the window is rebuilt ending at "now", and the cursor —
-        // sitting on the newest edge — rides it.
-        let before = gpuviewer_core::now_ms();
-        app.collector.shared.lock().unwrap().tick_seq += 1;
-        app.timeline_tick();
-        let to_ms = app.timeline.as_ref().unwrap().to_ms;
-        assert!(
-            to_ms >= before,
-            "a tick must pull the stale right edge back to now"
-        );
-        assert_eq!(
-            app.timeline_cursor_ms, to_ms,
-            "a cursor pinned to the newest edge rides the refreshed edge"
-        );
-
-        // A scrolled-back cursor stays put across a refresh.
-        app.timeline_cols = 100;
-        app.handle_key(KeyCode::Home);
-        app.handle_key(KeyCode::Right);
-        app.handle_key(KeyCode::Right);
-        let scrolled = app.timeline_cursor_ms;
-        app.collector.shared.lock().unwrap().tick_seq += 1;
-        app.timeline_tick();
-        assert_eq!(
-            app.timeline_cursor_ms, scrolled,
-            "a scrolled-back cursor must keep its wall-clock position on refresh"
-        );
-        cleanup(&path);
-    }
-
-    /// The file viewer's overview never tick-refreshes — a recording does not grow (and
-    /// its stationary collector never ticks; the guard holds even if the seq moved).
-    #[test]
-    fn viewer_timeline_never_tick_refreshes() {
-        let (mut app, path, _dev) = seeded_viewer();
-        app.handle_key(KeyCode::Char('t'));
-        app.timeline.as_mut().unwrap().to_ms = 12_345;
-        app.collector.shared.lock().unwrap().tick_seq += 1;
-        app.timeline_tick();
-        assert_eq!(
-            app.timeline.as_ref().unwrap().to_ms,
-            12_345,
-            "a pinned recording must never be re-queried on ticks"
-        );
-        cleanup(&path);
-    }
-
-    /// 'c' cycles braille↔solid in live and replay — same data, same gaps, different
-    /// paint — and the timeline ignores it (its strips are always solid). 's' must NOT
-    /// touch the style: it is wasd-down (story selection) since the Mac-alias change.
-    #[test]
-    fn chart_style_toggles_in_live_and_replay_but_not_timeline() {
-        let (mut app, path) = seeded_app();
-        assert_eq!(
-            app.chart_style,
-            ChartStyle::Braille,
-            "braille is the default"
-        );
-
-        fn has_braille(s: &str) -> bool {
-            s.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c))
-        }
-
-        app.handle_key(KeyCode::Char('s'));
-        assert_eq!(
-            app.chart_style,
-            ChartStyle::Braille,
-            "'s' is story-down now, never the style toggle"
-        );
-        app.handle_key(KeyCode::Char('c'));
-        assert_eq!(app.chart_style, ChartStyle::Solid, "'c' toggles in live");
-        app.handle_key(KeyCode::Char('r'));
-        let screen = draw(&app);
-        assert!(
-            screen.contains("util 80% REPLAY"),
-            "solid replay shows the same cursor value:\n{screen}"
-        );
-        assert!(
-            !has_braille(&screen),
-            "solid mode must not draw braille outlines:\n{screen}"
-        );
-
-        app.handle_key(KeyCode::Char('c'));
-        assert_eq!(
-            app.chart_style,
-            ChartStyle::Braille,
-            "'c' toggles in replay"
-        );
-        let screen = draw(&app);
-        assert!(
-            has_braille(&screen),
-            "braille mode draws the step outline:\n{screen}"
-        );
-        assert!(
-            screen.contains("c style"),
-            "the footer advertises the toggle:\n{screen}"
-        );
-
-        app.handle_key(KeyCode::Char('t'));
-        app.handle_key(KeyCode::Char('c'));
-        assert_eq!(
-            app.chart_style,
-            ChartStyle::Braille,
-            "the timeline ignores 'c' — its strips are always solid"
-        );
-        cleanup(&path);
-    }
-
-    /// Mac laptops have no PgUp/PgDn/Home/End and terminals eat Fn+arrows, so every
-    /// navigation key has a letter alias: wasd = arrows, A/D = PgUp/PgDn, g/G =
-    /// Home/End. The aliases must land in the SAME match arms as the keys they mirror —
-    /// this walks each mode through the letters and asserts identical movement.
-    #[test]
-    fn mac_letter_aliases_mirror_navigation_keys() {
-        let (mut app, path) = seeded_app();
-
-        // Live: a/d switch device exactly like ←/→. (The live story ring is empty in
-        // this harness — w/s are exercised against the replay window below.)
-        app.handle_key(KeyCode::Char('d'));
-        assert_eq!(app.selected, 1, "'d' switches device forward in live");
-        app.handle_key(KeyCode::Char('a'));
-        assert_eq!(app.selected, 0, "'a' switches device back in live");
-
-        // Replay: a/d scrub 10s, A/D scrub a 5m page, g/G jump to the recorded ends —
-        // all clamped to the recorded range exactly like the keys they alias — and
-        // w/s walk the story feed like ↑/↓.
-        app.handle_key(KeyCode::Char('r'));
-        assert_eq!(app.cursor_ms, BASE + 20_000);
-        app.handle_key(KeyCode::Char('s'));
-        assert_eq!(
-            app.story_selected,
-            Some(0),
-            "'s' selects down the story feed"
-        );
-        app.handle_key(KeyCode::Char('s'));
-        assert_eq!(app.story_selected, Some(1), "'s' again steps deeper");
-        app.handle_key(KeyCode::Char('w'));
-        assert_eq!(app.story_selected, Some(0), "'w' selects back up");
-        app.handle_key(KeyCode::Char('a'));
-        assert_eq!(app.cursor_ms, BASE + 10_000, "'a' scrubs back 10s");
-        app.handle_key(KeyCode::Char('d'));
-        assert_eq!(app.cursor_ms, BASE + 20_000, "'d' scrubs forward 10s");
-        app.handle_key(KeyCode::Char('A'));
-        assert_eq!(
-            app.cursor_ms, BASE,
-            "'A' pages back, clamped at the earliest"
-        );
-        app.handle_key(KeyCode::Char('D'));
-        assert_eq!(app.cursor_ms, BASE + 20_000, "'D' pages forward, clamped");
-        app.handle_key(KeyCode::Char('g'));
-        assert_eq!(app.cursor_ms, BASE, "'g' jumps to the earliest bucket");
-        app.handle_key(KeyCode::Char('G'));
-        assert_eq!(
-            app.cursor_ms,
-            BASE + 20_000,
-            "'G' jumps to the newest bucket"
-        );
-        app.handle_key(KeyCode::End);
-        assert_eq!(
-            app.cursor_ms,
-            BASE + 20_000,
-            "End matches 'G' (new alias pair)"
-        );
-
-        // Timeline: a/d move the cursor one column, A/D a page of columns, g/G the
-        // window edges.
-        app.handle_key(KeyCode::Char('t'));
-        app.timeline_cols = 100;
-        app.handle_key(KeyCode::Char('g'));
-        let from = app.timeline_cursor_ms;
-        app.handle_key(KeyCode::Char('d'));
-        assert!(app.timeline_cursor_ms > from, "'d' steps the cursor right");
-        app.handle_key(KeyCode::Char('a'));
-        assert_eq!(app.timeline_cursor_ms, from, "'a' steps it back");
-        app.handle_key(KeyCode::Char('D'));
-        let paged = app.timeline_cursor_ms;
-        assert!(paged > from, "'D' pages the cursor right");
-        app.handle_key(KeyCode::Char('A'));
-        assert_eq!(app.timeline_cursor_ms, from, "'A' pages it back");
-        app.handle_key(KeyCode::Char('G'));
-        let to = app.timeline_cursor_ms;
-        assert!(to > from, "'G' jumps to the window's newest edge");
-        app.handle_key(KeyCode::Char('g'));
-        assert_eq!(
-            app.timeline_cursor_ms, from,
-            "'g' jumps back to the oldest edge"
-        );
-        cleanup(&path);
-    }
-
-    /// README screenshot source (not a check): with `GPV_SHOTS_DIR` set, seeds the real
-    /// 8h demo recording, renders the replay view (at the last throttle onset) and the
-    /// timeline overview through the real `ui::render` into a 144×32 buffer, and writes
-    /// every cell (symbol, fg, bg, modifiers) as JSON. `tools/make-screenshots.py` turns
-    /// those into `docs/assets/{replay,timeline}.svg`. Run:
-    /// `GPV_SHOTS_DIR=/tmp/shots cargo test -p gpuviewer-tui --bin gpuviewer -- --ignored screenshot_dump`
-    #[test]
-    #[ignore = "screenshot generator, run on demand"]
-    fn screenshot_dump() {
-        let Ok(dir) = std::env::var("GPV_SHOTS_DIR") else {
-            eprintln!("GPV_SHOTS_DIR not set — nothing to do");
-            return;
-        };
-        let dir = PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = scratch_path();
-        let now = gpuviewer_core::now_ms();
-        crate::seed_demo(&path, now - 8 * 3_600_000, now).unwrap();
-        let anchor = SqliteStore::open_readonly(&path)
-            .unwrap()
-            .latest_event_ms(Some(EventKind::ThrottleStart))
-            .unwrap();
-        let collector = test_collector(Some(path.clone()));
-        let mut app = App::new(collector);
-
-        let dump = |app: &App, name: &str| {
-            let mut terminal = Terminal::new(TestBackend::new(144, 32)).unwrap();
-            {
-                let sh = app.collector.shared.lock().unwrap();
-                terminal.draw(|f| crate::ui::render(f, app, &sh)).unwrap();
-            }
-            let buf = terminal.backend().buffer().clone();
-            let mut rows = Vec::new();
-            for y in 0..buf.area.height {
-                let mut row = Vec::new();
-                for x in 0..buf.area.width {
-                    let c = &buf[(x, y)];
-                    row.push(serde_json::json!([
-                        c.symbol(),
-                        format!("{:?}", c.fg),
-                        format!("{:?}", c.bg),
-                        format!("{:?}", c.modifier),
-                    ]));
-                }
-                rows.push(row);
-            }
-            std::fs::write(
-                dir.join(format!("{name}.json")),
-                serde_json::to_string(&rows).unwrap(),
-            )
-            .unwrap();
-        };
-
-        app.enter_replay(anchor);
-        // Select the onset row so the feed shows the selection highlight, as a user
-        // pressing Enter on it would see.
-        let sel = app
-            .replay_window()
-            .and_then(|w| w.events.iter().position(|e| Some(e.ts_ms) == anchor));
-        app.story_selected = sel;
-        dump(&app, "replay");
-
-        app.enter_timeline();
-        // 1h rung (10s tier): narrow enough that the stalls and throttle episodes show as
-        // real dips, instead of every column's peak reading ~99%. Cursor on the onset.
-        while app.timeline_zoom > 0 {
-            app.handle_key(KeyCode::Char('+'));
-        }
-        if let Some(a) = anchor {
-            app.timeline_cursor_ms = a;
-        }
-        dump(&app, "timeline");
-        cleanup(&path);
-    }
-}
+mod tests;

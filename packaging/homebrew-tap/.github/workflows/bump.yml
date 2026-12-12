@@ -1,0 +1,129 @@
+# Keep Formula/gpuviewer.rb on the latest gpuviewer release.
+#
+# Triggered three ways:
+#   - repository_dispatch `gpuviewer-release`, fired by singhpratech/gpuviewer's
+#     .github/workflows/tap-dispatch.yml the moment a release is PUBLISHED (the normal
+#     path: the formula follows the release within minutes, not "by tomorrow");
+#   - daily, as the safety net for a dispatch that never arrived (token missing/expired);
+#   - by hand (workflow_dispatch).
+# Each run asks the public GitHub API for the latest release (drafts and pre-releases are
+# never "latest"). If it is newer than the formula, take each platform's sha256 from the
+# release's own SHA256SUMS-<target> asset, hash the Intel-mac source tarball, rewrite
+# url/sha256 (.github/scripts/bump_formula.py), prove the result with brew audit +
+# install + test, then commit with this repo's GITHUB_TOKEN.
+#
+# Every action is pinned to a full commit SHA (a moved tag or branch cannot change what
+# runs with `contents: write`).
+#
+# A push made with GITHUB_TOKEN does not trigger other workflows, so the macOS leg of
+# test.yml is dispatched explicitly after the push (workflow_dispatch is the documented
+# exception that GITHUB_TOKEN may trigger).
+name: bump gpuviewer
+
+on:
+  repository_dispatch:
+    types: [gpuviewer-release]
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write # commit the bumped formula
+  actions: write # dispatch test.yml after the push
+
+concurrency:
+  group: bump-gpuviewer
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM: singhpratech/gpuviewer
+      GH_TOKEN: ${{ github.token }}
+      # The tag the dispatch announced (empty on schedule/manual runs). Only logged and
+      # cross-checked: the version that is installed always comes from the API's
+      # "latest", never from a payload.
+      ANNOUNCED: ${{ github.event.client_payload.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Unit-test the bump script
+        run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      - name: Compare the latest release with the formula
+        id: check
+        run: |
+          set -euo pipefail
+          tag="$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$UPSTREAM/releases/latest" \
+            | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])')"
+          current="$(python3 -I .github/scripts/bump_formula.py current Formula/gpuviewer.rb)"
+          echo "latest release: $tag, formula: $current, announced: ${ANNOUNCED:-none}"
+          if [ -n "$ANNOUNCED" ] && [ "$ANNOUNCED" != "$tag" ]; then
+            echo "::warning::dispatch announced $ANNOUNCED but the latest release is $tag — following the API"
+          fi
+          rc=0
+          python3 -I .github/scripts/bump_formula.py is-newer "$tag" "$current" || rc=$?
+          case "$rc" in
+            0) echo "bump=true" >> "$GITHUB_OUTPUT"
+               echo "tag=$tag" >> "$GITHUB_OUTPUT"
+               echo "version=${tag#v}" >> "$GITHUB_OUTPUT" ;;
+            1) echo "bump=false" >> "$GITHUB_OUTPUT"
+               echo "formula is current" ;;
+            *) echo "::error::cannot compare release tag '$tag' with formula version '$current'"
+               exit 1 ;;
+          esac
+
+      - name: Rewrite url/sha256 from the release's SHA256SUMS files
+        if: steps.check.outputs.bump == 'true'
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sums="$RUNNER_TEMP/sums"
+          mkdir -p "$sums"
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu; do
+            curl -fsSL -o "$sums/SHA256SUMS-$target" \
+              "https://github.com/$UPSTREAM/releases/download/$TAG/SHA256SUMS-$target"
+          done
+          # GitHub publishes no checksum for /archive/ tarballs: hash the download.
+          source_sha="$(curl -fsSL "https://github.com/$UPSTREAM/archive/refs/tags/$TAG.tar.gz" \
+            | sha256sum | cut -d' ' -f1)"
+          python3 -I .github/scripts/bump_formula.py rewrite Formula/gpuviewer.rb \
+            --version "$TAG" --sums-dir "$sums" --source-sha "$source_sha"
+          git diff
+
+      - name: Set up Homebrew
+        if: steps.check.outputs.bump == 'true'
+        uses: Homebrew/actions/setup-homebrew@8f7ee6bcc045d8ec1a9177445a0ace186f166508 # main, 2026-12-09
+
+      # The prebuilt Linux archive is installed and tested for real before anything is
+      # committed; the macOS legs run in test.yml, dispatched after the push.
+      - name: Audit, install and test the bumped formula
+        if: steps.check.outputs.bump == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$(brew --repository)/Library/Taps/singhpratech"
+          ln -s "$GITHUB_WORKSPACE" "$(brew --repository)/Library/Taps/singhpratech/homebrew-tap"
+          brew audit --strict --formula singhpratech/tap/gpuviewer
+          brew install --formula singhpratech/tap/gpuviewer
+          brew test singhpratech/tap/gpuviewer
+
+      # Commits are authored as the tap owner's GitHub noreply identity (the owner's
+      # standing authorship rule for every commit in their repositories) and pushed with
+      # this repository's own GITHUB_TOKEN.
+      - name: Commit and push
+        if: steps.check.outputs.bump == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name singhpratech
+          git config user.email 42719720+singhpratech@users.noreply.github.com
+          git add Formula/gpuviewer.rb
+          git commit -m "gpuviewer $VERSION"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          gh workflow run test.yml --ref "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY"

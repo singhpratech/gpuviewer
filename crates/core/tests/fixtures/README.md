@@ -1,13 +1,27 @@
 # Test fixture trees
 
 **These trees are SYNTHETIC** — hand-written for deterministic tests, not captured from
-real hardware. The values are realistic but invented. Per the testing strategy in
-CLAUDE.md, they should be replaced/augmented with trees captured from real machines, with
-new captures taken per kernel/driver release.
+real hardware — with ONE exception named below. The values are realistic but invented.
+Per the testing strategy in CLAUDE.md, they should be replaced/augmented with trees
+captured from real machines, with new captures taken per kernel/driver release.
+
+**Captured from real hardware** (`gpuviewer doctor --capture <dir>` — the copy of every
+file the AMD/Intel backends read, pids renumbered from 1000, its `MANIFEST.txt` committed
+beside it; a hardware report's tarball becomes a tree here unchanged):
+
+- `intel-i915-rpl-p-captured-kernel7.0/` — REAL. Raptor Lake-P Iris Xe iGPU
+  (`8086:a7a0`, i915) on Linux 7.0.0-42-generic, captured 2026-12-09 on the owner's
+  verified RTX 4090 Laptop + i915 machine (the NVIDIA card was skipped by vendor — NVML
+  has no file tree). Idle moment: `gt_act_freq_mhz` 0 (GT in RC6), RP0 1500 MHz, every
+  `throttle_reason_*` 0, no hwmon, no DRM client of this user on the iGPU (empty
+  `proc/`). `intel_fixtures::captured_i915_igpu_reads_as_the_real_machine_did`.
 
 - `amd-rx7900xtx-kernel6.8/` — models a Radeon RX 7900 XTX (Navi 31, `1002:744c` rev
   `c8`) on the in-tree amdgpu driver around kernel 6.8: full sysfs device metrics, hwmon
-  (edge/junction/mem temps in milli-°C, power in µW, fan RPM + max), `pp_dpm_*` DPM
+  (edge/junction/mem temps in milli-°C, power in µW, fan RPM + max; per-channel
+  `temp*_crit` / `temp*_emergency` thresholds and `power1_cap_default/_min/_max` — the
+  labels put "junction" on temp1 and "edge" on temp2, so a by-number threshold reader
+  swaps them), `pp_dpm_*` DPM
   tables with a '*'-marked current level, a libdrm `amdgpu.ids` name database, and a
   `/proc` tree with DRM fdinfo clients using the pre-6.13-deprecation `drm-memory-*`
   keys plus `drm-pdev` and per-engine busy-ns. pid 4521 (python3) holds two fds on the
@@ -21,7 +35,7 @@ new captures taken per kernel/driver release.
   a placeholder, confirm at capture time) on kernel ~6.10: APU hwmon (edge `temp1` only,
   `power1_average` plus a `power1_input` decoy that must stay un-preferred, no fan, no
   `power1_cap`), `pp_dpm_*` tables, the 512 MiB UMA carve-out as `mem_info_vram_*` plus
-  `mem_info_gtt_*` files (unread today — pre-staged for the GTT work), and a
+  `mem_info_gtt_*` files (read as `gtt_*_bytes` since 0.3.0), and a
   `gpu_metrics` **v3_0** blob (sizeof 264). The blob carries residency ACCUMULATORS at
   the compiled offsets 228–255 (prochot=37, spl=9, sppt=4, thm_gfx=12, thm_soc=3), a
   `current_gfx_maxfreq` decoy (2900) @224, and **the killer decoy: the 2-byte struct pad
@@ -66,6 +80,20 @@ new captures taken per kernel/driver release.
   6.13+ residency revisions' total sizeof is not pinned by the in-repo docs, so their
   tests build blobs in-test at the literal prefix offsets instead of committing a
   fabricated size. MI300 XCP partition topology vs PCI dedupe is **[HW-VERIFY]**.
+  0.3.0: `vcn_activity[4]`@16 = [12, 57, 0xFFFF (absent instance), 3] → `media_pct` 57,
+  with `jpeg_activity[0]`@24 = 88 as the overrun decoy; `ras/umc_err_count` (`ue: 2`,
+  `ce: 17`) is memory ECC and `ras/gfx_err_count` (99/999) the other-block decoy.
+- 0.3.0 on `amd-rx7900xtx-kernel6.8/`: the v1_3 `gpu_metrics` words @16/@18/@20 are
+  gfx 99 / umc 41 (decoys) / `average_mm_activity` 23 → `media_pct` 23.
+- `amd-pcie-topology/` — a bare `sys/devices` PCI chain (no class/drm tree) for the
+  slot-link walk. `:` in real sysfs names is `-` here (not checkout-able on Windows; the
+  walk reads files, never names). Navi 31 behind its internal switch
+  (`00-01.1` root port Gen3 → `01-00.0` card upstream port, trained 8 GT/s x8, capable
+  Gen4 → `02-00.0` switch downstream → `03-00.0` GPU): the GPU's own 16 GT/s x16 and the
+  downstream port are decoys; slot = upstream port, max = min(port, root) = Gen3 x16. A
+  Polaris directly on a root port (its own link is the slot), an APU without
+  `pp_dpm_pcie` (refused) and a GPU directly under the root-complex dir (no partner,
+  refused).
 - `amd-polaris-rx580-kernel6.8/` — models an RX 580 (Polaris 20, `1002:67df` rev `e7`):
   pre-SMU-metrics hardware with **no `gpu_metrics` node at all** (GC < 9.1.0 hides it),
   so throttle must be `None`; full hwmon (edge temp1, `power1_average`, `power1_cap`, fan
@@ -73,12 +101,20 @@ new captures taken per kernel/driver release.
   one game pid (dota2) in the 6.8 fdinfo dialect.
 - `amd-phoenix-apu-kernel6.8/` — models a Phoenix APU (Radeon 780M, `1002:15bf` rev `c4`):
   edge temp1 only, `power1_input` µW only, no fan/cap, a 512 MiB carve-out plus 15 GiB
-  `mem_info_gtt_*` (unread here), and a `gpu_metrics` **v2_1** blob (sizeof 120) with
+  `mem_info_gtt_*` (read as `gtt_*_bytes` since 0.3.0 — never added to VRAM), and a `gpu_metrics` **v2_1** blob (sizeof 120) with
   legacy `throttle_status`@108 = 0 between a nonzero `current_l3clk` decoy @104 and the
   0xFF'd `fan_pwm`/padding @112–119. `/proc` holds a GTT-dominant game pid 5150
   (192 MiB VRAM, 2.5 GiB GTT, `amd-requested-*`/`amd-evicted-*` decoys) and a VAAPI
   playback pid 6060 (mpv: `drm-engine-dec` plus a little gfx) that drives the
-  media-engine-counts-toward-util test.
+  media-engine-counts-toward-util test. hwmon carries `in0` = `vddgfx` 1105 mV and an
+  `in1` = `vddnb` 905 mV SoC-rail decoy that must never be reported as core voltage.
+- 0.3 additions to `amd-rx7900xtx-kernel6.8/`: `in0_input`/`in0_label` = 1050 mV
+  `vddgfx` and `mem_busy_percent` = 37. Its out-of-order temp labels (temp1 = junction,
+  temp2 = edge, temp3 = mem) make the junction/mem readings label-driven by test.
+- Intel 0.3 coverage reuses the committed trees: `fan1_input` on the i915 Arc and xe BMG
+  trees becomes `fan_rpm`, xe BMG `temp3_input` becomes the VRAM temperature, and the
+  per-engine split tests run on scratch copies that add a root `proc/self/status` (a
+  complete fdinfo view is required before any device engine split is reported).
 - `amd-fdinfo-kernel6.13/` — a minimal device (`1002:7550`) whose `/proc` carries the
   standardized `drm_print_memory_stats` keys (`drm-total/shared/active/resident/
   purgeable-{cpu,gtt,vram}`, bytes by default, scaled to KiB/MiB only when exactly
@@ -127,7 +163,8 @@ new captures taken per kernel/driver release.
   reference so `fan_pct` must stay `None`. Also carries a per-GT `gt/gt0/rps_act_freq_mhz`
   decoy (1500, differing from the card-level `gt_act_freq_mhz` 1850 — proves which freq
   file is read) and an rc6 residency decoy pair (`gt/gt0/rc6_residency_ms` 480000 vs the
-  legacy `power/rc6_residency_ms` 480250) pre-staged for future GT-awake% work.
+  legacy `power/rc6_residency_ms` 480250) — `rc6_pct` reads the per-GT file; the legacy
+  one is the decoy (0.3.0).
 - `intel-xe-kernel6.15-bmg/` — the Arc B580 xe tree advanced to the kernel 6.15 ABI,
   where xe hwmon temps landed. xe's channel layout differs from i915's: the package
   sensor is `temp2_input` = 58000 milli-°C (REAL), `temp3_input` = 64000 is the VRAM
@@ -137,7 +174,7 @@ new captures taken per kernel/driver release.
   path. Channel-choice decoys `power2_max` (220 W pkg) / `energy2_input` assert the card
   channel (`power1_max`/`energy1_input`) stays preferred; `fan1_input` = 1450 RPM with no
   max asserts `fan_pct` stays `None`; `freq0/rpa_freq` (2200) is a freq-file decoy; and
-  `tile0/gt0/gtidle/idle_residency_ms` is pre-staged for future GT-awake% work.
+  `tile0/gt0/gtidle/idle_residency_ms` feeds xe `rc6_pct` (0.3.0).
 - `intel-xe-dg2-forced/` — an Arc A770 (DG2, `8086:56a0`) force-probed onto the **xe**
   driver (DRIVER=xe — a real user configuration; DG2 stays i915-default), kernel ~6.12
   ABI. Its hwmon is **pkg-only**: `power2_max` = 225 W and `energy2_input`, with NO

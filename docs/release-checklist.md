@@ -125,7 +125,17 @@ Tip: smoke tests on real GPUs record to the default `history.db`. Use
 - [ ] **DG1 force_probe drop release** — Doc-only: find the exact kernel release that
   dropped DG1's force_probe requirement; record in the driver matrix.
 
-## Apple Silicon (v2 — macOS; all under the WWDC26 §4.6 re-check gate)
+## Apple Silicon (v2 — macOS; §4.6 gate outcome in the design doc's 2026-12-08 addendum)
+
+- [ ] **Tier B/C live readings on a real Apple Silicon Mac** — Precondition: the owner's
+  MacBook, a GPU load (a Metal game/benchmark or `mlx_lm`) and idle.
+  Run: `cargo test -p gpuviewer-core --lib apple_backend_real -- --nocapture`, then
+  `gpuviewer doctor` and the TUI, beside `sudo powermetrics --samplers gpu_power -i 1000`
+  and Activity Monitor's GPU History.
+  Pass: util/engines track Activity Monitor; power and clock track powermetrics' GPU
+  power / active frequency within reason; idle reads idle; nothing panics. Commit the
+  printed `stat|` lines as `perfstats-<chip>-<macos>.txt`. **Only then** remove
+  `apple::UNVERIFIED_NOTE` and doctor's `APPLE_UNVERIFIED` wording together.
 
 - [ ] **`In use` vs `Alloc system memory` vs wired budget** — Precondition: Apple Silicon
   Mac + mlx_lm.
@@ -216,3 +226,169 @@ Tip: smoke tests on real GPUs record to the default `history.db`. Use
   running. Run: `cargo run --release -- --db /tmp/smoke.db` unprivileged.
   Pass: process table shows the "your processes only" hint; the list is not presented as
   complete.
+
+## 0.3 metrics and the task manager
+
+- [ ] **NVIDIA new metrics** — Precondition: an NVIDIA dGPU with fans (desktop board) and
+  the dev RTX 4090 Laptop. Run: `gpuviewer --json --once | head -1`, `gpuviewer --once`.
+  Pass: `pstate` matches `nvidia-smi --query-gpu=pstate` (P8 idle / P0–P2 under load, never
+  defaulted to P0); `mem_bw_util_pct` tracks `utilization.memory`; `fan_rpm` reads on the
+  desktop board and is null on the laptop (verified null 2026-12-08); `temp_mem_c` reads on
+  HBM/GDDR6X parts that expose it, null elsewhere; `energy_mj` rises monotonically. Record
+  the counter's rate against `power_mw` (the 4090 Laptop counter ran ~31 W vs ~7 W power at
+  idle on 2026-12-08) — the process popup integrates power, counter only where power is null.
+- [ ] **AMD new metrics** — Precondition: an RDNA dGPU and an APU. Pass: junction and memory
+  temps by hwmon label match `sensors`; voltage only where `in0_label` is `vddgfx`; fan rpm;
+  `mem_busy_percent` tracks `amd-smi`. None of these were seen on real AMD hardware before
+  0.3 shipped — fixtures only.
+- [ ] **Intel per-engine split** — Precondition: A770/i915 and B580/xe, run as root (or
+  CAP_SYS_PTRACE). Run a video encode and a render load. Pass: `engines` lists
+  render/copy/video/video-enhance/compute with plausible splits vs `intel_gpu_top`, and the
+  busiest engine becomes `util_pct`/`util_engine`; unprivileged, `engines` and `util_pct`
+  are null with the "your processes only" hint (verified on an iGPU 2026-12-08). xe `temp3`
+  VRAM temp only when its label says so.
+- [ ] **Process user/start time** — Pass: `user` matches `ps -o user=`, `start_ms` matches
+  `ps -o lstart=`; an LDAP-only user reads `—`, never a uid passed off as a name.
+- [ ] **Host line** — Pass: CPU % within a few points of `top` (first frame null), RAM used
+  = MemTotal − MemAvailable.
+- [ ] **Task manager on a real multi-process box** — Run a training job and a second
+  short-lived GPU process. Pass: `j`/`k` selection stays on the same process across re-sorts;
+  the short one moves to "recently exited" with plausible "seen for" and peak VRAM; `Space` →
+  "device energy while it ran" is in the right ballpark of power × time and says "(shared
+  with 1 other process)"; `Enter` in the popup lands replay at its first sighting.
+- [ ] **Overview / info / charts on ≥2 GPUs** — Pass: `o` cards match each tab; `0`-`9`
+  select by tab chip; `i` shows the PCIe link as "GenX xN of GenY xM"; `v` cycles all four
+  panel sets, each unread sensor's legend naming the `i` panel's cause ("n/a on this
+  device" only where the device has none); `[` to 1h backfills from
+  "10s rollups" once the session is older than the 30-minute ring.
+- [ ] **Terminal ergonomics** — Pass: mouse tab-click and wheel work in a real terminal
+  (kitty/gnome-terminal/Windows Terminal/iTerm2); a second SIGTERM releases mouse capture;
+  a 60×16 window shows the compact layout and 50×12 the "terminal too small" notice;
+  `NO_COLOR=1` leaves no color while LOST/THROTTLING stay bold.
+
+## Tray (`gpuviewer-tray`)
+
+- [ ] **Linux SNI hosts** — Precondition: KDE Plasma, Cinnamon, and GNOME with the
+  AppIndicator extension. Pass: the icon appears; its color follows idle/busy/throttling;
+  the tooltip lists one line per GPU ("—" for unread values, "+N more" when long); left-click
+  opens `gpuviewer-gui` when installed (else the TUI in `$TERMINAL`/x-terminal-emulator),
+  and that viewer replays the tray's recording (no "replay needs persistence" hint; the TUI's
+  footer says "recorded by gpuviewer-tray").
+- [ ] **Close keeps recording, Quit stops it** — Run the tray, open the TUI from it, close
+  the terminal window. Pass: recording continues (`report --since 5m` shows rows after the
+  close); menu Quit exits 0, leaves no `gpuviewer` child, and the db ends in a clean
+  `recording_stopped`.
+- [ ] **Pause/Resume, single instance, lock handoff** — Pass: Pause respawns with
+  `--no-persist` and the menu says Resume; a second tray exits with "already running"; with a
+  hand-started `gpuviewer` holding the db the tooltip says so and the tray takes over within
+  ~1–2 s of it quitting (per-second lock probe), never while it is held; a TUI started while
+  the tray records prints "recording is handled by gpuviewer-tray". A lock-file permission
+  error is reported as such, not as "another recorder".
+- [ ] **Windows** (never run before 0.3) — Pass: notification-area icon, wt.exe (or a new
+  console) opens the TUI, Quit's stdout-close stop lands within ~20 s even at idle cadence,
+  the tooltip is ≤127 chars with "+N more", "Start at login" writes/removes the HKCU Run value.
+- [ ] **macOS** (never run before 0.3) — Pass: menu-bar icon, `open -a Terminal` launches the
+  TUI, the LaunchAgent starts the tray at the next login.
+
+## Desktop GUI (`gpuviewer-gui`, new in 0.3)
+
+Pre-integration runs (2026-12-08, Linux only): `--mock`, and the real RTX 4090 Laptop + Intel
+iGPU with `--no-tray --db <scratch>`, under xrdp with no DRI3 — i.e. SOFTWARE rendering. No
+run on a real GPU-accelerated desktop, on Windows, or on macOS has happened yet.
+
+- [ ] **Linux, accelerated desktop (X11 and Wayland)** — Precondition: a normal GNOME or KDE
+  session on the NVIDIA box, no `--no-tray`. Run: `gpuviewer-gui`. Pass: the window opens;
+  it starts `gpuviewer-tray` (tray icon appears); real values match `nvidia-smi`, unread ones
+  show "—" with the reason on hover; no "Simulated data" pill; the window groups under the
+  "gpuviewer" launcher (window id `gpuviewer-gui`). Idle CPU of the GUI process stays low
+  (record it — the software-rendered figure was ~1.3% over 30 s).
+- [ ] **Closing the window keeps recording** — Run the GUI, wait 1 min, close it. Pass: the
+  tray keeps running and `gpuviewer report --since 5m` shows rows after the close; reopening
+  the GUI shows "Recording · … kept" and its history reaches back past the close.
+- [ ] **Recording pill names the real recorder** — Start `gpuviewer` (TUI) FIRST, then the
+  GUI. Pass: the pill's tooltip says another recorder (gpuviewer) holds the lock and the tray
+  takes over when it exits; quitting the TUI hands recording to the tray within seconds.
+- [ ] **Honesty affordances live** — Pass: stopping the collector (`kill -STOP` the GUI's
+  `gpuviewer --json` child) turns the header STALE; unplugging an eGPU dims the device as
+  LOST; a throttle (power-limit or thermal) shows the FACT banner; the chart shows a hatched
+  hole for a suspend, never a line through zero; a short-lived GPU process appears under
+  "Recently exited" and its record says "device energy … shared with N processes".
+- [ ] **Settings** — Pass: theme Auto follows the OS; "Start at login" toggles the tray's
+  login entry (`gpuviewer-tray --autostart status` agrees); "Keep recording in the tray" off
+  makes the window's own child record (`--no-tray` semantics).
+- [ ] **Windows** (never run) — Pass: the release exe opens with no console window, children
+  flash no consoles, the tray starts detached and survives closing the window, fonts render.
+- [ ] **macOS** (never run) — Pass: the window opens from the extracted archive after the
+  quarantine step; device-level readings only (per-process list empty with the OS hint).
+
+## Packaging (every channel ships all three binaries)
+
+`verify-assets` already proves each draft asset CONTAINS `gpuviewer`, `gpuviewer-tray` and
+`gpuviewer-gui` (tools/verify-release-assets.sh). These checks cover what only a real
+desktop can show.
+
+- [ ] **deb/rpm launchers** — `sudo apt install ./gpuviewer_<ver>-1_amd64.deb` (and the
+  rpm on Fedora). Pass: the app menu lists "gpuviewer" (opens the window app),
+  "gpuviewer (terminal)" (opens the TUI in a terminal) and "gpuviewer tray"; the icon
+  renders; the open window groups under the "gpuviewer" launcher (StartupWMClass).
+- [ ] **AppImage routing** — Pass: a double-click opens the GUI; `--tui` opens the TUI;
+  over `ssh` (no DISPLAY/WAYLAND_DISPLAY) a bare run opens the TUI; `report --since 1h`
+  prints a report; "Start at login" from `--tray` writes an autostart entry whose Exec is
+  the AppImage path followed by `--tray` (and no `/tmp/.mount_*` path), and the next login
+  starts the tray, not the GUI. Open the GUI from the AppImage, close it: the tray it started
+  keeps running and recording (AppRun holds the mount while it does), and the AppImage's
+  process exits within ~5 s of the tray's Quit.
+- [ ] **Windows zip / install.ps1** — Pass: the one-liner installs three exes, the Start
+  menu finds "gpuviewer" and it opens the window app without a console window; the zip's
+  README-windows.txt pin-to-Start steps work by hand.
+- [ ] **macOS tar.gz / Homebrew** — Pass: `brew install singhpratech/tap/gpuviewer` (after
+  the tap's `bump.yml` has moved the formula to the new version — dispatch it by hand:
+  `gh workflow run bump.yml -R singhpratech/homebrew-tap`; its daily schedule is only a
+  backstop and had not fired once as of 2026-12-10) installs all three and `brew test`
+  passes;
+  a browser-downloaded archive runs after `xattr -dr com.apple.quarantine .`.
+
+## Release and launch (in this order — each gates the next)
+
+The launch drafts in `docs/launch/` link the README screenshots and the release page
+through `main`, so nothing is posted until every box above it is ticked.
+
+- [ ] **Push** the release branch and open the release PR against `main` (CI and
+  deep-checks run on it; nothing below is judged on an unpushed SHA).
+- [ ] **CHANGELOG** — replace "0.3.0 — unreleased" with the release date (and the same for
+  any later version) in the release PR, before tagging: the release notes are cut from
+  that section.
+- [ ] **CI green on the release SHA** — `ci.yml` passed on all three legs (ubuntu,
+  windows, macos-15) including launch-smoke, the per-target test floors, `msrv` and
+  `package`, AND `deep-checks.yml` (fuzz, Miri, ASan, the 75-minute soak) is green on
+  the release PR — it runs on every pull request that touches code, from the PR's own
+  copy of the workflow (a `workflow_dispatch`/`schedule`-only file would not run before
+  it reached `main`). Link both runs in the release PR and record the green CI run's URL
+  here: `CI run on the release SHA: <url>`. The launch drafts' break-it bullet may then
+  link the deep-checks run; until a green run exists they name the jobs and cite no run.
+- [ ] **Release dry run** — `gh workflow run release.yml -f version=<ver> --ref <branch>`
+  is green: every asset built, packaged and verified (Linux, macOS and Windows jobs each
+  run `verify-release-assets.sh --only-present` on their own assets).
+- [ ] **Merge to main** — the README/site screenshots and docs resolve through `main`.
+- [ ] **Pages** — after the merge, the `pages-build-deployment` run for `main` is green and
+  https://singhpratech.github.io/gpuviewer/ (the README's "Website", the About box's URL)
+  shows the release's site: the tagline and the three-program install block.
+- [ ] **Tag** `v<ver>` on the merge commit; `release.yml` builds the draft and
+  `verify-assets` re-verifies it; publish the draft (its notes carry the CHANGELOG
+  section for the tag plus the install/signing notes).
+- [ ] **crates.io** — publish in order: `gpuviewer-core` → `gpuviewer-history` →
+  `gpuviewer-ipc` → `gpuviewer-tui`, `gpuviewer-gui`, `gpuviewer-tray`; then
+  `cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray` on a clean machine.
+- [ ] **Homebrew** — dispatch the tap's `bump.yml` by hand (`gh workflow run bump.yml -R
+  singhpratech/homebrew-tap`; the daily schedule is a backstop, not the release path):
+  it moved the formula after its Linux `brew audit`/`install`/`test`, and the macOS
+  `test.yml` it dispatches passed; `brew install singhpratech/tap/gpuviewer`. While the
+  tap's Actions tab still shows no `schedule` run, the docs must not promise a bump
+  "within a day".
+- [ ] **Repository metadata** — description = the tagline
+  (`gh repo edit --description "…"`), topics include `gpu`, `gui`, `iced`, `tui`,
+  `monitoring`; the `hardware-report` issue label exists (`gh label create
+  hardware-report`) so the hardware-report template's reports are filterable.
+- [ ] **Launch** — post the drafts in `docs/launch/` (README.md there says where and in
+  which order), after re-reading each against the release: every number and claim must
+  still be true at the tagged SHA.

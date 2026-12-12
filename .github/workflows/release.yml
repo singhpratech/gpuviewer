@@ -9,12 +9,31 @@
 # the owner reviews and publishes manually. (Deliberate deviation from §7 step 3,
 # "publish job undrafts", per the release-workstream brief.)
 #
+# WHAT SHIPS: every channel carries the whole product — gpuviewer (CLI/TUI, crate
+# gpuviewer-tui), gpuviewer-tray (crates/tray) and gpuviewer-gui (crates/gui). They are
+# built with explicit -p flags because the tray/GUI are not default-members (see the root
+# Cargo.toml). The ASSET NAMES did not change when the tray/GUI joined — only what is
+# inside the archives — so verify-assets still expects exactly 9 assets, and now also
+# opens each one (tools/verify-release-assets.sh) to prove all three binaries are inside.
+# The packaging scripts treat a missing tray/GUI binary as FATAL under CI=true (set by
+# GitHub Actions): a release can never silently omit one.
+#
 # All action SHAs captured 2026-06-07 (checkout/rust-toolchain reuse ci.yml's pins).
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  # DRY RUN: build, package and verify every asset exactly as a tag would — on any branch
+  # — but create no release, upload nothing and attest nothing. `version` must equal the
+  # workspace version (the same fail-fast check a tag gets). Rehearse a release with it
+  # before pushing the tag.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Workspace version to rehearse (e.g. 0.3.0) — no release is created"
+        required: true
+        type: string
 
 # Default-deny; every job states exactly what it needs.
 permissions: {}
@@ -25,7 +44,7 @@ jobs:
     permissions:
       contents: write # create the draft release
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,39 +61,57 @@ jobs:
             exit 1
           fi
 
+      # The release page's "What's new" comes from CHANGELOG.md; a dry run proves the
+      # section exists before a tag ever needs it.
+      - name: CHANGELOG has a section for this version
+        run: tools/changelog-section.sh "${TAG#v}" > /dev/null
+
       # --verify-tag refuses to create a release if the tag is missing on the remote
       # (guards re-runs after a tag was deleted). Re-runs of a partially-failed
       # pipeline reuse the existing draft instead of failing on "already exists".
       # The notes carry the unsigned-binary instructions (§7) so users see them on
       # the release page itself, not only in docs.
       - name: Create draft release
+        if: github.event_name == 'push'
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release for $TAG already exists — reusing it (workflow re-run)"
             exit 0
           fi
-          gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file - <<'NOTES'
+          # What's new = CHANGELOG.md's section for this version (the script fails when
+          # there is none), then the install/signing notes below.
+          { echo "## What's new"; tools/changelog-section.sh "${TAG#v}"; echo; cat <<'NOTES'; } > notes.md
+          ## Install
+          Every archive and package carries all three programs: `gpuviewer` (terminal UI +
+          CLI), `gpuviewer-gui` (desktop window app) and `gpuviewer-tray` (background
+          recorder). Homebrew: `brew install singhpratech/tap/gpuviewer`, once the tap's
+          formula has been bumped to this release (its `bump.yml` is run by hand after
+          publishing; `brew info singhpratech/tap/gpuviewer` shows the version it has).
+
           Prebuilt binaries are **not code-signed**. Full install notes:
           [docs/packaging/installing.md](https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md).
 
           ### macOS
           Browser downloads carry the `com.apple.quarantine` attribute, and macOS Sequoia
           15.1+ removed the ctrl-click "Open anyway" bypass. Either approve the binary under
-          **System Settings → Privacy & Security** after the first blocked launch, or clear
-          the attribute:
+          **System Settings → Privacy & Security** after the first blocked launch (once per
+          binary), or clear the attribute from all three at once inside the extracted folder:
 
           ```sh
-          xattr -d com.apple.quarantine ./gpuviewer
+          xattr -dr com.apple.quarantine .
           ```
 
-          or download with curl/wget, which set no quarantine attribute in the first place:
+          or install with Homebrew, or download with curl/wget — none of them set the
+          quarantine attribute in the first place:
 
           ```sh
           curl -LO <asset URL>
           ```
 
           ### Windows
-          SmartScreen flags the unsigned exe: choose **More info → Run anyway**.
+          SmartScreen flags the unsigned exes: choose **More info → Run anyway**. The zip's
+          `README-windows.txt` explains pinning `gpuviewer-gui.exe` to the Start menu (the
+          `install.ps1` one-liner creates that shortcut for you).
 
           ### Verify what you downloaded
           Each `SHA256SUMS-<target>` asset lists the artifact hashes (`sha256sum -c` /
@@ -89,24 +126,44 @@ jobs:
           The `.deb`/`.rpm` intentionally declare **no** NVIDIA driver dependency:
           gpuviewer dlopens `libnvidia-ml.so.1` at runtime and degrades gracefully to the
           other backends (or the mock) when it is absent.
+
+          ### Linux AppImage
+          Opens the desktop app by default; `--tui` for the terminal UI, `--tray` for the
+          background recorder, and any other arguments go to the CLI
+          (`./gpuviewer-*.AppImage report --since 12h`). With no display it starts the TUI.
           NOTES
+          gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file notes.md
 
   linux:
     needs: draft
+    # x86_64 and ARM64 (aarch64: DGX Spark/Grace-class and other ARM Linux boxes), each
+    # built natively on its own runner — both on the 22.04 image for the same glibc floor.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            arch: x86_64
+            appimagetool_sha256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: aarch64
+            appimagetool_sha256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
     # ubuntu-22.04 = glibc 2.35 floor; ubuntu-latest (24.04) would silently raise it
     # to 2.39. Known caveats (§7): RHEL 9 = glibc 2.34 is already below the floor, and
     # 22.04 runners retire ~early 2027 — adopt cargo-zigbuild then if needed.
     # Target is x86_64-unknown-linux-gnu — gnu, NEVER musl: statically-linked musl
     # cannot dlopen at all, and even dynamic musl cannot load the glibc-linked
     # libnvidia-ml.so.1 — the NVML path would be dead.
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write # upload assets to the draft release
       id-token: write # attest-build-provenance (OIDC)
       attestations: write
     env:
-      TAG: ${{ github.ref_name }}
-      TARGET: x86_64-unknown-linux-gnu
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -114,19 +171,36 @@ jobs:
         with:
           toolchain: stable
 
-      # No build cache on release builds: tags are rare and a clean build is worth
-      # more than the minutes saved.
-      - name: Build
-        run: cargo build --release --locked
-
-      - name: Package tar.gz
+      # Belt-and-braces headers for the GUI on the 22.04 (glibc 2.35) image. Verified
+      # 2026-12-08: gpuviewer-gui builds with pkg-config finding NOTHING — winit's
+      # X11/Wayland/xkbcommon stacks are all dlopen'd (wayland-sys "dlopen", x11-dl,
+      # tiny-xlib). ci.yml installs no packages, so it is what catches a future iced bump
+      # that starts probing at build time; this step is only a safety net. Headers alone add
+      # no runtime dependency: only what a crate actually links lands in DT_NEEDED, and
+      # cargo-deb / cargo-generate-rpm turn exactly that into Depends/Requires. The tray
+      # needs NONE: ksni is pure-Rust D-Bus (zbus), no libdbus/GTK.
+      - name: Install GUI build dependencies
         run: |
-          VERSION="${TAG#v}"
-          DIR="gpuviewer-${VERSION}-${TARGET}"
-          mkdir -p "dist/$DIR"
-          cp target/release/gpuviewer README.md LICENSE-MIT LICENSE-APACHE "dist/$DIR/"
-          tar -C dist -czf "dist/$DIR.tar.gz" "$DIR"
-          rm -r "dist/$DIR"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev libgtk-3-dev
+
+      # No build cache on release builds: tags are rare and a clean build is worth
+      # more than the minutes saved. Explicit -p: the tray and GUI are not
+      # default-members, and a bare `cargo build` would silently skip them.
+      - name: Build
+        run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
+
+      # The licenses of every crate compiled in for THIS target (MIT/BSD/Apache/Zlib/OFL
+      # all require the notice to travel with the binaries). Every package step reads it
+      # from beside the binaries and fails under CI without it.
+      - name: Third-party notices
+        run: python3 tools/third-party-notices.py "$TARGET" target/release/THIRD-PARTY-NOTICES.txt
+
+      # Binaries + README/licenses + share/ (launcher entries, hicolor icons). Fails under
+      # CI=true if gpuviewer-tray or gpuviewer-gui is missing.
+      - name: Package tar.gz
+        run: VERSION="${TAG#v}" OUT=dist tools/package-archive.sh "$TARGET"
 
       # CI-only host tools, not workspace deps (design §8); versions fixed by §7,
       # --locked so their own lockfiles pin transitive deps.
@@ -140,7 +214,8 @@ jobs:
       # driver dependency. That is CORRECT (degrading to other backends/mock is the
       # designed behavior) — do not add one manually.
       # Note the asymmetric -p arguments: cargo-deb takes the package NAME,
-      # cargo-generate-rpm takes the package DIRECTORY.
+      # cargo-generate-rpm takes the package DIRECTORY. The asset lists in
+      # crates/tui/Cargo.toml name all three binaries; a missing one fails here.
       - name: Build .deb and .rpm
         run: |
           cargo deb -p gpuviewer-tui --no-build
@@ -157,15 +232,39 @@ jobs:
       # appimagetool is SHA-pinned here (same SHA-pin culture as the action pins): CI passes
       # a pre-fetched, verified copy via APPIMAGETOOL so make-appimage.sh skips its own
       # download. We re-verify the SHA256 and fail the job on mismatch before handing it over.
+      # The AppImage bundles all three binaries; tools/appimage/AppRun opens the GUI by
+      # default (the TUI with `--tui` or when there is no display).
       - name: Build AppImage
         run: |
-          APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+          APPIMAGETOOL_SHA256=${{ matrix.appimagetool_sha256 }}
           tool="$RUNNER_TEMP/appimagetool.AppImage"
           curl -fsSL -o "$tool" \
-            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.arch }}.AppImage
           echo "${APPIMAGETOOL_SHA256}  ${tool}" | sha256sum -c -
           chmod +x "$tool"
-          APPIMAGETOOL="$tool" VERSION="${TAG#v}" OUT=dist tools/make-appimage.sh target/release/gpuviewer
+          ARCH=${{ matrix.arch }} APPIMAGETOOL="$tool" VERSION="${TAG#v}" OUT=dist tools/make-appimage.sh target/release/gpuviewer
+
+      # Run what we ship before anything is checksummed: the unpacked archive's three
+      # binaries (--version, a mock NDJSON frame), install.sh against a local mirror of
+      # these assets, the .deb's binary and the AppImage.
+      - name: Run the shipped binaries and the installer
+        run: tools/smoke-release-assets.sh dist "${TAG#v}" "$TARGET"
+
+      # LAUNCH what we ship, not just --version: the unpacked archive's GUI maps a window
+      # under Xvfb, its tray registers on a private D-Bus session, and the default path's
+      # window-started tray outlives the window (tools/smoke-launch.sh); then the
+      # AppImage's own desktop routes — `--tray`, and no arguments = the GUI
+      # (tools/smoke-launch-appimage.sh). ci.yml's launch-smoke runs the same scripts over
+      # target/release; this proves the packaged files.
+      - name: Launch the shipped GUI and tray (archive, AppImage routes)
+        run: |
+          sudo apt-get install -y -qq xvfb xdotool x11-utils x11-apps dbus libxkbcommon-x11-0
+          v="${TAG#v}"
+          x="$RUNNER_TEMP/launch"
+          mkdir -p "$x"
+          tar -xzf "dist/gpuviewer-$v-$TARGET.tar.gz" -C "$x"
+          tools/smoke-launch.sh "$x/gpuviewer-$v-$TARGET"
+          tools/smoke-launch-appimage.sh "dist/gpuviewer-$v-${{ matrix.arch }}.AppImage"
 
       # Explicit patterns, not *: the glob must not pick up the checksum file itself.
       - name: Checksums
@@ -173,7 +272,13 @@ jobs:
           cd dist
           sha256sum *.tar.gz *.deb *.rpm *.AppImage > "SHA256SUMS-${TARGET}"
 
+      # Open what we are about to upload: every Linux asset must contain all three
+      # binaries (verify-assets repeats this over the whole draft).
+      - name: Verify Linux assets
+        run: tools/verify-release-assets.sh --only-present dist "${TAG#v}"
+
       - name: Attest build provenance
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -183,6 +288,7 @@ jobs:
             dist/*.AppImage
 
       - name: Upload to draft release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/* --clobber
@@ -192,14 +298,23 @@ jobs:
   # like an unsigned exe — toolchain burden, zero trust benefit without code signing.
   windows:
     needs: draft
-    runs-on: windows-latest
+    # x86_64 and ARM64 (Snapdragon and other Windows-on-ARM laptops), built natively.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
       id-token: write
       attestations: write
     env:
-      TAG: ${{ github.ref_name }}
-      TARGET: x86_64-pc-windows-msvc
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -207,21 +322,113 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Build
-        run: cargo build --release --locked
+      # Python runs tools/third-party-notices.py; pinned here so the ARM64 image (which
+      # need not carry one) and the x64 image build the notices with the same Python.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
 
+      - name: Build
+        run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
+
+      - name: Third-party notices
+        shell: bash
+        run: python tools/third-party-notices.py "$TARGET" target/release/THIRD-PARTY-NOTICES.txt
+
+      # Files at the zip ROOT (install.ps1 expects gpuviewer.exe there). All three exes
+      # are mandatory — a missing one fails the job, never a silently smaller zip.
+      # README-windows.txt is the Start-menu note.
       - name: Package zip
         shell: pwsh
         run: |
           $version = $env:TAG -replace '^v', ''
           $name = "gpuviewer-$version-$env:TARGET"
+          $exes = 'gpuviewer.exe', 'gpuviewer-tray.exe', 'gpuviewer-gui.exe' |
+            ForEach-Object { "target/release/$_" }
+          foreach ($exe in $exes) {
+            if (-not (Test-Path $exe)) { throw "missing $exe - a release must ship all three binaries" }
+          }
           New-Item -ItemType Directory -Path dist | Out-Null
           Compress-Archive `
-            -Path target/release/gpuviewer.exe, README.md, LICENSE-MIT, LICENSE-APACHE `
+            -Path ($exes + 'docs/packaging/README-windows.txt', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'target/release/THIRD-PARTY-NOTICES.txt', 'crates/gui/fonts/OFL.txt') `
             -DestinationPath "dist/$name.zip"
 
       # Written byte-for-byte in sha256sum format with LF line endings so the file
       # also passes `sha256sum -c` on Linux/macOS (Set-Content would emit CRLF).
+      # The zip's CONTENTS, verified here on the job that built it (a dry run has no
+      # draft for verify-assets to download): the three exes and the Start-menu note at
+      # the zip root, where install.ps1 expects them.
+      - name: Verify the Windows zip
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          $names = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName).Entries | ForEach-Object { $_.FullName }
+          foreach ($want in @('gpuviewer.exe', 'gpuviewer-gui.exe', 'gpuviewer-tray.exe', 'README-windows.txt', 'THIRD-PARTY-NOTICES.txt', 'OFL.txt')) {
+            if ($names -notcontains $want) { throw "$($zip.Name) lacks $want at its root (has: $($names -join ', '))" }
+          }
+          $expect = "gpuviewer-$($env:TAG.TrimStart('v'))-$env:TARGET.zip"
+          if ($zip.Name -ne $expect) { throw "asset name $($zip.Name) != $expect" }
+          Write-Host "verified $($zip.Name): $($names -join ', ')"
+
+      # Run what we ship before anything is checksummed: the unpacked zip's three exes
+      # answer --version with this version and the CLI emits a mock NDJSON frame; then
+      # install.ps1 runs against a local HTTP mirror of this very zip (-BaseUrl) into a
+      # scratch dir and the installed exes must run too. Start-Process -Wait: a plain
+      # `& gpuviewer-gui.exe` would not wait for a windows-subsystem exe.
+      - name: Run the shipped binaries and the installer
+        shell: pwsh
+        run: |
+          $v = $env:TAG -replace '^v', ''
+          $x = Join-Path $env:RUNNER_TEMP 'shipped'
+          $zip = "dist/gpuviewer-$v-$env:TARGET.zip"
+          function Assert-Runs([string]$dir) {
+            foreach ($b in 'gpuviewer', 'gpuviewer-tray', 'gpuviewer-gui') {
+              $out = Join-Path $x "$b.out"
+              $p = Start-Process -FilePath (Join-Path $dir "$b.exe") -ArgumentList '--version' `
+                -RedirectStandardOutput $out -NoNewWindow -Wait -PassThru
+              $said = (Get-Content $out -Raw).Trim()
+              if ($p.ExitCode -ne 0) { throw "$dir\$b.exe --version exited $($p.ExitCode)" }
+              if ($said -ne "$b $v") { throw "$dir\$b.exe --version said '$said', expected '$b $v'" }
+            }
+            $frame = & (Join-Path $dir 'gpuviewer.exe') --json --once --mock --no-persist
+            if ($LASTEXITCODE -ne 0) { throw "$dir\gpuviewer.exe --json --once exited $LASTEXITCODE" }
+            if (-not ($frame | Where-Object { $_ -like '{"v":1,"type":"frame"*' })) { throw "no v1 frame from $dir\gpuviewer.exe" }
+            Write-Host "ok: $dir - three exes at $v, a v1 frame from the CLI"
+          }
+          New-Item -ItemType Directory -Force -Path $x | Out-Null
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $x 'unpacked')
+          Assert-Runs (Join-Path $x 'unpacked')
+
+          $mirror = Join-Path $x 'mirror'
+          New-Item -ItemType Directory -Force -Path $mirror | Out-Null
+          Copy-Item $zip $mirror
+          $name = Split-Path $zip -Leaf
+          $line = "{0}  {1}" -f (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower(), $name
+          [System.IO.File]::WriteAllText((Join-Path $mirror "SHA256SUMS-$env:TARGET"), "$line`n")
+          $port = 8765
+          $server = Start-Process python -ArgumentList '-I', '-m', 'http.server', '--bind', '127.0.0.1', `
+            '--directory', $mirror, "$port" -PassThru -WindowStyle Hidden
+          try {
+            Start-Sleep -Seconds 2
+            $bin = Join-Path $x 'prefix'
+            & ./install.ps1 -Version $env:TAG -BaseUrl "http://127.0.0.1:$port" -BinDir $bin
+            Assert-Runs $bin
+            $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\gpuviewer.lnk'
+            if (-not (Test-Path $lnk)) { throw "install.ps1 created no Start-menu shortcut" }
+            Write-Host "ok: install.ps1 installed from the local mirror, Start-menu shortcut present"
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }
+
+      # LAUNCH the unpacked zip's exes — GUI-subsystem binaries that spawn their children
+      # with CREATE_NO_WINDOW, exactly as users get them: a window and a live frame, the
+      # tray's icon and stop mark, and the default path's window-started tray outliving
+      # the window and then quitting cleanly with its stop mark.
+      - name: Launch the shipped GUI and tray
+        shell: bash
+        run: tools/smoke-launch-native.sh "$(cygpath -u "$RUNNER_TEMP")/shipped/unpacked"
+
       - name: Checksums
         shell: pwsh
         run: |
@@ -232,19 +439,22 @@ jobs:
           [System.IO.File]::WriteAllText($path, ($lines -join "`n") + "`n")
 
       - name: Attest build provenance
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.zip
 
       - name: Upload to draft release
+        if: github.event_name == 'push'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload $env:TAG (Get-ChildItem dist).FullName --clobber
 
-  # Shipped from v2 per the roadmap. Plain tar.gz; ICNS deliberately skipped (§6: a
-  # bare Mach-O has no icon surface — revisit with the iced .app bundle). Unsigned —
-  # the archive carries INSTALL-macos.txt with the quarantine workaround.
+  # Shipped from v2 per the roadmap. Plain tar.gz of three bare Mach-O binaries; ICNS
+  # deliberately skipped (§6: a bare Mach-O has no icon surface — revisit with an iced
+  # .app bundle, which needs signing to be worth it). Unsigned — the archive carries
+  # docs/packaging/INSTALL-macos.txt (what each binary is + the quarantine workaround).
   macos:
     needs: draft
     # macos-15 standard runners are arm64, so the host build IS aarch64-apple-darwin.
@@ -254,7 +464,7 @@ jobs:
       id-token: write
       attestations: write
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
       TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -264,52 +474,48 @@ jobs:
           toolchain: stable
 
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
+
+      # The licenses of every crate compiled in for THIS target (MIT/BSD/Apache/Zlib/OFL
+      # all require the notice to travel with the binaries). Every package step reads it
+      # from beside the binaries and fails under CI without it.
+      - name: Third-party notices
+        run: python3 tools/third-party-notices.py "$TARGET" target/release/THIRD-PARTY-NOTICES.txt
 
       - name: Package tar.gz
+        run: VERSION="${TAG#v}" OUT=dist tools/package-archive.sh "$TARGET"
+
+      - name: Run the shipped binaries and the installer
+        run: tools/smoke-release-assets.sh dist "${TAG#v}" "$TARGET"
+
+      # LAUNCH what we ship: the unpacked archive's GUI opens a window with a live frame,
+      # the tray creates its icon and stops with its stop mark, and the default path's
+      # window-started tray outlives the window, then quits cleanly with its stop mark.
+      - name: Launch the shipped GUI and tray
         run: |
-          VERSION="${TAG#v}"
-          DIR="gpuviewer-${VERSION}-${TARGET}"
-          mkdir -p "dist/$DIR"
-          cp target/release/gpuviewer README.md LICENSE-MIT LICENSE-APACHE "dist/$DIR/"
-          cat > "dist/$DIR/INSTALL-macos.txt" <<'EOF'
-          gpuviewer — unsigned binary, first-launch note (macOS)
-
-          This binary is not code-signed or notarized. If you downloaded the archive with
-          a browser, macOS attached the com.apple.quarantine attribute (Safari/Chrome set
-          it; Archive Utility propagates it into the extracted files) and Gatekeeper will
-          block the first launch. Since macOS Sequoia 15.1 the ctrl-click "Open anyway"
-          bypass is gone. Pick one:
-
-          1. Approve it: System Settings -> Privacy & Security -> "Open Anyway" after the
-             first blocked launch.
-
-          2. Clear the quarantine attribute:
-
-                 xattr -d com.apple.quarantine ./gpuviewer
-
-          3. Download with curl or wget instead of a browser — neither sets the
-             quarantine attribute:
-
-                 curl -LO <release asset URL>
-
-          Building from source always works: see docs/packaging/installing.md in the
-          repository.
-          EOF
-          tar -C dist -czf "dist/$DIR.tar.gz" "$DIR"
-          rm -r "dist/$DIR"
+          v="${TAG#v}"
+          x="$RUNNER_TEMP/launch"
+          mkdir -p "$x"
+          tar -xzf "dist/gpuviewer-$v-$TARGET.tar.gz" -C "$x"
+          tools/smoke-launch-native.sh "$x/gpuviewer-$v-$TARGET"
 
       - name: Checksums
         run: |
           cd dist
           shasum -a 256 *.tar.gz > "SHA256SUMS-${TARGET}"
 
+      # Verified on the job that built it — a dry run has no draft for verify-assets.
+      - name: Verify macOS assets
+        run: tools/verify-release-assets.sh --only-present dist "${TAG#v}"
+
       - name: Attest build provenance
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
 
       - name: Upload to draft release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/* --clobber
@@ -317,6 +523,9 @@ jobs:
   # Completeness gate only — it does NOT publish. The release stays a draft and the
   # owner publishes manually after reviewing assets and notes.
   verify-assets:
+    # A dry run has no draft to download; each build job (linux, windows, macos) already
+    # verified its own assets.
+    if: github.event_name == 'push'
     needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     permissions:
@@ -325,30 +534,21 @@ jobs:
       # This job edits nothing.
       contents: write
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Verify the draft has every expected asset
+      # Only for tools/verify-release-assets.sh + tools/rpm-ls.py; nothing is pushed, so
+      # the write-scoped token is not left in .git/config.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Names AND contents: the 9 expected assets (names unchanged since the tray/GUI
+      # joined), every SHA256SUMS-* file, and all three binaries inside the tar.gz x2,
+      # zip, deb, rpm and AppImage — plus no NVIDIA package dependency in the deb/rpm.
+      - name: Verify the draft has every expected asset, with every binary inside
         run: |
-          V="${TAG#v}"
-          have="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
-          missing=0
-          for want in \
-            "gpuviewer-$V-x86_64-unknown-linux-gnu.tar.gz" \
-            "gpuviewer_${V}-1_amd64.deb" \
-            "gpuviewer-${V}-1.x86_64.rpm" \
-            "gpuviewer-$V-x86_64.AppImage" \
-            "SHA256SUMS-x86_64-unknown-linux-gnu" \
-            "gpuviewer-$V-x86_64-pc-windows-msvc.zip" \
-            "SHA256SUMS-x86_64-pc-windows-msvc" \
-            "gpuviewer-$V-aarch64-apple-darwin.tar.gz" \
-            "SHA256SUMS-aarch64-apple-darwin"
-          do
-            if ! grep -Fxq "$want" <<<"$have"; then
-              echo "::error::missing release asset: $want"
-              missing=1
-            fi
-          done
-          [ "$missing" -eq 0 ]
+          gh release download "$TAG" --dir assets
+          tools/verify-release-assets.sh assets "${TAG#v}"
           echo "Draft release $TAG is complete. It stays a DRAFT on purpose — review and publish it manually."

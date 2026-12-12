@@ -7,6 +7,7 @@
 <rect x="8" y="38" width="1226" height="592" rx="6" fill="#0d1117"/>
 <rect x="24.4" y="46.0" width="25.2" height="18" fill="#3fb950"/>
 <rect x="284.8" y="46.0" width="25.2" height="18" fill="#ff7b72"/>
+<rect x="562.0" y="46.0" width="25.2" height="18" fill="#58a6ff"/>
 <rect x="24.4" y="82.0" width="1192.8" height="18" fill="#39c5cf"/>
 <rect x="24.4" y="82.0" width="1192.8" height="18.00" fill="#39c5cf"/>
 <rect x="24.4" y="100.0" width="1192.8" height="18" fill="#39c5cf"/>
@@ -76,7 +77,9 @@
 <text x="58.0" y="59.5" fill="#c9d1d9" textLength="193.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600" text-decoration="underline">GeForce RTX 4090 (mock)</text>
 <text x="268.0" y="59.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="293.2" y="59.5" fill="#0d1117" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">1</text>
-<text x="318.4" y="59.5" fill="#c9d1d9" textLength="210.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Radeon RX 7900 XTX (mock)</text>
+<text x="318.4" y="59.5" fill="#c9d1d9" textLength="235.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Radeon RX 7900 XTX (mock)  │</text>
+<text x="570.4" y="59.5" fill="#0d1117" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">2</text>
+<text x="595.6" y="59.5" fill="#c9d1d9" textLength="176.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Intel Arc A770 (mock)</text>
 <text x="16.0" y="77.5" fill="#c9d1d9" textLength="1209.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌ util % — peak per col, 1 col ≈ 25s — TIMELINE ───────────────────────────────────────────────────────────────────────────────────────────────┐</text>
 <text x="16.0" y="95.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="1217.2" y="95.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
@@ -129,8 +132,9 @@
 <text x="16.0" y="545.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="1217.2" y="545.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="16.0" y="563.5" fill="#c9d1d9" textLength="1209.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
-<text x="24.4" y="581.5" fill="#6e7681" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">22</text>
-<text x="41.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
+<text x="24.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
+<text x="32.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
+<text x="41.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
 <text x="49.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="58.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">?</text>
 <text x="66.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
@@ -144,13 +148,14 @@
 <text x="142.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="150.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="158.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
-<text x="175.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
+<text x="167.2" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
+<text x="175.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="192.4" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
-<text x="200.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
+<text x="200.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="209.2" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">?</text>
 <text x="217.6" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="234.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
-<text x="251.2" y="581.5" fill="#d29922" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">33</text>
+<text x="251.2" y="581.5" fill="#d29922" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">23</text>
 <text x="276.4" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="284.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="293.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
@@ -158,41 +163,43 @@
 <text x="310.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="318.4" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="326.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">?</text>
-<text x="335.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
-<text x="343.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
+<text x="335.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="352.0" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
 <text x="360.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
-<text x="368.8" y="581.5" fill="#d29922" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">22</text>
+<text x="368.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
+<text x="377.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="385.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="394.0" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="410.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">4</text>
-<text x="427.6" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
+<text x="419.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="436.0" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
 <text x="444.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">?</text>
-<text x="452.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
+<text x="452.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="469.6" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
-<text x="478.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">?</text>
-<text x="486.4" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
-<text x="503.2" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
+<text x="478.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
+<text x="486.4" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
+<text x="494.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
+<text x="503.2" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="511.6" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="528.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="536.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="545.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
-<text x="562.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
+<text x="553.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
+<text x="562.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="578.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="587.2" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="595.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">?</text>
 <text x="604.0" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
-<text x="612.4" y="581.5" fill="#6e7681" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">22</text>
+<text x="612.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
+<text x="620.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="637.6" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="646.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="654.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">?</text>
-<text x="662.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
-<text x="679.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
-<text x="688.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
+<text x="662.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
+<text x="679.6" y="581.5" fill="#6e7681" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">23</text>
 <text x="696.4" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="704.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
-<text x="713.2" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
+<text x="713.2" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="721.6" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="738.4" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">4</text>
 <text x="755.2" y="581.5" fill="#d29922" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">22</text>
@@ -204,17 +211,19 @@
 <text x="856.0" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="864.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="872.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
-<text x="889.6" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">4</text>
+<text x="881.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
+<text x="889.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="906.4" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="914.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">4</text>
 <text x="931.6" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="940.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="948.4" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
-<text x="956.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
+<text x="956.8" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="965.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="973.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="990.4" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
-<text x="1007.2" y="581.5" fill="#6e7681" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">22</text>
+<text x="1007.2" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
+<text x="1015.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="1024.0" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="1032.4" y="581.5" fill="#6e7681" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">··</text>
 <text x="1049.2" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
@@ -227,14 +236,13 @@
 <text x="1133.2" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
 <text x="1141.6" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
 <text x="1150.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">·</text>
-<text x="1158.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
+<text x="1158.4" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
 <text x="1166.8" y="581.5" fill="#d29922" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠</text>
-<text x="1183.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
-<text x="1192.0" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">?</text>
+<text x="1183.6" y="581.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">3</text>
 <text x="1200.4" y="581.5" fill="#0d1117" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">2</text>
-<text x="24.4" y="599.5" fill="#39c5cf" textLength="126.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">cursor 21:37:49</text>
+<text x="24.4" y="599.5" fill="#39c5cf" textLength="126.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">cursor 14:36:08</text>
 <text x="158.8" y="599.5" fill="#c9d1d9" textLength="218.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">· util 99% · vram 20.3 GiB</text>
-<text x="385.6" y="599.5" fill="#6e7681" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">· nearest 21:37:49</text>
+<text x="385.6" y="599.5" fill="#6e7681" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">· nearest 14:36:08</text>
 <text x="545.2" y="599.5" fill="#d29922" textLength="470.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">⚠ GPU0 began throttling (thermal) — clocks 2507→1759 MHz</text>
-<text x="24.4" y="617.5" fill="#6e7681" textLength="974.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">TIMELINE 1h  t/esc live · +/- zoom · ←→/ad cursor · A/D jump · g/G ends · enter drill to replay · q quit (mock data)</text>
+<text x="24.4" y="617.5" fill="#6e7681" textLength="663.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">TIMELINE 1h (mock data)  ? help · t/esc live · +/- zoom · ←→ move · enter drill</text>
 </svg>

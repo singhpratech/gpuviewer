@@ -23,10 +23,14 @@
 //!   hwmon at all, so temp/power/fan absence is the NORMAL case, not a broken device.
 //!   hwmon itself is effectively dGPU-only and recent-kernel-gated (i915 fan/temp
 //!   6.12+; xe temps 6.15+, fans 6.16+).
-//! - Device-level utilization is deliberately `None`: the i915/xe perf PMU needs
+//! - Device-level utilization has no unprivileged source: the i915/xe perf PMU needs
 //!   root/CAP_PERFMON (intel_gpu_top's infamous "Failed to initialize PMU"; the xe PMU
 //!   only exists since 6.15), and summing fdinfo across clients we may not be able to
-//!   see would understate — an invented number is worse than an honest absence.
+//!   see would understate — an invented number is worse than an honest absence. So the
+//!   per-engine split (`engines`, render/copy/video/video-enhance/compute in both
+//!   dialects) and its busiest-engine headline (`util_pct` + `util_engine`) exist ONLY
+//!   when the fdinfo scan sees every client (root/CAP_SYS_PTRACE), and only for intervals
+//!   whose client set did not change — see `engine_split`. Otherwise both stay `None`.
 //! - The xe per-process utilization math is NOT the i915 math: Δbusy-cycles over
 //!   Δtotal-cycles, never over wall time — see `cycles_util_pct`.
 //! - Other users' fdinfo needs root/CAP_SYS_PTRACE, so unprivileged runs carry an
@@ -36,11 +40,16 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::absence::cause;
 use crate::backend::{BackendError, GpuBackend};
 use crate::model::{
-    now_ms, DeviceId, DynamicSample, ProcessKind, ProcessSample, StaticInfo, ThrottleReasons,
-    Vendor,
+    now_ms, DeviceId, DynamicSample, EngineUtil, ProcessKind, ProcessSample, StaticInfo,
+    ThrottleReasons, Vendor,
 };
+
+mod fdinfo;
+mod freq;
+use fdinfo::*;
 
 /// Which in-tree Intel KMS driver owns a device, from the uevent's DRIVER= field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,9 +85,21 @@ fn uevent_field(dev_path: &Path, key: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// The board name shown for Intel device `id`: the `pci.ids` name when the database has
+/// one ("Intel" prefixed once, never doubled), the PCI id always kept beside it, else the
+/// bare PCI-id form.
+pub(crate) fn board_name(id: &str, pci_name: Option<String>) -> String {
+    match pci_name {
+        Some(name) if name.starts_with("Intel") => format!("{name} [8086:{id}]"),
+        Some(name) => format!("Intel {name} [8086:{id}]"),
+        None => format!("Intel GPU [8086:{id}]"),
+    }
+}
+
 /// Tiny well-known-id table for the discrete Arc parts a dGPU fixture/user is likely to
-/// hit; anything else falls back to the honest PCI-id form rather than a guessed name
-/// (there is no shipped equivalent of libdrm's `amdgpu.ids` for Intel).
+/// hit; anything else is named from the system's `pci.ids` ([`crate::pci_ids`]) with the
+/// PCI id kept beside it, else falls back to the bare PCI-id form rather than a guessed
+/// name (there is no shipped equivalent of libdrm's `amdgpu.ids` for Intel).
 fn known_gpu_name(device: &str) -> Option<&'static str> {
     Some(match device {
         "56a0" => "Intel Arc A770",
@@ -92,11 +113,11 @@ fn known_gpu_name(device: &str) -> Option<&'static str> {
     })
 }
 
-fn gpu_name(dev_path: &Path) -> String {
+fn gpu_name(root: &Path, dev_path: &Path) -> String {
     match read_hex_id(&dev_path.join("device")) {
         Some(id) => known_gpu_name(&id)
             .map(str::to_string)
-            .unwrap_or_else(|| format!("Intel GPU [8086:{id}]")),
+            .unwrap_or_else(|| board_name(&id, crate::pci_ids::device_name(root, "8086", &id))),
         None => "Intel GPU".into(),
     }
 }
@@ -116,6 +137,28 @@ fn temp_c(hwmon: &Path, dialect: Dialect) -> Option<f32> {
     };
     let millic: i64 = read_parse(&hwmon.join(file))?;
     Some(millic as f32 / 1000.0)
+}
+
+/// VRAM temperature, °C: xe's `temp3_input` (6.15+, ABI-documented as the VRAM sensor).
+/// If the kernel labels the channel, the label must say so ("vram") — a relabeled
+/// channel is some other claim. i915 exposes no VRAM sensor → `None`.
+fn vram_temp_c(hwmon: &Path, dialect: Dialect) -> Option<f32> {
+    if dialect != Dialect::Xe {
+        return None;
+    }
+    if let Some(label) = read_trim(&hwmon.join("temp3_label")) {
+        if label != "vram" {
+            return None;
+        }
+    }
+    let millic: i64 = read_parse(&hwmon.join("temp3_input"))?;
+    Some(millic as f32 / 1000.0)
+}
+
+/// hwmon `fan1_input` tachometer RPM (i915 6.12+, xe 6.16+, discrete boards only). 0 is
+/// a real reading (fan stopped at idle); an absent file is `None`.
+fn fan_rpm(hwmon: &Path) -> Option<u32> {
+    read_parse(&hwmon.join("fan1_input"))
 }
 
 /// Which hwmon power/energy channel index a device's power numbers come from (research
@@ -187,7 +230,8 @@ fn resolve_power_channel(hwmon: &Path, dialect: Dialect) -> Option<PowerChannel>
 /// MICROwatts; the model carries milliwatts.
 fn power_cap_mw(hwmon: &Path, ch: PowerChannel) -> Option<u32> {
     let uw: u64 = read_parse(&hwmon.join(ch.max_file()))?;
-    Some((uw / 1000) as u32)
+    // Overflow-checked: `as u32` truncated a garbage value into a plausible wattage.
+    u32::try_from(uw / 1000).ok()
 }
 
 /// i915/xe hwmon exposes no instantaneous power reading — only the cumulative
@@ -199,246 +243,19 @@ fn energy_delta_mw(prev_uj: u64, prev_ts_ms: u64, cur_uj: u64, cur_ts_ms: u64) -
         return None;
     }
     let uj = cur_uj.checked_sub(prev_uj)?;
-    Some((uj / wall_ms) as u32)
-}
-
-/// The fdinfo keys this backend consumes, across BOTH dialects (the key sets are
-/// disjoint, so one parser serves both). Anything missing — older kernel (i915 engine
-/// busy-ns 5.19+, per-process memory 6.8+, xe cycles 6.11+), non-DRM fd — simply stays
-/// `None`: the process is still listed, its absent columns are honest.
-#[derive(Default)]
-struct FdinfoDrm {
-    pdev: Option<String>,
-    // i915 dialect: cumulative per-engine-class busy-ns.
-    render_ns: Option<u64>,
-    video_ns: Option<u64>,
-    venh_ns: Option<u64>,
-    compute_ns: Option<u64>,
-    // `drm-engine-capacity-<class>` for the class utilization is computed from (i915
-    // `render`, xe `rcs`). Raw: absent stays `None` (the spec's "assume 1"); a present
-    // but zero/unparsable value is stored as `Some(0)` — see [`class_capacity`].
-    render_capacity: Option<u64>,
-    rcs_capacity: Option<u64>,
-    // xe dialect: cumulative busy-cycles and the matching elapsed-cycles base, in
-    // GT-clock ticks (NOT time units — see `cycles_util_pct`).
-    rcs_cycles: Option<u64>,
-    rcs_total_cycles: Option<u64>,
-    vcs_cycles: Option<u64>,
-    vecs_cycles: Option<u64>,
-    ccs_cycles: Option<u64>,
-    // Device-local memory, instance 0 only: i915 names the region "local0", xe names
-    // it "vram0". System-RAM regions are deliberately NOT read — an iGPU's buffers in
-    // system memory must not masquerade as VRAM.
-    total_local_bytes: Option<u64>,
-    resident_local_bytes: Option<u64>,
-}
-
-impl FdinfoDrm {
-    /// Max-merge across one pid's many fds on the same device: the fds describe the same
-    /// client's buffers, so summing would double-count — max keeps the fullest view.
-    fn merge_max(&mut self, other: FdinfoDrm) {
-        fn mx(a: &mut Option<u64>, b: Option<u64>) {
-            *a = match (*a, b) {
-                (Some(x), Some(y)) => Some(x.max(y)),
-                (x, y) => x.or(y),
-            };
-        }
-        mx(&mut self.render_ns, other.render_ns);
-        mx(&mut self.video_ns, other.video_ns);
-        mx(&mut self.venh_ns, other.venh_ns);
-        mx(&mut self.compute_ns, other.compute_ns);
-        mx(&mut self.render_capacity, other.render_capacity);
-        mx(&mut self.rcs_capacity, other.rcs_capacity);
-        mx(&mut self.rcs_cycles, other.rcs_cycles);
-        mx(&mut self.rcs_total_cycles, other.rcs_total_cycles);
-        mx(&mut self.vcs_cycles, other.vcs_cycles);
-        mx(&mut self.vecs_cycles, other.vecs_cycles);
-        mx(&mut self.ccs_cycles, other.ccs_cycles);
-        mx(&mut self.total_local_bytes, other.total_local_bytes);
-        mx(&mut self.resident_local_bytes, other.resident_local_bytes);
-    }
-
-    /// `drm-total-<region>` (all buffers) preferred; `drm-resident-<region>` is the
-    /// fallback when a kernel exposes only the resident split.
-    fn local_mem_bytes(&self) -> Option<u64> {
-        self.total_local_bytes.or(self.resident_local_bytes)
-    }
-
-    /// Honest kind attribution: a busy video/video-enhance engine is decisively media
-    /// (rendered to the table as Graphics); a busy compute engine (i915 CCS class /
-    /// xe ccs) is decisively Compute. Render-only activity stays Unknown — the render
-    /// engine runs BOTH 3D and pre-CCS GPGPU, so calling it either would be a guess.
-    fn kind(&self) -> ProcessKind {
-        // Per-field "is any busy" checks, never a sum: these are unvalidated u64s from
-        // fdinfo, and summing values near u64::MAX panics debug builds / wraps in
-        // release. (Blobs parse before the pdev filter, so one corrupt blob anywhere
-        // in /proc would take the whole scan down.)
-        let any_busy = |fields: &[Option<u64>]| fields.iter().any(|f| f.is_some_and(|v| v > 0));
-        if any_busy(&[
-            self.video_ns,
-            self.venh_ns,
-            self.vcs_cycles,
-            self.vecs_cycles,
-        ]) {
-            ProcessKind::Graphics
-        } else if any_busy(&[self.compute_ns, self.ccs_cycles]) {
-            ProcessKind::Compute
-        } else {
-            ProcessKind::Unknown
-        }
-    }
-}
-
-/// Parse one fdinfo blob ("key:\tvalue" lines). i915 engine values carry a mandatory
-/// "ns" suffix; xe cycle counters are bare uints (no unit is the unit, per
-/// drm-usage-stats); memory values follow `drm_print_memory_stats` scaling — bytes by
-/// default, "KiB"/"MiB" when the kernel scaled them. Guessing units is the classic
-/// fdinfo parsing bug, so each key gets exactly its documented unit handling.
-fn parse_fdinfo(contents: &str) -> FdinfoDrm {
-    let mut out = FdinfoDrm::default();
-    for line in contents.lines() {
-        let Some((key, val)) = line.split_once(':') else {
-            continue;
-        };
-        let val = val.trim();
-        match key.trim() {
-            "drm-pdev" => out.pdev = Some(val.to_ascii_lowercase()),
-            "drm-engine-render" => out.render_ns = parse_suffixed(val, "ns"),
-            "drm-engine-video" => out.video_ns = parse_suffixed(val, "ns"),
-            "drm-engine-video-enhance" => out.venh_ns = parse_suffixed(val, "ns"),
-            "drm-engine-compute" => out.compute_ns = parse_suffixed(val, "ns"),
-            // A present capacity key that is zero or garbage is kept as Some(0) (invalid),
-            // NOT folded into absence: absence legitimately means 1, garbage does not.
-            "drm-engine-capacity-render" => out.render_capacity = Some(val.parse().unwrap_or(0)),
-            "drm-engine-capacity-rcs" => out.rcs_capacity = Some(val.parse().unwrap_or(0)),
-            "drm-cycles-rcs" => out.rcs_cycles = val.parse().ok(),
-            "drm-total-cycles-rcs" => out.rcs_total_cycles = val.parse().ok(),
-            "drm-cycles-vcs" => out.vcs_cycles = val.parse().ok(),
-            "drm-cycles-vecs" => out.vecs_cycles = val.parse().ok(),
-            "drm-cycles-ccs" => out.ccs_cycles = val.parse().ok(),
-            "drm-total-local0" | "drm-total-vram0" => {
-                out.total_local_bytes = parse_mem_bytes(val);
-            }
-            "drm-resident-local0" | "drm-resident-vram0" => {
-                out.resident_local_bytes = parse_mem_bytes(val);
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-fn parse_suffixed(val: &str, unit: &str) -> Option<u64> {
-    val.strip_suffix(unit)?.trim().parse().ok()
-}
-
-/// drm-usage-stats memory value: bytes by default, the kernel's print helper scales to
-/// "KiB"/"MiB" when evenly divisible. Scaling is overflow-checked: a count that exceeds
-/// u64 bytes cannot be real memory, and unchecked `*` would panic a debug build or wrap
-/// to a fabricated number in release.
-fn parse_mem_bytes(val: &str) -> Option<u64> {
-    if let Some(kib) = val.strip_suffix("KiB") {
-        return kib.trim().parse::<u64>().ok()?.checked_mul(1024);
-    }
-    if let Some(mib) = val.strip_suffix("MiB") {
-        return mib.trim().parse::<u64>().ok()?.checked_mul(1024 * 1024);
-    }
-    val.parse().ok()
-}
-
-/// Resolve a raw `drm-engine-capacity-<class>` value (drm-usage-stats): the number of
-/// identical hardware engines the class's counters are summed across. Absent → 1 (the
-/// spec's stated default). Zero is disallowed by the spec and garbage is not a number,
-/// so both → `None`: the class's utilization is refused rather than divided by a
-/// capacity we made up.
-fn class_capacity(raw: Option<u64>) -> Option<u64> {
-    match raw {
-        None => Some(1),
-        Some(0) => None,
-        Some(c) => Some(c),
-    }
-}
-
-/// i915 utilization: engine counters are cumulative busy-NANOSECONDS, so utilization is
-/// the busy delta over capacity × WALL time between two sightings — a class of N
-/// identical engines can accrue N × wall busy-ns. No baseline (first sighting) or a
-/// counter that went backwards (pid reuse re-created the client) → `None`, never a
-/// guess. The clamp is a last-resort guard against inconsistent counters, not the math.
-fn engine_util_pct(
-    prev_ns: u64,
-    prev_ts_ms: u64,
-    cur_ns: u64,
-    cur_ts_ms: u64,
-    capacity: u64,
-) -> Option<f32> {
-    let wall_ms = cur_ts_ms.checked_sub(prev_ts_ms)?;
-    if wall_ms == 0 || capacity == 0 {
-        return None;
-    }
-    let busy_ns = cur_ns.checked_sub(prev_ns)?;
-    let pct = busy_ns as f64 / (wall_ms as f64 * 1_000_000.0 * capacity as f64) * 100.0;
-    Some(pct.min(100.0) as f32)
-}
-
-/// xe utilization: `drm-cycles-*` are GT-clock ticks, paired with a `drm-total-cycles-*`
-/// elapsed base in the SAME ticks. Utilization is Δbusy-cycles / Δtotal-cycles — NOT
-/// divided by wall time. Dividing cycle counts by wall nanoseconds is the classic
-/// i915→xe porting bug: GT-clock frequency changes with DVFS, so cycles have no fixed
-/// time value and only the kernel-provided base is a valid denominator. A multi-engine
-/// class (`drm-engine-capacity` > 1) sums busy-cycles across its instances, so the
-/// denominator is capacity × Δtotal (research 07 §3.2) — dividing by Δtotal alone and
-/// clamping would report a half-busy 2-engine class as 100%. The clamp that remains is
-/// a last-resort guard against inconsistent counters, not the math.
-fn cycles_util_pct(prev_c: u64, prev_t: u64, cur_c: u64, cur_t: u64, capacity: u64) -> Option<f32> {
-    let total = cur_t.checked_sub(prev_t)?;
-    if total == 0 || capacity == 0 {
-        return None;
-    }
-    let busy = cur_c.checked_sub(prev_c)?;
-    let pct = busy as f64 / (total as f64 * capacity as f64) * 100.0;
-    Some(pct.min(100.0) as f32)
-}
-
-/// `/proc/self/status` says whether the fdinfo scan can see every user's processes:
-/// euid 0, or CAP_SYS_PTRACE (bit 19) in the effective capability mask.
-fn status_grants_full_proc_scan(status: &str) -> bool {
-    const CAP_SYS_PTRACE: u32 = 19;
-    for line in status.lines() {
-        if let Some(uids) = line.strip_prefix("Uid:") {
-            // Fields: real, effective, saved, fs — effective is what access checks use.
-            if uids.split_whitespace().nth(1) == Some("0") {
-                return true;
-            }
-        }
-        if let Some(mask) = line.strip_prefix("CapEff:") {
-            if let Ok(bits) = u64::from_str_radix(mask.trim(), 16) {
-                if bits & (1 << CAP_SYS_PTRACE) != 0 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// `StaticInfo::process_hint` for unprivileged runs: other users' fdinfo is unreadable
-/// without root/CAP_SYS_PTRACE, so the process table is honestly incomplete — say so up
-/// front instead of pretending it covers the machine. An unreadable status file reads as
-/// unprivileged: overstating incompleteness is safe, understating it would be a lie.
-fn fdinfo_process_hint(root: &Path) -> Option<String> {
-    let full = fs::read_to_string(root.join("proc/self/status"))
-        .is_ok_and(|s| status_grants_full_proc_scan(&s));
-    (!full)
-        .then(|| "showing your processes only — others need root or CAP_SYS_PTRACE (fdinfo)".into())
+    // A counter that leapt (firmware reset to a garbage value, a wrapped read) can
+    // exceed u32::MAX mW; `as u32` truncated that into a plausible wattage — refuse it.
+    u32::try_from(uj / wall_ms).ok()
 }
 
 /// Process name from `{root}/proc/<pid>/comm` (kernel-truncated to 15 chars); a pid
 /// placeholder when even that is unreadable.
 fn comm_name(root: &Path, pid: u32) -> String {
     if let Ok(comm) = fs::read_to_string(root.join(format!("proc/{pid}/comm"))) {
-        let comm = comm.trim();
+        // A comm set through prctl may hold spaces, a newline or a secret-shaped word.
+        let comm = crate::proc_meta::redact_process_name(&comm);
         if !comm.is_empty() {
-            return comm.to_string();
+            return comm;
         }
     }
     format!("pid {pid}")
@@ -486,6 +303,54 @@ struct IntelDevice {
     /// attribute visibility is fixed at hwmon registration). Fixed for the session, so
     /// the energy watermark can never difference two different channels' counters.
     power_channel: Option<PowerChannel>,
+    /// On PCI bus 0 — the CPU's own integrated GPU (Intel always places it at
+    /// `0000:00:02.0`): no hwmon, VRAM or slot link of its own, so those absences are
+    /// named as such instead of as a missing kernel feature.
+    integrated: bool,
+}
+
+/// What the actual-frequency file said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActFreq {
+    Mhz(u32),
+    /// The file reads 0: the GT is power-gated (RC6) — not clocked, not "0 MHz".
+    Asleep,
+    /// No act file and no cur fallback (or unparsable): this kernel does not expose it.
+    Absent,
+}
+
+/// `{domain}:{bus}:…` → is the bus 00 (the integrated GPU's bus on every Intel platform)?
+fn on_bus_zero(pci: &str) -> bool {
+    pci.split(':').nth(1) == Some("00")
+}
+
+/// Parse a kernel release ("7.0.0-42-generic", "6.11.0-rc3") to (major, minor).
+fn kernel_version(osrelease: &str) -> Option<(u32, u32)> {
+    let mut it = osrelease.trim().split(['.', '-', '+']);
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// The kernel that first prints this dialect's fdinfo engine counters: i915
+/// `drm-engine-*` busy-ns 5.19, xe `drm-cycles-*` 6.11.
+fn engine_counter_gate(dialect: Dialect) -> (u32, u32) {
+    match dialect {
+        Dialect::I915 => (5, 19),
+        Dialect::Xe => (6, 11),
+    }
+}
+
+/// RC6/idle residency share of an interval, %: Δresidency-ms over Δwall-ms. A counter
+/// that went backwards (driver reload) or no elapsed time → `None`. Skew between the two
+/// clocks can push the ratio a hair over 100 — clamped, never reported as >100%.
+fn residency_pct(prev_res: u64, prev_ts: u64, cur_res: u64, cur_ts: u64) -> Option<f32> {
+    let wall = cur_ts.checked_sub(prev_ts)?;
+    if wall == 0 {
+        return None;
+    }
+    let res = cur_res.checked_sub(prev_res)?;
+    Some((res as f64 / wall as f64 * 100.0).min(100.0) as f32)
 }
 
 impl IntelDevice {
@@ -524,7 +389,7 @@ impl IntelDevice {
     /// absence is the model's idiom for it. The requested file (`cur`) only covers an
     /// absent `act` file (old kernels) — it is never consulted for a sleeping GT,
     /// because claiming the requested clock while the GT sleeps would be a lie.
-    fn act_freq_mhz(&self) -> Option<u32> {
+    fn act_freq(&self) -> ActFreq {
         let (act, cur) = match self.dialect {
             Dialect::I915 => (
                 self.card_path.join("gt_act_freq_mhz"),
@@ -536,9 +401,22 @@ impl IntelDevice {
             ),
         };
         match read_parse::<u32>(&act) {
-            Some(0) => None,
-            Some(mhz) => Some(mhz),
-            None => read_parse(&cur),
+            Some(0) => ActFreq::Asleep,
+            Some(mhz) => ActFreq::Mhz(mhz),
+            None => read_parse(&cur).map_or(ActFreq::Absent, ActFreq::Mhz),
+        }
+    }
+
+    /// Cumulative RC6 (GT power-gated) residency, ms. i915: the per-GT
+    /// `gt/gt0/rc6_residency_ms` (the render GT, matching the freq/throttle reads),
+    /// falling back to the legacy card-level `power/rc6_residency_ms` on kernels without
+    /// the gt/ tree. xe: `tile0/gt0/gtidle/idle_residency_ms` (GT-C6). Both are readable
+    /// without privileges.
+    fn rc6_residency_ms(&self) -> Option<u64> {
+        match self.dialect {
+            Dialect::I915 => read_parse(&self.card_path.join("gt/gt0/rc6_residency_ms"))
+                .or_else(|| read_parse(&self.card_path.join("power/rc6_residency_ms"))),
+            Dialect::Xe => read_parse(&self.dev_path.join("tile0/gt0/gtidle/idle_residency_ms")),
         }
     }
 
@@ -576,7 +454,11 @@ impl IntelDevice {
     /// `None`, never an asserted "not throttling". An explicit `0` IS an observation
     /// (`Some(default)`: the hardware says no limit is active), REGARDLESS of what the
     /// (possibly stale-latched) reason files say.
-    fn throttle(&self) -> Option<ThrottleReasons> {
+    ///
+    /// The second half is the reasons in the driver's own terms (`PL1`, `RATL`, …) — the
+    /// buckets fold PL1/PL2/PL4 into `power_cap` and RATL/VR into `other`, and a user who
+    /// sees "other" deserves the readable, specific cause.
+    fn throttle(&self) -> Option<(ThrottleReasons, Vec<String>)> {
         // Filenames differ per dialect; the meaning of each does not.
         let (dir, status, pl1, pl2, pl4, thermal, prochot, ratl, vr_thermalert, vr_tdc) =
             match self.dialect {
@@ -613,7 +495,7 @@ impl IntelDevice {
         let status_raw = fs::read_to_string(dir.join(status)).ok()?;
         match status_raw.trim() {
             "1" => {}
-            "0" => return Some(ThrottleReasons::default()),
+            "0" => return Some((ThrottleReasons::default(), Vec::new())),
             _ => return None,
         }
 
@@ -625,20 +507,37 @@ impl IntelDevice {
             power_cap: r(pl1) || r(pl2) || r(pl4),
             hw_slowdown: r(prochot),
             // RATL (run-average thermal limit) and the VR alerts have no closer model
-            // bucket than "other"; they ARE real limits, just not ones the UI names.
+            // bucket than "other" — `detail` below names them.
             other: r(ratl) || r(vr_thermalert) || r(vr_tdc),
             sync_boost: false, // an NVIDIA-only concept; no Intel sysfs source.
         };
+        let detail: Vec<String> = [
+            (pl1, "PL1 (sustained power limit)"),
+            (pl2, "PL2 (burst power limit)"),
+            (pl4, "PL4 (peak current limit)"),
+            (thermal, "thermal"),
+            (prochot, "PROCHOT"),
+            (ratl, "RATL (running-average thermal limit)"),
+            (vr_thermalert, "VR thermal alert"),
+            (vr_tdc, "VR TDC (voltage-regulator current limit)"),
+        ]
+        .into_iter()
+        .filter(|(f, _)| r(f))
+        .map(|(_, n)| n.to_string())
+        .collect();
         // status says we're throttling but no reason file we recognize is set (a reason
         // bit this build doesn't map, or files the kernel didn't expose): assert the
         // honest minimum — throttling, cause unknown — rather than swallow the signal.
         if reasons.any() {
-            Some(reasons)
+            Some((reasons, detail))
         } else {
-            Some(ThrottleReasons {
-                other: true,
-                ..ThrottleReasons::default()
-            })
+            Some((
+                ThrottleReasons {
+                    other: true,
+                    ..ThrottleReasons::default()
+                },
+                vec!["unspecified (status set, no reason file set)".into()],
+            ))
         }
     }
 }
@@ -689,6 +588,7 @@ fn discover(root: &Path) -> Vec<IntelDevice> {
             .as_deref()
             .and_then(|h| resolve_power_channel(h, dialect));
         devs.push(IntelDevice {
+            integrated: on_bus_zero(&pci),
             id: DeviceId(pci.to_ascii_lowercase()),
             dialect,
             card_path,
@@ -710,13 +610,29 @@ pub struct IntelBackend {
     last_cycles: HashMap<(DeviceId, u32), (u64, u64)>,
     /// Per-device hwmon energy watermark (cumulative µJ, wall ms) for derived power.
     last_energy: HashMap<DeviceId, (u64, u64)>,
+    /// Per-device RC6 residency watermark (cumulative ms, wall ms) for `rc6_pct`.
+    last_rc6: HashMap<DeviceId, (u64, u64)>,
+    /// The running kernel's (major, minor) from `{root}/proc/sys/kernel/osrelease`, read
+    /// once — so "kernel too old" is only ever said when it is true.
+    kernel: Option<(u32, u32)>,
+    /// Per-device client-counter baseline for the device engine split.
+    last_split: HashMap<DeviceId, EngineWatermark>,
+    /// Per-device: engine classes any client has ever exposed this session.
+    seen_classes: HashMap<DeviceId, [bool; 5]>,
+    /// The scan `refresh_dynamic` took this tick, handed to `refresh_processes` so one
+    /// tick walks `/proc/*/fdinfo` once (see [`SCAN_REUSE_MS`]).
+    pending_scan: HashMap<DeviceId, FdinfoScan>,
     /// Set once at init: explanation for a known-incomplete process list, if any.
     process_hint: Option<String>,
     /// Turns the kernel's cumulative per-PID CPU counter into a per-tick rate. The CPU%/
     /// container columns come from `/proc` (never the device root: a fixture tree's pids are
     /// not real processes), shared with the other Linux backends via `crate::proc_meta`.
+    /// Together with the owning user + OS-recorded start time per PID, these per-PID
+    /// caches are pruned per refresh PASS across all devices
+    /// ([`crate::proc_meta::PidCaches`]) — never per device, which wiped a multi-GPU
+    /// host's other devices' pids every tick.
     #[cfg(target_os = "linux")]
-    cpu: crate::proc_meta::CpuTracker,
+    pids: crate::proc_meta::PidCaches,
 }
 
 impl IntelBackend {
@@ -731,20 +647,28 @@ impl IntelBackend {
         let root = root.into();
         let devs = discover(&root);
         if devs.is_empty() {
-            return Err(BackendError::Unavailable(
+            return Err(BackendError::NoDevices(
                 "no i915/xe devices under sys/class/drm".into(),
             ));
         }
         let process_hint = fdinfo_process_hint(&root);
+        let kernel = read_trim(&root.join("proc/sys/kernel/osrelease"))
+            .as_deref()
+            .and_then(kernel_version);
         Ok(Self {
             root,
             devs,
             last_render: HashMap::new(),
             last_cycles: HashMap::new(),
             last_energy: HashMap::new(),
+            last_rc6: HashMap::new(),
+            kernel,
+            last_split: HashMap::new(),
+            seen_classes: HashMap::new(),
+            pending_scan: HashMap::new(),
             process_hint,
             #[cfg(target_os = "linux")]
-            cpu: crate::proc_meta::CpuTracker::new(),
+            pids: crate::proc_meta::PidCaches::new(),
         })
     }
 
@@ -753,6 +677,56 @@ impl IntelBackend {
             .iter()
             .find(|d| &d.id == dev)
             .ok_or_else(|| BackendError::DeviceNotFound(dev.clone()))
+    }
+
+    /// Advance the device's split baseline to `scan` and return the split since the
+    /// previous one. `None` on the first scan, after an anonymous client, or whenever
+    /// [`engine_split`] refuses the interval; the baseline advances regardless.
+    fn update_split(
+        &mut self,
+        dev: &DeviceId,
+        dialect: Dialect,
+        scan: &FdinfoScan,
+    ) -> Result<Vec<EngineUtil>, Option<&'static str>> {
+        let seen = self.seen_classes.entry(dev.clone()).or_default();
+        for classes in scan.clients.values() {
+            for (i, c) in classes.iter().enumerate() {
+                seen[i] |= c.busy.is_some();
+            }
+        }
+        let seen = *seen;
+        let prev = self.last_split.insert(
+            dev.clone(),
+            EngineWatermark {
+                ts_ms: scan.ts_ms,
+                clients: scan.clients.clone(),
+            },
+        );
+        if scan.anonymous_client {
+            // Next interval starts from a scan we could not account for: no baseline.
+            self.last_split.remove(dev);
+            return Err(Some(cause::CLIENT_CHURN));
+        }
+        // Why there is no split, named from what this scan saw — never a guess.
+        if scan.clients.is_empty() {
+            return Err(Some(cause::NO_CLIENTS));
+        }
+        if !seen.iter().any(|&s| s) {
+            return Err(Some(match self.kernel {
+                Some(k) if k < engine_counter_gate(dialect) => cause::KERNEL_TOO_OLD,
+                _ => cause::NO_ENGINE_COUNTERS,
+            }));
+        }
+        let Some(prev) = prev else {
+            return Err(Some(cause::FIRST_SAMPLE));
+        };
+        if prev.clients.len() != scan.clients.len()
+            || scan.clients.keys().any(|k| !prev.clients.contains_key(k))
+        {
+            return Err(Some(cause::CLIENT_CHURN));
+        }
+        // A class refused for a bad counter/capacity: no single honest cause to name.
+        engine_split(dialect, &prev, scan.ts_ms, &scan.clients, &seen).ok_or(None)
     }
 }
 
@@ -771,7 +745,7 @@ impl GpuBackend for IntelBackend {
         Ok(StaticInfo {
             id: dev.clone(),
             vendor: Vendor::Intel,
-            name: gpu_name(&d.dev_path),
+            name: gpu_name(&self.root, &d.dev_path),
             backend: "intel".into(),
             // Dedicated VRAM only. i915 dGPUs expose it as card-level lmem_total_bytes;
             // an iGPU has no such file and shares system RAM, which must NOT be reported
@@ -787,9 +761,15 @@ impl GpuBackend for IntelBackend {
             // No sysfs source for the thermal-slowdown knee; claiming one would
             // mis-narrate throttle events. Honest absence.
             temp_slowdown_c: None,
-            // i915/xe are in-tree drivers: there is no driver version distinct from the
-            // kernel, and the uevent DRIVER= field is a name, not a version.
-            driver_version: None,
+            // i915/xe are in-tree drivers: the version IS the running kernel's, labeled
+            // with the dialect that owns this device (the two read different fdinfo keys).
+            driver_version: crate::proc_meta::in_tree_driver_version(
+                &self.root,
+                match d.dialect {
+                    Dialect::I915 => "i915",
+                    Dialect::Xe => "xe",
+                },
+            ),
             process_hint: self.process_hint.clone(),
             // sysfs/fdinfo numbers carry their plain meanings — except xe power read from
             // the pkg channel, which is package-scope, not whole-card, and says so.
@@ -798,35 +778,85 @@ impl GpuBackend for IntelBackend {
             // not the slot link — comparing against them would be a lie. Honest absence.
             pcie_max_gen: None,
             pcie_max_width: None,
+            // The GT's frequency table (RPn/RP1, the user caps, boost): readable without
+            // privilege, each absent one with its cause.
+            limits: d.freq_limits(),
         })
     }
 
     fn refresh_dynamic(&mut self, dev: &DeviceId) -> Result<DynamicSample, BackendError> {
         let d = self.device(dev)?;
-        let sm_clock_mhz = d.act_freq_mhz();
+        let (pci, dialect, integrated) = (d.id.0.clone(), d.dialect, d.integrated);
+        let act_freq = d.act_freq();
+        let rc6_res = d.rc6_residency_ms();
+        let hwmon = d.hwmon.clone();
         // The cap on the same resolved channel as power_mw, re-read per tick so a changed
         // PL1 is narrated (power_limit_changed).
         let power_limit_mw = d.power_limit_mw();
         let temp_c = d.hwmon.as_deref().and_then(|h| temp_c(h, d.dialect));
         let energy_uj = d.energy_uj();
         // Decode throttle reasons before any &mut self borrow below releases `d`.
-        let throttle = d.throttle();
+        let (throttle, throttle_detail) = d.throttle().unzip();
+        // The requested frequency, only while the GT is awake (see `requested_freq`).
+        let requested_clock_mhz = d.requested_freq(act_freq);
+        // What the energy counter is, observed: which absence cause it gets below.
+        let energy_file = d.energy_uj().is_some();
 
         // One wall timestamp for the whole frame (per CLAUDE.md).
         let ts = now_ms();
         // Derived power from the cumulative energy counter; first sighting → None.
+        let mut power_first = false;
         let power_mw = energy_uj.and_then(|cur| {
             let prev = self.last_energy.insert(dev.clone(), (cur, ts));
+            power_first = prev.is_none();
             prev.and_then(|(p_uj, p_ts)| energy_delta_mw(p_uj, p_ts, cur, ts))
         });
+        // RC6 residency share of the interval (cumulative ms → %), same watermark idiom.
+        let mut rc6_first = false;
+        let rc6_pct = rc6_res.and_then(|cur| {
+            let prev = self.last_rc6.insert(dev.clone(), (cur, ts));
+            rc6_first = prev.is_none();
+            prev.and_then(|(p, p_ts)| residency_pct(p, p_ts, cur, ts))
+        });
 
-        Ok(DynamicSample {
+        // Per-engine split from fdinfo — only when the scan can see EVERY client
+        // (root/CAP_SYS_PTRACE: no process hint). Unprivileged, a sum over just your own
+        // clients would understate the device and read as a measurement → None. The scan
+        // is stashed so this tick's `refresh_processes` reuses it instead of walking
+        // /proc twice.
+        let (engines, engines_cause) = if self.process_hint.is_none() {
+            let scan = scan_fdinfo(&self.root, &pci);
+            let split = self.update_split(dev, dialect, &scan);
+            self.pending_scan.insert(dev.clone(), scan);
+            match split {
+                Ok(e) => (Some(e), None),
+                Err(why) => (None, why),
+            }
+        } else {
+            (None, Some(cause::NEEDS_PRIVILEGE))
+        };
+        // The busiest engine is the headline (as on WDDM), named by `util_engine`.
+        let headline = engines.as_deref().and_then(busiest_engine);
+        let (util_pct, util_engine) = match headline {
+            Some(e) => (Some(e.pct), Some(e.name.clone())),
+            None => (None, None),
+        };
+
+        let sm_clock_mhz = match act_freq {
+            ActFreq::Mhz(m) => Some(m),
+            ActFreq::Asleep | ActFreq::Absent => None,
+        };
+        let fan_rpm = hwmon.as_deref().and_then(fan_rpm);
+        let temp_mem_c = hwmon.as_deref().and_then(|h| vram_temp_c(h, dialect));
+
+        let mut sample = DynamicSample {
             ts_ms: ts,
-            // Device-level busyness is not directly exposed: the perf PMU needs
+            // Device-level busyness has no unprivileged source: the perf PMU needs
             // root/CAP_PERFMON (xe PMU 6.15+), and summing fdinfo across clients we may
-            // not be able to see would understate. None is the honest answer.
-            util_pct: None,
-            util_engine: None,
+            // not be able to see would understate. So util is the busiest engine of the
+            // complete (privileged) fdinfo split, and None otherwise.
+            util_pct,
+            util_engine,
             // No reliable per-device counter: an iGPU has no VRAM, and xe exposes no
             // device-wide VRAM-used sysfs — per-process fdinfo totals are not a device
             // total under a privilege wall.
@@ -834,7 +864,8 @@ impl GpuBackend for IntelBackend {
             power_mw,
             temp_c,
             // hwmon fan (i915 6.12+/xe 6.16+) is RPM-only with no fan1_max; the model
-            // carries percent-of-max, so there is no honest value to derive.
+            // carries percent-of-max, so there is no honest value to derive — the RPM
+            // itself is `fan_rpm` below.
             fan_pct: None,
             sm_clock_mhz,
             // No unprivileged sysfs for the memory clock on either driver.
@@ -855,45 +886,118 @@ impl GpuBackend for IntelBackend {
             pcie_gen: None,
             pcie_width: None,
             ecc_uncorrected: None,
-        })
+            // No unprivileged memory-controller busy counter on either driver.
+            mem_bw_util_pct: None,
+            // The hwmon energy counter is µJ on ONE scope (card, or xe pkg — see
+            // `resolve_power_channel`); it is exposed as power, not re-labeled as
+            // whole-device energy. Its absence cause is noted below from what exists.
+            energy_mj: None,
+            pstate: None,
+            fan_rpm,
+            temp_junction_c: None,
+            temp_mem_c,
+            voltage_mv: None,
+            engines,
+            ecc_corrected: None,
+            retired_pages: None,
+            retired_pages_pending: None,
+            remapped_rows: None,
+            bar1_used_bytes: None,
+            bar1_total_bytes: None,
+            gtt_used_bytes: None,
+            gtt_total_bytes: None,
+            graphics_clock_mhz: None,
+            video_clock_mhz: None,
+            pcie_tx_kb_s: None,
+            pcie_rx_kb_s: None,
+            media_pct: None,
+            rc6_pct,
+            mig: None,
+            nvlink: None,
+            encoder_sessions: None,
+            encoder_fps: None,
+            encoder_latency_us: None,
+            clocks_event: None,
+            throttle_detail,
+            // NVIDIA-only readings.
+            mem_reserved_bytes: None,
+            temp_margin_c: None,
+            pcie_replay_count: None,
+            fbc_sessions: None,
+            fbc_fps: None,
+            fbc_latency_us: None,
+            requested_clock_mhz,
+            absence: None,
+        };
+        // Observed causes (absence.rs): what THIS tick saw, so the UI never names a
+        // false one — a sleeping GT is not "not exposed", an unprivileged run is not "an
+        // old kernel".
+        if act_freq == ActFreq::Asleep {
+            sample.note_absent("sm_clock_mhz", cause::GT_ASLEEP);
+            sample.note_absent("requested_clock_mhz", cause::GT_ASLEEP);
+        }
+        // The energy counter's cause, from what this device has: a counter that IS
+        // read (as power), or an hwmon without one. No hwmon at all is named below
+        // (integrated) or left to the structural reason (a dGPU on an older kernel).
+        if energy_file {
+            sample.note_absent("energy_mj", cause::ENERGY_AS_POWER);
+        } else if hwmon.is_some() {
+            sample.note_absent("energy_mj", cause::KEY_ABSENT);
+        }
+        if let Some(why) = engines_cause {
+            sample.note_absent("util_pct", why);
+            sample.note_absent("engines", why);
+        }
+        if rc6_first {
+            sample.note_absent("rc6_pct", cause::FIRST_SAMPLE);
+        }
+        if power_first {
+            sample.note_absent("power_mw", cause::FIRST_SAMPLE);
+        }
+        if integrated {
+            // The iGPU has no hwmon, VRAM or slot link of its own: say that, rather
+            // than a kernel gate that does not apply to it.
+            if hwmon.is_none() {
+                for f in [
+                    "power_mw",
+                    "power_limit_mw",
+                    "temp_c",
+                    "fan_pct",
+                    "fan_rpm",
+                    "temp_junction_c",
+                    "temp_mem_c",
+                    "voltage_mv",
+                    "energy_mj",
+                ] {
+                    sample.note_absent(f, cause::INTEGRATED);
+                }
+            }
+            for f in ["mem_used_bytes", "pcie_gen", "pcie_width"] {
+                sample.note_absent(f, cause::INTEGRATED);
+            }
+        }
+        Ok(sample)
     }
 
     fn refresh_processes(&mut self, dev: &DeviceId) -> Result<Vec<ProcessSample>, BackendError> {
-        let (pci, dialect) = {
+        // A new refresh pass begins when a device repeats: prune the per-pid caches to
+        // the pids the WHOLE finished pass listed (all devices), never per device.
+        #[cfg(target_os = "linux")]
+        self.pids.begin_device(dev);
+        let (pci, dialect, integrated) = {
             let d = self.device(dev)?;
-            (d.id.0.clone(), d.dialect)
+            (d.id.0.clone(), d.dialect, d.integrated)
         };
-        // One wall timestamp for the whole scan (one timestamp per frame, per CLAUDE.md).
-        let ts = now_ms();
-
+        // This tick's scan from `refresh_dynamic` when there is one (privileged runs),
+        // else a fresh walk. Either way ONE wall timestamp covers the whole scan (one
+        // timestamp per frame, per CLAUDE.md).
+        let scan = match self.pending_scan.remove(dev) {
+            Some(s) if now_ms().saturating_sub(s.ts_ms) <= SCAN_REUSE_MS => s,
+            _ => scan_fdinfo(&self.root, &pci),
+        };
+        let ts = scan.ts_ms;
         // pid → max-merged fdinfo values across that pid's fds on this device.
-        let mut by_pid: HashMap<u32, FdinfoDrm> = HashMap::new();
-        if let Ok(entries) = fs::read_dir(self.root.join("proc")) {
-            for entry in entries.flatten() {
-                let Some(pid) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|s| s.parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                // Other users' fdinfo is unreadable without root/CAP_SYS_PTRACE — skip
-                // silently; the static-info hint already explains the incompleteness.
-                let Ok(fds) = fs::read_dir(entry.path().join("fdinfo")) else {
-                    continue;
-                };
-                for fd in fds.flatten() {
-                    let Ok(contents) = fs::read_to_string(fd.path()) else {
-                        continue;
-                    };
-                    let info = parse_fdinfo(&contents);
-                    if info.pdev.as_deref() != Some(pci.as_str()) {
-                        continue;
-                    }
-                    by_pid.entry(pid).or_default().merge_max(info);
-                }
-            }
-        }
+        let by_pid = scan.by_pid;
 
         let mut out: Vec<ProcessSample> = Vec::with_capacity(by_pid.len());
         for (&pid, agg) in &by_pid {
@@ -919,7 +1023,7 @@ impl GpuBackend for IntelBackend {
                     _ => None,
                 },
             };
-            out.push(ProcessSample {
+            let mut p = ProcessSample {
                 pid,
                 name: comm_name(&self.root, pid),
                 kind: agg.kind(),
@@ -928,7 +1032,21 @@ impl GpuBackend for IntelBackend {
                 cpu_pct: None,
                 container: None,
                 cmdline: None,
-            });
+                user: None,
+                start_ms: None,
+                ppid: None,
+                host_mem_bytes: None,
+                enc_pct: None,
+                dec_pct: None,
+                mem_bw_util_pct: None,
+                gpu_sysmem_bytes: agg.sysmem_bytes(),
+                absence: None,
+            };
+            // An integrated GPU has no VRAM: its "—" says where the buffers are.
+            if p.mem_bytes.is_none() && integrated {
+                p.note_absent("mem_bytes", cause::INTEGRATED);
+            }
+            out.push(p);
         }
         // Drop watermarks for pids that vanished from this device (exited processes).
         self.last_render
@@ -937,17 +1055,18 @@ impl GpuBackend for IntelBackend {
             .retain(|(d, pid), _| d != dev || by_pid.contains_key(pid));
 
         // CPU% and container identity come from /proc, mirroring the NVIDIA backend. The
-        // CpuTracker holds per-PID state, so prune it to the PIDs we still see to keep it
-        // from growing across a long session; container_of is stateless.
+        // per-PID caches are pruned once per refresh pass across all devices (see
+        // `begin_device` above); container_of is stateless.
         #[cfg(target_os = "linux")]
         {
             for p in &mut out {
-                p.cpu_pct = self.cpu.sample(p.pid);
+                p.cpu_pct = self.pids.cpu_pct(p.pid);
                 p.container = crate::proc_meta::container_of(p.pid);
                 p.cmdline = crate::proc_meta::cmdline_of(p.pid);
+                (p.user, p.start_ms) = self.pids.identity(p.pid);
+                (p.ppid, p.host_mem_bytes) = crate::proc_meta::host_of(p.pid);
+                crate::proc_meta::note_proc_absences(p);
             }
-            let live: Vec<u32> = out.iter().map(|p| p.pid).collect();
-            self.cpu.prune(&live);
         }
 
         out.sort_by_key(|p| p.pid); // deterministic order for the table and tests
@@ -956,187 +1075,56 @@ impl GpuBackend for IntelBackend {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+/// cargo-fuzz entry points for the private parsers (`fuzz/fuzz_targets/`). Compiled only
+/// under `--cfg fuzzing`, which cargo-fuzz sets — never part of a shipped build.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
     use super::*;
 
-    #[test]
-    fn fdinfo_i915_keys_require_ns_suffix() {
-        let blob = "drm-pdev:\t0000:03:00.0\ndrm-engine-render:\t123 ns\n\
-                    drm-engine-video:\t456 ns\ndrm-total-local0:\t786432 KiB\n";
-        let f = parse_fdinfo(blob);
-        assert_eq!(f.pdev.as_deref(), Some("0000:03:00.0"));
-        assert_eq!(f.render_ns, Some(123));
-        assert_eq!(f.video_ns, Some(456));
-        assert_eq!(f.total_local_bytes, Some(786_432 * 1024));
-        assert_eq!(f.compute_ns, None, "absent key stays None");
-        assert_eq!(f.rcs_cycles, None, "no xe keys in an i915 blob");
-        // A value with the wrong/missing suffix is a key we do not understand.
-        assert_eq!(parse_suffixed("123", "ns"), None);
-        assert_eq!(parse_suffixed("123 ms", "ns"), None);
+    fn pct_ok(v: Option<f32>) {
+        if let Some(v) = v {
+            assert!(v.is_finite() && (0.0..=100.0).contains(&v), "util {v}");
+        }
     }
 
-    #[test]
-    fn fdinfo_xe_keys_are_bare_cycle_counts() {
-        let blob = "drm-pdev:\t0000:03:00.0\ndrm-cycles-rcs:\t1000000\n\
-                    drm-total-cycles-rcs:\t50000000\ndrm-cycles-ccs:\t8000000\n\
-                    drm-total-vram0:\t2097152 KiB\ndrm-resident-vram0:\t1048576 KiB\n";
-        let f = parse_fdinfo(blob);
-        assert_eq!(f.rcs_cycles, Some(1_000_000));
-        assert_eq!(f.rcs_total_cycles, Some(50_000_000));
-        assert_eq!(f.ccs_cycles, Some(8_000_000));
-        assert_eq!(f.total_local_bytes, Some(2_147_483_648));
-        assert_eq!(f.resident_local_bytes, Some(1_073_741_824));
-        assert_eq!(f.render_ns, None, "no i915 keys in an xe blob");
-        // total preferred over resident.
-        assert_eq!(f.local_mem_bytes(), Some(2_147_483_648));
-    }
-
-    #[test]
-    fn mem_values_scale_per_drm_print_memory_stats() {
-        assert_eq!(parse_mem_bytes("4096"), Some(4096)); // default unit is bytes
-        assert_eq!(parse_mem_bytes("4096 KiB"), Some(4_194_304));
-        assert_eq!(parse_mem_bytes("12 MiB"), Some(12_582_912));
-        assert_eq!(parse_mem_bytes("12 GiB"), None); // unknown suffix is not a guess
-    }
-
-    #[test]
-    fn hostile_fdinfo_values_cannot_panic_or_wrap() {
-        // u64::MAX KiB/MiB cannot be a real byte count: None — never a debug panic,
-        // never a release-mode wrap to a fabricated number.
-        assert_eq!(parse_mem_bytes("18446744073709551615 KiB"), None);
-        assert_eq!(parse_mem_bytes("18446744073709551615 MiB"), None);
-        // kind() must not overflow either: near-MAX engine counters used to panic the
-        // video/compute sums in debug builds.
-        let f = parse_fdinfo(
-            "drm-engine-video:\t18446744073709551615 ns\ndrm-engine-video-enhance:\t1 ns\n",
-        );
-        assert_eq!(f.kind(), ProcessKind::Graphics);
-        let f = parse_fdinfo(
-            "drm-engine-compute:\t18446744073709551615 ns\ndrm-cycles-ccs:\t18446744073709551615\n",
-        );
-        assert_eq!(f.kind(), ProcessKind::Compute);
-    }
-
-    #[test]
-    fn i915_engine_util_needs_baseline_and_handles_resets() {
-        // 500ms of busy-ns over 1000ms of wall = 50%.
-        assert_eq!(engine_util_pct(0, 0, 500_000_000, 1_000, 1), Some(50.0));
-        // Counter went backwards (pid reuse re-created the client): no claim.
-        assert_eq!(engine_util_pct(900, 0, 100, 1_000, 1), None);
-        // Zero wall delta cannot produce a rate.
-        assert_eq!(engine_util_pct(0, 1_000, 100, 1_000, 1), None);
-        // More busy-ns than capacity × wall (inconsistent counters) clamps, never exceeds.
-        assert_eq!(engine_util_pct(0, 0, 10_000_000_000, 1_000, 1), Some(100.0));
-    }
-
-    #[test]
-    fn engine_capacity_divides_instead_of_clamping() {
-        // A 2-engine class accrues up to 2 × wall busy-ns: 1000ms busy over 1000ms wall
-        // is HALF its capacity, not a clamped 100%.
-        assert_eq!(engine_util_pct(0, 0, 1_000_000_000, 1_000, 2), Some(50.0));
-        // xe: 1.2M busy-cycles summed over 2 instances across 1.2M elapsed = 50%.
-        assert_eq!(cycles_util_pct(0, 0, 1_200_000, 1_200_000, 2), Some(50.0));
-        // Zero capacity cannot be a denominator.
-        assert_eq!(engine_util_pct(0, 0, 1, 1_000, 0), None);
-        assert_eq!(cycles_util_pct(0, 0, 1, 1_000, 0), None);
-    }
-
-    #[test]
-    fn capacity_key_absent_means_one_and_garbage_is_refused() {
-        // drm-usage-stats: absent capacity → assume 1.
-        assert_eq!(class_capacity(parse_fdinfo("").render_capacity), Some(1));
-        let f = parse_fdinfo("drm-engine-capacity-render:\t2\ndrm-engine-capacity-rcs:\t4\n");
-        assert_eq!(class_capacity(f.render_capacity), Some(2));
-        assert_eq!(class_capacity(f.rcs_capacity), Some(4));
-        // Zero is disallowed by the spec and garbage is not a number: refuse, never
-        // silently fall back to the absent-key default of 1.
-        let f = parse_fdinfo("drm-engine-capacity-render:\t0\ndrm-engine-capacity-rcs:\tzz\n");
-        assert_eq!(class_capacity(f.render_capacity), None);
-        assert_eq!(class_capacity(f.rcs_capacity), None);
-        // Other classes' capacities are not the utilization class's.
-        let f = parse_fdinfo("drm-engine-capacity-video:\t2\ndrm-engine-capacity-ccs:\t4\n");
-        assert_eq!((f.render_capacity, f.rcs_capacity), (None, None));
-    }
-
-    #[test]
-    fn hwmon_dirs_sort_numerically() {
-        let mut v: Vec<PathBuf> = ["hwmon10", "hwmon5", "weird", "hwmon2"]
-            .iter()
-            .map(PathBuf::from)
-            .collect();
-        v.sort_by_cached_key(|p| hwmon_sort_key(p));
-        let names: Vec<_> = v.iter().map(|p| p.to_str().unwrap()).collect();
-        assert_eq!(names, ["hwmon2", "hwmon5", "hwmon10", "weird"]);
-    }
-
-    #[test]
-    fn xe_cycles_util_is_over_total_cycles_not_wall_time() {
-        // 600k busy cycles over 1.2M elapsed cycles = 50%, regardless of wall time.
-        assert_eq!(
-            cycles_util_pct(1_000_000, 50_000_000, 1_600_000, 51_200_000, 1),
-            Some(50.0)
-        );
-        // Either counter going backwards (client re-created): no claim.
-        assert_eq!(cycles_util_pct(900, 0, 100, 1_000, 1), None);
-        assert_eq!(cycles_util_pct(0, 900, 100, 100, 1), None);
-        // Zero elapsed-cycles base cannot produce a rate.
-        assert_eq!(cycles_util_pct(0, 500, 100, 500, 1), None);
-        // Busy past capacity × base (inconsistent counters): clamps, never exceeds.
-        assert_eq!(cycles_util_pct(0, 0, 4_000, 1_000, 1), Some(100.0));
-    }
-
-    #[test]
-    fn energy_delta_is_microjoules_over_milliseconds() {
-        // 5,000,000 µJ over 1000 ms = 5 J/s = 5 W = 5000 mW.
-        assert_eq!(energy_delta_mw(0, 0, 5_000_000, 1_000), Some(5_000));
-        // Counter reset or zero wall delta: no claim.
-        assert_eq!(energy_delta_mw(900, 0, 100, 1_000), None);
-        assert_eq!(energy_delta_mw(0, 1_000, 100, 1_000), None);
-    }
-
-    #[test]
-    fn kind_is_honest_about_render_only_clients() {
-        // Render-only could be 3D or pre-CCS GPGPU — Unknown, not a guess.
-        let render_only = parse_fdinfo("drm-engine-render:\t100 ns\n");
-        assert_eq!(render_only.kind(), ProcessKind::Unknown);
-        // A busy video engine is decisively media.
-        let media = parse_fdinfo("drm-engine-render:\t100 ns\ndrm-engine-video:\t5 ns\n");
-        assert_eq!(media.kind(), ProcessKind::Graphics);
-        // A busy compute engine is decisively compute — in either dialect.
-        let ccs_i915 = parse_fdinfo("drm-engine-compute:\t5 ns\n");
-        assert_eq!(ccs_i915.kind(), ProcessKind::Compute);
-        let ccs_xe = parse_fdinfo("drm-cycles-ccs:\t5\ndrm-cycles-rcs:\t9\n");
-        assert_eq!(ccs_xe.kind(), ProcessKind::Compute);
-        // No engine signal at all: Unknown.
-        assert_eq!(parse_fdinfo("").kind(), ProcessKind::Unknown);
-    }
-
-    #[test]
-    fn proc_status_privilege_detection() {
-        // euid is the second Uid field — root euid grants the full scan.
-        assert!(status_grants_full_proc_scan(
-            "Uid:\t1000\t0\t1000\t1000\nCapEff:\t0000000000000000"
-        ));
-        // CAP_SYS_PTRACE (bit 19) alone suffices.
-        assert!(status_grants_full_proc_scan(
-            "Uid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000080000"
-        ));
-        assert!(!status_grants_full_proc_scan(
-            "Uid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000000000"
-        ));
-        assert!(!status_grants_full_proc_scan(""));
-    }
-
-    #[test]
-    fn known_arc_names_resolve_and_unknowns_do_not() {
-        assert_eq!(known_gpu_name("56a0"), Some("Intel Arc A770"));
-        assert_eq!(known_gpu_name("e20b"), Some("Intel Arc B580"));
-        assert_eq!(known_gpu_name("56a2"), Some("Intel Arc A580"));
-        assert_eq!(known_gpu_name("56a6"), Some("Intel Arc A310"));
-        assert_eq!(
-            known_gpu_name("46a6"),
-            None,
-            "iGPUs fall back to the PCI id"
-        );
+    /// Two sightings of one client (`prev`, `cur`; both i915 and xe dialects), `dt_ms`
+    /// apart: every utilization the rate math derives is `None` or a finite 0..=100.
+    pub fn fdinfo(prev: &str, cur: &str, dt_ms: u64) {
+        let (a, b) = (parse_fdinfo(prev), parse_fdinfo(cur));
+        let _ = std::hint::black_box((a.local_mem_bytes(), b.local_mem_bytes(), b.kind()));
+        for (p, c) in [
+            (a.render_ns, b.render_ns),
+            (a.video_ns, b.video_ns),
+            (a.venh_ns, b.venh_ns),
+            (a.compute_ns, b.compute_ns),
+        ] {
+            if let (Some(p), Some(c), Some(cap)) = (p, c, class_capacity(b.render_capacity)) {
+                pct_ok(engine_util_pct(p, 1_000, c, 1_000 + dt_ms, cap));
+            }
+        }
+        if let (Some(pc), Some(pt), Some(cc), Some(ct), Some(cap)) = (
+            a.rcs_cycles,
+            a.rcs_total_cycles,
+            b.rcs_cycles,
+            b.rcs_total_cycles,
+            class_capacity(b.rcs_capacity),
+        ) {
+            pct_ok(cycles_util_pct(pc, pt, cc, ct, cap));
+        }
+        let mut merged = a;
+        merged.merge_max(b);
+        let _ = std::hint::black_box(merged.local_mem_bytes());
+        if let Some(mw) = energy_delta_mw(0, 0, dt_ms.wrapping_mul(1_000_003), dt_ms) {
+            std::hint::black_box(mw);
+        }
     }
 }
+
+/// Break-it: fixed-seed randomized inputs over the i915/xe fdinfo dialects and the
+/// rate math. Invariants: never panic; every utilization (per-process, per-engine,
+/// device split) is `None` or a finite 0..=100; power never wraps.
+#[cfg(test)]
+mod fuzz;

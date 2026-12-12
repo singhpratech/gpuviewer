@@ -1,0 +1,25 @@
+# style-digest: 263e5b54ee5ef4cf
+  0  GeForce RTX 409…  │  1  Radeon RX 7900 …  │  2  Intel Arc A770 …
+┌ util 94% RE┌ gpuviewer help — keys by mode ─────────────────────┐↓ · +3 cols ┐
+│100│⠈⠉⠉⠙⡆⢸⠉⠉│Live                                                │   mem      │
+│50 │    ⣿⠉  │  q / Esc        quit (Esc closes panels first)     │i… 19.6 GiB │
+│   └────────│  ←→ a/d [ ]     switch GPU                         │   420 MiB  │
+│ -5m        │  0-9            jump to GPU N (the tab chip)       │            │
+│thr █████··█│  Tab ⇧Tab       focus processes ⇄ story ⇄ info (▸) │            │
+└ duty-cycle,│  ↑↓             move in the focused pane           │            │
+┌ vram 20.3 G│  o              multi-GPU overview                 │            │
+│24G│⢀⣀⣀⣀⣀⣀⣀⣀│  i              device info panel (↑↓ scrolls it)  │            │
+│   │        │  p              pause / resume collection          │            │
+│   │        │  w / s          select a story event (any focus)   │            │
+│0  │        │  Enter          story: replay there; procs: detail │            │
+└────────────│  e              event detail + raw evidence        │            │
+┌ power ─────│  r              replay at the newest recording     │            │
+│     313W   │  t              timeline overview                  │            │
+└────────────│  c              chart style (braille / solid)      │────────────┘
+┌ story — eve│  v              cycle chart panels                 │────────────┐
+│19:58:32 · G│  F2 / C         setup: columns & chart panels      │            │
+│19:58:46 · l│  + / -          chart window narrower / wider      │ attached…  │
+│19:59:23 ⚠ G│  f              story filter: all/warnings+/facts  │            │
+│19:59:32 · o│                                                    │            │
+└────────────└ ↓ +70 more lines · ↑↓ scroll · ?/esc close ────────┘ · cursor ↓ ┘
+ REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub

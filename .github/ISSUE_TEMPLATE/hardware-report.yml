@@ -1,0 +1,132 @@
+name: Hardware report
+description: Tell us how gpuviewer behaves on your GPU — it helps verify AMD, Intel Arc, Windows and Apple Silicon support.
+title: "[hardware] <GPU model> on <OS>"
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for running gpuviewer on real hardware. CI has no GPUs, so reports like this
+        are how a platform moves from "unverified" to "verified" in the README.
+
+        A report is useful whether everything looked right or something looked wrong.
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `gpuviewer doctor`
+      description: |
+        Run `gpuviewer doctor` and paste everything it prints (or `gpuviewer doctor --json`
+        for the machine-readable form). It lists your OS, distribution and kernel, the backends that
+        loaded, each GPU's model and driver (AMD: the `gpu_metrics` table revision), which
+        metrics read and why each missing one is missing, and a `desktop` section (display
+        session, tray host, tray and recording state) that answers the GUI/tray questions
+        below.
+        It also prints your history file's path, with your home directory shown as `~`.
+      render: text
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux — AMD
+        - Linux — Intel Arc (discrete)
+        - Linux — Intel integrated
+        - Linux — NVIDIA
+        - Windows — NVIDIA
+        - Windows — AMD
+        - Windows — Intel
+        - macOS — Apple Silicon
+        - WSL2
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: gpuviewer version and install channel
+      description: The first line of `gpuviewer --version`, and how you installed it (brew, cargo, .deb, .rpm, AppImage, zip, install script, source).
+      placeholder: "gpuviewer 0.3.0, installed with cargo"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: verdict
+    attributes:
+      label: Did the readings look right?
+      description: Compare with your vendor's tool (nvidia-smi, amd-smi, intel_gpu_top, Task Manager, Activity Monitor) if you can.
+      options:
+        - Yes, everything I checked matched
+        - Mostly — some values were missing or looked off
+        - No — values were wrong, or it crashed
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: What looked right, missing, or wrong?
+      description: Which values, compared with which tool, and what each showed. Screenshots welcome.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: gui
+    attributes:
+      label: Desktop GUI (`gpuviewer-gui`)
+      description: Did the window open, and did its readings match the TUI's? (A blank or garbled window on a proprietary driver is exactly what we need to hear about.)
+      options:
+        - Not tried
+        - Opened and the readings matched the TUI
+        - Opened, but something looked wrong (say what below)
+        - Did not open (paste the error below)
+    validations:
+      required: false
+
+  - type: dropdown
+    id: tray
+    attributes:
+      label: Tray (`gpuviewer-tray`)
+      description: Did the icon appear, did "Open gpuviewer" and Quit work, and — the tray's core promise — did recording continue after you closed the window? (`gpuviewer doctor`'s `recording` line reads "live … written by gpuviewer-tray" while it does.) Desktop environment / taskbar if there was no icon.
+      options:
+        - Not tried
+        - Icon appeared; menu and Quit worked; recording continued after closing the window
+        - Icon appeared, but recording did NOT continue after closing the window
+        - Icon appeared, but something else misbehaved (say what below)
+        - No icon (say which desktop environment below)
+    validations:
+      required: false
+
+  - type: textarea
+    id: capture
+    attributes:
+      label: Attach a capture (Linux AMD / Intel, macOS, Windows)
+      description: |
+        `gpuviewer doctor --capture <new dir>`, review the `MANIFEST.txt` it writes, then
+        pack the directory (the command prints how) and drag the archive here. It becomes
+        a test fixture, so your GPU stays verified in every future release. No user names,
+        command lines or board serials are read, and pids are renumbered.
+        - **Linux AMD / Intel:** a copy of the sysfs, hwmon, `gpu_metrics` and DRM fdinfo
+          files the backends read, plus the `pci.ids` lines that name the board.
+        - **macOS (Apple Silicon):** the IOReport channel list, the IOAccelerator
+          `PerformanceStatistics` values and the GPU DVFS table, in the `channel|` / `stat|`
+          / hex formats of `crates/core/tests/fixtures/ioreport/`.
+        - **Windows:** the DXGI adapters with their D3DKMT readings and one collection of
+          the PDH GPU counters (`wddm/adapters.txt`, `wddm/pdh.txt`).
+        NVIDIA via NVML has no capture: the `doctor` output above already lists what NVML
+        answered and why each missing metric is missing.
+    validations:
+      required: false
+
+  - type: textarea
+    id: json
+    attributes:
+      label: Optional — `gpuviewer --json --once`
+      description: One NDJSON frame from your machine. It includes process names and (redacted) command lines of GPU processes — remove anything you would rather not share.
+      render: json
+    validations:
+      required: false

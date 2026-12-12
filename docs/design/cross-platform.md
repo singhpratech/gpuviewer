@@ -896,3 +896,107 @@ IOReport/IOAccelerator on the macOS 27 beta — remain **undone and overdue** (t
 was 2026-06-08). The Tier B/C design freeze stays blocked on them; nothing above unblocks
 it, because a paravirt guest cannot tell us whether Apple locked the interface down on real
 macOS 27 hardware.
+
+---
+
+## Addendum (2026-12-08): §4.6 gate outcome — Tier B/C switched on
+
+**Gate outcome (recorded for the 0.3 build):** no public replacement API and no lockdown
+observed in public reporting; proceeding per §4.6; verification = CI paravirt runner + the
+owner's real Apple Silicon MacBook before release.
+
+**What that outcome does and does not rest on.** It rests on public reporting since
+WWDC26 (keynote 2026-06-08). It does **not** rest on a first-hand, recorded scan of the
+WWDC26 session list (action item 1), and **no** macOS 27 smoke test of IOReport /
+AGXAccelerator on real hardware was run by this project (action item 2) — nobody in the
+build had macOS hardware. Those two items are replaced, not discharged, by the
+verification plan below. This addendum does not claim more than that.
+
+**Verification plan — two layers, neither of which exists yet as a pass:**
+
+1. *CI (every push, macos-15 paravirt runner):* `apple::tests::apple_backend_real_readings_are_honest`
+   runs the real backend for three ticks, asserts honest outcomes only (every reading
+   `None` or inside its physical range; first-tick power/clock `None`; caveat matches the
+   tiers that answered; temp/fan/throttle `None`), and prints what it read — `stat|…`
+   PerformanceStatistics lines in the fixture form plus one line per tick — so the log is
+   ground truth. On the paravirt device specifically it also pins the 2026-08-09 capture:
+   Tier B memory `Some`, util `None`, Tier C not live. This proves the plumbing does not
+   crash and that absence degrades correctly. It **cannot** validate util, engines, power
+   or clock values: the guest exposes none of them.
+2. *Real hardware (before release):* the owner runs
+   `cargo test -p gpuviewer-core --lib apple_backend_real -- --nocapture` and
+   `gpuviewer doctor` on an Apple Silicon MacBook, and compares against `powermetrics`
+   / Activity Monitor. Until that happens every Tier B/C reading is labeled: the device
+   caveat carries `apple::UNVERIFIED_NOTE` ("not yet verified on real Apple Silicon
+   hardware") and `doctor` lists each Apple reading as "private macOS interface; not yet
+   verified on real hardware". Both strings are removed together once confirmed.
+
+**What shipped** (`crates/core/src/apple.rs`; all FFI layers are extractors, every decision
+lives in the any-OS-tested `parse` module):
+
+- *Tier B* — the first `IOAccelerator` entry publishing a `PerformanceStatistics` dict
+  (re-matched at most every 30 s if it disappears). `Device Utilization %` → util_pct;
+  `Renderer`/`Tiler Utilization %` → `engines` (each only when its own key read; out of
+  0–100 → `None`, never clamped); `In use system memory` → mem_used_bytes, labeled "the
+  GPU's in-use unified memory … not VRAM". `Alloc system memory` is parsed into its own
+  field so it can never be reported as usage, but has no `DynamicSample` field and so
+  reaches only the CI log and fixtures (a model field is an NDJSON-trio change).
+  Deviation from §4.1's wording: the per-tick read uses `IORegistryEntryCreateCFProperty`
+  for the one key instead of `…CreateCFProperties` for all of them — same registry
+  snapshot, without serializing the node's large `IOReportLegend` every tick.
+- *Tier C* — `libIOReport.dylib` via dlopen2, every symbol `Option<fn>`. The symbol
+  inventory adds macmon's `IOReportCopyChannelsInGroup` + `IOReportMergeChannels` so the
+  subscription covers only `Energy Model` and `GPU Stats`/`GPU Performance States`
+  (fallback: all channels). Channels are matched by name per sample, never by index.
+  The delta spans the collector's own interval (previous tick's sample kept), so tick 1
+  reads `None` and nothing sleeps on the tick path. Power = sum of every die's GPU energy
+  delta / Δt, each die's unit from its own label — all-or-nothing, since half an Ultra is
+  a silent lie. GPUPH residencies merge across dies only when their state lists are
+  identical; util falls back to residency only when Tier B has no `Device Utilization %`;
+  clock = residency-weighted `voltage-states9` table (pmgr, read once), `None` on any
+  state/DVFS count mismatch; `max_sm_clock_mhz` = table max. `DOWN` joined `OFF`/`IDLE*`
+  as an idle state (macmon's `calc_freq` offset rule).
+- *Unchanged by design:* temp, fan, throttle, mem clock, encoder/decoder stay `None` —
+  no public, sudo-free, documented source (SMC keys remain out); per-process stays
+  OS-prohibited; Tier C power is device-level and never apportioned to processes.
+- *Still deferred* (from the 2026-06-07 §5.4 addendum): `source_caveat` is not persisted,
+  so `report` and `.gpvr` replays cannot reprint the private-interface label.
+
+New fixtures: `perfstats-m1.txt`, `perfstats-m2.txt`, `perfstats-m3.txt` (synthetic —
+key sets modeled on publicly posted `ioreg` dumps, values hand-chosen with decoys) and
+`perfstats-paravirt-macos15.txt` (the values recorded in the 2026-08-09 addendum,
+transcribed into the `stat|` line form). Replace the synthetic three with captures from
+the owner's MacBook (`stat|` lines from the test above) once it has run.
+
+## Addendum (2026-12-09): §3.6 ADAPTERPERFDATA reversed — opportunistic probe ON
+
+§3.6 recorded D3DKMT `KMTQAITYPE_ADAPTERPERFDATA` as "future opportunistic runtime probe,
+OFF for v1.5". The 0.3.0 metrics-honesty regrade turned that around: the stated reason a
+WDDM row shows no temperature ("Windows exposes no public temperature API") is false on
+every machine whose driver answers the thunk Task Manager itself uses, and a confident
+false cause is the failure this product exists to avoid. New evidence, not taste: the
+query needs no admin rights and no vendor SDK (it is a `gdi32` kernel thunk, an OS
+library — §8's rule), and windows 0.62.2 already carries `D3DKMT_ADAPTER_PERFDATA` /
+`D3DKMT_ADAPTER_PERFDATACAPS`, so nothing new is linked.
+
+What changed in `wddm.rs` (all decoding lives in the any-OS-tested `adapters::decode_perf`;
+the Windows FFI only opens the adapter from its LUID, queries PERFDATA + PERFDATACAPS, and
+closes it):
+
+- `temp_c` ← `Temperature` (deci-°C); `fan_rpm` ← `FanRPM` (refused above 30 000; a 0 is
+  a reading — zero-RPM idle — only when PERFDATACAPS reports a fan with a nonzero
+  `MaxFanRPM`); `mem_clock_mhz` ← `MemoryFrequency` (Hz, rounded; saturating so a garbage
+  `u64::MAX` is refused, never overflowed).
+- **Zero means unreported**, never a reading: a 0 temperature/frequency (or RPM without a
+  reported fan) is `None`
+  with the observed cause `perfdata_zero`; a driver that does not answer at all is
+  `None` with `perfdata_unavailable`. Both travel in the sample's `absence` map, so
+  `doctor`, the info panel and NDJSON consumers say which one happened.
+- *Unchanged:* `power_mw` stays `None` — PERFDATA `Power` is tenths of a percent of an
+  unstated maximum, and converting it to watts would invent the denominator. `fan_pct`,
+  `sm_clock_mhz` and `throttle` stay `None` (no PERFDATA field carries them). DXCore
+  QueryState and WMI remain as §3.6 records them.
+- Verification status: compile + CI (windows-latest has no GPU driver that answers, so the
+  CI leg exercises the `perfdata_unavailable` path). Real-hardware confirmation is
+  pending a Windows hardware report; until then the README's "Windows compile+CI" status
+  stands.

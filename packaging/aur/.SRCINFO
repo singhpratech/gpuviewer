@@ -1,0 +1,20 @@
+pkgbase = gpuviewer-bin
+	pkgdesc = GPU task manager that remembers: history, narrated events, per-process telemetry (TUI, GUI, tray)
+	pkgver = 0.3.0
+	pkgrel = 1
+	url = https://github.com/singhpratech/gpuviewer
+	arch = x86_64
+	license = MIT OR Apache-2.0
+	depends = glibc
+	depends = gcc-libs
+	optdepends = nvidia-utils: NVIDIA GPU metrics via NVML (libnvidia-ml.so.1)
+	optdepends = libxkbcommon: keyboard input in gpuviewer-gui
+	optdepends = vulkan-icd-loader: hardware-accelerated rendering in gpuviewer-gui
+	provides = gpuviewer
+	conflicts = gpuviewer
+	options = !strip
+	options = !debug
+	source = gpuviewer-0.3.0.tar.gz::https://github.com/singhpratech/gpuviewer/releases/download/v0.3.0/gpuviewer-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums = REPLACE_WITH_SHA256_FROM_SHA256SUMS-x86_64-unknown-linux-gnu
+
+pkgname = gpuviewer-bin

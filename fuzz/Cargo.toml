@@ -1,0 +1,185 @@
+[package]
+name = "gpuviewer-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+description = "Coverage-guided fuzz targets for gpuviewer's parsers (cargo-fuzz, nightly)"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: never a member of the main one (the root Cargo.toml excludes `fuzz`),
+# so `cargo test --workspace`, clippy, MSRV and packaging never see libfuzzer-sys.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+gpuviewer-core = { path = "../crates/core" }
+gpuviewer-history = { path = "../crates/history" }
+gpuviewer-ipc = { path = "../crates/ipc" }
+# The terminal app's library half (config.toml, setup lists, time specs, doctor parsers).
+gpuviewer-tui = { path = "../crates/tui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The timespec target builds the zone offsets it resolves `HH:MM` in.
+chrono = "0.4"
+# gpvr_rows writes hostile ROWS into a valid store (same version/features as the workspace).
+rusqlite = { version = "0.41", features = ["bundled"] }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "fdinfo_amd"
+path = "fuzz_targets/fdinfo_amd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fdinfo_intel"
+path = "fuzz_targets/fdinfo_intel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpu_metrics"
+path = "fuzz_targets/gpu_metrics.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sysfs_amd"
+path = "fuzz_targets/sysfs_amd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sysfs_intel"
+path = "fuzz_targets/sysfs_intel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proc_meta"
+path = "fuzz_targets/proc_meta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_proc"
+path = "fuzz_targets/host_proc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kmsg_xid"
+path = "fuzz_targets/kmsg_xid.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ndjson_hello"
+path = "fuzz_targets/ndjson_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ndjson_frame"
+path = "fuzz_targets/ndjson_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_toml"
+path = "fuzz_targets/config_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpvr"
+path = "fuzz_targets/gpvr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "apple_parse"
+path = "fuzz_targets/apple_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wddm_instance"
+path = "fuzz_targets/wddm_instance.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "timespec"
+path = "fuzz_targets/timespec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gui_settings"
+path = "fuzz_targets/gui_settings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpvr_rows"
+path = "fuzz_targets/gpvr_rows.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "doctor_parse"
+path = "fuzz_targets/doctor_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_text"
+path = "fuzz_targets/ipc_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wddm_capture"
+path = "fuzz_targets/wddm_capture.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pci_ids"
+path = "fuzz_targets/pci_ids.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proc_env"
+path = "fuzz_targets/proc_env.rs"
+test = false
+doc = false
+bench = false

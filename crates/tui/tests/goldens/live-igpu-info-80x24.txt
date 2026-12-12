@@ -1,0 +1,25 @@
+# style-digest: d157ca1df075beed
+  0  Intel Raptor Lake-P [Iris Xe Graphics] [8086:a7a0]
+┌ ▸ info (i close) ────────────────────────────┐┌ processes · mem↓ · +5 cols ──┐
+│backend       intel                           ││pid     name         mem      │
+│driver        i915 (in-tree, kernel           ││                              │
+│              7.0.0-42-generic)               ││                              │
+│id            0000:00:02.0                    ││                              │
+│PCIe link     —                               ││                              │
+│power limit   —                               ││                              │
+│memory        —                               ││                              │
+│mem clock     —                               ││                              │
+│sm clock      — (max 1500 MHz)                ││                              │
+│enc / dec     — / —                           ││                              │
+│pstate        —                               ││                              │
+│mem busy      —                               ││                              │
+│temps         package — · jct — · mem —       ││                              │
+│↓ lines 1–13 of 60 · +47 more · ↑↓ scroll     ││                              │
+└──────────────────────────────────────────────┘└ showing your processes only —┘
+┌ story — what changed and why ────────────────────────────────────────────────┐
+│no events yet — throttling, VRAM pressure, process starts/exits and stalls are│
+│narrated here as they happen (this session records nothing to replay)         │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ gpuviewer  ? help · q quit · p pause · r replay · t timeline

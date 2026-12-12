@@ -1,911 +1,673 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>gpuviewer — the GPU flight recorder</title>
-<meta name="description" content="A cross-vendor GPU monitor that records persistent per-process history and a narrated event log just by being open. Your run stalled at 02:14 and you were asleep — scroll back and read why." />
-<meta name="color-scheme" content="dark light" />
-<meta property="og:title" content="gpuviewer — the GPU flight recorder" />
-<meta property="og:description" content="Every other GPU monitor shows you a beautiful live gauge of a moment that no longer exists. gpuviewer was already recording. Scroll back to 02:14 — it'll tell you why." />
-<meta property="og:type" content="website" />
-<meta property="og:url" content="https://singhpratech.github.io/gpuviewer/" />
-<meta property="og:image" content="https://singhpratech.github.io/gpuviewer/assets/icon/png/512x512/gpuviewer.png" />
-<meta property="og:image:width" content="512" />
-<meta property="og:image:height" content="512" />
-<meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:title" content="gpuviewer — the GPU flight recorder" />
-<meta name="twitter:description" content="Every other GPU monitor shows you a live gauge of a moment that no longer exists. gpuviewer was already recording. Scroll back to 02:14." />
-<meta name="twitter:image" content="https://singhpratech.github.io/gpuviewer/assets/icon/png/512x512/gpuviewer.png" />
-<script>
-  // Applied before first paint so a stored choice never flashes the other theme.
-  // Light is the DEFAULT: absent a stored choice this page is light regardless of the
-  // OS setting, so the landing state is the same for everyone.
-  (function () {
-    try {
-      var t = localStorage.getItem('gpuviewer-theme');
-      if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t;
-    } catch (e) {}
-  })();
-</script>
-<link rel="icon" type="image/png" sizes="32x32" href="./assets/icon/png/32x32/gpuviewer.png" />
-<link rel="icon" type="image/png" sizes="16x16" href="./assets/icon/png/16x16/gpuviewer.png" />
-<link rel="apple-touch-icon" sizes="180x180" href="./assets/icon/png/256x256/gpuviewer.png" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gpuviewer — the GPU task manager that remembers</title>
+<meta name="description" content="The GPU task manager that remembers what happened and tells you why. gpuviewer records your GPUs and every process on them, and narrates throttling, VRAM running out and stalls in plain English. NVIDIA, AMD, Intel and Apple; desktop app, terminal and tray.">
+<meta name="color-scheme" content="light">
+<meta property="og:title" content="gpuviewer — the GPU task manager that remembers">
+<meta property="og:description" content="Scroll back and see why the run stalled. gpuviewer was already recording, and it tells you what happened in plain English.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://singhpratech.github.io/gpuviewer/">
+<meta property="og:image" content="https://singhpratech.github.io/gpuviewer/assets/gui-dashboard.png">
+<meta property="og:image:width" content="2880">
+<meta property="og:image:height" content="1960">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="gpuviewer — the GPU task manager that remembers">
+<meta name="twitter:description" content="Scroll back and see why the run stalled. NVIDIA, AMD, Intel and Apple; desktop app, terminal and tray.">
+<meta name="twitter:image" content="https://singhpratech.github.io/gpuviewer/assets/gui-dashboard.png">
+<link rel="icon" type="image/png" sizes="32x32" href="./assets/icon/png/32x32/gpuviewer.png">
+<link rel="icon" type="image/png" sizes="16x16" href="./assets/icon/png/16x16/gpuviewer.png">
+<link rel="apple-touch-icon" sizes="180x180" href="./assets/icon/png/256x256/gpuviewer.png">
 <style>
-  /* ------------------------------------------------------------------
-     Palette is lifted straight off the product icon (docs/assets/icon):
-     recorder plate, cyan telemetry trace, orange playhead. Three colors,
-     no more — the mark's own 16px discipline applied to a web page.
-     ------------------------------------------------------------------ */
-  /* ------------------------------------------------------------------
-     Two themes off one icon. The mark is a dark plate carrying a cyan
-     telemetry trace and an orange playhead; the light theme keeps the same
-     three roles — ground, trace, playhead — and re-picks the values so they
-     hold their contrast on paper instead of on a screen at night.
-
-     DARK IS THE DEFAULT: bare :root is dark, and `prefers-color-scheme` is
-     deliberately NOT consulted, so every visitor lands on the same page and
-     the instrument reads the way the icon does. Light is opt-in via the
-     toggle, and the choice persists.
-     ------------------------------------------------------------------ */
+  /* Fira Sans and Fira Mono (SIL OFL 1.1, assets/fonts/OFL.txt): the fonts the app itself ships, self-hosted so the page makes no third-party requests. */
+  @font-face { font-family: 'Fira Mono'; font-style: normal; font-weight: 400; font-display: swap; src: url('./assets/fonts/FiraMono-400.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+  @font-face { font-family: 'Fira Mono'; font-style: normal; font-weight: 500; font-display: swap; src: url('./assets/fonts/FiraMono-500.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+  @font-face { font-family: 'Fira Sans'; font-style: italic; font-weight: 400; font-display: swap; src: url('./assets/fonts/FiraSans-400-italic.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+  @font-face { font-family: 'Fira Sans'; font-style: normal; font-weight: 400; font-display: swap; src: url('./assets/fonts/FiraSans-400.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+  @font-face { font-family: 'Fira Sans'; font-style: normal; font-weight: 500; font-display: swap; src: url('./assets/fonts/FiraSans-500.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+  @font-face { font-family: 'Fira Sans'; font-style: normal; font-weight: 600; font-display: swap; src: url('./assets/fonts/FiraSans-600.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+  @font-face { font-family: 'Fira Sans'; font-style: normal; font-weight: 700; font-display: swap; src: url('./assets/fonts/FiraSans-700.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
   :root {
-    --void:    #070A0F;   /* page ground — below the plate */
-    --plate:   #10151D;   /* the recorder plate itself */
-    --plate-2: #151C26;   /* raised panel */
-    --rule:    #1E2733;
-    --rule-2:  #2A3644;
-
-    --trace:   #7FD4FF;   /* telemetry cyan */
-    --trace-d: #5FA8CC;
-    --play:    #FF8A3D;   /* recorder orange — the signature */
-    --play-d:  #B85E22;
-    --play-hi: #FFA467;
-    --on-play: #180B02;
-
-    --ink:     #DCE4EF;
-    --ink-2:   #93A1B4;
-    --ink-3:   #5D6B7D;
-
-    --fact:    #7FD4FF;
-    --likely:  #FFC46B;
-    --ok:      #6FD08C;
-
-    --shadow:  0 30px 70px -45px #000;
-    --veil:    rgba(7,10,15,0.88);
-    --code-bg: #070A0F;
-    --trace-fill-top: 0.22;
-    --trace-fill-bot: 0.01;
-
-    --mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, "DejaVu Sans Mono", Consolas, monospace;
-    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --paper: #eef2ef;
+    --paper-deep: #e3e9e5;
+    --grid: #dbe3de;
+    --grid-major: #c6d3cc;
+    --ink: #10151d;
+    --ink-soft: #46525e;
+    --cyan: #1e8cc4;
+    --cyan-brand: #7fd4ff;
+    --orange: #ff8a3d;
+    --orange-ink: #b4501a;
+    --plate: #10151d;
+    --measure: 68ch;
+    --sans: "Fira Sans", system-ui, sans-serif;
+    --mono: "Fira Mono", ui-monospace, monospace;
   }
-
-  :root[data-theme="light"] {
-    --void:    #FBFAF7;
-    --plate:   #FFFFFF;
-    --plate-2: #F4F1EB;
-    --rule:    #E5E0D6;
-    --rule-2:  #CFC7B9;
-
-    --trace:   #10627F;   /* darkened to hold contrast on white */
-    --trace-d: #3E7E9E;
-    --play:    #C2540D;
-    --play-d:  #9A4308;
-    --play-hi: #A8480B;
-    --on-play: #FFFFFF;
-
-    --ink:     #1A1D22;
-    --ink-2:   #4F5661;
-    --ink-3:   #7A828F;
-
-    --fact:    #10627F;
-    --likely:  #8A5A00;
-    --ok:      #24663A;
-
-    --shadow:  0 18px 40px -32px rgba(20,20,25,0.55);
-    --veil:    rgba(255,255,255,0.86);
-    --code-bg: #F4F1EB;
-    --trace-fill-top: 0.16;
-    --trace-fill-bot: 0.02;
-  }
-
   * { box-sizing: border-box; }
-  html {
-    background: var(--void);
-    scroll-behavior: smooth;
-    scroll-padding-top: 4.5rem;
-    -webkit-text-size-adjust: 100%;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    html { scroll-behavior: auto; }
-    *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }
-  }
+  html { -webkit-text-size-adjust: 100%; }
   body {
     margin: 0;
-    background: var(--void);
     color: var(--ink);
-    font-family: var(--sans);
-    font-size: 1.02rem;
-    line-height: 1.62;
-    -webkit-font-smoothing: antialiased;
+    font: 400 1.0625rem/1.6 var(--sans);
+    background-color: var(--paper);
+    /* chart-recorder paper: a 4 mm minor grid with a major line every fifth */
+    background-image:
+      linear-gradient(var(--grid-major) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid-major) 1px, transparent 1px),
+      linear-gradient(var(--grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 80px 80px, 80px 80px, 16px 16px, 16px 16px;
+    background-attachment: fixed;
   }
-  a { color: var(--play); text-underline-offset: 3px; text-decoration-thickness: 1px; }
-  a:hover { color: var(--play-hi); }
-  :focus-visible { outline: 2px solid var(--play); outline-offset: 3px; border-radius: 3px; }
-  img, svg { max-width: 100%; }
-  h1, h2, h3 { text-wrap: balance; }
+  a { color: inherit; text-decoration-color: var(--orange); text-decoration-thickness: 2px; text-underline-offset: 3px; }
+  a:hover { color: var(--orange-ink); }
+  :focus-visible { outline: 3px solid var(--orange); outline-offset: 3px; border-radius: 2px; }
+  code, kbd, .mono { font-family: var(--mono); font-size: .92em; }
 
-  .wrap { max-width: 68rem; margin: 0 auto; padding: 0 1.4rem; }
-  .narrow { max-width: 46rem; }
+  .wrap { width: min(1180px, 100% - 48px); margin-inline: auto; }
 
-  /* ---- Utility type: the instrument-panel voice --------------------- */
-  .chan {
-    font-family: var(--mono);
-    font-size: 0.68rem;
-    letter-spacing: 0.2em;
-    text-transform: uppercase;
-    color: var(--ink-3);
-    margin: 0 0 0.75rem;
-  }
-  .chan.on { color: var(--play); }
-  .chan.cy { color: var(--trace-d); }
+  /* ---- top bar ---- */
+  .bar { display: flex; align-items: center; gap: 28px; padding: 22px 0; }
+  .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 1.2rem; text-decoration: none; }
+  .brand svg { width: 34px; height: 34px; }
+  .bar nav { margin-left: auto; display: flex; gap: 22px; font-size: .98rem; }
+  .bar nav a { text-decoration: none; }
+  .bar nav a:hover { text-decoration: underline; text-decoration-color: var(--orange); }
 
-  code, .mono { font-family: var(--mono); }
-  code { font-size: 0.87em; color: var(--trace); }
-
-  /* ---- Top bar ------------------------------------------------------ */
-  .topbar {
-    position: sticky; top: 0; z-index: 60;
-    background: var(--veil);
-    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-    border-bottom: 1px solid var(--rule);
-  }
-  .topbar .inner { display: flex; align-items: center; gap: 1rem; min-height: 3.5rem; }
-  .tb-brand {
-    display: inline-flex; align-items: center; gap: 0.55rem;
-    font-family: var(--mono); font-weight: 600; font-size: 0.95rem;
-    letter-spacing: -0.01em; color: var(--ink); text-decoration: none; flex: 0 0 auto;
-  }
-  .tb-brand img { width: 24px; height: 24px; display: block; }
-  .topbar nav {
-    display: flex; gap: 1.3rem; margin-left: auto; align-items: center;
-    font-family: var(--mono); font-size: 0.76rem; letter-spacing: 0.04em;
-    overflow-x: auto; white-space: nowrap; scrollbar-width: none;
-  }
-  .topbar nav::-webkit-scrollbar { display: none; }
-  .topbar nav a { color: var(--ink-2); text-decoration: none; flex: 0 0 auto; padding: 0.2rem 0; }
-  .topbar nav a:hover { color: var(--play); }
-
-  /* ---- Hero --------------------------------------------------------- */
-  .hero { padding: 3.4rem 0 3rem; border-bottom: 1px solid var(--rule); }
+  /* ---- hero ---- */
+  .hero { padding: 48px 0 8px; display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); gap: 24px 56px; align-items: end; }
+  .hero .side { padding-bottom: 6px; }
   .hero h1 {
-    font-family: var(--mono);
-    font-size: clamp(2rem, 5.6vw, 3.5rem);
-    line-height: 1.04;
-    letter-spacing: -0.035em;
-    font-weight: 600;
-    margin: 0 0 1.1rem;
-    max-width: 17ch;
+    margin: 0; text-wrap: balance;
+    max-width: 13ch;
+    font-weight: 700;
+    font-size: clamp(2.5rem, 5.6vw, 4.6rem);
+    line-height: 1.02;
+    letter-spacing: -0.025em;
   }
-  .hero h1 .dim { color: var(--ink-3); }
-  .hero h1 .hot { color: var(--play); }
-  .lede { font-size: clamp(1.04rem, 2vw, 1.22rem); color: var(--ink-2); max-width: 44rem; margin: 0 0 2rem; }
-  .lede strong { color: var(--ink); font-weight: 600; }
-
-  /* ================================================================
-     SIGNATURE: the recorder strip.
-     Eight hours of a night that already happened. Drag the orange
-     playhead; the card below reads back what was recorded there.
-     ================================================================ */
-  .recorder {
-    background: var(--plate);
-    border: 1px solid var(--rule-2);
-    border-radius: 10px;
-    overflow: hidden;
-    box-shadow: var(--shadow);
-  }
-  .rec-head {
-    display: flex; align-items: center; gap: 0.9rem; flex-wrap: wrap;
-    padding: 0.7rem 1rem; border-bottom: 1px solid var(--rule);
-    font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.12em; text-transform: uppercase;
-    color: var(--ink-3);
-  }
-  .rec-head .live { display: inline-flex; align-items: center; gap: 0.42rem; color: var(--play); }
-  .rec-head .live .dot {
-    width: 6px; height: 6px; border-radius: 50%; background: var(--play);
-    animation: blip 2.4s ease-out infinite;
-  }
-  @keyframes blip {
-    0%   { box-shadow: 0 0 0 0 color-mix(in srgb, var(--play) 55%, transparent); }
-    70%  { box-shadow: 0 0 0 8px transparent; }
-    100% { box-shadow: 0 0 0 0 transparent; }
-  }
-  .rec-head .spacer { margin-left: auto; }
-
-  .rec-strip { position: relative; padding: 0.4rem 0 0; cursor: ew-resize; touch-action: pan-y; }
-  .rec-strip svg { display: block; width: 100%; height: auto; }
-  .rec-axis {
-    display: flex; justify-content: space-between;
-    padding: 0.15rem 1rem 0.7rem;
-    font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.08em; color: var(--ink-3);
-  }
-  .rec-hint {
-    padding: 0 1rem 0.9rem; font-family: var(--mono); font-size: 0.66rem;
-    letter-spacing: 0.06em; color: var(--ink-3);
-  }
-  .rec-hint kbd {
-    font-family: var(--mono); font-size: 0.95em; color: var(--ink-2);
-    border: 1px solid var(--rule-2); border-bottom-width: 2px; border-radius: 4px;
-    padding: 0.05em 0.36em; background: var(--plate-2);
-  }
-
-  /* the read-back card */
-  .readout { border-top: 1px solid var(--rule); background: var(--plate-2); padding: 1.05rem 1rem 1.15rem; }
-  .readout-top { display: flex; align-items: baseline; gap: 0.7rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
-  .stamp { font-family: var(--mono); font-size: 1.5rem; font-weight: 600; letter-spacing: -0.02em; color: var(--play); }
-  .tag {
-    font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.14em; text-transform: uppercase;
-    padding: 0.2rem 0.5rem; border-radius: 3px; border: 1px solid currentColor;
-  }
-  .tag.fact   { color: var(--fact); }
-  .tag.likely { color: var(--likely); }
-  .kindname { font-family: var(--mono); font-size: 0.72rem; letter-spacing: 0.1em; color: var(--ink-3); text-transform: uppercase; }
-  .readout .title { font-size: 1.06rem; color: var(--ink); margin: 0 0 0.45rem; font-weight: 600; }
-  .readout .evidence {
-    font-family: var(--mono); font-size: 0.79rem; line-height: 1.65; color: var(--ink-2);
-    margin: 0; padding-left: 0.8rem; border-left: 2px solid var(--rule-2);
-  }
-
-  /* ---- Install line ------------------------------------------------- */
-  .cta-row { display: flex; flex-wrap: wrap; gap: 0.65rem; align-items: stretch; margin: 2rem 0 0; }
+  .hero h1 .time { font-family: var(--mono); font-weight: 500; letter-spacing: -0.09em; }
+  .hero .lede { max-width: 46ch; margin: 0; font-size: 1.22rem; color: var(--ink-soft); }
+  .hero .lede strong { color: var(--ink); font-weight: 600; }
+  .hero .runs { margin: 14px 0 0; font-weight: 600; max-width: 46ch; }
+  .cta { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 30px; align-items: stretch; }
   .cmd {
-    display: flex; align-items: center; gap: 0.7rem;
-    background: var(--plate); border: 1px solid var(--rule-2); border-radius: 7px;
-    padding: 0.6rem 0.75rem 0.6rem 0.9rem; font-family: var(--mono); font-size: 0.8rem;
-    color: var(--ink); overflow-x: auto; flex: 1 1 24rem; min-width: 0;
+    display: grid; grid-template-columns: 1fr auto; max-width: 100%; align-items: center; gap: 14px;
+    background: var(--plate); color: #e8eef3;
+    padding: 13px 16px 13px 18px; border-radius: 6px;
+    font: 400 .92rem/1.5 var(--mono);
   }
-  .cmd .prompt { color: var(--play); flex: 0 0 auto; }
-  .cmd .txt { white-space: nowrap; }
-  .copy {
-    margin-left: auto; flex: 0 0 auto; background: transparent; border: 1px solid var(--rule-2);
-    color: var(--ink-2); font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.1em;
-    text-transform: uppercase; padding: 0.35rem 0.6rem; border-radius: 4px; cursor: pointer;
-    transition: color 0.15s, border-color 0.15s;
+  .cmd .nw { white-space: nowrap; }
+  .cmd .prompt { color: var(--cyan-brand); user-select: none; }
+  .cmd button:hover { background: #a9e3ff; }
+  .cta .alt { align-self: center; color: var(--ink-soft); }
+
+  /* ---- the recorder strip ---- */
+  .strip {
+    margin: 44px 0 0;
+    background: #f7f9f7;
+    border: 1px solid var(--grid-major);
+    border-radius: 8px;
+    box-shadow: 0 1px 0 var(--grid-major), 0 18px 40px -28px rgba(16, 21, 29, .35);
   }
-  .copy:hover { color: var(--play); border-color: var(--play); }
-  .copy.done { color: var(--ok); border-color: var(--ok); }
-  .btn {
-    display: inline-flex; align-items: center; gap: 0.5rem; justify-content: center;
-    font-family: var(--mono); font-size: 0.78rem; letter-spacing: 0.04em;
-    padding: 0.72rem 1.05rem; border-radius: 7px; text-decoration: none;
-    border: 1px solid var(--rule-2); color: var(--ink); background: var(--plate);
-    transition: border-color 0.15s, color 0.15s;
+  .strip-head {
+    display: flex; flex-wrap: wrap; gap: 6px 22px; align-items: baseline;
+    padding: 14px 20px 0; font-size: .92rem; color: var(--ink-soft);
   }
-  .btn:hover { border-color: var(--play); color: var(--play); }
-  .btn-primary { background: var(--play); border-color: var(--play); color: var(--on-play); font-weight: 600; }
-  .btn-primary:hover { background: var(--play-hi); border-color: var(--play-hi); color: var(--on-play); }
+  .strip-head .dev { color: var(--ink); font-weight: 600; }
+  .key { display: inline-flex; align-items: center; gap: 7px; }
+  .swatch { width: 18px; height: 3px; border-radius: 2px; display: inline-block; }
+  .swatch.hatch { height: 10px; background: repeating-linear-gradient(135deg, rgba(255,138,61,.55) 0 2px, transparent 2px 5px); }
+  .sim { margin-left: auto; font-style: italic; }
+  .chart { position: relative; padding: 6px 8px 0; overflow-x: auto; }
+  .chart svg { touch-action: none; }
+  .chart svg { display: block; width: 100%; height: auto; cursor: ew-resize; }
+  .chart svg:focus-visible { outline: none; }
+  .chart svg:focus-visible .playhead-line { stroke-width: 4; }
 
-  /* ---- Bands -------------------------------------------------------- */
-  section.band { padding: 4.2rem 0; border-bottom: 1px solid var(--rule); }
-  section.band.plate { background: linear-gradient(180deg, var(--plate) 0%, var(--void) 100%); }
-  h2 { font-family: var(--mono); font-size: clamp(1.4rem, 3vw, 2rem); letter-spacing: -0.025em; font-weight: 600; line-height: 1.15; margin: 0 0 0.9rem; }
-  .band-lede { color: var(--ink-2); max-width: 46rem; margin: 0 0 2.4rem; font-size: 1.05rem; }
-
-  /* the thesis pull-quote */
-  .thesis {
-    font-family: var(--mono); font-size: clamp(1.25rem, 3.4vw, 2rem);
-    line-height: 1.36; letter-spacing: -0.025em; max-width: 24ch; margin: 0; font-weight: 500;
-    color: var(--ink-2);
+  .reading {
+    display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto 1fr; align-items: start; gap: 6px 22px;
+    padding: 16px 20px 20px; border-top: 1px dashed var(--grid-major);
+    min-height: 118px;
   }
-  .thesis b { color: var(--ink); font-weight: 600; }
-  .thesis .hot { color: var(--play); font-weight: 600; }
-
-  /* ---- Altitudes: a real typed triad, so it gets a real structure ---- */
-  .altitudes { display: grid; gap: 1px; background: var(--rule); border: 1px solid var(--rule); border-radius: 9px; overflow: hidden; }
-  @media (min-width: 56rem) { .altitudes { grid-template-columns: repeat(3, 1fr); } }
-  .alt { background: var(--plate); padding: 1.5rem 1.3rem; min-width: 0; }
-  .alt .key {
-    display: inline-flex; align-items: center; justify-content: center;
-    min-width: 1.9rem; height: 1.9rem; padding: 0 0.5rem; margin-bottom: 0.85rem;
-    font-family: var(--mono); font-size: 0.8rem; font-weight: 600;
-    border: 1px solid var(--rule-2); border-bottom-width: 2px; border-radius: 5px;
-    background: var(--plate-2); color: var(--play);
+  .reading .when { font: 500 1.6rem/1.1 var(--mono); letter-spacing: -0.02em; }
+  .reading .vals { grid-column: 1; font: .95rem var(--mono); color: var(--ink-soft); display: flex; flex-direction: column; gap: 2px; }
+  .reading .story { grid-column: 2; grid-row: 1 / span 2; align-self: start; }
+  .story-line { display: flex; gap: 12px; align-items: baseline; margin: 0 0 8px; max-width: 72ch; }
+  .tag {
+    flex: none; font: 600 .72rem/1 var(--mono); padding: 4px 6px 3px; border-radius: 3px;
+    letter-spacing: .04em;
   }
-  .alt h3 { font-family: var(--mono); font-size: 1.02rem; margin: 0 0 0.4rem; letter-spacing: -0.01em; }
-  .alt .q { color: var(--trace); font-size: 0.93rem; margin: 0 0 0.55rem; font-style: italic; }
-  .alt p.d { margin: 0; color: var(--ink-2); font-size: 0.93rem; }
+  .tag.fact { background: var(--ink); color: #fff; }
+  .tag.likely { background: transparent; color: var(--orange-ink); box-shadow: inset 0 0 0 1.5px var(--orange-ink); }
+  .story .quiet { color: var(--ink-soft); font-style: italic; }
+  .story-line .ev { display: block; font: .82rem/1.45 var(--mono); color: var(--ink-soft); margin-top: 2px; }
+  .strip-foot { padding: 0 20px 16px; font-size: .88rem; color: var(--ink-soft); }
 
-  /* ---- Shots -------------------------------------------------------- */
-  figure.shot { margin: 2.6rem 0 0; }
-  figure.shot img { display: block; width: 100%; border: 1px solid var(--rule-2); border-radius: 9px; }
-  figure.shot figcaption { font-size: 0.84rem; color: var(--ink-3); margin-top: 0.7rem; max-width: 46rem; }
-
-  /* ---- Honesty rules ------------------------------------------------ */
-  .rules { display: grid; gap: 1.5rem 2.2rem; }
-  @media (min-width: 50rem) { .rules { grid-template-columns: 1fr 1fr; } }
-  .rule-item { border-left: 2px solid var(--rule-2); padding-left: 1rem; min-width: 0; }
-  .rule-item.hot { border-left-color: var(--play); }
-  .rule-item h4 { font-family: var(--mono); font-size: 0.88rem; margin: 0 0 0.35rem; color: var(--ink); letter-spacing: -0.01em; }
-  .rule-item p { margin: 0; font-size: 0.93rem; color: var(--ink-2); }
-
-  /* ---- Matrix ------------------------------------------------------- */
-  .tablewrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 9px; }
-  table { border-collapse: collapse; width: 100%; min-width: 40rem; font-size: 0.88rem; background: var(--plate); }
-  th, td { text-align: left; padding: 0.72rem 0.9rem; border-bottom: 1px solid var(--rule); }
-  thead th {
-    font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.14em; text-transform: uppercase;
-    color: var(--ink-3); background: var(--plate-2); border-bottom-color: var(--rule-2);
+  /* ---- sections ---- */
+  section { padding: 96px 0 0; }
+  h2 {
+    font-size: clamp(1.8rem, 3.2vw, 2.5rem); line-height: 1.1; letter-spacing: -0.02em;
+    margin: 0 0 18px; max-width: 30ch; font-weight: 700; text-wrap: balance;
   }
-  tbody tr:last-child td { border-bottom: none; }
-  td.v { font-family: var(--mono); font-size: 0.78rem; }
-  .note { font-size: 0.86rem; color: var(--ink-3); margin: 0.9rem 0 0; max-width: 46rem; }
+  .intro { max-width: var(--measure); color: var(--ink-soft); margin: 0 0 36px; font-size: 1.12rem; }
 
-  /* ---- Install band -------------------------------------------------- */
-  .installs { display: grid; gap: 1.1rem; }
-  @media (min-width: 50rem) { .installs { grid-template-columns: 1fr 1fr; } }
-  /* min-width:0 — grid items default to min-width:auto, so a long <pre> would
-     otherwise blow the whole page's horizontal scroll instead of scrolling itself. */
-  .inst { background: var(--plate); border: 1px solid var(--rule); border-radius: 9px; padding: 1.1rem 1.15rem; min-width: 0; }
-  .inst h4 { font-family: var(--mono); font-size: 0.76rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--ink-3); margin: 0 0 0.7rem; }
-  pre {
-    margin: 0; overflow-x: auto; font-family: var(--mono); font-size: 0.79rem; line-height: 1.75;
-    color: var(--ink); background: var(--code-bg); border: 1px solid var(--rule); border-radius: 6px; padding: 0.75rem 0.85rem;
+  /* the logbook: what the narration says, and what it means */
+  .log { border-top: 2px solid var(--ink); }
+  .log-row {
+    display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 32px;
+    padding: 22px 0; border-bottom: 1px solid var(--grid-major);
   }
-  pre .c { color: var(--ink-3); }
-  pre .p { color: var(--play); }
+  .log-row .said { font: 1rem/1.5 var(--mono); display: grid; grid-template-columns: auto auto 1fr; gap: 12px; align-items: baseline; }
+  .log-row .said > span { display: contents; }
+  .log-row .said time { color: var(--ink-soft); flex: none; }
+  .log-row .means h3 { margin: 0 0 4px; font-size: 1.1rem; }
+  .log-row .means p { margin: 0; color: var(--ink-soft); }
 
-  /* ---- Footer -------------------------------------------------------- */
-  footer { padding: 2.6rem 0 3.4rem; color: var(--ink-3); font-size: 0.85rem; }
-  footer .frow { display: flex; gap: 1.4rem; flex-wrap: wrap; align-items: center; }
-  footer a { color: var(--ink-2); text-decoration: none; }
-  footer a:hover { color: var(--play); }
-  footer .copyline { margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px solid var(--rule); gap: 0.6rem; font-size: 0.8rem; }
-  footer .sig { margin-left: auto; font-family: var(--mono); font-size: 0.72rem; letter-spacing: 0.1em; text-transform: uppercase; }
-
-  /* The recorder SVG is themed from CSS, not from presentation attributes, so one
-     palette drives the page and the instrument together. */
-  #tape .grid   { stroke: var(--rule); }
-  #tape #trace  { stroke: var(--trace); }
-  #tape #head line { stroke: var(--play); }
-  #tape #head path { fill: var(--play); }
-  #tape .mk-fact   { stroke: var(--fact); }
-  #tape .mk-likely { stroke: var(--likely); }
-  #fill .top { stop-color: var(--trace); stop-opacity: var(--trace-fill-top); }
-  #fill .bot { stop-color: var(--trace); stop-opacity: var(--trace-fill-bot); }
-
-  /* Theme toggle */
-  .themeb {
-    flex: 0 0 auto; margin-left: 0.4rem; background: transparent;
-    border: 1px solid var(--rule-2); color: var(--ink-2); border-radius: 5px;
-    font-family: var(--mono); font-size: 0.72rem; letter-spacing: 0.06em;
-    padding: 0.3rem 0.55rem; cursor: pointer; line-height: 1;
-    transition: color 0.15s, border-color 0.15s;
+  /* three surfaces, one recorder */
+  .surfaces { display: grid; grid-template-columns: 260px 1fr; gap: 40px; align-items: start; }
+  .tabs { display: flex; flex-direction: column; gap: 4px; position: sticky; top: 24px; }
+  .tabs button {
+    text-align: left; font: inherit; color: var(--ink); background: transparent;
+    border: 0; border-left: 3px solid transparent; padding: 12px 16px; cursor: pointer;
   }
-  .themeb:hover { color: var(--play); border-color: var(--play); }
+  .tabs button strong { display: block; font-size: 1.1rem; }
+  .tabs button span { color: var(--ink-soft); font-size: .95rem; }
+  .tabs button[aria-selected="true"] { border-left-color: var(--orange); background: rgba(255,255,255,.55); }
+  .shot { margin: 0; }
+  .shot img { width: 100%; height: auto; display: block; border-radius: 8px; background: var(--plate); box-shadow: 0 22px 50px -30px rgba(16,21,29,.55); }
+  .shot figcaption { margin-top: 12px; color: var(--ink-soft); font-size: .95rem; max-width: var(--measure); }
+  [hidden] { display: none !important; }
+
+  /* honesty: a real doctor excerpt */
+  .honest { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 48px; align-items: start; }
+  .honest ul { margin: 0; padding: 0; list-style: none; }
+  .honest li { padding: 12px 0 12px 28px; border-bottom: 1px solid var(--grid-major); position: relative; }
+  .honest li::before { content: "—"; position: absolute; left: 0; color: var(--orange-ink); font-weight: 700; }
+  .terminal {
+    background: var(--plate); color: #d6dee6; border-radius: 8px; padding: 20px 22px;
+    font: .86rem/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 0;
+  }
+  .terminal .k { color: #8fa1b3; }
+  .terminal .dash { color: var(--orange); }
+  .terminal .c { color: var(--cyan-brand); }
+  .note { font-size: .92rem; color: var(--ink-soft); margin-top: 10px; }
+
+  /* good to know: grouped questions, answered plainly */
+  .faq { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr)); gap: 8px 64px; }
+  .faq h3 { margin: 30px 0 4px; font-size: 1.15rem; padding-bottom: 8px; border-bottom: 2px solid var(--ink); }
+  .faq dl { margin: 0; }
+  .faq dt { font-weight: 600; margin-top: 16px; }
+  .faq dd { margin: 4px 0 0; color: var(--ink-soft); }
+  .faq dd code { color: var(--ink); white-space: nowrap; }
+
+  /* tables */
+  .table-scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: .98rem; background: rgba(255,255,255,.5); }
+  th, td { padding: 11px 14px; border-bottom: 1px solid var(--grid-major); text-align: left; vertical-align: top; }
+  thead th { border-bottom: 2px solid var(--ink); font-weight: 600; white-space: nowrap; }
+  td.c { text-align: center; font-family: var(--mono); }
+  td.yes { color: var(--ink); font-weight: 700; }
+  tbody tr:first-child td { padding-top: 14px; }
+  .us { background: rgba(127, 212, 255, .22); }
+  .status { font-weight: 600; white-space: nowrap; }
+  .status.verified::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--ink); margin-right: 8px; }
+  .status.partial::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; box-shadow: inset 0 0 0 2px var(--ink); margin-right: 8px; }
+  .foot { font-size: .9rem; color: var(--ink-soft); margin-top: 12px; max-width: var(--measure); }
+
+  /* install */
+  /* four cards of one size: equal rows, an equal command box, the note below it */
+  .install { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); grid-auto-rows: 1fr; gap: 28px 40px; }
+  .install .card { display: flex; flex-direction: column; }
+  .install h3 { margin: 0 0 10px; font-size: 1.15rem; }
+  .install .code {
+    display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: start;
+    min-height: 6.4em; background: var(--plate); color: #e8eef3; border-radius: 6px;
+    padding: 14px 14px 14px 16px;
+  }
+  .install .code code {
+    font: .9rem/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: inherit;
+  }
+  .install .code button, .cmd button {
+    font: 500 .85rem var(--sans); color: var(--plate); background: var(--cyan-brand);
+    border: 0; border-radius: 4px; padding: 6px 11px; cursor: pointer;
+  }
+  .install .code button:hover { background: #a9e3ff; }
+  .install p { margin: 10px 0 0; color: var(--ink-soft); font-size: .95rem; }
+
+  footer { margin-top: 110px; padding: 36px 0 56px; border-top: 2px solid var(--ink); display: flex; flex-wrap: wrap; gap: 16px 40px; font-size: .95rem; color: var(--ink-soft); }
+  footer .who { color: var(--ink); }
+
+  @media (max-width: 860px) {
+    .bar nav { display: none; }
+    .hero { grid-template-columns: 1fr; }
+    .reading { grid-template-columns: 1fr; }
+    .reading .story { grid-column: 1; grid-row: auto; }
+    .log-row, .honest, .surfaces { grid-template-columns: 1fr; gap: 16px; }
+    .tabs { position: static; flex-direction: row; overflow-x: auto; }
+    .tabs button { border-left: 0; border-bottom: 3px solid transparent; flex: none; }
+    .tabs button[aria-selected="true"] { border-bottom-color: var(--orange); }
+    .sim { margin-left: 0; }
+    .chart svg { min-width: 680px; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .pen { stroke-dasharray: var(--len); stroke-dashoffset: var(--len); animation: draw 1.8s cubic-bezier(.3,.6,.2,1) .15s forwards; }
+    @keyframes draw { to { stroke-dashoffset: 0; } }
+  }
 </style>
 </head>
 <body>
 
-<div class="topbar">
-  <div class="wrap inner">
-    <a class="tb-brand" href="#top">
-      <img src="./assets/icon/gpuviewer.svg" alt="" width="24" height="24" />
+<div class="wrap">
+  <header class="bar">
+    <a class="brand" href="#" aria-label="gpuviewer home">
+      <svg viewBox="0 0 512 512" aria-hidden="true">
+        <rect x="48" y="48" width="416" height="416" rx="64" fill="#10151d" stroke="#ff8a3d" stroke-width="28"/>
+        <polyline points="104,300 168,300 200,208 248,356 300,180 340,300 408,300" fill="none" stroke="#7fd4ff" stroke-width="44" stroke-linejoin="miter" stroke-linecap="square"/>
+        <line x1="300" y1="96" x2="300" y2="416" stroke="#ff8a3d" stroke-width="32"/>
+        <polygon points="264,88 336,88 300,144" fill="#ff8a3d"/>
+      </svg>
       gpuviewer
     </a>
-    <nav>
-      <a href="#recorder">The recording</a>
-      <a href="#altitudes">Three altitudes</a>
-      <a href="#honesty">Honesty</a>
-      <a href="#support">Support</a>
+    <nav aria-label="Sections">
+      <a href="#tells">What it tells you</a>
+      <a href="#surfaces">Desktop, terminal, tray</a>
+      <a href="#good-to-know">Good to know</a>
+      <a href="#compare">Compare</a>
       <a href="#install">Install</a>
-      <a href="https://github.com/singhpratech/gpuviewer">GitHub&nbsp;↗</a>
-      <button class="themeb" id="themeb" type="button" aria-pressed="false">
-        <span id="themeb-label">Dark</span>
-      </button>
+      <a href="https://github.com/singhpratech/gpuviewer">GitHub</a>
     </nav>
-  </div>
+  </header>
+
+  <main>
+    <div class="hero">
+      <h1>Scroll back to <span class="time" id="h1-time">15:02</span> and see why the run stalled.</h1>
+      <div class="side">
+      <p class="lede"><strong>The GPU task manager that remembers what happened and tells you why.</strong>
+        gpuviewer records your GPUs and every process on them while it runs, and says in plain
+        English what went wrong: throttling, VRAM running out, a GPU sitting idle while your job held it.</p>
+      <p class="runs">Runs natively on Windows, Linux and macOS, on both x86_64 and ARM64, with NVIDIA, AMD, Intel and Apple GPUs.</p>
+      <div class="cta">
+        <div class="cmd" role="group" aria-label="Install command">
+          <span><span class="prompt">$ </span><span id="install-cmd"><span class="nw">cargo install</span> <span class="nw">gpuviewer-tui</span> <span class="nw">gpuviewer-gui</span> <span class="nw">gpuviewer-tray</span></span></span>
+          <button type="button" data-copy="install-cmd">Copy</button>
+        </div>
+        <span class="alt">No GPU handy? <code>gpuviewer demo</code> replays 8 simulated hours. <a href="#install">Other ways to install</a></span>
+      </div>
+      </div>
+    </div>
+
+    <!-- The recorder strip: 40 real minutes of `gpuviewer demo` (simulated GPU, real narration engine) -->
+    <figure class="strip" aria-labelledby="strip-cap">
+      <div class="strip-head">
+        <span class="dev" id="strip-dev">GeForce RTX 4090 (mock)</span>
+        <span class="key"><span class="swatch" style="background:var(--cyan)"></span>utilization</span>
+        <span class="key"><span class="swatch" style="background:var(--ink)"></span>VRAM used</span>
+        <span class="key"><span class="swatch hatch"></span>thermal throttle</span>
+        <span class="sim">Simulated GPU from <code>gpuviewer demo</code>. Every sentence below is the app's own narration.</span>
+      </div>
+      <div class="chart">
+        <svg id="strip" viewBox="0 0 1000 250" role="slider" tabindex="0"
+             aria-label="Recording playhead. Drag, or use the arrow keys, to scroll back through the recording."
+             aria-valuemin="0" aria-valuemax="900" aria-valuenow="670"></svg>
+      </div>
+      <div class="reading" aria-live="polite">
+        <div class="when" id="r-when">15:02:10</div>
+        <div class="vals" id="r-vals"><span>util 95%</span><span>VRAM 95.3%</span><span>84°C · 375 W</span><span>clock 1752 MHz</span></div>
+        <div class="story" id="r-story"><div class="story-line"><span class="tag likely">LIKELY</span><div><span>GPU0 VRAM 95% and climbing ~271 MiB/min — likely full in ~5 min (largest holder: python pid 4521)</span><span class="ev">used 22.8 GiB/24.0 GiB (95.0%); slope +271 MiB/min over last 3.0 min (linear extrapolation)</span></div></div><div class="story-line"><span class="tag likely">LIKELY</span><div><span>GPU0 sat idle 11s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall</span><span class="ev">util 97% → mean 2.4% over 11s (1797001296790..1797001307790 ms); python (pid 4521) held 22.0 GiB (its own util peaked at 96% before the gap) for the whole gap</span></div></div><div class="story-line"><span class="tag fact">FACT</span><div><span>GPU0 stopped throttling after 49s</span><span class="ev">throttle bits cleared; clocks now 214 MHz with the GPU idle (1% util)</span></div></div></div>
+      </div>
+      <figcaption class="strip-foot" id="strip-cap">Drag the orange playhead, or focus the strip and use ← →. FACT means the driver
+        said so; LIKELY is an inference, and the app always shows the numbers behind it.</figcaption>
+    </figure>
+
+    <section id="tells">
+      <h2>It narrates what happened, in sentences you can act on.</h2>
+      <p class="intro">Each line below is copied from the demo's recording. Facts come straight from the driver.
+        Inferences are labeled likely, and you can open any of them to see the raw evidence.</p>
+      <div class="log">
+        <div class="log-row">
+          <div class="said"><time>14:51:45</time><span><span class="tag fact">FACT</span> GPU0 began throttling (thermal) — clocks 2436→1788 MHz</span></div>
+          <div class="means"><h3>Throttling, with its cause</h3><p>The driver's own throttle reason (thermal, power cap, sync boost…) and how far the clock fell. When it ends, you get the duration.</p></div>
+        </div>
+        <div class="log-row">
+          <div class="said"><time>14:52:52</time><span><span class="tag likely">LIKELY</span> GPU0 sat idle 16s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall</span></div>
+          <div class="means"><h3>Idle while your job held the GPU</h3><p>The gap that eats training time: the GPU went quiet while a busy job still held its memory.</p></div>
+        </div>
+        <div class="log-row">
+          <div class="said"><time>14:53:22</time><span><span class="tag fact">FACT</span> ollama (pid 7777) left GPU1, freeing 11.3 GiB</span></div>
+          <div class="means"><h3>Every process, including the ones that exited</h3><p>Processes that leave stay listed with how long they were seen and their peak VRAM. Any one of them opens a record that rewinds to the moment it appeared.</p></div>
+        </div>
+        <div class="log-row">
+          <div class="said"><time>15:02:02</time><span><span class="tag likely">LIKELY</span> GPU0 VRAM 95% and climbing ~271 MiB/min — likely full in ~5 min (largest holder: python pid 4521)</span></div>
+          <div class="means"><h3>VRAM running out, with an ETA</h3><p>A steady climb past 85% gets a projected time-to-full and the process holding the most memory, before the out-of-memory error.</p></div>
+        </div>
+      </div>
+      <p class="note">Also narrated: suspected hangs, CPU-bound jobs, a PCIe link below its generation, power-limit changes, ECC and NVIDIA Xid errors, and the recorder's own gaps (sleep, stalls, a full disk).</p>
+    </section>
+
+    <section id="surfaces">
+      <h2>One recorder, three ways to look at it.</h2>
+      <p class="intro">The tray records in the background. The desktop app and the terminal UI read the same history, so you can close every window and still scroll back tomorrow.</p>
+      <div class="surfaces">
+        <div class="tabs" role="tablist" aria-label="Ways to use gpuviewer">
+          <button role="tab" id="t-gui" aria-controls="p-gui" aria-selected="true"><strong>Desktop app</strong><span>Live chart, rewind, process records</span></button>
+          <button role="tab" id="t-tl" aria-controls="p-tl" aria-selected="false" tabindex="-1"><strong>Timeline</strong><span>The whole night at a glance</span></button>
+          <button role="tab" id="t-tui" aria-controls="p-tui" aria-selected="false" tabindex="-1"><strong>Terminal</strong><span>The same recorder over SSH</span></button>
+          <button role="tab" id="t-proc" aria-controls="p-proc" aria-selected="false" tabindex="-1"><strong>Process record</strong><span>A lifetime for every process</span></button>
+        </div>
+        <div>
+          <figure class="shot" role="tabpanel" id="p-gui" aria-labelledby="t-gui">
+            <img src="./assets/gui-dashboard.png" alt="gpuviewer-gui on simulated GPUs: a device rail, one large chart headed 'Thermal throttling since 09:24:48' marked FACT with a Rewind to onset link, legend chips with live readings, sparklines, and the processes and events drawer">
+            <figcaption>The heading names the cause, marks it FACT, and rewinds to the moment it started. (Simulated GPUs, <code>gpuviewer-gui --mock</code>.)</figcaption>
+          </figure>
+          <figure class="shot" role="tabpanel" id="p-tl" aria-labelledby="t-tl" hidden>
+            <img src="./assets/gui-timeline.png" alt="gpuviewer-gui timeline of 8 simulated hours with per-GPU strips and event markers">
+            <figcaption>Hours of recording per GPU, events on one lane. Click anywhere to replay that moment.</figcaption>
+          </figure>
+          <figure class="shot" role="tabpanel" id="p-tui" aria-labelledby="t-tui" hidden>
+            <img src="./assets/replay.svg" alt="The gpuviewer terminal UI in replay mode, scrolled back to a throttle onset">
+            <figcaption><code>gpuviewer</code> in a terminal, scrolled back to a throttle onset. Works over SSH, with the same keys as the desktop app.</figcaption>
+          </figure>
+          <figure class="shot" role="tabpanel" id="p-proc" aria-labelledby="t-proc" hidden>
+            <img src="./assets/gui-process.png" alt="A process record in gpuviewer-gui: its whole run charted, first and last seen, peak VRAM and device energy while it ran">
+            <figcaption>First and last seen, peak VRAM, and the device's energy while it ran, with how many processes shared it.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section id="honest">
+      <div class="honest">
+        <div>
+          <h2>A blank is a blank. Never a zero.</h2>
+          <p class="intro">A recorder you can't trust is decoration. gpuviewer keeps a written contract, and every screen follows it.</p>
+          <ul>
+            <li>A reading the driver won't give shows "—" with the reason, never 0.</li>
+            <li>Time that wasn't recorded is a gap in the chart, never a flat line.</li>
+            <li>Inferences say "likely" and show their evidence; facts come from the driver.</li>
+            <li>"Utilization" is labeled duty cycle, not capacity.</li>
+            <li>Simulated data is always labeled and never mixed into your real history.</li>
+          </ul>
+          <p class="note"><a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/honesty.md">Read the full contract</a></p>
+        </div>
+        <div>
+<pre class="terminal" aria-label="Excerpt of gpuviewer doctor on a laptop's Intel iGPU"><span class="k">$</span> gpuviewer doctor
+<span class="c">GPU1</span>  Intel Raptor Lake-P [Iris Xe Graphics]  via intel
+      available    throttle reasons, rc6
+      unavailable  util, vram used, power, temp, sm clock, …
+        why  <span class="dash">vram used</span>: integrated GPU: no VRAM — it shares
+             system RAM
+        why  <span class="dash">power, temp</span>: integrated GPU: no hwmon of its
+             own (its temperature, power and energy are
+             the CPU package's)
+        why  <span class="dash">sm clock</span>: GT asleep (RC6) — no clock while idle
+        why  <span class="dash">util</span>: a device figure needs every client's
+             fdinfo — only your own clients are visible</pre>
+          <p class="note">Real output from an Intel laptop iGPU, shortened. Every missing reading names the cause it observed.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="good-to-know">
+      <h2>Good to know</h2>
+      <p class="intro">The details people ask about first. Everything here is how the current release behaves.</p>
+      <div class="faq">
+        <div>
+          <h3>Recording and the tray</h3>
+          <dl>
+            <dt>Does closing the window stop recording?</dt>
+            <dd>No. The desktop app hands recording to <code>gpuviewer-tray</code>, which keeps running in your tray after every window is closed. Recording stops only when you choose <em>Quit (stop recording)</em> from the tray icon.</dd>
+            <dt>Can I pause it?</dt>
+            <dd>Yes: <em>Pause recording</em> in the tray menu. The live view keeps working; nothing is written until you choose <em>Resume recording</em>.</dd>
+            <dt>Can it record from the moment I log in?</dt>
+            <dd>Turn on <em>Start at login</em> in the tray menu or in the app's settings. It uses your desktop's own autostart (an XDG entry on Linux, a LaunchAgent on macOS, the Run key on Windows), with no root and no system service.</dd>
+            <dt>What if I'd rather not run the tray?</dt>
+            <dd>Turn off <em>Keep recording in the tray</em> in settings. The app then records only while its window is open. The terminal UI records while it runs, too, unless you pass <code>--no-persist</code>.</dd>
+            <dt>Opening it twice?</dt>
+            <dd>You get the same window back: a second launch raises the one that's already open. Only one program records into a history file at a time; a second one shows live data and says who is recording.</dd>
+            <dt>I don't see the tray icon on Linux.</dt>
+            <dd>The icon needs a desktop that shows StatusNotifier icons, as KDE, Cinnamon and XFCE do; on GNOME that takes an AppIndicator extension. <code>gpuviewer doctor</code> says whether your session has one.</dd>
+          </dl>
+        </div>
+        <div>
+          <h3>Your history</h3>
+          <dl>
+            <dt>How far back can I scroll?</dt>
+            <dd>10-second detail and per-process rows for 48 hours; 1-minute history and every event for 30 days. Older data is pruned automatically.</dd>
+            <dt>Where is it kept?</dt>
+            <dd>One SQLite file, readable only by you: <code>~/.local/share/gpuviewer/</code> on Linux (or <code>$XDG_DATA_HOME</code>), <code>~/Library/Application Support/gpuviewer/</code> on macOS, <code>%LOCALAPPDATA%\gpuviewer\</code> on Windows.</dd>
+            <dt>How much disk does it use?</dt>
+            <dd>It grows with the number of processes on your GPUs. One GPU with six processes settles around 26 MiB; the <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/guide.md">guide</a> has the measured table.</dd>
+            <dt>What happens while gpuviewer isn't running, or the machine sleeps?</dt>
+            <dd>That time shows as a hatched gap, never as an idle GPU, and the recorder notes that it slept or stalled.</dd>
+            <dt>Does the demo mix into my real history?</dt>
+            <dd>Never. <code>gpuviewer demo</code> and <code>--mock</code> write to their own files, and simulated data is labeled wherever it appears.</dd>
+            <dt>Can I share an incident?</dt>
+            <dd><code>gpuviewer export</code> writes a time window to a <code>.gpvr</code> file that anyone can open with <code>gpuviewer view</code>, no GPU needed. Command lines are left out unless you pass <code>--keep-cmdline</code>.</dd>
+          </dl>
+        </div>
+        <div>
+          <h3>Privacy and safety</h3>
+          <dl>
+            <dt>Does it send anything anywhere?</dt>
+            <dd>No. gpuviewer never opens a network connection; network libraries are banned from its dependencies, and on Linux the CI traces every program (the collector, the desktop app, the tray and the terminal UI) to prove it.</dd>
+            <dt>What about secrets in command lines?</dt>
+            <dd>Tokens, API keys, passwords and URL credentials in a process's arguments are replaced with <code>***</code> the moment they are read, before anything is stored or shown. The guide lists every pattern; anything in an unrecognized shape is not caught, so review before sharing an export with <code>--keep-cmdline</code>.</dd>
+            <dt>Can it end a process?</dt>
+            <dd>Yes, after a confirmation, and only processes that belong to you, even when run as root. It checks the process is still the one you selected, so a recycled pid is never hit. Windows has no gentle stop for another program, so there it ends the process outright and says so.</dd>
+            <dt>Does it need root or administrator rights?</dt>
+            <dd>No. On AMD and Intel, other users' processes are only visible as root; the list then says it shows your processes only.</dd>
+          </dl>
+        </div>
+        <div>
+          <h3>GPUs and drivers</h3>
+          <dl>
+            <dt>Does it work on Windows?</dt>
+            <dd>Yes, natively, on x86_64 and ARM64. One PowerShell line installs it with a Start-menu shortcut; the tray lives in the notification area and can start at login. NVIDIA GPUs are read through NVML, and AMD, Intel and NVIDIA alike through Windows' own GPU counters, per-process VRAM included. No admin rights needed.</dd>
+            <dt>Does it run on ARM?</dt>
+            <dd>Yes, natively. Windows on ARM laptops, ARM64 Linux machines (NVIDIA Grace and DGX Spark-class systems, ARM boards) and Apple Silicon Macs each get their own build, and the full test suite and the desktop app run on ARM64 machines in CI. The install scripts pick the right build for you.</dd>
+            <dt>Do I need nvidia-smi or CUDA?</dt>
+            <dd>No. NVIDIA support loads NVML, the library inside every NVIDIA driver. AMD and Intel are read straight from the kernel, with nothing extra to install.</dd>
+            <dt>Does watching the GPU cost anything?</dt>
+            <dd>It reads once a second while the GPUs are busy. After a minute of idle it reads every 5 seconds instead, and goes back to once a second the moment anything happens. PCIe traffic reads are off by default because each one blocks; <code>--pcie-throughput</code> turns them on.</dd>
+            <dt>What does "utilization" mean here?</dt>
+            <dd>The driver's duty cycle: how much of the time at least one kernel was running. It is not how much of the GPU's capacity was used, and the app labels it that way.</dd>
+            <dt>Why do some readings show "—"?</dt>
+            <dd>Because the driver won't give them on your hardware. Hover the "—" (or run <code>gpuviewer doctor</code>) to see the reason it observed.</dd>
+            <dt>Macs, WSL2 and per-process data</dt>
+            <dd>macOS does not let any app see which process uses the GPU, so on a Mac gpuviewer shows the whole GPU. Under WSL2 the driver does not report per-process data either, and the app explains the gap.</dd>
+            <dt>Upgrading from 0.2</dt>
+            <dd>The first 0.3 recording upgrades your history file in place, keeping everything. After that an older gpuviewer can still read the file but won't record into it, so upgrade every copy together.</dd>
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <section id="compare">
+      <h2>Live gauges are solved. Last night isn't.</h2>
+      <p class="intro">nvidia-smi, nvtop, nvitop, btop and Task Manager are good at showing you right now, and several are more mature. gpuviewer is for the incident nobody was watching.</p>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th></th><th class="us">gpuviewer</th><th>nvidia-smi</th><th>nvtop</th><th>nvitop</th><th>btop</th><th>Task Manager</th></tr></thead>
+          <tbody>
+            <tr><td>Keeps GPU history after you close it</td><td class="c yes us">✓</td><td class="c">◐¹</td><td class="c">—</td><td class="c">—</td><td class="c">—</td><td class="c">—</td></tr>
+            <tr><td>Explains why (throttle cause, VRAM trend, stalls)</td><td class="c yes us">✓</td><td class="c">◐²</td><td class="c">—</td><td class="c">—</td><td class="c">—</td><td class="c">—</td></tr>
+            <tr><td>Shows processes that already exited</td><td class="c yes us">✓</td><td class="c">—</td><td class="c">—</td><td class="c">—</td><td class="c">—</td><td class="c">—</td></tr>
+            <tr><td>NVIDIA, AMD, Intel (and Apple)</td><td class="c yes us">✓</td><td class="c">—</td><td class="c">✓</td><td class="c">—</td><td class="c">◐³</td><td class="c">✓⁴</td></tr>
+            <tr><td>Both a desktop app and a terminal UI</td><td class="c yes us">✓</td><td class="c">—</td><td class="c">—</td><td class="c">—</td><td class="c">—</td><td class="c">—</td></tr>
+            <tr><td>Export an incident, replay it elsewhere</td><td class="c yes us">✓</td><td class="c">◐¹</td><td class="c">—</td><td class="c">—</td><td class="c">—</td><td class="c">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="foot">✓ yes, ◐ partly, — no. ¹ nvidia-smi can log to CSV if you start it beforehand; there is no replay. ² It shows the current throttle reasons; nothing is narrated or kept. ³ Depends on version and platform; device level only. ⁴ Windows only. Our reading of each tool's documentation, December 2026; <a href="https://github.com/singhpratech/gpuviewer/issues">corrections welcome</a>.</p>
+    </section>
+
+    <section id="platforms">
+      <h2>What has actually been tested where.</h2>
+      <p class="intro">Missing drivers degrade instead of failing, so the quickest way to find out what you get is to run it. Each row says how much we have really checked.</p>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>Platform</th><th>GPUs</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td>Linux</td><td>NVIDIA</td><td><span class="status verified">Verified</span> on an RTX 4090 Laptop</td></tr>
+            <tr><td>Linux</td><td>Intel (i915, xe)</td><td><span class="status verified">Verified</span> on an i915 iGPU; xe and Arc tested against captured fixtures</td></tr>
+            <tr><td>Linux</td><td>AMD</td><td><span class="status partial">Fixture-tested</span> not yet run on a real AMD card</td></tr>
+            <tr><td>Linux on ARM64</td><td>NVIDIA, AMD, Intel</td><td><span class="status partial">Native build, tested in CI</span> the full test suite and the desktop app run on ARM64 machines; awaiting the first report from real ARM hardware</td></tr>
+            <tr><td>Windows</td><td>NVIDIA, AMD, Intel</td><td><span class="status partial">Native build, tested in CI</span> the full test suite, the desktop app and the tray run on Windows machines; awaiting the first report from a real Windows GPU</td></tr>
+            <tr><td>Windows on ARM64</td><td>any GPU Windows reports</td><td><span class="status partial">Native build, tested in CI</span> the full test suite and the desktop app run on ARM64 machines; awaiting the first report from a real ARM laptop</td></tr>
+            <tr><td>macOS</td><td>Apple Silicon, device level</td><td><span class="status partial">Live, unverified</span> readings are labeled unverified until tested on a real Mac</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="foot">Have an AMD card, an Arc, a Windows PC or a Mac? Run <code>gpuviewer doctor</code> and <a href="https://github.com/singhpratech/gpuviewer/issues/new?template=hardware-report.yml">send a hardware report</a>. It moves a row from unverified to verified.</p>
+    </section>
+
+    <section id="install">
+      <h2>Install</h2>
+      <p class="intro">The install scripts verify a SHA-256 checksum
+      before anything is installed. Every channel installs all three programs: <code>gpuviewer</code> (terminal and CLI), <code>gpuviewer-gui</code> (desktop app) and <code>gpuviewer-tray</code> (background recorder). No root, no daemon, no kernel module. NVIDIA needs only its driver: not nvidia-smi, not CUDA.</p>
+      <div class="install">
+        <div class="card">
+          <h3>Linux, x86_64 and ARM64</h3>
+          <div class="code"><code id="cmd-linux">curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh</code><button type="button" data-copy="cmd-linux">Copy</button></div>
+          <p>The script picks the build for your machine. Or take the .deb, .rpm or AppImage from Releases.</p>
+        </div>
+        <div class="card">
+          <h3>Homebrew (Apple Silicon Macs, x86_64 Linux)</h3>
+          <div class="code"><code id="cmd-brew">brew install singhpratech/tap/gpuviewer</code><button type="button" data-copy="cmd-brew">Copy</button></div>
+          <p>The tap is updated by hand on release day.</p>
+        </div>
+        <div class="card">
+          <h3>Windows, x86_64 and ARM64</h3>
+          <div class="code"><code id="cmd-win">irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex</code><button type="button" data-copy="cmd-win">Copy</button></div>
+          <p>Run it in PowerShell. It picks the build for your PC, Windows on ARM laptops included. Or take the .zip from Releases.</p>
+        </div>
+        <div class="card">
+          <h3>From source (Rust 1.95+)</h3>
+          <div class="code"><code id="cmd-cargo">cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray</code><button type="button" data-copy="cmd-cargo">Copy</button></div>
+          <p>Linux, Windows and macOS; builds all three programs.</p>
+        </div>
+      </div>
+      <p class="foot">Every release asset carries SHA256 checksums and build-provenance attestations. More in the <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md">install guide</a>, the <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/manual/README.md">animated manual</a> and the <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/guide.md">user guide</a>.</p>
+    </section>
+  </main>
+
+  <footer>
+    <span class="who">Created by <a href="https://theaivibe.org/about">Prateek Singh</a></span>
+    <span>MIT or Apache-2.0</span>
+    <a href="https://github.com/singhpratech/gpuviewer">Source and releases</a>
+    <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/performance.md">Measured performance</a>
+    <span>Built on iced, ratatui, SQLite and NVML — full credits in the app's About box.</span>
+  </footer>
 </div>
 
-<header class="hero" id="top">
-  <div class="wrap">
-    <p class="chan on">The GPU flight recorder</p>
-    <h1>It was already <span class="hot">recording</span>.</h1>
-    <p class="lede">
-      Your training run flatlined at 02:14. You were asleep. Every other GPU monitor would
-      show you a beautiful live gauge — <strong>of a moment that no longer exists</strong>.
-      gpuviewer keeps per-process history and a narrated event log just by being open, so the
-      next morning you scroll back and read what happened, in plain English.
-    </p>
-
-    <!-- ============ SIGNATURE ELEMENT ============ -->
-    <div class="recorder" id="recorder">
-      <div class="rec-head">
-        <span class="live"><span class="dot"></span> Recording</span>
-        <span>GPU0 · RTX 4090</span>
-        <span class="spacer"></span>
-        <span id="rec-span">8h recorded</span>
-      </div>
-
-      <div class="rec-strip" id="strip" role="slider" tabindex="0"
-           aria-label="Scrub the recorded night"
-           aria-valuemin="0" aria-valuemax="480" aria-valuenow="254" aria-valuetext="02:14">
-        <svg id="tape" viewBox="0 0 960 190" preserveAspectRatio="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
-              <stop class="top" offset="0%" />
-              <stop class="bot" offset="100%" />
-            </linearGradient>
-          </defs>
-          <!-- gridlines -->
-          <g class="grid" stroke-width="1">
-            <line x1="0" y1="40"  x2="960" y2="40"  />
-            <line x1="0" y1="80"  x2="960" y2="80"  />
-            <line x1="0" y1="120" x2="960" y2="120" />
-          </g>
-          <path id="area"  fill="url(#fill)" d="" />
-          <path id="trace" fill="none" stroke-width="1.6"
-                stroke-linejoin="round" stroke-linecap="round" d="" />
-          <!-- event lane -->
-          <line class="grid" x1="0" y1="152" x2="960" y2="152" stroke-width="1" />
-          <g id="marks"></g>
-          <!-- playhead -->
-          <g id="head">
-            <line x1="0" y1="6" x2="0" y2="168" stroke-width="1.6" />
-            <path d="M0,6 L0,20 L13,13 Z" />
-          </g>
-        </svg>
-        <div class="rec-axis">
-          <span>22:00</span><span>00:00</span><span>02:00</span><span>04:00</span><span>06:00</span>
-        </div>
-      </div>
-      <p class="rec-hint">Drag the playhead, click an event tick, or use <kbd>←</kbd> <kbd>→</kbd></p>
-
-      <div class="readout" aria-live="polite">
-        <div class="readout-top">
-          <span class="stamp" id="r-stamp">02:14</span>
-          <span class="tag fact" id="r-tag">Fact</span>
-          <span class="kindname" id="r-kind">throttle_start</span>
-        </div>
-        <p class="title" id="r-title">GPU0 throttling — thermal</p>
-        <p class="evidence" id="r-ev">clocks 2610 → 1725 MHz · temp 84 °C (slowdown 83 °C) · NVML clocks-event bitmask: SW_THERMAL_SLOWDOWN</p>
-      </div>
-    </div>
-
-    <div class="cta-row">
-      <div class="cmd">
-        <span class="prompt">$</span>
-        <span class="txt" id="inst">curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh</span>
-        <button class="copy" id="copy" type="button" aria-label="Copy install command">Copy</button>
-      </div>
-      <a class="btn btn-primary" href="#install">Install</a>
-      <a class="btn" href="https://github.com/singhpratech/gpuviewer">Source</a>
-    </div>
-  </div>
-</header>
-
-<section class="band plate">
-  <div class="wrap">
-    <p class="chan">Why it exists</p>
-    <p class="thesis">
-      A gauge tells you the present.<br />
-      The present is <b>lying</b> about<br />
-      <span class="hot">the night.</span>
-    </p>
-    <div class="narrow" style="margin-top:2rem">
-      <p style="color:var(--ink-2)">
-        Every GPU tool on your box samples right now and throws it away. That is fine when you
-        are watching. It is useless at 09:00 when the run is dead, the process is gone, and the
-        only evidence left is a loss curve that stops. gpuviewer's job is to still have the
-        evidence — downsampled 10s and 1m rollups plus an append-only event log in a local
-        SQLite file, written by the same binary you were already running. No daemon to install.
-        No recording you had to remember to start.
-      </p>
-    </div>
-  </div>
-</section>
-
-<section class="band" id="altitudes">
-  <div class="wrap">
-    <p class="chan cy">One recording, three altitudes</p>
-    <h2>Zoom out to find it. Zoom in to read it.</h2>
-    <p class="band-lede">
-      The same recording answers three different questions. Single keys move between them —
-      spot the anomaly on the timeline, <code>Enter</code> to drill into replay at that exact
-      column, <code>Esc</code> back to live.
-    </p>
-
-    <div class="altitudes">
-      <div class="alt">
-        <span class="key">t</span>
-        <h3>Timeline</h3>
-        <p class="q">“What did the whole night look like?”</p>
-        <p class="d">Hours of history as solid strips with an event lane underneath. Zooms 1h → 7d.
-        Each column is the recorded peak — and time that was never recorded stays blank, never
-        painted as zero.</p>
-      </div>
-      <div class="alt">
-        <span class="key">r</span>
-        <h3>Replay</h3>
-        <p class="q">“What exactly happened at 02:14?”</p>
-        <p class="d">Full charts, process table, gauges and story feed at any recorded moment.
-        Seeks anchor to events, so you land on the onset rather than near it.</p>
-      </div>
-      <div class="alt">
-        <span class="key">live</span>
-        <h3>Live</h3>
-        <p class="q">“What is it doing right now?”</p>
-        <p class="d">The ordinary monitor view — and it is recording the other two while you
-        watch. Idle cadence backs off automatically so polling does not keep the GPU awake.</p>
-      </div>
-    </div>
-
-    <figure class="shot">
-      <img src="./assets/replay.svg" alt="gpuviewer replay view: braille charts, a process table, throttle gauges and the narrated story feed, scrolled back to a throttle onset" />
-      <figcaption>The built-in demo (<code>gpuviewer demo</code>, simulated data and labeled as
-      such) opens already scrolled back to the night's last throttle onset — the first thing you
-      see is the answer, not a gauge.</figcaption>
-    </figure>
-
-    <figure class="shot">
-      <img src="./assets/timeline.svg" alt="gpuviewer timeline view: hours of utilization and VRAM history as solid strips with an event lane and a time cursor" />
-      <figcaption>The footer states exactly how much of the window is real: “12h (8h recorded)”.</figcaption>
-    </figure>
-  </div>
-</section>
-
-<section class="band plate" id="honesty">
-  <div class="wrap">
-    <p class="chan on">The honesty contract</p>
-    <h2>A confidently wrong narration would kill the whole idea.</h2>
-    <p class="band-lede">
-      Anything that reads a story out of telemetry can invent one. These are the rules the code
-      actually enforces, not aspirations — they are why you can trust the 02:14 answer.
-    </p>
-
-    <div class="rules">
-      <div class="rule-item hot">
-        <h4>Facts and inferences are different objects</h4>
-        <p>A throttle bit that was set is a <em>fact</em>. “Your dataloader is starving the GPU”
-        is an <em>inference</em> — it is labeled <strong>likely</strong>, always, and expands to
-        the raw evidence it was derived from.</p>
-      </div>
-      <div class="rule-item hot">
-        <h4>Unobservable is not zero</h4>
-        <p>A metric the driver will not answer renders as unavailable, never as 0. An open
-        throttle episode whose bitmask goes unreadable is dropped silently rather than closed
-        with a fabricated “recovered”.</p>
-      </div>
-      <div class="rule-item">
-        <h4>Unrecorded time stays blank</h4>
-        <p>Charts never bridge a gap longer than 15 s. Time when gpuviewer was not running is a
-        hole in the strip, and the footer tells you how much of the window is real.</p>
-      </div>
-      <div class="rule-item">
-        <h4>Utilization is duty-cycle, and says so</h4>
-        <p>NVML “utilization” means at least one kernel was resident — not that the GPU was
-        saturated. It is labeled as duty-cycle rather than presented as capacity.</p>
-      </div>
-      <div class="rule-item">
-        <h4>An incomplete process list admits it</h4>
-        <p>Reading other users' processes needs elevated privileges. Unprivileged, you get a
-        “your processes only” hint instead of a list that quietly pretends to be complete.</p>
-      </div>
-      <div class="rule-item">
-        <h4>The recorder narrates its own failures</h4>
-        <p>Collector stalls, pauses, a laptop going to sleep, lost and returned devices, and
-          session start/stop marks are events too — so a gap in the story is explained by the
-          recorder, not left for you to guess at. <code>systemctl stop</code> and a dropped SSH
-          session end the recording cleanly instead of reading as a crash.</p>
-        </div>
-        <div class="rule-item">
-          <h4>Shared files carry no secrets by default</h4>
-          <p>Process command lines tell three <code>python</code> jobs apart, with token- and
-          password-looking arguments redacted the moment they are read. An exported
-          <code>.gpvr</code> leaves command lines out entirely unless you ask for them.</p>
-        </div>
-    </div>
-  </div>
-</section>
-
-<section class="band" id="support">
-  <div class="wrap">
-    <p class="chan cy">Support</p>
-    <h2>Three platforms, four vendors, one binary.</h2>
-    <p class="band-lede">
-      Missing drivers degrade instead of failing, so the fastest way to find out what you get
-      on your machine is to run it — <code>gpuviewer --mock</code> works even with no GPU at
-      all. Found something off? <a href="https://github.com/singhpratech/gpuviewer/issues">Open
-      an issue</a> — reports from real hardware are the most useful thing you can send.
-    </p>
-
-    <div class="tablewrap">
-      <table>
-        <thead>
-          <tr><th>Platform</th><th>Vendors</th><th>Sources</th><th>Per-process</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td class="v">Linux</td>
-            <td class="v">NVIDIA · AMD · Intel</td>
-            <td class="v">NVML · sysfs / gpu_metrics · fdinfo (i915 + xe) · kernel log (Xid)</td>
-            <td class="v">Yes — pid, VRAM, util, CPU%, container, command line</td>
-          </tr>
-          <tr>
-            <td class="v">Windows</td>
-            <td class="v">NVIDIA · AMD · Intel</td>
-            <td class="v">NVML · PDH · DXGI / D3DKMT</td>
-            <td class="v">Yes — via PDH, where Task Manager misleads</td>
-          </tr>
-          <tr>
-            <td class="v">macOS<br /><span style="color:var(--ink-3)">Apple Silicon</span></td>
-            <td class="v">Apple</td>
-            <td class="v">Metal</td>
-            <td class="v">No — the OS prohibits it for third-party tools</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="note">
-      On macOS the missing process table is an operating-system restriction, not a gap in the
-      app — gpuviewer says so in the UI and blames the OS rather than going quiet. Device-level
-      memory there is Metal's unified-memory working-set budget, which is not the same thing as
-      discrete VRAM, and it is labeled that way.
-    </p>
-  </div>
-</section>
-
-<section class="band plate" id="install">
-  <div class="wrap">
-    <p class="chan on">Install</p>
-    <h2>One unprivileged binary.</h2>
-    <p class="band-lede">
-      No daemon, no root, no kernel module. The installers verify a SHA-256 checksum before
-      anything lands on disk. Prebuilt binaries are not code-signed — the release notes carry
-      the Gatekeeper and SmartScreen steps.
-    </p>
-
-    <div class="installs">
-      <div class="inst">
-        <h4>Linux &amp; macOS</h4>
-<pre><span class="p">$</span> curl -fsSL https://raw.githubusercontent.com/\
-singhpratech/gpuviewer/main/install.sh | sh</pre>
-      </div>
-      <div class="inst">
-        <h4>Windows (PowerShell)</h4>
-<pre><span class="p">&gt;</span> irm https://raw.githubusercontent.com/singhpratech/\
-gpuviewer/main/install.ps1 | iex</pre>
-      </div>
-      <div class="inst">
-        <h4>With cargo</h4>
-<pre><span class="p">$</span> cargo install gpuviewer-tui
-<span class="c"># from crates.io · needs Rust 1.95+</span></pre>
-      </div>
-      <div class="inst">
-        <h4>Try it with no GPU</h4>
-<pre><span class="p">$</span> gpuviewer demo     <span class="c"># 8h of simulated history,</span>
-                     <span class="c"># opens scrolled back</span>
-<span class="p">$</span> gpuviewer --mock   <span class="c"># simulated live GPUs</span></pre>
-      </div>
-    </div>
-
-    <div style="margin-top:2.4rem">
-      <p class="chan">Then, the next morning</p>
-<pre><span class="p">$</span> gpuviewer report --since 12h          <span class="c"># plain-text digest of the night</span>
-<span class="p">$</span> gpuviewer report --since 12h --json   <span class="c"># the same digest as one JSON object</span>
-<span class="p">$</span> gpuviewer export --since 01:00 --until 03:00 out.gpvr  <span class="c"># just the incident</span>
-<span class="p">$</span> gpuviewer view out.gpvr               <span class="c"># replay it anywhere — no GPU needed</span>
-<span class="p">$</span> gpuviewer --json                      <span class="c"># NDJSON stream for scripting</span>
-<span class="p">$</span> gpuviewer doctor                      <span class="c"># what it can see on this box — for bug reports</span></pre>
-    </div>
-  </div>
-</section>
-
-<footer>
-  <div class="wrap frow">
-    <a href="https://github.com/singhpratech/gpuviewer">GitHub</a>
-    <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/packaging/installing.md">Install docs</a>
-    <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/spec/ndjson-v1.md">NDJSON spec</a>
-    <a href="https://github.com/singhpratech/gpuviewer/releases">Releases</a>
-    <span class="sig">MIT or Apache-2.0</span>
-  </div>
-  <div class="wrap frow copyline">
-    <span>&copy; <a href="https://theaivibe.org/about">Prateek Singh</a></span>
-  </div>
-</footer>
-
 <script>
-(function () {
-  'use strict';
+/* The recorder strip: written by tools/site-hero.py from a real `gpuviewer demo` recording (simulated GPU0). */
+/* hero-data:begin */
+window.HERO={"t0":1797000660000,"span":900000,"opens":670,"s":[[0,95.2,82.9,56,418,2434],[10,94.0,83.0,66,424,2438],[20,94.3,83.2,76,417,2441],[30,95.1,83.4,81,413,2441],[40,94.0,83.6,84,363,1781],[50,95.5,83.7,85,314,1770],[60,94.0,83.9,86,314,1752],[70,95.8,84.1,86,318,1755],[80,94.8,84.3,86,315,1762],[90,58.4,84.5,84,205,374],[100,1.8,84.7,69,35,215],[110,76.6,84.9,67,347,337],[120,95.1,85.0,75,413,2438],[130,95.5,85.2,80,412,2447],[140,93.7,85.4,83,420,2430],[150,94.6,85.6,85,328,1759],[160,95.1,85.8,85,313,1780],[170,94.7,86.0,86,311,1775],[180,57.8,86.2,84,204,377],[190,11.4,86.3,70,76,228],[200,95.5,86.5,71,415,2430],[210,95.3,86.7,79,417,2434],[220,95.9,86.9,82,425,2430],[230,95.9,87.1,84,360,1817],[240,94.0,87.3,85,314,1751],[250,94.5,87.5,86,317,1771],[260,97.5,87.7,85,318,1755],[270,57.1,87.9,83,204,247],[280,30.0,88.1,70,152,231],[290,95.4,88.3,75,424,2446],[300,94.9,88.5,81,414,2433],[310,95.8,88.7,84,383,1761],[320,94.7,88.8,86,309,1754],[330,94.8,89.0,86,319,1761],[340,94.1,89.2,85,310,1753],[350,95.8,89.3,85,313,1758],[360,57.6,89.5,84,204,362],[370,21.0,89.7,70,120,250],[380,94.8,89.9,73,420,2440],[390,94.3,90.0,79,424,2435],[400,96.8,90.2,83,410,1838],[410,94.4,90.4,85,314,1758],[420,94.6,90.6,85,318,1755],[430,95.3,90.8,85,313,1762],[440,94.3,91.0,86,315,1755],[450,58.3,91.2,84,203,224],[460,11.2,91.4,69,79,216],[470,96.1,91.6,72,428,2435],[480,95.7,91.8,79,419,2431],[490,95.5,92.0,82,425,2440],[500,95.2,92.1,84,331,1754],[510,94.7,92.3,85,316,1761],[520,95.5,92.5,86,312,1770],[530,95.5,92.7,86,312,1759],[540,57.8,92.9,84,206,268],[550,20.5,93.0,70,109,215],[560,96.1,93.2,73,422,2431],[570,96.3,93.4,79,416,2432],[580,95.6,93.6,83,414,2434],[590,94.7,93.8,85,317,1754],[600,94.5,94.0,86,316,1771],[610,95.2,94.2,86,315,1769],[620,96.3,94.4,86,311,1766],[630,59.0,94.5,84,202,214],[640,29.7,94.7,70,147,233],[650,94.8,94.9,74,422,2448],[660,94.7,95.1,80,424,2431],[670,95.0,95.3,84,375,1752],[680,96.0,95.4,85,317,1751],[690,96.1,95.6,86,317,1785],[700,94.2,95.8,86,312,1750],[710,94.6,96.0,86,315,1758],[720,58.0,96.1,84,206,360],[730,2.1,96.3,69,36,222],[740,49.7,96.5,62,226,213],[750,95.2,96.7,73,422,2431],[760,94.6,96.9,79,422,2433],[770,95.0,97.0,83,412,2441],[780,95.3,97.2,84,340,1753],[790,95.6,97.4,84,318,1767],[800,96.0,97.6,85,316,1759],[810,56.8,92.5,83,206,350],[820,20.8,71.7,69,109,239],[830,95.6,71.9,72,412,2441],[840,94.8,72.1,79,419,2433],[850,94.4,72.3,83,388,1789],[860,97.2,72.5,85,312,1776],[870,94.0,72.6,85,315,1764],[880,93.6,72.8,86,317,1750],[890,96.1,73.0,86,317,1769],[900,58.9,73.2,84,201,356]],"e":[[45,"throttle_start","fact","GPU0 began throttling (thermal) — clocks 2436→1788 MHz","throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 84°C slowdown threshold"],[99,"throttle_end","fact","GPU0 stopped throttling after 54s","throttle bits cleared; clocks now 374 MHz with the GPU idle (0% util)"],[112,"idle_gap","likely","GPU0 sat idle 16s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall","util 92% → mean 1.8% over 16s (1797000756790..1797000772790 ms); python (pid 4521) held 19.6 GiB (its own util peaked at 96% before the gap) for the whole gap"],[122,"vram_pressure","likely","GPU0 VRAM 85% and climbing ~274 MiB/min — likely full in ~13 min (largest holder: python pid 4521)","used 20.4 GiB/24.0 GiB (85.0%); slope +274 MiB/min over last 1.9 min (linear extrapolation)"],[151,"throttle_start","fact","GPU0 began throttling (thermal) — clocks 2498→1809 MHz","throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 84°C slowdown threshold"],[189,"throttle_end","fact","GPU0 stopped throttling after 38s","throttle bits cleared; clocks now 377 MHz with the GPU idle (1% util)"],[199,"idle_gap","likely","GPU0 sat idle 13s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall","util 93% → mean 1.6% over 13s (1797000846790..1797000859790 ms); python (pid 4521) held 20.0 GiB (its own util peaked at 96% before the gap) for the whole gap"],[212,"vram_pressure","likely","GPU0 VRAM 87% and climbing ~274 MiB/min — likely full in ~12 min (largest holder: python pid 4521)","used 20.8 GiB/24.0 GiB (86.7%); slope +274 MiB/min over last 3.0 min (linear extrapolation)"],[235,"throttle_start","fact","GPU0 began throttling (thermal) — clocks 2492→1817 MHz","throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 84°C slowdown threshold"],[279,"throttle_end","fact","GPU0 stopped throttling after 44s","throttle bits cleared; clocks now 247 MHz with the GPU idle (2% util)"],[287,"idle_gap","likely","GPU0 sat idle 11s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall","util 93% → mean 2.0% over 11s (1797000936790..1797000947790 ms); python (pid 4521) held 20.4 GiB (its own util peaked at 96% before the gap) for the whole gap"],[302,"vram_pressure","likely","GPU0 VRAM 88% and climbing ~281 MiB/min — likely full in ~10 min (largest holder: python pid 4521)","used 21.2 GiB/24.0 GiB (88.4%); slope +281 MiB/min over last 3.0 min (linear extrapolation)"],[316,"throttle_start","fact","GPU0 began throttling (thermal) — clocks 2515→1761 MHz","throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 84°C slowdown threshold"],[369,"throttle_end","fact","GPU0 stopped throttling after 53s","throttle bits cleared; clocks now 362 MHz with the GPU idle (3% util)"],[378,"idle_gap","likely","GPU0 sat idle 12s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall","util 93% → mean 1.7% over 12s (1797001026790..1797001038790 ms); python (pid 4521) held 20.8 GiB (its own util peaked at 96% before the gap) for the whole gap"],[392,"vram_pressure","likely","GPU0 VRAM 90% and climbing ~273 MiB/min — likely full in ~9 min (largest holder: python pid 4521)","used 21.6 GiB/24.0 GiB (90.0%); slope +273 MiB/min over last 3.0 min (linear extrapolation)"],[409,"throttle_start","fact","GPU0 began throttling (thermal) — clocks 2464→1838 MHz","throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 84°C slowdown threshold"],[459,"throttle_end","fact","GPU0 stopped throttling after 50s","throttle bits cleared; clocks now 224 MHz with the GPU idle (1% util)"],[469,"idle_gap","likely","GPU0 sat idle 13s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall","util 97% → mean 1.8% over 13s (1797001116790..1797001129790 ms); python (pid 4521) held 21.2 GiB (its own util peaked at 96% before the gap) for the whole gap"],[482,"vram_pressure","likely","GPU0 VRAM 92% and climbing ~270 MiB/min — likely full in ~8 min (largest holder: python pid 4521)","used 22.0 GiB/24.0 GiB (91.7%); slope +270 MiB/min over last 3.0 min (linear extrapolation)"],[502,"throttle_start","fact","GPU0 began throttling (thermal) — clocks 2442→1790 MHz","throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 84°C slowdown threshold"],[549,"throttle_end","fact","GPU0 stopped throttling after 47s","throttle bits cleared; clocks now 268 MHz with the GPU idle (3% util)"],[558,"idle_gap","likely","GPU0 sat idle 12s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall","util 97% → mean 2.2% over 12s (1797001206790..1797001218790 ms); python (pid 4521) held 21.6 GiB (its own util peaked at 96% before the gap) for the whole gap"],[572,"vram_pressure","likely","GPU0 VRAM 93% and climbing ~276 MiB/min — likely full in ~6 min (largest holder: python pid 4521)","used 22.4 GiB/24.0 GiB (93.4%); slope +276 MiB/min over last 3.0 min (linear extrapolation)"],[590,"throttle_start","fact","GPU0 began throttling (thermal) — clocks 2434→1772 MHz","throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 84°C slowdown threshold"],[639,"throttle_end","fact","GPU0 stopped throttling after 49s","throttle bits cleared; clocks now 214 MHz with the GPU idle (1% util)"],[647,"idle_gap","likely","GPU0 sat idle 11s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall","util 97% → mean 2.4% over 11s (1797001296790..1797001307790 ms); python (pid 4521) held 22.0 GiB (its own util peaked at 96% before the gap) for the whole gap"],[662,"vram_pressure","likely","GPU0 VRAM 95% and climbing ~271 MiB/min — likely full in ~5 min (largest holder: python pid 4521)","used 22.8 GiB/24.0 GiB (95.0%); slope +271 MiB/min over last 3.0 min (linear extrapolation)"],[676,"throttle_start","fact","GPU0 began throttling (thermal) — clocks 2445→1759 MHz","throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 84°C slowdown threshold"],[729,"throttle_end","fact","GPU0 stopped throttling after 53s","throttle bits cleared; clocks now 360 MHz with the GPU idle (0% util)"],[745,"idle_gap","likely","GPU0 sat idle 19s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall","util 97% → mean 2.2% over 19s (1797001386790..1797001405790 ms); python (pid 4521) held 22.4 GiB (its own util peaked at 96% before the gap) for the whole gap"],[752,"vram_pressure","likely","GPU0 VRAM 97% and climbing ~270 MiB/min — likely full in ~3 min (largest holder: python pid 4521)","used 23.2 GiB/24.0 GiB (96.7%); slope +270 MiB/min over last 3.0 min (linear extrapolation)"],[782,"throttle_start","fact","GPU0 began throttling (thermal) — clocks 2498→1784 MHz","throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 84°C slowdown threshold"],[818,"throttle_end","fact","GPU0 stopped throttling after 36s","throttle bits cleared; clocks now 378 MHz with the GPU idle (1% util)"],[828,"idle_gap","likely","GPU0 sat idle 12s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall","util 92% → mean 2.0% over 12s (1797001476790..1797001488790 ms); python (pid 4521) held 22.8 GiB (its own util peaked at 96% before the gap) for the whole gap"],[857,"throttle_start","fact","GPU0 began throttling (thermal) — clocks 2510→1836 MHz","throttle bits: [thermal]; driver reasons: SW thermal slowdown; 84°C vs 84°C slowdown threshold"]]};
+/* hero-data:end */
+</script>
+<script>
+(() => {
+  const H = window.HERO;
+  const svg = document.getElementById('strip');
+  const NS = 'http://www.w3.org/2000/svg';
+  const W = 1000, TOP = 14, BOT = 196, LANE = 222, SPAN = H.span / 1000;
+  const x = t => 20 + (t / SPAN) * (W - 40);
+  const yPct = v => BOT - (v / 100) * (BOT - TOP);
+  const el = (n, a, p = svg) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); p.appendChild(e); return e; };
+  const clock = s => { const d = new Date(H.t0 + s * 1000); return d.toISOString().slice(11, 19); };
 
-  // ---- The recorded night ------------------------------------------------
-  // 22:00 -> 06:00, in minutes from the start of the window.
-  var SPAN = 480;
+  // hatch pattern for throttle spans
+  const defs = el('defs', {});
+  const pat = el('pattern', { id: 'hatch', width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' }, defs);
+  el('rect', { width: 2.4, height: 6, fill: 'rgba(255,138,61,.45)' }, pat);
 
-  var EVENTS = [
-    { t:   4, kind: 'recording_started', conf: 'fact',   title: 'Recording started — gpuviewer 0.2.0',
-      ev: 'interval 1.0s · backends: nvml (1 device) · db ~/.local/share/gpuviewer/history.db' },
-    { t: 150, kind: 'power_limit_changed', conf: 'fact', title: 'GPU0 power limit lowered 450→350 W',
-      ev: 'enforced power limit read 450000 mW, now 350000 mW · drawing 431 W at the change · who changed it is not claimed' },
-    { t: 218, kind: 'process_attached',  conf: 'fact',   title: 'python (pid 4521) attached — 19.2 GiB',
-      ev: 'compute context on GPU0 · first seen 01:38:07 · 19.2 GiB of 24.0 GiB' },
-    { t: 254, kind: 'throttle_start',    conf: 'fact',   title: 'GPU0 throttling — thermal',
-      ev: 'clocks 2610 → 1725 MHz · temp 84 °C (slowdown 83 °C) · NVML clocks-event bitmask: SW_THERMAL_SLOWDOWN' },
-    { t: 291, kind: 'throttle_end',      conf: 'fact',   title: 'Throttling ended — clocks recovered',
-      ev: 'held 37m02s · clocks back to 2540 MHz (97% of pre-throttle) · temp 79 °C' },
-    { t: 296, kind: 'pcie_link_degraded', conf: 'likely', title: 'GPU0 PCIe link likely degraded — Gen1 x16 under load (supports Gen4)',
-      ev: 'link generation at or below Gen1 for 1m00s while util averaged 94% (≥50% every tick) · reported maximum Gen4 · links slow down at idle by design, so only a busy GPU is judged; a riser or a loose seat are common causes' },
-    { t: 302, kind: 'vram_pressure',     conf: 'likely', title: 'VRAM likely to run out in ~26 min',
-      ev: '21.4 GiB of 24.0 GiB (89%) climbing 41 MiB/min over the last 3m · largest holder python (pid 4521), 19.2 GiB · trend, not a reservation — an allocator flush would reset it' },
-    { t: 401, kind: 'idle_gap',          conf: 'likely', title: 'GPU likely starved for 4m12s — dataloader stall',
-      ev: 'util fell below 10% for 4m12s after 46m above 50% · python (pid 4521) held 19.2 GiB throughout and its CPU stayed at 780% of one core · consistent with input-pipeline starvation, not a finished job' },
-    { t: 432, kind: 'process_exited',    conf: 'fact',   title: 'python (pid 4521) exited — freed 19.2 GiB',
-      ev: 'ran 3h14m · VRAM 21.4 → 0.6 GiB · no further compute contexts on GPU0' }
-  ];
+  // throttle spans from start/end events
+  let open = null;
+  for (const [t, k] of H.e) {
+    if (k === 'throttle_start') open = t;
+    if (k === 'throttle_end' && open !== null) { el('rect', { x: x(open), y: TOP, width: Math.max(1, x(t) - x(open)), height: BOT - TOP, fill: 'url(#hatch)' }); open = null; }
+  }
+  // axis lines (25 / 50 / 75 / 100 %)
+  for (const v of [0, 50, 100]) el('line', { x1: 20, x2: W - 20, y1: yPct(v), y2: yPct(v), stroke: '#c6d3cc', 'stroke-width': v === 0 ? 1.4 : 1, 'stroke-dasharray': v === 0 ? '' : '3 5' });
+  for (const v of [50, 100]) { const t = el('text', { x: 24, y: yPct(v) - 4, 'font-size': 11, fill: '#46525e', 'font-family': 'Fira Mono, monospace' }); t.textContent = v + '%'; }
 
-  var strip  = document.getElementById('strip');
-  var svg    = document.getElementById('tape');
-  var head   = document.getElementById('head');
-  var marks  = document.getElementById('marks');
-  var pTrace = document.getElementById('trace');
-  var pArea  = document.getElementById('area');
-  var W = 960, TOP = 8, BOT = 140;
-
-  // ---- Trace: a night that actually happened -----------------------------
-  // Deterministic — the same night on every load, because it is a recording.
-  function seeded(i) { var x = Math.sin(i * 12.9898) * 43758.5453; return x - Math.floor(x); }
-
-  function utilAt(m) {
-    var u;
-    if (m < 8)              u = 4 + seeded(m) * 5;            // idle before the run
-    else if (m < 218)       u = 88 + seeded(m) * 9;           // warm-up job
-    else if (m < 254)       u = 94 + seeded(m) * 5;           // the big run, healthy
-    else if (m < 291)       u = 71 + seeded(m) * 7;           // throttled: work continues, slower
-    else if (m < 397)       u = 93 + seeded(m) * 6;           // recovered
-    else if (m < 409)       u = 3 + seeded(m) * 6;            // the stall
-    else if (m < 432)       u = 91 + seeded(m) * 7;           // back
-    else                    u = 2 + seeded(m) * 3;            // process gone
-    return Math.max(0, Math.min(100, u));
+  // pens: utilization (cyan) and VRAM % (ink) — gaps (null) break the line, never bridge it
+  const path = (idx) => {
+    let d = '', pen = false;
+    for (const s of H.s) { const v = s[idx]; if (v == null) { pen = false; continue; } d += (pen ? 'L' : 'M') + x(s[0]).toFixed(1) + ' ' + yPct(v).toFixed(1); pen = true; }
+    return d;
+  };
+  for (const [idx, color, w] of [[2, '#10151d', 2], [1, '#1e8cc4', 2.2]]) {
+    const p = el('path', { d: path(idx), fill: 'none', stroke: color, 'stroke-width': w, 'stroke-linejoin': 'round', class: 'pen' });
+    p.style.setProperty('--len', Math.ceil(p.getTotalLength()));
   }
 
-  var d = '', a = '';
-  for (var m = 0; m <= SPAN; m += 2) {
-    var x = (m / SPAN) * W;
-    var y = BOT - (utilAt(m) / 100) * (BOT - TOP);
-    d += (m === 0 ? 'M' : 'L') + x.toFixed(1) + ',' + y.toFixed(1) + ' ';
+  // event lane: FACT = filled square, LIKELY = hollow ring (throttle_end folded into its span)
+  el('line', { x1: 20, x2: W - 20, y1: LANE, y2: LANE, stroke: '#c6d3cc' });
+  for (const [t, k, cf] of H.e) {
+    if (k === 'throttle_end') continue;
+    if (cf === 'fact') el('rect', { x: x(t) - 3, y: LANE - 3, width: 6, height: 6, fill: '#10151d' });
+    else el('circle', { cx: x(t), cy: LANE, r: 3.4, fill: '#f7f9f7', stroke: '#b4501a', 'stroke-width': 1.6 });
   }
-  pTrace.setAttribute('d', d.trim());
-  pArea.setAttribute('d', 'M0,' + BOT + ' ' + d.trim().slice(1) + ' L' + W + ',' + BOT + ' Z');
+  // time ticks every 10 minutes
+  for (let s = 0; s <= SPAN; s += 300) { const t = el('text', { x: x(s), y: 245, 'font-size': 11, fill: '#46525e', 'text-anchor': 'middle', 'font-family': 'Fira Mono, monospace' }); t.textContent = clock(s).slice(0, 5); }
 
-  // ---- Event ticks -------------------------------------------------------
-  var NS = 'http://www.w3.org/2000/svg';
-  EVENTS.forEach(function (e, i) {
-    var x = (e.t / SPAN) * W;
-    var g = document.createElementNS(NS, 'g');
-    g.setAttribute('class', 'mk');
-    g.style.cursor = 'pointer';
+  // playhead (the logo's: an orange line under a flag)
+  const ph = el('g', {});
+  el('line', { x1: 0, x2: 0, y1: TOP - 6, y2: LANE + 8, stroke: '#ff8a3d', 'stroke-width': 3, class: 'playhead-line' }, ph);
+  el('polygon', { points: '-9,2 9,2 0,14', fill: '#ff8a3d', transform: `translate(0 ${TOP - 14})` }, ph);
 
-    var hit = document.createElementNS(NS, 'rect');
-    hit.setAttribute('x', x - 7); hit.setAttribute('y', 142);
-    hit.setAttribute('width', 14); hit.setAttribute('height', 22);
-    hit.setAttribute('fill', 'transparent');
+  const sample = s => H.s.reduce((a, b) => Math.abs(b[0] - s) < Math.abs(a[0] - s) ? b : a);
+  const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const story = document.getElementById('r-story'), vals = document.getElementById('r-vals'), when = document.getElementById('r-when');
 
-    var tick = document.createElementNS(NS, 'line');
-    tick.setAttribute('x1', x); tick.setAttribute('y1', 145);
-    tick.setAttribute('x2', x); tick.setAttribute('y2', 160);
-    tick.setAttribute('class', e.conf === 'fact' ? 'mk-fact' : 'mk-likely');
-    tick.setAttribute('stroke-width', '2.5');
-
-    g.appendChild(tick); g.appendChild(hit);
-    g.addEventListener('click', function (ev) { ev.stopPropagation(); goTo(e.t); });
-    marks.appendChild(g);
+  let at = H.opens;
+  function set(s) {
+    at = Math.max(0, Math.min(SPAN, Math.round(s / 10) * 10));
+    ph.setAttribute('transform', `translate(${x(at)} 0)`);
+    svg.setAttribute('aria-valuenow', at); svg.setAttribute('aria-valuetext', clock(at));
+    when.textContent = clock(at);
+    const r = sample(at);
+    const f = (v, u) => v == null ? '—' : v + u;
+    vals.innerHTML = `<span>util ${f(r[1] == null ? null : Math.round(r[1]), '%')}</span><span>VRAM ${f(r[2], '%')}</span><span>${f(r[3], '°C')} · ${f(r[4], ' W')}</span><span>clock ${f(r[5], ' MHz')}</span>`;
+    // what the app had said in the last 90 s before the playhead, newest first
+    const recent = H.e.filter(e => e[0] <= at && at - e[0] <= 90).reverse().slice(0, 3);
+    story.innerHTML = recent.length
+      ? recent.map(e => `<div class="story-line"><span class="tag ${e[2]}">${e[2].toUpperCase()}</span><div><span>${esc(e[3])}</span><span class="ev">${esc(e[4] || '')}</span></div></div>`).join('')
+      : '<p class="story-line quiet">Nothing narrated in the 90 seconds before this point.</p>';
+  }
+  const toTime = ev => { const b = svg.getBoundingClientRect(); return ((ev.clientX - b.left) / b.width * W - 20) / (W - 40) * SPAN; };
+  let drag = false;
+  svg.addEventListener('pointerdown', e => { drag = true; svg.setPointerCapture(e.pointerId); set(toTime(e)); });
+  svg.addEventListener('pointermove', e => { if (drag) set(toTime(e)); });
+  svg.addEventListener('pointerup', () => { drag = false; });
+  svg.addEventListener('keydown', e => {
+    const step = e.shiftKey ? 60 : 10;
+    if (e.key === 'ArrowRight') { set(at + step); e.preventDefault(); }
+    if (e.key === 'ArrowLeft') { set(at - step); e.preventDefault(); }
+    if (e.key === 'Home') { set(0); e.preventDefault(); }
+    if (e.key === 'End') { set(SPAN); e.preventDefault(); }
   });
+  set(at);
 
-  // ---- Read-back ---------------------------------------------------------
-  var elStamp = document.getElementById('r-stamp'),
-      elTag   = document.getElementById('r-tag'),
-      elKind  = document.getElementById('r-kind'),
-      elTitle = document.getElementById('r-title'),
-      elEv    = document.getElementById('r-ev');
+  // copy button
+  document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent.trim()); b.textContent = 'Copied'; }
+    catch { b.textContent = 'Select and copy'; }
+    setTimeout(() => (b.textContent = 'Copy'), 1600);
+  }));
 
-  function clock(m) {
-    var total = (22 * 60 + m) % (24 * 60);
-    var h = Math.floor(total / 60), mm = total % 60;
-    return (h < 10 ? '0' : '') + h + ':' + (mm < 10 ? '0' : '') + mm;
-  }
-
-  var at = 254; // opens on the throttle onset — the answer, not a gauge
-
-  function render() {
-    var x = (at / SPAN) * W;
-    head.setAttribute('transform', 'translate(' + x + ',0)');
-    elStamp.textContent = clock(at);
-
-    // the most recent event at or before the playhead
-    var cur = null;
-    for (var i = 0; i < EVENTS.length; i++) if (EVENTS[i].t <= at) cur = EVENTS[i];
-
-    strip.setAttribute('aria-valuenow', at);
-    strip.setAttribute('aria-valuetext', clock(at) + (cur ? ' — ' + cur.title : ' — nothing recorded yet'));
-
-    if (!cur) {
-      elTag.className = 'tag fact'; elTag.textContent = 'Fact';
-      elKind.textContent = '—';
-      elTitle.textContent = 'Nothing recorded yet at this point';
-      elEv.textContent = 'The window opens at 22:00; the recorder started at 22:04.';
-      return;
-    }
-    elTag.className = 'tag ' + cur.conf;
-    elTag.textContent = cur.conf === 'fact' ? 'Fact' : 'Likely';
-    elKind.textContent = cur.kind;
-    elTitle.textContent = cur.title;
-    elEv.textContent = cur.ev;
-  }
-
-  function goTo(m) { at = Math.max(0, Math.min(SPAN, Math.round(m))); render(); }
-
-  function fromEvent(clientX) {
-    var r = svg.getBoundingClientRect();
-    goTo(((clientX - r.left) / r.width) * SPAN);
-  }
-
-  var dragging = false;
-  strip.addEventListener('pointerdown', function (e) {
-    dragging = true; strip.setPointerCapture(e.pointerId); fromEvent(e.clientX);
-  });
-  strip.addEventListener('pointermove', function (e) { if (dragging) fromEvent(e.clientX); });
-  strip.addEventListener('pointerup',   function () { dragging = false; });
-  strip.addEventListener('pointercancel', function () { dragging = false; });
-
-  strip.addEventListener('keydown', function (e) {
-    var step = e.shiftKey ? 30 : 5, done = true;
-    if      (e.key === 'ArrowLeft')  goTo(at - step);
-    else if (e.key === 'ArrowRight') goTo(at + step);
-    else if (e.key === 'Home')       goTo(0);
-    else if (e.key === 'End')        goTo(SPAN);
-    else done = false;
-    if (done) e.preventDefault();
-  });
-
-  render();
-
-  // ---- Theme toggle ------------------------------------------------------
-  // Dark is the default and the OS preference is deliberately not read, so every
-  // visitor lands on the same page; light is a choice, and choices persist.
-  var root = document.documentElement;
-  var tb = document.getElementById('themeb');
-  var tbl = document.getElementById('themeb-label');
-
-  function applyTheme(t) {
-    if (t === 'light') root.dataset.theme = 'light';
-    else root.dataset.theme = 'dark';
-    var dark = t !== 'light';
-    tbl.textContent = dark ? 'Light' : 'Dark';
-    tb.setAttribute('aria-pressed', dark ? 'true' : 'false');
-    tb.setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme');
-  }
-
-  applyTheme(root.dataset.theme === 'light' ? 'light' : 'dark');
-
-  tb.addEventListener('click', function () {
-    var next = root.dataset.theme === 'dark' ? 'light' : 'dark';
-    applyTheme(next);
-    try { localStorage.setItem('gpuviewer-theme', next); } catch (e) {}
-  });
-
-  // ---- Copy the install line --------------------------------------------
-  var btn = document.getElementById('copy');
-  btn.addEventListener('click', function () {
-    var text = document.getElementById('inst').textContent;
-    var ok = function () {
-      btn.textContent = 'Copied'; btn.classList.add('done');
-      setTimeout(function () { btn.textContent = 'Copy'; btn.classList.remove('done'); }, 1600);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(ok, function () {});
-    }
+  // tabs (roving focus, arrow keys)
+  const tabs = [...document.querySelectorAll('[role=tab]')];
+  const pick = t => tabs.forEach(o => { const on = o === t; o.setAttribute('aria-selected', on); o.tabIndex = on ? 0 : -1; document.getElementById(o.getAttribute('aria-controls')).hidden = !on; });
+  tabs.forEach((t, i) => {
+    t.addEventListener('click', () => pick(t));
+    t.addEventListener('keydown', e => { const d = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]; if (d) { const n = tabs[(i + d + tabs.length) % tabs.length]; pick(n); n.focus(); e.preventDefault(); } });
   });
 })();
 </script>
-
 </body>
 </html>

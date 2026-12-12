@@ -1,0 +1,33 @@
+# style-digest: 6c2d1f2b4a1cb318
+  0  GeForce RTX 4090 (mock)  │  1  Radeon RX 7900 XTX (mock)  │  2  Intel Arc A770 (mock)
+┌ util 94% REPLAY ────────────────────────────── v:util·vram 1/4 · ±5m ┐┌ ▸ processes · mem↓ ──────────────────────────────────────────────────┐
+│100│ ⠒⠒⠒⠒⠦⢤ ⢰⠚⠙⠒⠒⠒⠒⠦⡄ ⢰⠒⠒⠒⠒⠒⠒⠦⡄ ⡖⠒⠒⠒⠒⠒⠲⠤⡄                             ││pid     name                               type mem       util  cpu   │
+│   │      ⢸ ⢸       ⡇⡤⠼       ⡇ ⡇       ⡇                             ││4521    python train.py --config configs/… C    19.6 GiB  96%   180%  │
+│50 │      ⢸⢸⠉       ⡇⡇        ⡇⡖⠃       ⡇                             ││1203    Xorg                               G    420 MiB   2%    6%    │
+│0  │      ⢸⣸        ⣇⡇        ⣇⡇        ⣇⡀                            ││                                                                      │
+│   └──────────────────────────────────────────────────────────────────││                                                                      │
+│ -5m            ┌ python · pid 4521 · REPLAY ────────────────────────────────────────────────────────────────────────────────┐                │
+│thr ████████···█│GPU0 · compute · user — · container —                                                                       │                │
+└ duty-cycle: tim│command  python train.py --config configs/llama-7b.yaml                                                     │                │
+┌ vram 20.3 GiB /│started  — (not recorded)                                                                                   │                │
+│24G│            │on GPU   first recorded 12:00:00 · seen for 8h (10s rollups)                                                │                │
+│   │ ⠤⠤⠤⠤⠖⠒⠒⠒⠒⠒⠒│VRAM     at cursor 19.6 GiB · peak 22.8 GiB (observed)                                                      │                │
+│   │            │util     at cursor 96% · cpu at cursor 180% (100% = one core)                                               │                │
+│   │            │host mem — (not recorded)                                                                                   │                │
+│   │            │video    — (not recorded)                                                                                   │                │
+│   │            │mem bw   — (not recorded)                                                                                   │                │
+│0  │            │parent   — (not recorded)                                                                                   │                │
+└────────────────│VRAM     ▇▇▆▇▇▇▆▇▇▇▆▇▇▆▇▇▇▆▇▇▆▆▇▇▆▇▇▇▆▇▇▆▇▇▇▆▇▇▇▆▇▇▆▇▇▇▆▇▇▆▆▇▇▆▇▇▇▆▇▇▆▆▇▇▆▇▇▇▆▇▇▆▆ 0–24.0 GiB               │                │
+┌ power ─────────│util     ▇▇▇▇▇▆▇▇▇▇▆▇▇▇▇▇▇▇▇▇▇▇▆▇▇▇▇▇▇▆▇▆▇▇▇▇▆▇▇▇▇▆▇▇▇▇▇▆▇▇▇▇▇▇▇▇▇▆▇▇▇▇▇▇▆▇▇▆▇▇▆▇▆ 0–100%                   │                │
+│         313W   │cpu      ▄▄▅▅▄▅▅▅▄▅▅▄▅▅▅▅▅▅▅▅▄▅▅▅▅▄▅▄▅▅▄▅▅▄▅▄▅▅▄▅▄▅▄▄▅▅▄▅▅▅▅▅▅▄▅▅▄▅▅▅▅▄▅▅▅▅▄▅▅▅▅▅▅ 0–400% (100% = one core) │                │
+└────────────────│host mem — (not recorded)                                                                                   │────────────────┘
+┌ story — events │         last 8h observed                                                                                   │────────────────┐
+│19:57:14 · likel│device energy while it ran: ~2501 Wh (shared with 1 other process) (from 10s power averages)                │                │
+│19:57:49 ⚠ GPU0 └ Enter replay from first seen · Esc close ──────────────────────────────────────────────────────────────────┘                │
+│19:58:26 · ollama (pid 7777) left GPU1, freeing 11.3 GiB                                                                                      │
+│19:58:32 · GPU0 stopped throttling after 43s                                                                                                  │
+│19:58:46 · likely GPU0 sat idle 17s while python (pid 4521) stayed attached — likely a dataloader or checkpoint stall                         │
+│19:59:23 ⚠ GPU0 began throttling (thermal) — clocks 2507→1759 MHz                                                                             │
+│19:59:32 · ollama (pid 7777) attached to GPU1, using 11.3 GiB                                                                                 │
+└───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── ↑ +8 earlier · cursor ↓ ┘
+ REPLAY 19:59:32  viewing golden.gpvr (read-only) · ? help · q quit · ←→ scrub · ↑↓ move · Enter detail · S/R sort · / filter · K end

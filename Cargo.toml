@@ -1,12 +1,26 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/history", "crates/tui"]
+members = [
+    "crates/core",
+    "crates/history",
+    "crates/ipc",
+    "crates/tui",
+    "crates/tray",
+    "crates/gui",
+]
+# cargo-fuzz targets (nightly-only, libfuzzer-sys): their own workspace, never a member.
+exclude = ["fuzz"]
+# The tray is a member but NOT a default member: with two binaries in the default set,
+# a bare `cargo run -- …` (every dev command in CLAUDE.md) stops knowing which to run, and
+# release.yml's `cargo build --release --locked` would start compiling an unpackaged GUI
+# binary. CI lints and tests it explicitly with `--workspace`.
+default-members = ["crates/core", "crates/history", "crates/tui"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 # Empirically verified: 1.95 is the oldest toolchain that builds the workspace
-# (libsqlite3-sys 0.38's build script uses `cfg_select!`, stabilized in 1.95).
+# (libsqlite3-sys 0.38+'s build script uses `cfg_select!`, stabilized in 1.95).
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 # Without this, cargo packages NO readme and every crates.io page renders as a bare
@@ -20,17 +34,18 @@ repository = "https://github.com/singhpratech/gpuviewer"
 # `version` alongside `path`: inside the workspace cargo uses the path, but crates.io
 # requires a version requirement on every dependency and strips the path on publish.
 # Without it `cargo publish` refuses the manifest. Bump these with the workspace version.
-gpuviewer-core = { version = "0.2.2", path = "crates/core" }
-gpuviewer-history = { version = "0.2.2", path = "crates/history" }
+gpuviewer-core = { version = "0.3.0", path = "crates/core" }
+gpuviewer-history = { version = "0.3.0", path = "crates/history" }
+gpuviewer-ipc = { version = "0.3.0", path = "crates/ipc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 ratatui = "0.30"
 chrono = "0.4"
 # `bundled` so SQLite is compiled in (no system lib, no soname churn — same rationale as
-# not linking librocm_smi64). 0.40's libsqlite3-sys needs `cfg_select!` (stable since
+# not linking librocm_smi64). rusqlite 0.40+'s libsqlite3-sys needs `cfg_select!` (stable since
 # rustc 1.95) — reflected in the workspace rust-version below.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [profile.release]
 lto = "thin"

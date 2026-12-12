@@ -18,7 +18,15 @@ fn main() {
     // HOST, so `#[cfg(target_os = "windows")]` here would answer "is the build
     // machine Windows", not "are we building a Windows binary" (design §8).
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_icon(&ico);
+        // A crates.io source tree has no docs/ (the .crate carries only this crate's
+        // directory), so `cargo install gpuviewer-tui` on Windows must build without the
+        // icon rather than panic in rc.exe. Pinned by packaging.rs
+        // `every_build_script_tolerates_the_missing_repo_icon`.
+        if std::path::Path::new(&ico).is_file() {
+            embed_icon(&ico);
+        } else {
+            println!("cargo:warning=gpuviewer.ico not found; building without the .exe icon");
+        }
     }
 }
 

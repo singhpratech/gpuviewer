@@ -1,0 +1,142 @@
+name: Deep checks
+
+# The slow, nightly-toolchain evidence that does not belong on every push: coverage-guided
+# fuzzing of every parser, Miri over the pure parsers' unit tests, AddressSanitizer over
+# core + history (SQLite's C included), and a 75-minute soak of the whole stack.
+# Scheduled daily and runnable by hand; what each covers (and does not) is written down
+# in docs/architecture.md "Testing".
+#
+# Also on every pull request that touches code: GitHub only schedules and dispatches
+# workflow files that are already on the DEFAULT branch, so a schedule/dispatch-only file
+# introduced by a release PR could never run on that PR — the release checklist's
+# "deep checks green on the release SHA" gate was unmeetable before merge. A
+# `pull_request` workflow runs from the PR's own copy of this file.
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "fuzz/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/soak.sh"
+      - ".github/workflows/deep-checks.yml"
+
+# A newer push to the same PR supersedes a running deep check (an hour of runners).
+concurrency:
+  group: deep-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # ~14.3 minutes of libFuzzer across all 22 targets (fuzz/run-all.sh: 20 s each, the
+  # three deep targets gpvr/gpvr_rows/proc_meta 160 s and required to add coverage:
+  # 19 × 20 s + 3 × 160 s = 860 s), seeded from the committed fixtures plus a real NDJSON
+  # stream, report and exported .gpvr (fuzz/seed-corpora.sh), plus the committed crash
+  # regressions (fuzz/regressions/). A crash fails the job and uploads nothing secret: the
+  # crashing input is printed by libFuzzer (base64 for short inputs) in the log.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            .
+            fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo build --release --locked -p gpuviewer-tui
+      - run: fuzz/seed-corpora.sh target/release/gpuviewer
+      - run: cargo +nightly fuzz build -O
+        working-directory: fuzz
+      - run: fuzz/run-all.sh 20
+
+  # Miri (undefined behaviour in our own unsafe-free parsing code and in std/serde use):
+  # the pure parsers' unit tests. FFI-backed tests cannot run under Miri — NVML (dlopen),
+  # SQLite (C), /dev/kmsg and the live backends are not interpreted; see
+  # docs/architecture.md for the exact list.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+      - run: cargo +nightly miri setup
+      - name: Miri over core's pure parsers
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: >
+          cargo +nightly miri test -p gpuviewer-core --lib --no-default-features --features wddm --
+          proc_meta::tests host::tests kmsg::tests amd::tests intel::tests apple::tests wddm::
+          absence:: model::
+      - name: Miri over the ipc handshake
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: cargo +nightly miri test -p gpuviewer-ipc --lib -- hello
+
+  # AddressSanitizer over core + history, with the bundled SQLite compiled with ASan too
+  # (CFLAGS), so the rusqlite FFI boundary and SQLite's own C run instrumented under the
+  # .gpvr mutation suite and the recorder/writer tests.
+  asan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+          components: rust-src
+      - name: ASan — core + history tests (SQLite instrumented)
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          RUSTDOCFLAGS: -Zsanitizer=address
+          CFLAGS: -fsanitize=address -fno-omit-frame-pointer
+          ASAN_OPTIONS: detect_leaks=1:detect_odr_violation=0
+        run: >
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu
+          -p gpuviewer-core -p gpuviewer-history --lib --tests
+
+  # 75 minutes of the whole stack (tray + its recorder child + GUI on Xvfb + TUI on a
+  # pty) against the mock: fails if any process dies, or grows its RSS by >25% from
+  # minute 62 to the end. WHY minute 62: the live windows fill first and that growth is
+  # by design — the TUI's ring holds 1,800 samples per device (30 min at the mock's 1 s
+  # cadence) and the GUI keeps 60 min of frames. The 30-minute version measured the TUI
+  # from minute 2 while its ring filled (8.6 -> 15.3 MiB) and failed every run. A dead
+  # process now prints its log tail (the GUI, missing from the summary in those runs,
+  # needs libxkbcommon-x11 at run time — dlopen'd, as in launch-smoke). Real-hardware
+  # numbers come from tools/soak.sh on a real machine (docs/performance.md); this job
+  # keeps the leak/crash property from regressing.
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb dbus libxkbcommon-x11-0
+      - run: cargo build --release --locked -p gpuviewer-tui -p gpuviewer-tray -p gpuviewer-gui
+      - name: 75-minute soak (mock)
+        env:
+          GPV_SOAK_MAX_GROWTH_PCT: "25"
+          GPV_SOAK_GROWTH_FROM: "62"
+        run: |
+          tools/soak.sh 75 --mock --out soak-out
+          cat soak-out/summary.md >> "$GITHUB_STEP_SUMMARY"

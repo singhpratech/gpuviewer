@@ -34,7 +34,11 @@ fn rx7900xtx_enumeration_and_static_info() {
     assert_eq!(info.power_limit_mw, Some(339_000));
     // The last pp_dpm_sclk level is the hardware max.
     assert_eq!(info.max_sm_clock_mhz, Some(2890));
-    assert_eq!(info.driver_version, None);
+    // In-tree driver: the kernel release, labeled as such (fixture proc/sys/kernel/osrelease).
+    assert_eq!(
+        info.driver_version.as_deref(),
+        Some("amdgpu (in-tree, kernel 6.8.0-40-generic)")
+    );
     // The temperature comes from the edge-labeled sensor: nothing to qualify.
     assert_eq!(info.source_caveat, None);
     // The fixture root has no proc/self/status, so privilege is unknown → the backend
@@ -1081,6 +1085,42 @@ fn fdinfo_standardized_resident_vram_scales_bytes_kib_mib() {
     assert_eq!(mem(3004), Some(4_194_304));
 }
 
+/// The walk readlinks `/proc/<pid>/fd/<n>` first and reads fdinfo only for device
+/// nodes (reading every fd's fdinfo cost ~35 ms per tick on a busy desktop). A socket
+/// fd carrying a copy of a real client's DRM fdinfo (a decoy no kernel prints) must not
+/// list its pid; the fixture's own clients, which have no `fd/` links, still read.
+#[test]
+fn fdinfo_walk_skips_fds_whose_link_is_not_a_device_node() {
+    fn copy(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for e in std::fs::read_dir(src).unwrap().flatten() {
+            let to = dst.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), to).unwrap();
+            }
+        }
+    }
+    let root = std::env::temp_dir().join(format!("gpv-amd-fdlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    copy(&fixture("amd-fdinfo-kernel6.13"), &root);
+    let decoy = root.join("proc/3999");
+    std::fs::create_dir_all(decoy.join("fdinfo")).unwrap();
+    std::fs::create_dir_all(decoy.join("fd")).unwrap();
+    std::fs::copy(root.join("proc/3001/fdinfo/8"), decoy.join("fdinfo/9")).unwrap();
+    std::fs::write(decoy.join("comm"), "decoy\n").unwrap();
+    std::os::unix::fs::symlink("socket:[4242]", decoy.join("fd/9")).unwrap();
+
+    let mut b = AmdBackend::with_root(&root).unwrap();
+    let dev = b.devices().remove(0);
+    let procs = b.refresh_processes(&dev).unwrap();
+    let mut pids: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+    pids.sort_unstable();
+    assert_eq!(pids, vec![3001, 3002, 3003, 3004]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn fdinfo_client_without_engine_lines_is_none_not_zero() {
     let mut b = AmdBackend::with_root(fixture("amd-fdinfo-kernel6.13")).unwrap();
@@ -1114,12 +1154,92 @@ fn fdinfo_pre_5_19_dialect_is_an_unknown_list_never_an_empty_one() {
 
 #[test]
 fn no_amd_devices_is_a_clean_unavailable() {
-    // The fixtures directory itself has no sys/class/drm — init must report Unavailable,
-    // which the registry treats as a normal skipped backend.
+    // The fixtures directory itself has no sys/class/drm — init must report NoDevices
+    // (no device of this vendor here), which the registry treats as a normal, QUIET skip.
     match AmdBackend::with_root(fixture("")) {
-        Err(e) => assert!(matches!(e, BackendError::Unavailable(_))),
-        Ok(_) => panic!("expected Unavailable for a tree without sys/class/drm"),
+        Err(e) => assert!(matches!(e, BackendError::NoDevices(_))),
+        Ok(_) => panic!("expected NoDevices for a tree without sys/class/drm"),
     }
+}
+
+// ---- 0.3 hwmon/sysfs metrics: junction/mem temps, vddgfx, fan RPM, memory busy ----
+
+#[test]
+fn rx7900xtx_new_metrics_come_from_their_labeled_channels() {
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    // This tree numbers its channels out of the usual order (temp1 = junction 61,
+    // temp2 = edge 53, temp3 = mem 59): a channel-number read would swap them.
+    assert_eq!(s.temp_junction_c, Some(61.0));
+    assert_eq!(s.temp_mem_c, Some(59.0));
+    assert_eq!(s.temp_c, Some(53.0), "edge stays the headline temp");
+    // in0 is labeled vddgfx: millivolts as-is.
+    assert_eq!(s.voltage_mv, Some(1_050));
+    // fan1_input is the tach RPM — the same file fan_pct divides by fan1_max.
+    assert_eq!(s.fan_rpm, Some(1_650));
+    assert_eq!(s.mem_bw_util_pct, Some(37.0));
+    // No energy counter and no NVML-style P-state on amdgpu; no device engine split.
+    assert_eq!((s.energy_mj, s.pstate), (None, None));
+    assert_eq!(s.engines, None);
+}
+
+#[test]
+fn mi300_junction_and_hbm_temps_are_both_reported_by_label() {
+    let mut b = AmdBackend::with_root(fixture("amd-mi300-kernel6.12")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    // The 74 °C HBM sensor is never the device temp — but it IS the memory temp.
+    assert_eq!(s.temp_mem_c, Some(74.0));
+    assert_eq!(s.temp_junction_c, Some(68.0));
+    // No fan, no in0, no mem_busy_percent in this tree: absent, never zero.
+    assert_eq!(
+        (s.fan_rpm, s.voltage_mv, s.mem_bw_util_pct),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn phoenix_apu_voltage_is_vddgfx_never_the_vddnb_rail() {
+    let mut b = AmdBackend::with_root(fixture("amd-phoenix-apu-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    // in0 = vddgfx 1105 mV; in1 = vddnb 905 mV is the SoC rail decoy.
+    assert_eq!(s.voltage_mv, Some(1_105));
+    // APU: edge only, no junction/mem channel, no fan.
+    assert_eq!(
+        (s.temp_junction_c, s.temp_mem_c, s.fan_rpm),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn voltage_needs_the_vddgfx_label_and_mem_busy_rejects_junk() {
+    let scratch = std::env::temp_dir().join(format!("gpuviewer-amd-volt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    copy_tree(&fixture("amd-rx7900xtx-kernel6.8"), &scratch);
+    let dev_dir = scratch.join("sys/class/drm/card1/device");
+    let hw = dev_dir.join("hwmon/hwmon3");
+
+    // An unlabeled in0 is not confirmed to be the core rail.
+    std::fs::remove_file(hw.join("in0_label")).unwrap();
+    // A busy percentage past 100 is not a percentage.
+    std::fs::write(dev_dir.join("mem_busy_percent"), "150\n").unwrap();
+    let mut b = AmdBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.voltage_mv, None);
+    assert_eq!(s.mem_bw_util_pct, None);
+
+    // A differently-labeled in0 (some other rail) is refused too.
+    std::fs::write(hw.join("in0_label"), "vddnb\n").unwrap();
+    // Zero-RPM idle stops the fans: 0 RPM is a reading, kept as Some(0).
+    std::fs::write(hw.join("fan1_input"), "0\n").unwrap();
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.voltage_mv, None);
+    assert_eq!(s.fan_rpm, Some(0));
+
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 fn copy_tree(src: &Path, dst: &Path) {
@@ -1132,4 +1252,510 @@ fn copy_tree(src: &Path, dst: &Path) {
             std::fs::copy(entry.path(), &to).unwrap();
         }
     }
+}
+
+/// Multi-GPU per-pid cache regression (round-1 review): the per-pid CPU tracker was
+/// pruned inside each device's `refresh_processes`, so on a two-GPU host the second
+/// device's refresh wiped the first device's pids every tick — their CPU% never got past
+/// the first-sighting baseline (always None) and `CpuSpillover` could never fire. A pid
+/// listed by BOTH devices was also sampled twice within microseconds, handing the second
+/// device a near-zero-elapsed "rate". The process is THIS test process (CPU% reads the
+/// live `/proc/<pid>/stat`), attached via a scratch fdinfo tree.
+#[test]
+fn two_devices_keep_each_others_cpu_baselines() {
+    let me = std::process::id();
+    let scratch =
+        std::env::temp_dir().join(format!("gpuviewer-amd-two-dev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    for (card, slot) in [("card0", "0000:03:00.0"), ("card1", "0000:04:00.0")] {
+        let dev = scratch.join("sys/class/drm").join(card).join("device");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(
+            dev.join("uevent"),
+            format!("DRIVER=amdgpu\nPCI_SLOT_NAME={slot}\n"),
+        )
+        .unwrap();
+    }
+    let proc_dir = scratch.join(format!("proc/{me}"));
+    std::fs::create_dir_all(proc_dir.join("fdinfo")).unwrap();
+    std::fs::write(proc_dir.join("comm"), "trainer\n").unwrap();
+    let fd = |pdev: &str| {
+        format!("drm-driver:\tamdgpu\ndrm-pdev:\t{pdev}\ndrm-memory-vram:\t1024 KiB\n")
+    };
+    std::fs::write(proc_dir.join("fdinfo/5"), fd("0000:03:00.0")).unwrap();
+
+    let spin = |ms: u64| {
+        let t = std::time::Instant::now();
+        let mut x = 0u64;
+        while t.elapsed() < std::time::Duration::from_millis(ms) {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+    };
+    let cpu = |procs: &[gpuviewer_core::ProcessSample]| {
+        procs.iter().find(|p| p.pid == me).map(|p| p.cpu_pct)
+    };
+
+    let mut b = AmdBackend::with_root(&scratch).unwrap();
+    let devs = b.devices();
+    assert_eq!(devs.len(), 2);
+    // Tick 1: device 0 lists us (baseline), device 1 lists nothing.
+    assert_eq!(cpu(&b.refresh_processes(&devs[0]).unwrap()), Some(None));
+    assert_eq!(cpu(&b.refresh_processes(&devs[1]).unwrap()), None);
+    spin(60);
+    // Tick 2: device 1's empty refresh must not have wiped our baseline.
+    let t2 = cpu(&b.refresh_processes(&devs[0]).unwrap()).flatten();
+    assert!(
+        t2.is_some_and(|p| p > 0.0),
+        "CPU% lost its baseline: {t2:?}"
+    );
+    b.refresh_processes(&devs[1]).unwrap();
+
+    // Now attach to device 1 as well: both devices must report the SAME reading in one
+    // tick, never a fabricated ~0 from a microseconds-apart second sample.
+    std::fs::write(proc_dir.join("fdinfo/6"), fd("0000:04:00.0")).unwrap();
+    spin(60);
+    let a = cpu(&b.refresh_processes(&devs[0]).unwrap()).flatten();
+    let c = cpu(&b.refresh_processes(&devs[1]).unwrap()).flatten();
+    assert!(a.is_some_and(|p| p > 0.0), "{a:?}");
+    assert_eq!(a, c, "one pid, one tick, one CPU reading");
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Break-it: garbage in the plain-text sysfs nodes. `gpu_busy_percent` was parsed as a
+/// bare f32 — "nan", "-5", "250" and "inf" all reached the model as a utilization — and
+/// hwmon µW → mW went through `as u32`, so a counter past u32::MAX mW truncated into a
+/// plausible wattage. Every garbage value must read as unavailable (`None`).
+#[test]
+fn garbage_sysfs_values_read_as_unavailable_never_as_numbers() {
+    let scratch =
+        std::env::temp_dir().join(format!("gpuviewer-amd-garbage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    copy_tree(&fixture("amd-rx7900xtx-kernel6.8"), &scratch);
+    let dev_dir = scratch.join("sys/class/drm/card1/device");
+    let hwmon = dev_dir.join("hwmon/hwmon3");
+    let mut b = AmdBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+
+    for bad in ["nan", "NaN", "-5", "250", "inf", "-inf", "1e9", "", "abc"] {
+        std::fs::write(dev_dir.join("gpu_busy_percent"), format!("{bad}\n")).unwrap();
+        std::fs::write(dev_dir.join("mem_busy_percent"), format!("{bad}\n")).unwrap();
+        let s = b.refresh_dynamic(&dev).unwrap();
+        assert_eq!(s.util_pct, None, "gpu_busy_percent {bad:?}");
+        assert_eq!(s.mem_bw_util_pct, None, "mem_busy_percent {bad:?}");
+    }
+    // In-range values still pass straight through (0 is a real, idle reading).
+    std::fs::write(dev_dir.join("gpu_busy_percent"), "0\n").unwrap();
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().util_pct, Some(0.0));
+    std::fs::write(dev_dir.join("gpu_busy_percent"), "100\n").unwrap();
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().util_pct, Some(100.0));
+
+    // 2^32 W in µW: as u32 this wrapped to a small "plausible" number of mW.
+    let huge = (u64::from(u32::MAX) + 1) * 1000 * 1000;
+    std::fs::write(hwmon.join("power1_average"), format!("{huge}\n")).unwrap();
+    std::fs::write(hwmon.join("power1_cap"), format!("{huge}\n")).unwrap();
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().power_mw, None);
+    assert_eq!(b.static_info(&dev).unwrap().power_limit_mw, None);
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+// ---- 0.3.0 metrics: GTT, combined VCN media, RAS ECC, slot link ----------------------
+
+use gpuviewer_core::absence::{cause, why_absent_in};
+use gpuviewer_core::amd::{decode_gpu_metrics_media, parse_ras_err_count, pcie_gen_of, slot_link};
+
+#[test]
+fn gtt_is_read_as_its_own_reading_never_added_to_vram() {
+    // Phoenix APU: 3.5 GiB of GTT beside the UMA carve-out VRAM.
+    let mut b = AmdBackend::with_root(fixture("amd-phoenix-apu-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.gtt_used_bytes, Some(3_758_096_384));
+    assert_eq!(s.gtt_total_bytes, Some(16_106_127_360));
+    assert!(s.mem_used_bytes.unwrap() < 3_758_096_384, "GTT is not VRAM");
+    // A card without the files: None, never 0.
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!((s.gtt_used_bytes, s.gtt_total_bytes), (None, None));
+}
+
+#[test]
+fn vcn_media_is_one_combined_figure_never_split_into_enc_dec() {
+    // v1_3 blob: gfx@16 = 99 and umc@18 = 41 are the neighbouring decoys; mm@20 = 23.
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.media_pct, Some(23.0));
+    assert_eq!((s.encoder_pct, s.decoder_pct), (None, None));
+    assert_eq!(
+        s.absence_cause("encoder_pct"),
+        Some(cause::COMBINED_IN_MEDIA)
+    );
+    assert!(why_absent_in("amd", "decoder", &s).contains("one combined figure"));
+
+    // MI300 v1_5: vcn_activity[4] = [12, 57, absent, 3] → the busiest instance; the
+    // jpeg_activity[0] = 88 right after the array is never read.
+    let mut b = AmdBackend::with_root(fixture("amd-mi300-kernel6.12")).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().media_pct, Some(57.0));
+
+    // APU revisions (centi-percent on some ASICs) and Vega20's v1_0 are refused: the
+    // Phoenix v2_1 tree carries a nonzero mm word that must NOT be reported.
+    let mut b = AmdBackend::with_root(fixture("amd-phoenix-apu-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!(s.media_pct, None);
+    assert_eq!(
+        s.absence_cause("encoder_pct"),
+        None,
+        "no media → no 'combined' claim"
+    );
+    let mut b = AmdBackend::with_root(fixture("amd-vega20-radeonvii-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().media_pct, None);
+}
+
+#[test]
+fn media_decoder_refuses_sentinels_out_of_range_and_lying_sizes() {
+    let v13 = |mm: u16| {
+        let mut b = vec![0u8; 120];
+        b[0..2].copy_from_slice(&120u16.to_le_bytes());
+        b[2] = 1;
+        b[3] = 3;
+        b[20..22].copy_from_slice(&mm.to_le_bytes());
+        b
+    };
+    assert_eq!(
+        decode_gpu_metrics_media(&v13(0)),
+        Some(0.0),
+        "idle VCN is a reading"
+    );
+    assert_eq!(decode_gpu_metrics_media(&v13(100)), Some(100.0));
+    assert_eq!(
+        decode_gpu_metrics_media(&v13(0xFFFF)),
+        None,
+        "never-written sentinel"
+    );
+    assert_eq!(
+        decode_gpu_metrics_media(&v13(101)),
+        None,
+        "unit unknown → refused"
+    );
+    let mut lying = v13(30);
+    lying[0..2].copy_from_slice(&96u16.to_le_bytes());
+    assert_eq!(decode_gpu_metrics_media(&lying), None);
+    assert_eq!(decode_gpu_metrics_media(&v13(30)[..60]), None, "truncated");
+    assert_eq!(decode_gpu_metrics_media(&[]), None);
+}
+
+#[test]
+fn ras_umc_counts_are_memory_ecc_and_other_blocks_are_ignored() {
+    // MI300: ras/umc_err_count = ue 2 / ce 17; ras/gfx_err_count (99/999) is a decoy —
+    // a different block, never summed into memory ECC.
+    let mut b = AmdBackend::with_root(fixture("amd-mi300-kernel6.12")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!((s.ecc_uncorrected, s.ecc_corrected), (Some(2), Some(17)));
+    // A consumer card has no ras/ tree: None, never 0.
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let s = b.refresh_dynamic(&dev).unwrap();
+    assert_eq!((s.ecc_uncorrected, s.ecc_corrected), (None, None));
+    assert!(why_absent_in("amd", "ecc corrected", &s).contains("RAS"));
+
+    assert_eq!(parse_ras_err_count("ue: 0\nce: 5\n"), (Some(0), Some(5)));
+    assert_eq!(parse_ras_err_count("ce: x\n"), (None, None));
+    assert_eq!(parse_ras_err_count(""), (None, None));
+}
+
+fn topo(rel: &str) -> PathBuf {
+    fixture("amd-pcie-topology/sys/devices/pci0000-00").join(rel)
+}
+
+#[test]
+fn slot_link_reads_the_upstream_bridge_never_the_internal_switch() {
+    // Navi 31 behind its internal switch in a Gen3 slot, trained to x8: the GPU's own
+    // files (16 GT/s x16) and the switch's downstream port (16 GT/s x16) are decoys.
+    let gpu = topo("0000-00-01.1/0000-01-00.0/0000-02-00.0/0000-03-00.0");
+    let l = slot_link(&gpu).expect("a walkable dGPU topology");
+    assert_eq!(l.port, topo("0000-00-01.1/0000-01-00.0"));
+    // Max: the card's upstream port can do Gen4 x16, the slot only Gen3 — the lower end.
+    assert_eq!((l.max_gen, l.max_width), (Some(3), Some(16)));
+    let cur = std::fs::read_to_string(l.port.join("current_link_speed")).unwrap();
+    assert_eq!(pcie_gen_of(&cur), Some(3));
+
+    // A card directly on the root port (no internal switch): its own link is the slot.
+    let polaris = topo("0000-00-03.1/0000-05-00.0");
+    let l = slot_link(&polaris).unwrap();
+    assert_eq!(l.port, polaris);
+    assert_eq!((l.max_gen, l.max_width), (Some(3), Some(16)));
+}
+
+#[test]
+fn slot_link_refuses_apus_and_unwalkable_topologies() {
+    // APU (no pp_dpm_pcie): its "link" is an on-die bus — None, not 16 GT/s x16.
+    assert_eq!(slot_link(&topo("0000-00-08.1/0000-c1-00.0")), None);
+    // Straight off the root-complex dir: no PCI partner to compare against.
+    assert_eq!(slot_link(&topo("0000-02.0")), None);
+    assert_eq!(slot_link(&topo("0000-00-02.0")), None);
+    // The committed per-card trees are not a PCI chain: every existing fixture stays None.
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices().remove(0);
+    let info = b.static_info(&dev).unwrap();
+    assert_eq!((info.pcie_max_gen, info.pcie_max_width), (None, None));
+    assert_eq!(b.refresh_dynamic(&dev).unwrap().pcie_gen, None);
+
+    assert_eq!(pcie_gen_of("2.5 GT/s PCIe"), Some(1));
+    assert_eq!(pcie_gen_of("32.0 GT/s PCIe"), Some(5));
+    assert_eq!(pcie_gen_of("Unknown"), None);
+    assert_eq!(pcie_gen_of("12 GT/s"), None, "no rounding to a neighbour");
+}
+
+/// No osrelease in the root: the driver version is honestly absent, never guessed.
+#[test]
+fn driver_version_is_absent_without_a_kernel_release() {
+    let mut b = AmdBackend::with_root(fixture("amd-polaris-rx580-kernel6.8")).unwrap();
+    let devs = b.devices();
+    let info = b.static_info(&devs[0]).unwrap();
+    assert_eq!(info.driver_version, None);
+    assert_eq!(
+        gpuviewer_core::proc_meta::parse_in_tree_driver_version("6.8\u{1b}[31m", "amdgpu"),
+        None,
+        "an unprintable release is not a version"
+    );
+    assert_eq!(
+        gpuviewer_core::proc_meta::parse_in_tree_driver_version(" \n", "amdgpu"),
+        None
+    );
+}
+
+/// Cycle-2 grading: a process that set its name to its whole command line (prctl,
+/// setproctitle) was recorded verbatim — `train --api-key=… hf_…` reached history, NDJSON
+/// viewers and exports. The backend redacts it with the command-line rules.
+#[test]
+fn a_secret_in_a_process_name_is_never_recorded() {
+    let scratch = std::env::temp_dir().join(format!("gpuviewer-amd-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let dev = scratch.join("sys/class/drm/card0/device");
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::write(dev.join("vendor"), "0x1002\n").unwrap();
+    std::fs::write(
+        dev.join("uevent"),
+        "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:03:00.0\n",
+    )
+    .unwrap();
+    for (pid, comm) in [
+        (
+            4101u32,
+            "train --api-key=LEAK1 hf_LEAK2abcdefghijklmnopqrstu\n",
+        ),
+        (4102, "hf_LEAK3abcdefghijklmnopqrstuvwx\n"),
+        (4103, "--hf-token=LEAK4\n"),
+    ] {
+        let proc_dir = scratch.join(format!("proc/{pid}"));
+        std::fs::create_dir_all(proc_dir.join("fdinfo")).unwrap();
+        std::fs::write(proc_dir.join("comm"), comm).unwrap();
+        std::fs::write(
+            proc_dir.join("fdinfo/5"),
+            "drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-memory-vram:\t1024 KiB\n",
+        )
+        .unwrap();
+    }
+    let mut b = AmdBackend::with_root(&scratch).unwrap();
+    let devs = b.devices();
+    let procs = b.refresh_processes(&devs[0]).unwrap();
+    let mut names: Vec<(u32, String)> = procs.iter().map(|p| (p.pid, p.name.clone())).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            (4101, "train --api-key=*** hf_***".to_string()),
+            (4102, "hf_***".to_string()),
+            (4103, "--hf-token=***".to_string()),
+        ]
+    );
+    std::fs::remove_dir_all(&scratch).ok();
+}
+
+/// Cycle-2 grading: hwmon's temp*_crit / temp*_emergency were never read, and the code
+/// called crit the shutdown point (amdgpu's hwmon docs: emergency is the ASIC
+/// shutdown). Each channel's two thresholds now land in their own named fields, with the
+/// power-cap range and top memory clock; "slowdown at" stays absent WITH a reason that
+/// names the critical threshold shown instead.
+#[test]
+fn rx7900xtx_thresholds_are_named_crit_and_shutdown_never_slowdown() {
+    let mut b = AmdBackend::with_root(fixture("amd-rx7900xtx-kernel6.8")).unwrap();
+    let dev = b.devices()[0].clone();
+    let info = b.static_info(&dev).unwrap();
+    let l = &info.limits;
+    // milli-°C → °C, per channel BY LABEL: this fixture labels temp1 "junction" and temp2
+    // "edge", so a by-number reader gets edge and junction swapped.
+    assert_eq!(l.temp_crit_c, Some(100.0));
+    assert_eq!(l.temp_shutdown_c, Some(105.0));
+    assert_eq!(l.temp_junction_crit_c, Some(110.0));
+    assert_eq!(l.temp_junction_shutdown_c, Some(115.0));
+    assert_eq!(l.temp_mem_crit_c, Some(108.0));
+    assert_eq!(l.temp_mem_shutdown_c, Some(113.0));
+    // µW → mW; a kernel-reported 0 W floor is a reading, not an absence.
+    assert_eq!(l.power_limit_default_mw, Some(355_000));
+    assert_eq!(l.power_limit_min_mw, Some(0));
+    assert_eq!(l.power_limit_max_mw, Some(402_000));
+    // The top pp_dpm_mclk level.
+    assert_eq!(l.max_mem_clock_mhz, Some(1249));
+    // Never promoted to the slowdown knee.
+    assert_eq!(info.temp_slowdown_c, None);
+    let why = gpuviewer_core::absence::why_static_absent_in("amd", "slowdown at", &info.limits);
+    assert!(
+        why.contains("no slowdown knee") && why.contains("critical 100 °C"),
+        "{why}"
+    );
+    // NVIDIA-only facts are not listed as absent on AMD.
+    let absent = gpuviewer_core::absence::static_absent_with_reasons("amd", &info);
+    assert!(!absent.iter().any(|(m, _)| *m == "persistence mode"));
+
+    // A card with no hwmon at all: every threshold None, never a guess.
+    let mut b = AmdBackend::with_root(fixture("amd-igpu-minimal")).unwrap();
+    let dev = b.devices()[0].clone();
+    let info = b.static_info(&dev).unwrap();
+    assert_eq!(info.limits, gpuviewer_core::DeviceLimits::default());
+}
+
+// ---- cycle-3 grading: gpu_metrics' energy accumulator, and the pci.ids name ----
+
+/// The energy accumulator's offset per revision, as LITERALS from the kernel structs
+/// (kgd_pp_interface.h, natural alignment): v1_0 u32 @36 (behind its own
+/// system_clock_counter prefix), v1_1..v1_3 u64 @24, v1_5 (MI300) u64 @88 behind the
+/// VCN/JPEG activity arrays. Each blob is 0xAB-poisoned everywhere else, so an
+/// off-by-anything read lands in poison and classifies wrong; the 0xFF memset sentinel
+/// and a 0 are "unset", any APU v2_x has no field, and an unknown revision is unknown.
+#[test]
+fn energy_accumulator_is_classified_at_each_revisions_literal_offset() {
+    use gpuviewer_core::amd::{decode_gpu_metrics_energy, EnergyAccumulator as E};
+    // (layout name, offset, width in bytes)
+    let at: [(&str, usize, usize); 5] = [
+        ("v1_0", 36, 4),
+        ("v1_1", 24, 8),
+        ("v1_2", 24, 8),
+        ("v1_3", 24, 8),
+        ("v1_5", 88, 8),
+    ];
+    for (name, off, width) in at {
+        let l = KERNEL_LAYOUTS.iter().find(|l| l.name == name).unwrap();
+        let with = |v: u64, fill: u8| {
+            let mut b = build_at_literals(l, fill, None, None);
+            b[off..off + width].copy_from_slice(&v.to_le_bytes()[..width]);
+            b
+        };
+        assert_eq!(
+            decode_gpu_metrics_energy(&with(0x0123_4567, 0xAB)),
+            Some(E::Unconverted),
+            "{name}"
+        );
+        assert_eq!(
+            decode_gpu_metrics_energy(&with(0, 0xAB)),
+            Some(E::Unset),
+            "{name}"
+        );
+        let ones = if width == 4 {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        assert_eq!(
+            decode_gpu_metrics_energy(&with(ones, 0xAB)),
+            Some(E::Unset),
+            "{name}"
+        );
+        // A 0-filled blob with the counter written reads as written: the poison test
+        // above already proved the offset, this proves no neighbour is consulted.
+        assert_eq!(
+            decode_gpu_metrics_energy(&with(7, 0x00)),
+            Some(E::Unconverted),
+            "{name}"
+        );
+        // A lying structure_size is no blob at all.
+        let mut bad = with(7, 0xAB);
+        bad[0] ^= 0x01;
+        assert_eq!(decode_gpu_metrics_energy(&bad), None, "{name}");
+    }
+    for l in KERNEL_LAYOUTS.iter().filter(|l| l.format == 2) {
+        let b = build_at_literals(l, 0xAB, None, None);
+        assert_eq!(
+            decode_gpu_metrics_energy(&b),
+            Some(E::NoField),
+            "{}",
+            l.name
+        );
+    }
+    assert_eq!(decode_gpu_metrics_energy(&[]), None);
+}
+
+/// Through the backend: the committed trees' counters (Vega20 0x123456, MI300
+/// 0x0abcdef0) are present but NOT converted — `energy_mj` stays None and the reason
+/// says the unit is undocumented, never "amdgpu has no energy counter"; the RX 7900
+/// XTX blob's zeroed counter is unset; an APU revision has none; no node at all keeps
+/// the structural reason.
+#[test]
+fn energy_counter_reason_names_what_gpu_metrics_carries() {
+    use gpuviewer_core::absence::{cause, why_absent_in};
+    let sample = |tree: &str| {
+        let mut b = AmdBackend::with_root(fixture(tree)).unwrap();
+        let dev = b.devices().remove(0);
+        b.refresh_dynamic(&dev).unwrap()
+    };
+    for tree in ["amd-vega20-radeonvii-kernel6.8", "amd-mi300-kernel6.12"] {
+        let s = sample(tree);
+        assert_eq!(s.energy_mj, None, "{tree}: never a guessed unit");
+        assert_eq!(
+            s.absence_cause("energy_mj"),
+            Some(cause::UNIT_UNDOCUMENTED),
+            "{tree}"
+        );
+        let why = why_absent_in("amd", "energy counter", &s);
+        assert!(why.contains("unit is undocumented"), "{tree}: {why}");
+    }
+    for tree in ["amd-rx7900xtx-kernel6.8", "amd-phoenix-apu-kernel6.8"] {
+        let s = sample(tree);
+        assert_eq!(
+            s.absence_cause("energy_mj"),
+            Some(cause::KEY_ABSENT),
+            "{tree}"
+        );
+        let why = why_absent_in("amd", "energy counter", &s);
+        assert!(
+            why.contains("carries no energy accumulator"),
+            "{tree}: {why}"
+        );
+    }
+    let s = sample("amd-igpu-minimal");
+    assert_eq!(s.absence_cause("energy_mj"), None);
+    assert!(why_absent_in("amd", "energy counter", &s).contains("no decodable gpu_metrics"));
+}
+
+/// Cycle-3 regression: with no libdrm name, an AMD GPU was "AMD GPU [1002:15bf]" though
+/// pci.ids names it. 15bf is ALSO an Intel Thunderbolt controller in the real database:
+/// the lookup is scoped to the vendor.
+#[test]
+fn unnamed_amd_gpu_is_named_from_pci_ids_scoped_to_its_vendor() {
+    let scratch = std::env::temp_dir().join(format!("gpuviewer-amd-pciids-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    copy_tree(&fixture("amd-igpu-minimal"), &scratch);
+    let hw = scratch.join("usr/share/hwdata");
+    std::fs::create_dir_all(&hw).unwrap();
+    std::fs::write(
+        hw.join("pci.ids"),
+        "1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t15bf  Phoenix1\n\
+         8086  Intel Corporation\n\t15bf  JHL6240 Thunderbolt 3 NHI (Low Power)\n",
+    )
+    .unwrap();
+    let mut b = AmdBackend::with_root(&scratch).unwrap();
+    let dev = b.devices().remove(0);
+    assert_eq!(
+        b.static_info(&dev).unwrap().name,
+        "AMD Phoenix1 [1002:15bf]"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
 }

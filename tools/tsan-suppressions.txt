@@ -1,0 +1,19 @@
+# ThreadSanitizer suppressions for ci.yml's `tsan` job (TSAN_OPTIONS=suppressions=...).
+# Every entry names the third-party code and why the report is not a bug in ours.
+#
+# SQLite's sqlite3_initialize() reads sqlite3GlobalConfig.isInit without a lock and then
+# issues sqlite3MemoryBarrier() — a deliberate double-checked fast path that TSan cannot
+# model (the barrier is a compiler/CPU fence, not a TSan-visible synchronization). Seen
+# when two threads open their first connection at once (the history writer thread and a
+# test's reader). The slow path takes SQLite's own STATIC_MAIN mutex.
+race:sqlite3_initialize
+
+# unixOpen() and unixRandomness() read/write SQLite's static randomnessPid unlocked to
+# reset the PRNG after a fork. SQLite's own comment at that line: "There is a race
+# condition here such that two or more threads all trying to open databases at the same
+# instant might all reset the PRNG. But multiple resets are harmless." TSan's report for
+# a file-static carries no global name to match, so these are function-wide: any other
+# race inside these two functions would be hidden too (accepted — both are SQLite's VFS
+# open path, not code we wrote or call with shared state of ours).
+race:unixOpen
+race:unixRandomness

@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1242" height="356" viewBox="0 0 1242 356" font-family="ui-monospace,SFMono-Regular,Menlo,&quot;DejaVu Sans Mono&quot;,Consolas,monospace" font-size="14px">
+<rect width="1242" height="356" rx="10" fill="#161b22" stroke="#30363d"/>
+<circle cx="22" cy="18" r="6" fill="#ff5f57"/>
+<circle cx="42" cy="18" r="6" fill="#febc2e"/>
+<circle cx="62" cy="18" r="6" fill="#28c840"/>
+<text x="621" y="22" text-anchor="middle" fill="#8b949e" font-size="12px">gpuviewer --mock — multi-GPU overview (o): one card per GPU, the why badge, host CPU and RAM</text>
+<rect x="8" y="38" width="1226" height="304" rx="6" fill="#0d1117"/>
+<rect x="41.2" y="82.0" width="25.2" height="18" fill="#3fb950"/>
+<rect x="108.4" y="100.0" width="75.6" height="18.00" fill="#39c5cf"/>
+<rect x="301.6" y="100.0" width="67.2" height="18.00" fill="#bc8cff"/>
+<rect x="578.8" y="118.0" width="8.4" height="18.00" fill="#39c5cf"/>
+<rect x="1124.8" y="120.2" width="8.4" height="15.75" fill="#bc8cff"/>
+<rect x="41.2" y="136.0" width="25.2" height="18" fill="#ff7b72"/>
+<rect x="108.4" y="154.0" width="16.8" height="18.00" fill="#39c5cf"/>
+<rect x="578.8" y="185.5" width="8.4" height="4.50" fill="#39c5cf"/>
+<rect x="1124.8" y="187.8" width="8.4" height="2.25" fill="#bc8cff"/>
+<rect x="41.2" y="190.0" width="25.2" height="18" fill="#58a6ff"/>
+<rect x="578.8" y="241.8" width="8.4" height="2.25" fill="#39c5cf"/>
+<text x="24.4" y="59.5" fill="#c9d1d9" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">HOST</text>
+<text x="74.8" y="59.5" fill="#6e7681" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">cpu</text>
+<text x="108.4" y="59.5" fill="#c9d1d9" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">48%</text>
+<text x="158.8" y="59.5" fill="#6e7681" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">ram</text>
+<text x="192.4" y="59.5" fill="#c9d1d9" textLength="159.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">19.6 GiB / 31.0 GiB</text>
+<text x="16.0" y="77.5" fill="#c9d1d9" textLength="1209.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌ OVERVIEW — live · 3 GPUs ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐</text>
+<text x="16.0" y="95.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="24.4" y="95.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">▶</text>
+<text x="49.6" y="95.5" fill="#0d1117" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">0</text>
+<text x="74.8" y="95.5" fill="#3fb950" textLength="193.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600" text-decoration="underline">GeForce RTX 4090 (mock)</text>
+<text x="1217.2" y="95.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="16.0" y="113.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="66.4" y="113.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">util</text>
+<text x="184.0" y="113.5" fill="#6e7681" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">░</text>
+<text x="209.2" y="113.5" fill="#c9d1d9" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">93%</text>
+<text x="259.6" y="113.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">vram</text>
+<text x="368.8" y="113.5" fill="#6e7681" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">░░</text>
+<text x="394.0" y="113.5" fill="#c9d1d9" textLength="159.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">19.9 GiB / 24.0 GiB</text>
+<text x="578.8" y="113.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">temp</text>
+<text x="620.8" y="113.5" fill="#c9d1d9" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">71°C</text>
+<text x="679.6" y="113.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">power</text>
+<text x="730.0" y="113.5" fill="#c9d1d9" textLength="92.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">444 / 450 W</text>
+<text x="847.6" y="113.5" fill="#6e7681" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">fan</text>
+<text x="881.2" y="113.5" fill="#c9d1d9" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">30%</text>
+<text x="931.6" y="113.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">clock</text>
+<text x="982.0" y="113.5" fill="#c9d1d9" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">2497 MHz</text>
+<text x="1074.4" y="113.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">procs</text>
+<text x="1124.8" y="113.5" fill="#c9d1d9" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">2          │</text>
+<text x="16.0" y="131.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="66.4" y="131.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">util</text>
+<text x="612.4" y="131.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">vram</text>
+<text x="1158.4" y="131.5" fill="#6e7681" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">last 5m</text>
+<text x="1217.2" y="131.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="16.0" y="149.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="49.6" y="149.5" fill="#0d1117" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">1</text>
+<text x="74.8" y="149.5" fill="#ff7b72" textLength="210.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">Radeon RX 7900 XTX (mock)</text>
+<text x="1217.2" y="149.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="16.0" y="167.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="66.4" y="167.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">util</text>
+<text x="125.2" y="167.5" fill="#6e7681" textLength="67.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">░░░░░░░░</text>
+<text x="209.2" y="167.5" fill="#c9d1d9" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">17%</text>
+<text x="259.6" y="167.5" fill="#6e7681" textLength="126.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">vram ░░░░░░░░░░</text>
+<text x="394.0" y="167.5" fill="#c9d1d9" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">1.1 GiB / 24.0 GiB</text>
+<text x="570.4" y="167.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">temp</text>
+<text x="612.4" y="167.5" fill="#c9d1d9" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">44°C</text>
+<text x="671.2" y="167.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">power</text>
+<text x="721.6" y="167.5" fill="#c9d1d9" textLength="84.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">41 / 355 W</text>
+<text x="830.8" y="167.5" fill="#6e7681" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">fan</text>
+<text x="864.4" y="167.5" fill="#c9d1d9" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">0%</text>
+<text x="906.4" y="167.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">clock</text>
+<text x="956.8" y="167.5" fill="#c9d1d9" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">350 MHz</text>
+<text x="1040.8" y="167.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">procs</text>
+<text x="1091.2" y="167.5" fill="#c9d1d9" textLength="134.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">1              │</text>
+<text x="16.0" y="185.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="66.4" y="185.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">util</text>
+<text x="612.4" y="185.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">vram</text>
+<text x="1158.4" y="185.5" fill="#6e7681" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">last 5m</text>
+<text x="1217.2" y="185.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="16.0" y="203.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="49.6" y="203.5" fill="#0d1117" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">2</text>
+<text x="74.8" y="203.5" fill="#58a6ff" textLength="176.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="600">Intel Arc A770 (mock)</text>
+<text x="1217.2" y="203.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="16.0" y="221.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="66.4" y="221.5" fill="#6e7681" textLength="126.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">util ░░░░░░░░░░</text>
+<text x="217.6" y="221.5" fill="#c9d1d9" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">4%</text>
+<text x="259.6" y="221.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">vram</text>
+<text x="394.0" y="221.5" fill="#c9d1d9" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">— / 16.0 GiB</text>
+<text x="520.0" y="221.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">temp</text>
+<text x="562.0" y="221.5" fill="#c9d1d9" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">41°C</text>
+<text x="620.8" y="221.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">power</text>
+<text x="671.2" y="221.5" fill="#c9d1d9" textLength="84.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">39 / 190 W</text>
+<text x="780.4" y="221.5" fill="#6e7681" textLength="25.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">fan</text>
+<text x="814.0" y="221.5" fill="#c9d1d9" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">951 rpm</text>
+<text x="898.0" y="221.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">clock</text>
+<text x="948.4" y="221.5" fill="#c9d1d9" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">300 MHz</text>
+<text x="1032.4" y="221.5" fill="#6e7681" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">procs</text>
+<text x="1082.8" y="221.5" fill="#c9d1d9" textLength="142.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">1               │</text>
+<text x="16.0" y="239.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="66.4" y="239.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">util</text>
+<text x="612.4" y="239.5" fill="#6e7681" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">vram</text>
+<text x="1158.4" y="239.5" fill="#6e7681" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">last 5m</text>
+<text x="1217.2" y="239.5" fill="#c9d1d9" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="16.0" y="257.5" fill="#c9d1d9" textLength="1209.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                                                              │</text>
+<text x="16.0" y="275.5" fill="#c9d1d9" textLength="1209.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                                                              │</text>
+<text x="16.0" y="293.5" fill="#c9d1d9" textLength="1209.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                                                              │</text>
+<text x="16.0" y="311.5" fill="#c9d1d9" textLength="1209.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="24.4" y="329.5" fill="#6e7681" textLength="865.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">OVERVIEW (mock data) · o/esc dashboard · ↑↓/ws select · enter open · q quit · 0-9 jump to GPU · p pause</text>
+</svg>

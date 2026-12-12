@@ -44,9 +44,10 @@ const CPU_PCT_MAX: f32 = 6400.0;
 pub fn parse_cgroup(content: &str) -> Option<String> {
     for line in content.lines() {
         // v1 lines are `hierarchy-id:controllers:path`; v2 is `0::path`. In both, the path is
-        // everything after the last colon — splitting on ':' and taking the remainder is safe
-        // because a cgroup path cannot itself contain a colon.
-        let path = line.rsplit(':').next().unwrap_or(line);
+        // everything after the SECOND colon. (Not "after the last colon": a cgroup directory
+        // name may itself contain ':' — `mkdir 'job:42'` is legal in cgroupfs — and cutting
+        // there lost a container id that sits earlier in the path.)
+        let path = line.splitn(3, ':').nth(2).unwrap_or(line);
 
         for seg in path.split('/') {
             if let Some(label) = recognize_segment(seg) {
@@ -55,9 +56,14 @@ pub fn parse_cgroup(content: &str) -> Option<String> {
         }
 
         // `lxc/<name>` (cgroupfs driver) and `lxc.payload.<name>` (newer LXC) both name the
-        // container in a segment rather than an opaque id; surface the human name as-is.
+        // container in a segment rather than an opaque id; surface the human name as-is
+        // (cut at `LABEL_MAX_BYTES` with an ellipsis: it rides on every process row).
         if let Some(name) = lxc_name(path) {
-            return Some(format!("lxc:{name}"));
+            return Some(crate::redact::cap_text(
+                &format!("lxc:{name}"),
+                usize::MAX,
+                crate::redact::LABEL_MAX_BYTES,
+            ));
         }
 
         // kubepods anywhere in the path means k8s even when no recognizable container id
@@ -146,83 +152,321 @@ pub fn cmdline_of(pid: u32) -> Option<String> {
     parse_cmdline(&raw)
 }
 
-/// Longest command line kept, in chars. The table truncates anyway; this bounds what a
-/// `--json` consumer and the history db carry for a process with a 100 KB argv.
-pub const CMDLINE_MAX_CHARS: usize = 240;
-
-/// Argument-name fragments whose VALUE is redacted ("--hf-token=…", "--password …",
-/// "AWS_SECRET_ACCESS_KEY=…"). Deliberately broad: redacting a harmless `--auth-mode`
-/// costs nothing, while leaking a token into a recording someone later exports is the
-/// kind of mistake a tool earns distrust for.
-const SECRET_HINTS: &[&str] = &[
-    "token",
-    "secret",
-    "passw",
-    "pwd",
-    "apikey",
-    "api-key",
-    "api_key",
-    "auth",
-    "credential",
-    "private",
-    "access-key",
-    "access_key",
-];
-
-fn looks_secret(name: &str) -> bool {
-    let n = name.trim_start_matches('-').to_ascii_lowercase();
-    SECRET_HINTS.iter().any(|h| n.contains(h))
+/// Record why `p`'s `/proc`-sourced columns are "—" (`ProcessSample::absence`): a
+/// process whose `/proc/<pid>` is not visible here (another user's under `hidepid`, or
+/// gone) is [`crate::absence::cause::PROC_UNREADABLE`] for every such column; a visible
+/// one with no CPU% yet is on its first reading (a rate needs two).
+pub fn note_proc_absences(p: &mut crate::model::ProcessSample) {
+    note_proc_absences_at(std::path::Path::new("/proc"), p);
 }
 
-/// Turn a raw NUL-separated `/proc/<pid>/cmdline` into a display string: argv0 reduced
-/// to its basename, values of secret-looking flags and `KEY=value` args replaced with
-/// `***`, `scheme://user:pass@host` userinfo stripped, length capped. `None` for an empty
-/// command line (kernel threads, zombies).
-pub fn parse_cmdline(raw: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(raw);
-    let mut args: Vec<String> = text
-        .split('\0')
-        .filter(|a| !a.is_empty())
-        .map(str::to_string)
-        .collect();
-    if args.is_empty() {
+/// [`note_proc_absences`] against a `/proc`-shaped root (tests).
+pub fn note_proc_absences_at(root: &std::path::Path, p: &mut crate::model::ProcessSample) {
+    use crate::absence::cause;
+    let host_cols = [
+        ("cpu_pct", p.cpu_pct.is_none()),
+        ("user", p.user.is_none()),
+        ("start_ms", p.start_ms.is_none()),
+        ("cmdline", p.cmdline.is_none()),
+        ("host_mem_bytes", p.host_mem_bytes.is_none()),
+    ];
+    if host_cols.iter().all(|(_, missing)| !missing) {
+        return;
+    }
+    let visible = root.join(p.pid.to_string()).join("stat").exists();
+    for (field, missing) in host_cols {
+        if !missing {
+            continue;
+        }
+        if !visible {
+            p.note_absent(field, cause::PROC_UNREADABLE);
+        } else if field == "cpu_pct" {
+            p.note_absent(field, cause::FIRST_SAMPLE);
+        }
+    }
+}
+
+/// Whether `/proc/<pid>/fd/<n>` (`link`) may be a DRM device fd, i.e. its target is a
+/// path under `/dev/`. The per-tick client walk (AMD and Intel) used to read EVERY fd's
+/// fdinfo, which the kernel formats on each read: on a desktop with ~600 processes that
+/// was ~35 ms of CPU per tick (docs/performance.md). A readlink first skips sockets,
+/// pipes, anon inodes and regular files. A link that cannot be read (another user's
+/// process, an fd closed mid-scan, a fixture tree without `fd/` links) answers `true`, so
+/// the fdinfo read decides exactly as before — this only ever skips provable non-devices.
+pub fn fd_may_be_drm(link: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    match std::fs::read_link(link) {
+        Ok(target) => target.as_os_str().as_bytes().starts_with(b"/dev/"),
+        Err(_) => true,
+    }
+}
+
+// Command-line and process-name redaction lives in `crate::redact` (every OS: `export`
+// applies it too); re-exported here for the Linux backends.
+pub use crate::redact::{parse_cmdline, redact_process_name, CMDLINE_MAX_CHARS};
+
+// ---- process identity: owning user + OS-recorded start time -----------------------------
+
+/// The version of an in-tree kernel GPU driver (amdgpu, i915, xe): there is no driver
+/// version distinct from the kernel, so it is the running kernel's release — read from
+/// `<root>/proc/sys/kernel/osrelease` and labeled as such ("amdgpu (in-tree, kernel
+/// 6.8.0-40-generic)"), never passed off as a vendor driver version. Absent, empty or
+/// unprintable → `None`.
+pub fn in_tree_driver_version(root: &std::path::Path, driver: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease")).ok()?;
+    parse_in_tree_driver_version(&raw, driver)
+}
+
+/// The pure half of [`in_tree_driver_version`].
+pub fn parse_in_tree_driver_version(osrelease: &str, driver: &str) -> Option<String> {
+    let rel = osrelease.trim();
+    let ok = !rel.is_empty() && rel.len() <= 64 && rel.chars().all(|c| c.is_ascii_graphic());
+    ok.then(|| format!("{driver} (in-tree, kernel {rel})"))
+}
+
+/// The EFFECTIVE uid from `/proc/<pid>/status` (`Uid:\treal\teffective\tsaved\tfs`) — the
+/// identity `ps`'s USER column shows, and the one access checks use. `None` when the line
+/// is missing or malformed.
+pub fn parse_status_uid(status: &str) -> Option<u32> {
+    let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// uid → user name from `/etc/passwd` content (`name:pw:uid:gid:gecos:home:shell`).
+/// Comments, blank lines, NIS `+`/`-` include lines and malformed rows are skipped; when a
+/// uid appears twice the FIRST row wins, as `getpwuid` resolves it. Users that live only in
+/// LDAP/SSSD are not in the file and resolve to nothing — the caller reports `None`, never
+/// a guessed name. A name past `LABEL_MAX_BYTES` is cut with an ellipsis (it rides on every
+/// process row of every frame).
+pub fn parse_passwd(content: &str) -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with('+')
+            || line.starts_with('-')
+        {
+            continue;
+        }
+        let mut f = line.split(':');
+        let (Some(name), Some(_pw), Some(uid)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let Ok(uid) = uid.parse::<u32>() else {
+            continue;
+        };
+        if !name.is_empty() {
+            out.entry(uid).or_insert_with(|| {
+                crate::redact::cap_text(name, usize::MAX, crate::redact::LABEL_MAX_BYTES)
+            });
+        }
+    }
+    out
+}
+
+/// `starttime` (stat field 22): clock ticks after boot at which the process started. Same
+/// comm-with-parens trap as [`parse_stat_ticks`], same fix — field-count the tail after the
+/// LAST `)`, where field 22 is tail position 19 (the tail begins at field 3, `state`).
+pub fn parse_stat_starttime(stat: &str) -> Option<u64> {
+    let tail = stat.rsplit_once(')')?.1;
+    tail.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// `state` (stat field 3, `R`/`S`/`Z`…) — tail position 0 after the LAST `)` (same
+/// comm-with-parens trap as [`parse_stat_ticks`]).
+pub fn parse_stat_state(stat: &str) -> Option<char> {
+    let tail = stat.rsplit_once(')')?.1;
+    tail.split_whitespace().next()?.chars().next()
+}
+
+/// `ppid` (stat field 4): the parent process id — tail position 1 after the LAST `)`
+/// (same comm-with-parens trap as [`parse_stat_ticks`]).
+pub fn parse_stat_ppid(stat: &str) -> Option<u32> {
+    let tail = stat.rsplit_once(')')?.1;
+    tail.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Resident pages (the 2nd field) from `/proc/<pid>/statm`.
+pub fn parse_statm_resident_pages(statm: &str) -> Option<u64> {
+    statm.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// `sysconf(_SC_PAGESIZE)`, `None` if the call fails — statm counts pages, and a resident
+/// size is never computed against a made-up page size.
+pub fn page_size() -> Option<u64> {
+    // Miri cannot interpret sysconf: there the call "fails" (the documented None path).
+    if cfg!(miri) {
         return None;
     }
-    if let Some(base) = args[0].rsplit('/').next() {
-        args[0] = base.to_string();
+    // SAFETY: sysconf takes no pointers and has no preconditions.
+    let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    (v > 0).then_some(v as u64)
+}
+
+/// `(ppid, host resident bytes)` for a live pid — the process-tree edge and nvtop's
+/// HOST MEM column. Either is `None` when its file is unreadable (the pid exited, another
+/// user's process under `hidepid`). Host memory is the process's CPU-side RSS, never GPU
+/// memory.
+pub fn host_of(pid: u32) -> (Option<u32>, Option<u64>) {
+    let ppid = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .as_deref()
+        .and_then(parse_stat_ppid);
+    let rss = std::fs::read_to_string(format!("/proc/{pid}/statm"))
+        .ok()
+        .as_deref()
+        .and_then(parse_statm_resident_pages)
+        .zip(page_size())
+        .and_then(|(pages, ps)| pages.checked_mul(ps));
+    (ppid, rss)
+}
+
+/// Boot time, unix SECONDS, from `/proc/stat`'s `btime` line.
+pub fn parse_btime(proc_stat: &str) -> Option<u64> {
+    proc_stat
+        .lines()
+        .find_map(|l| l.strip_prefix("btime"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Wall-clock start, unix ms: boot time + starttime ticks / CLK_TCK. Overflow-checked
+/// (a corrupt stat must not wrap into a plausible-looking date); a zero tick rate is no
+/// rate at all → `None`.
+pub fn start_ms_from(starttime_ticks: u64, btime_s: u64, clk_tck: u64) -> Option<u64> {
+    if clk_tck == 0 {
+        return None;
     }
-    let mut redact_next = false;
-    for a in args.iter_mut().skip(1) {
-        if redact_next {
-            *a = "***".into();
-            redact_next = false;
-            continue;
-        }
-        if let Some((k, _)) = a.split_once('=') {
-            if looks_secret(k) {
-                *a = format!("{k}=***");
-                continue;
-            }
-        } else if a.starts_with('-') && looks_secret(a) {
-            redact_next = true;
-            continue;
-        }
-        // Credentials embedded in a URL: keep the scheme and host, drop the userinfo.
-        if let Some((scheme, rest)) = a.split_once("://") {
-            if let Some((userinfo, host)) = rest.split_once('@') {
-                if !userinfo.contains('/') {
-                    *a = format!("{scheme}://***@{host}");
-                }
-            }
+    let since_boot_ms = starttime_ticks.checked_mul(1000)? / clk_tck;
+    btime_s.checked_mul(1000)?.checked_add(since_boot_ms)
+}
+
+/// `sysconf(_SC_CLK_TCK)` — the unit of `/proc/<pid>/stat` times. `None` if the call
+/// fails (returns ≤ 0), so a start time is never computed against a made-up rate.
+pub fn clk_tck() -> Option<u64> {
+    // Miri cannot interpret sysconf: there the call "fails" (the documented None path).
+    if cfg!(miri) {
+        return None;
+    }
+    // SAFETY: sysconf takes no pointers and has no preconditions.
+    let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (v > 0).then_some(v as u64)
+}
+
+/// How long an unresolved uid waits before `/etc/passwd` is re-read: a user added while
+/// gpuviewer runs resolves within a minute, and a uid that is genuinely not in the file
+/// (LDAP/SSSD) does not cost a file read per process per tick.
+const PASSWD_RELOAD_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Per-PID identity cache: what [`ProcIdentity::lookup`] read last time, keyed by the
+/// process's start tick so a recycled PID never inherits its predecessor's owner.
+struct PidIdentity {
+    starttime: u64,
+    uid: Option<u32>,
+}
+
+/// Resolves a GPU process's owning user and its OS-recorded start time (`ProcessSample`'s
+/// `user`/`start_ms`). Stateful only as a cache: the passwd map, the boot time (constant
+/// for a boot — read once), and per-PID uids. Every path derives from `root` so the whole
+/// thing runs against a fixture tree; production is `new()` = the live `/`.
+///
+/// `start_ms` is the kernel's own record of when the process started — never when
+/// gpuviewer first saw it — so a process older than the session is never implied to have
+/// started with it. Any unreadable piece is `None` for that field only.
+pub struct ProcIdentity {
+    root: std::path::PathBuf,
+    clk_tck: Option<u64>,
+    btime_s: Option<u64>,
+    users: HashMap<u32, String>,
+    users_loaded_at: Option<Instant>,
+    per_pid: HashMap<u32, PidIdentity>,
+}
+
+impl Default for ProcIdentity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcIdentity {
+    /// The live system: `/proc`, `/etc/passwd`, and this kernel's CLK_TCK.
+    pub fn new() -> Self {
+        Self::with_root("/", clk_tck())
+    }
+
+    /// Fixture entry point: `{root}/proc/...` and `{root}/etc/passwd`, with an explicit
+    /// tick rate (`None` = unknown, which leaves every `start_ms` `None`).
+    pub fn with_root(root: impl Into<std::path::PathBuf>, clk_tck: Option<u64>) -> Self {
+        let root = root.into();
+        let btime_s = std::fs::read_to_string(root.join("proc/stat"))
+            .ok()
+            .as_deref()
+            .and_then(parse_btime);
+        Self {
+            root,
+            clk_tck,
+            btime_s,
+            users: HashMap::new(),
+            users_loaded_at: None,
+            per_pid: HashMap::new(),
         }
     }
-    let joined = args.join(" ");
-    Some(if joined.chars().count() > CMDLINE_MAX_CHARS {
-        let cut: String = joined.chars().take(CMDLINE_MAX_CHARS).collect();
-        format!("{cut}…")
-    } else {
-        joined
-    })
+
+    /// `(user, start_ms)` for a live PID. A PID whose stat is unreadable (exited, hidden
+    /// by `hidepid`) yields `(None, None)` and forgets any cached identity.
+    pub fn lookup(&mut self, pid: u32) -> (Option<String>, Option<u64>) {
+        let proc_dir = self.root.join(format!("proc/{pid}"));
+        let Some(starttime) = std::fs::read_to_string(proc_dir.join("stat"))
+            .ok()
+            .as_deref()
+            .and_then(parse_stat_starttime)
+        else {
+            self.per_pid.remove(&pid);
+            return (None, None);
+        };
+        let start_ms = self
+            .btime_s
+            .zip(self.clk_tck)
+            .and_then(|(b, hz)| start_ms_from(starttime, b, hz));
+
+        let uid = match self.per_pid.get(&pid) {
+            Some(c) if c.starttime == starttime => c.uid,
+            _ => {
+                let uid = std::fs::read_to_string(proc_dir.join("status"))
+                    .ok()
+                    .as_deref()
+                    .and_then(parse_status_uid);
+                self.per_pid.insert(pid, PidIdentity { starttime, uid });
+                uid
+            }
+        };
+        (uid.and_then(|u| self.user_name(u)), start_ms)
+    }
+
+    /// uid → name through the cached passwd map, re-reading the file at most once per
+    /// [`PASSWD_RELOAD_AFTER`] when the uid is unknown.
+    fn user_name(&mut self, uid: u32) -> Option<String> {
+        if let Some(n) = self.users.get(&uid) {
+            return Some(n.clone());
+        }
+        let stale = self
+            .users_loaded_at
+            .is_none_or(|t| t.elapsed() >= PASSWD_RELOAD_AFTER);
+        if stale {
+            self.users = std::fs::read_to_string(self.root.join("etc/passwd"))
+                .map(|c| parse_passwd(&c))
+                .unwrap_or_default();
+            self.users_loaded_at = Some(Instant::now());
+        }
+        self.users.get(&uid).cloned()
+    }
+
+    /// Forget PIDs no longer present, so the cache does not grow over a long session.
+    pub fn prune(&mut self, live_pids: &[u32]) {
+        self.per_pid.retain(|pid, _| live_pids.contains(pid));
+    }
 }
 
 /// Tracks per-PID CPU time across ticks to turn the kernel's *cumulative* counter into an
@@ -270,6 +514,90 @@ impl CpuTracker {
     }
 }
 
+/// The per-PID caches a backend keeps across ticks ([`CpuTracker`] + [`ProcIdentity`]),
+/// managed per REFRESH PASS rather than per device.
+///
+/// WHY: the caches are keyed by pid alone, but `refresh_processes` runs once per device.
+/// Pruning to "the pids this device listed" inside each device's refresh made a
+/// multi-GPU host's second device wipe the first device's pids every tick — so their
+/// CPU% never got past its first-sighting baseline (always `None`) and `CpuSpillover`
+/// could never fire. And a pid on two devices was sampled twice within microseconds, so
+/// the second device got a near-zero-elapsed "rate" — a fabricated 0%.
+///
+/// The fix: a pass is one round of `refresh_processes` calls over the devices. A pass
+/// ends when a device is refreshed a second time (the next tick has begun) — then, and
+/// only then, the caches are pruned to the UNION of pids every device listed in the
+/// finished pass. Within a pass each pid's CPU% is sampled once and the same value is
+/// handed to every device that lists it. Self-contained: no trait or collector change.
+pub struct PidCaches {
+    cpu: CpuTracker,
+    ident: ProcIdentity,
+    pass_devs: std::collections::HashSet<crate::model::DeviceId>,
+    pass_pids: std::collections::HashSet<u32>,
+    pass_cpu: HashMap<u32, Option<f32>>,
+}
+
+impl Default for PidCaches {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PidCaches {
+    /// The live system (`/proc`, `/etc/passwd`).
+    pub fn new() -> Self {
+        Self::with_identity(ProcIdentity::new())
+    }
+
+    pub fn with_identity(ident: ProcIdentity) -> Self {
+        Self {
+            cpu: CpuTracker::new(),
+            ident,
+            pass_devs: Default::default(),
+            pass_pids: Default::default(),
+            pass_cpu: HashMap::new(),
+        }
+    }
+
+    /// Call at the top of every `refresh_processes(dev)`. Seeing `dev` again means the
+    /// previous pass is complete: prune to the pids the whole pass listed, then start anew.
+    pub fn begin_device(&mut self, dev: &crate::model::DeviceId) {
+        if self.pass_devs.contains(dev) {
+            let live: Vec<u32> = self.pass_pids.drain().collect();
+            self.cpu.prune(&live);
+            self.ident.prune(&live);
+            self.pass_devs.clear();
+            self.pass_cpu.clear();
+        }
+        self.pass_devs.insert(dev.clone());
+    }
+
+    /// CPU% for `pid`, sampled at most once per pass (every device listing it this pass
+    /// gets the same reading).
+    pub fn cpu_pct(&mut self, pid: u32) -> Option<f32> {
+        self.pass_pids.insert(pid);
+        if let Some(v) = self.pass_cpu.get(&pid) {
+            return *v;
+        }
+        let v = self.cpu.sample(pid);
+        self.pass_cpu.insert(pid, v);
+        v
+    }
+
+    /// `(user, start_ms)` for `pid` (see [`ProcIdentity::lookup`]).
+    pub fn identity(&mut self, pid: u32) -> (Option<String>, Option<u64>) {
+        self.pass_pids.insert(pid);
+        self.ident.lookup(pid)
+    }
+
+    /// Pids the per-pid caches currently remember (tests).
+    pub fn tracked_cpu_pids(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.cpu.seen.keys().copied().collect();
+        v.sort_unstable();
+        v
+    }
+}
+
 /// Sum of `utime` + `stime` (fields 14 and 15, 1-indexed) from a `/proc/<pid>/stat` line.
 ///
 /// The classic parsing trap: field 2 is `comm`, the executable name in parentheses, and it can
@@ -292,165 +620,10 @@ pub fn parse_stat_ticks(stat: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    // ---- cgroup parsing: realistic cgroup v2 content per runtime ----
-
-    #[test]
-    fn docker_scope_yields_short_id() {
-        // systemd cgroup driver, cgroup v2: one `0::` line, docker scope under system.slice.
-        let c = "0::/system.slice/docker-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d.scope\n";
-        assert_eq!(parse_cgroup(c).as_deref(), Some("docker:1a2b3c4d5e6f"));
-    }
-
-    #[test]
-    fn cri_containerd_and_crio_map_to_k8s() {
-        let containerd = "0::/kubepods.slice/kubepods-burstable.slice/\
-            kubepods-burstable-pod123.slice/\
-            cri-containerd-abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.scope\n";
-        assert_eq!(
-            parse_cgroup(containerd).as_deref(),
-            Some("k8s:abcdef012345")
-        );
-
-        let crio = "0::/kubepods.slice/kubepods-besteffort.slice/\
-            crio-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210.scope\n";
-        assert_eq!(parse_cgroup(crio).as_deref(), Some("k8s:fedcba987654"));
-    }
-
-    #[test]
-    fn kubepods_without_recognizable_id_is_unknown_pod() {
-        // The pod-level slice with no container scope: we know it is k8s but not which pod.
-        let c = "0::/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod9f8e.slice\n";
-        assert_eq!(parse_cgroup(c).as_deref(), Some("k8s:?"));
-    }
-
-    #[test]
-    fn libpod_scope_yields_podman() {
-        let c = "0::/machine.slice/\
-            libpod-0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0.scope\n";
-        assert_eq!(parse_cgroup(c).as_deref(), Some("podman:0f1e2d3c4b5a"));
-    }
-
-    #[test]
-    fn lxc_both_path_layouts_surface_the_name() {
-        // cgroupfs driver: `lxc/<name>`.
-        let plain = "11:cpuset:/lxc/webserver\n10:devices:/lxc/webserver\n";
-        assert_eq!(parse_cgroup(plain).as_deref(), Some("lxc:webserver"));
-        // newer LXC: `lxc.payload.<name>`.
-        let payload = "0::/lxc.payload.dbnode/system.slice/postgres.service\n";
-        assert_eq!(parse_cgroup(payload).as_deref(), Some("lxc:dbnode"));
-    }
-
-    #[test]
-    fn host_process_is_none() {
-        // A plain systemd user-session process: no container marker anywhere.
-        let c = "0::/user.slice/user-1000.slice/session-2.scope\n";
-        assert_eq!(parse_cgroup(c), None);
-        // The init/system path is likewise host.
-        assert_eq!(parse_cgroup("0::/system.slice/sshd.service\n"), None);
-    }
-
-    #[test]
-    fn garbage_and_decoy_ids_are_none() {
-        assert_eq!(parse_cgroup(""), None);
-        assert_eq!(parse_cgroup("not a cgroup file at all"), None);
-        // `docker-` prefix but the id is not hex / too short → not a real container id.
-        assert_eq!(
-            parse_cgroup("0::/system.slice/docker-notanid.scope\n"),
-            None
-        );
-        assert_eq!(
-            parse_cgroup("0::/system.slice/docker-deadbeef.scope\n"),
-            None
-        );
-    }
-
-    // ---- /proc/<pid>/stat parsing: the comm-with-parens trap ----
-
-    #[test]
-    fn stat_ticks_handles_comm_with_spaces_and_parens() {
-        // comm = `(my proc) worker` — contains ") (" and a leading paren. utime=111, stime=22.
-        // Layout: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt cminflt
-        //         majflt cmajflt utime stime ...
-        let line = "1234 ((my proc) worker) S 1 1234 1234 0 -1 4194560 \
-                    1000 0 5 0 111 22 0 0 20 0 1 0 9999 123456 789 ...\n";
-        assert_eq!(parse_stat_ticks(line), Some(133));
-    }
-
-    #[test]
-    fn stat_ticks_simple_comm() {
-        // Plain comm with no parens: utime=50, stime=10 → 60.
-        let line = "980 (python) R 1 980 980 0 -1 4194304 200 0 0 0 50 10 0 0 20 0 8 0 1000 0 0\n";
-        assert_eq!(parse_stat_ticks(line), Some(60));
-    }
-
-    #[test]
-    fn stat_ticks_rejects_truncated_or_garbage() {
-        // No closing paren at all.
-        assert_eq!(parse_stat_ticks("1234 (python S 1 1 1"), None);
-        // Tail too short to reach utime/stime.
-        assert_eq!(parse_stat_ticks("1234 (python) S 1 1"), None);
-        // utime is non-numeric.
-        let bad = "1 (x) S 1 1 1 0 -1 0 0 0 0 0 xx 22 0 0 20 0 1 0 1 0 0\n";
-        assert_eq!(parse_stat_ticks(bad), None);
-    }
-
-    // ---- CpuTracker: baseline-then-rate semantics, pruning ----
-
-    #[test]
-    fn cpu_tracker_first_sighting_has_no_baseline() {
-        // We cannot read a synthetic /proc here, but the pruning/baseline bookkeeping is
-        // exercisable: a never-seen pid sampled from a real /proc still returns None the
-        // first time. Sampling our own pid twice would race the scheduler, so we only assert
-        // the no-baseline contract on the first read.
-        let mut t = CpuTracker::new();
-        let me = std::process::id();
-        assert_eq!(
-            t.sample(me),
-            None,
-            "first sighting establishes baseline only"
-        );
-    }
-
-    #[test]
-    fn cpu_tracker_prune_drops_dead_pids() {
-        let mut t = CpuTracker::new();
-        // Seed the map directly to test prune without depending on /proc timing.
-        t.seen.insert(111, (10, Instant::now()));
-        t.seen.insert(222, (20, Instant::now()));
-        t.seen.insert(333, (30, Instant::now()));
-        t.prune(&[222]);
-        assert!(!t.seen.contains_key(&111));
-        assert!(t.seen.contains_key(&222));
-        assert!(!t.seen.contains_key(&333));
-    }
-
-    #[test]
-    fn cmdline_reduces_argv0_and_redacts_secrets() {
-        let raw = b"/usr/bin/python3\0train.py\0--cfg\0big.yaml\0--hf-token=hf_abc123\0--password\0hunter2\0WANDB_API_KEY=xyz\0--data\0s3://AKIA:secret@bucket/path\0";
-        assert_eq!(
-            parse_cmdline(raw).as_deref(),
-            Some("python3 train.py --cfg big.yaml --hf-token=*** --password *** WANDB_API_KEY=*** --data s3://***@bucket/path")
-        );
-    }
-
-    #[test]
-    fn cmdline_empty_is_none_and_long_is_capped() {
-        assert_eq!(parse_cmdline(b""), None);
-        assert_eq!(
-            parse_cmdline(b"\0\0"),
-            None,
-            "kernel threads have an empty cmdline"
-        );
-        let long = format!("prog\0{}", "x".repeat(1000));
-        let out = parse_cmdline(long.as_bytes()).unwrap();
-        assert_eq!(
-            out.chars().count(),
-            CMDLINE_MAX_CHARS + 1,
-            "cap plus the ellipsis"
-        );
-        assert!(out.ends_with('…'));
-    }
-}
+/// Break-it: fixed-seed randomized inputs over every `/proc` parser. Invariants: never
+/// panic; a well-formed stat line parses to exactly what was encoded whatever `comm`
+/// holds (spaces, parentheses, newlines, unicode); garbage is `None`, never a number.
+#[cfg(test)]
+mod fuzz;
