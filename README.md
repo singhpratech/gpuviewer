@@ -23,9 +23,9 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/singhpratech/gpuviewer/main/docs/assets/gui-dashboard.png" width="920" alt="gpuviewer-gui on simulated GPUs: one large chart headed 'Thermal throttling since 09:24:48', marked FACT, with a Rewind to onset link; legend chips with live readings; sparklines; and the processes and events drawer" />
+  <img src="https://raw.githubusercontent.com/singhpratech/gpuviewer/main/docs/manual/gui-why.gif" width="920" alt="Animated: gpuviewer-gui on simulated GPUs. The chart's heading reads 'Thermal throttling since 09:24:48', marked FACT; hovering it explains why (SM clock, junction and slowdown temperatures, the driver's throttle bit), and 'Rewind to onset' jumps the whole view back to the moment it started" />
 </p>
-<p align="center"><sub>The desktop app on simulated GPUs (<code>gpuviewer-gui --mock</code>). The heading names the cause, marks it FACT, and rewinds to the moment it started.</sub></p>
+<p align="center"><sub>The desktop app on simulated GPUs (<code>gpuviewer-gui --mock</code>): the heading names the cause, marks it FACT, and one click rewinds to the moment it started. More in the <a href="https://github.com/singhpratech/gpuviewer/blob/main/docs/manual/README.md">animated manual</a>.</sub></p>
 
 Your training run stalled overnight. Every other monitor shows you a GPU that looks fine *now*.
 gpuviewer shows you what happened, and says why:
