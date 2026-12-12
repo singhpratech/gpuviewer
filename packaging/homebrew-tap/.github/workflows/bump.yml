@@ -77,6 +77,13 @@ jobs:
                exit 1 ;;
           esac
 
+      # Before the rewrite: setup-homebrew taps this checkout itself (rm -rf the workspace,
+      # symlink the tap to it, checkout --force the pushed commit), which threw the
+      # rewritten formula away on the 0.3.0 release day.
+      - name: Set up Homebrew
+        if: steps.check.outputs.bump == 'true'
+        uses: Homebrew/actions/setup-homebrew@8f7ee6bcc045d8ec1a9177445a0ace186f166508 # main, 2026-12-09
+
       - name: Rewrite url/sha256 from the release's SHA256SUMS files
         if: steps.check.outputs.bump == 'true'
         env:
@@ -96,21 +103,27 @@ jobs:
             --version "$TAG" --sums-dir "$sums" --source-sha "$source_sha"
           git diff
 
-      - name: Set up Homebrew
-        if: steps.check.outputs.bump == 'true'
-        uses: Homebrew/actions/setup-homebrew@8f7ee6bcc045d8ec1a9177445a0ace186f166508 # main, 2026-12-09
-
       # The prebuilt Linux archive is installed and tested for real before anything is
       # committed; the macOS legs run in test.yml, dispatched after the push.
       - name: Audit, install and test the bumped formula
         if: steps.check.outputs.bump == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p "$(brew --repository)/Library/Taps/singhpratech"
-          ln -s "$GITHUB_WORKSPACE" "$(brew --repository)/Library/Taps/singhpratech/homebrew-tap"
+          tap="$(brew --repository)/Library/Taps/singhpratech/homebrew-tap"
+          if [ ! -e "$tap" ]; then
+            mkdir -p "$(dirname "$tap")"
+            ln -s "$GITHUB_WORKSPACE" "$tap"
+          fi
+          git diff --quiet Formula/gpuviewer.rb && { echo "::error::the rewritten formula is gone"; exit 1; }
           brew audit --strict --formula singhpratech/tap/gpuviewer
           brew install --formula singhpratech/tap/gpuviewer
           brew test singhpratech/tap/gpuviewer
+          # Never a vacuous pass: the formula brew installed must be the new version.
+          installed="$(brew list --versions gpuviewer)"
+          echo "installed: $installed"
+          [ "$installed" = "gpuviewer $VERSION" ] || { echo "::error::expected gpuviewer $VERSION"; exit 1; }
 
       # Commits are authored as the tap owner's GitHub noreply identity (the owner's
       # standing authorship rule for every commit in their repositories) and pushed with
@@ -125,5 +138,7 @@ jobs:
           git config user.email 42719720+singhpratech@users.noreply.github.com
           git add Formula/gpuviewer.rb
           git commit -m "gpuviewer $VERSION"
-          git push origin "HEAD:$GITHUB_REF_NAME"
+          # setup-homebrew re-clones this checkout (its .git carries no checkout
+          # credentials), so the push names the job token explicitly.
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:$GITHUB_REF_NAME"
           gh workflow run test.yml --ref "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY"
