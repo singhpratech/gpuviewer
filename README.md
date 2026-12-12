@@ -55,7 +55,7 @@ Every channel installs all three programs: `gpuviewer` (terminal UI and CLI), `g
 
 ```sh
 brew install singhpratech/tap/gpuviewer                                                   # Apple Silicon macOS, x86_64 Linux
-curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh   # Linux, macOS (x86_64, ARM64)
+curl -fsSL https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.sh | sh   # Linux (x86_64, ARM64), Apple Silicon macOS
 irm https://raw.githubusercontent.com/singhpratech/gpuviewer/main/install.ps1 | iex        # Windows (x86_64, ARM64)
 cargo install gpuviewer-tui gpuviewer-gui gpuviewer-tray                                   # from source, Rust 1.95+
 ```
