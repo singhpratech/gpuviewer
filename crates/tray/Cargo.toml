@@ -58,7 +58,7 @@ ksni = { version = "=0.3.7", default-features = false, features = ["async-io", "
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = { version = "=0.26.1", default-features = false }
-tao = { version = "=0.37.3", default-features = false }
+tao = { version = "=0.38.0", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # "Start at login" = an HKCU\...\Run value. OS system library, not a vendor SDK.
