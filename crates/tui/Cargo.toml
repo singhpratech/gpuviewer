@@ -38,7 +38,7 @@ chrono.workspace = true
 # SIGTERM/SIGINT/SIGHUP → cooperative shutdown so the recording tail and the stop mark
 # land on `systemctl stop` / a dropped SSH session (src/signals.rs). Already in the tree
 # transitively via crossterm on unix; pure Rust + libc, no C shim.
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 # app.rs: poll(2) the terminal fd for POLLHUP before handing it to crossterm — crossterm
 # 0.29 spins forever at 100% CPU on a hung-up tty (its read loop never breaks on EOF), so a
