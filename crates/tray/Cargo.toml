@@ -54,7 +54,7 @@ libc = "0.2"
 signal-hook = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ksni = { version = "=0.3.7", default-features = false, features = ["async-io", "blocking"] }
+ksni = { version = "=0.3.9", default-features = false, features = ["async-io", "blocking"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = { version = "=0.26.1", default-features = false }
